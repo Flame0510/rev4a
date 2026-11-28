@@ -1,7 +1,7 @@
 # Rev4a Architecture — Design & Vision
 
 > **Status:** Active — `main` branch
-> **Last updated:** 2026-11-18
+> **Last updated:** 2026-11-28
 > **Goal:** Transform Rev4a from a monitoring dashboard into a central orchestrator for a distributed multi-container agency.
 
 ---
@@ -898,6 +898,14 @@ container on `globalThis` (every route bundle shares it), a failure never blocks
 writer, a holder past 2 minutes is logged. A rewrite reads and writes inside the same hold.
 The lock is not re-entrant: code inside it must not take it again for the same container.
 Different agents never wait for each other. Test: `npm run test:agent-config-lock`.
+
+Whole-file rewrites of running configs and container skill saves share
+`lib/container-file-write.ts`. The script stages stdin in a unique temporary
+file in the target directory, checks the UTF-8 byte count, sets the original
+mode (0600 for a new file), and renames it over the target. For stopped-agent
+sync, Docker copies the file in and Rev4a verifies it by reading it back. Only a
+read-back that shows a damaged file triggers a copy and verification of the
+original bytes; an unchanged or unreadable file is reported and left alone.
 
 `GET /api/credentials/detect` reports which credentials each container really holds, and the
 Credentials page drives its switches from it: the container is the source of truth, `credential_assignments`

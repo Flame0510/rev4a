@@ -184,7 +184,6 @@ export async function removeChannelAllowFromStoreEntry() { save([]); return { ch
         if (spec === 'child_process') return { execSync(command) {
           if (command.startsWith('docker ps ')) return 'fixture-container';
           if (command.includes('cat /root/.openclaw/openclaw.json 2>/dev/null')) return JSON.stringify(config ?? {});
-          if (command.startsWith('docker exec -i ')) { writes++; return ''; }
           throw new Error('Unexpected synchronous transport');
         } };
         if (spec === '@/lib/docker-exec') return {
@@ -201,6 +200,15 @@ export async function removeChannelAllowFromStoreEntry() { save([]); return { ch
           },
         };
         if (spec === '@/lib/agent-config-lock') return { withAgentConfigLock: (_id, fn) => fn() };
+        if (spec === '@/lib/container-file-write') return {
+          writeContainerFileAtomic(container, path, content, opts) {
+            assert.equal(container, 'fixture-container');
+            assert.equal(path, '/root/.openclaw/openclaw.json');
+            assert.equal(opts.timeoutMs, 15000);
+            assert.deepEqual(JSON.parse(content).channels.telegram, { enabled: false });
+            writes++;
+          },
+        };
         if (spec === '@/lib/gateway-cli') return { gatewayCliArgv, gatewayShellScript };
         if (spec === '@/lib/channel-pairing-store') return require('../lib/channel-pairing-store.js');
         throw new Error(`Unexpected module ${spec}`);
@@ -270,7 +278,8 @@ export async function removeChannelAllowFromStoreEntry() { save([]); return { ch
   });
   await test('confirmed clear permits normal disconnect config write', async () => {
     const m = manager({ store: 'pair:ok', config: { channels: { telegram: { botToken: 'fixture-old' } } } }); // secret-ok: synthetic offline fixture
-    assert.equal((await m.api.removeTelegram('fixture')).success, true);
+    const result = await m.api.removeTelegram('fixture');
+    assert.equal(result.success, true, result.error);
     assert.equal(m.writes(), 1);
   });
 } finally {

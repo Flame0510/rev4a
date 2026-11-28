@@ -14,6 +14,7 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 import ts from 'typescript';
 import { format } from 'node:util';
+import { atomicWriteArgv } from '../lib/container-file-write.ts';
 
 let passed = 0;
 async function test(name, fn) { await fn(); passed++; console.log(`ok   ${name}`); }
@@ -68,6 +69,7 @@ function loadRoute(deps = {}, routeConsole) {
     },
     '@/lib/agent-busy': { agentBusyReason: async () => null },
     'child_process': { execSync: () => '' },
+    '@/lib/container-file-write': { writeContainerFileAtomic: () => assert.fail('Unexpected file write') },
     '@/lib/agent-config-lock': configLock,
     '@/lib/rev4a-auth': { requireAuthJWT: async () => null },
     '@/lib/subscriptions': {
@@ -108,17 +110,26 @@ function harness({
       assert.equal(options.stdio, 'pipe');
       return (calls.writes ? verifyRaw : initialRaw) ?? JSON.stringify(stored);
     }
-    if (command.includes("cat > /root/.openclaw/openclaw.json")) {
-      assert.equal(options.stdio, 'pipe');
+    return '';
+  };
+  const writer = loadModule('lib/container-file-write.ts', {
+    child_process: { execFileSync(command, args, options) {
+      assert.equal(command, 'docker');
+      assert.deepEqual(Array.from(args), [
+        'exec', '-i', 'agent_fixture',
+        ...atomicWriteArgv('/root/.openclaw/openclaw.json', Buffer.byteLength(options.input, 'utf8')),
+      ]);
+      assert.deepEqual(Array.from(options.stdio), ['pipe', 'pipe', 'pipe']);
+      assert.equal(options.timeout, 15000);
       calls.writes++;
       if (writeError) throw writeError;
       stored = JSON.parse(options.input);
-      return '';
-    }
-    return '';
-  };
+      return Buffer.alloc(0);
+    } },
+  });
   const route = loadRoute({
     'child_process': { execSync },
+    '@/lib/container-file-write': writer,
     '@/lib/subscriptions': {
       readFastStatus: async () => {
         calls.openai++;

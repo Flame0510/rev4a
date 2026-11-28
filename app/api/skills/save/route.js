@@ -60,7 +60,8 @@ async function writeSkillContent(skillPath, containerName, content) {
   if (containerName) {
     // Container skill — content on stdin, path as a positional argument: nothing
     // from the request is part of a shell string.
-    await dockerExecWithInput(containerName, containerSkillWriteArgv(skillPath), content, { timeoutMs: 10000 });
+    const argv = containerSkillWriteArgv(skillPath, Buffer.byteLength(content, 'utf8'));
+    await dockerExecWithInput(containerName, argv, content, { timeoutMs: 10000 });
     return;
   }
 

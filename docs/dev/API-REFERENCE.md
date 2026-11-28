@@ -333,8 +333,11 @@ reports separately whether the agents received it.
 
 `sync.ok` is true only when every agent container received the catalogue; zero
 agents counts as ok. "Every" includes agents that are not running (stopped, paused,
-created): they are written through `docker cp`, listed in `stopped` as well as
-`synced`, and apply the change when started or resumed. A container whose config
+created). Rev4a uses `docker cp` and verifies the result byte for byte. If the
+read-back shows a damaged file, it restores the original bytes and reports the
+outcome in `failed`; a copy that left the file unchanged, or a file that cannot be
+read back, is reported without a second copy. Verified copies are listed in both `stopped` and `synced`
+and apply when the container starts or resumes. A container whose config
 cannot be read is listed in `failed` and left untouched — the sync never writes a
 config it did not read. When Docker cannot be reached, `total` is `0`, `dockerError`
 carries the cause and `ok` is false. For this toggle that case is refused up front
@@ -422,8 +425,10 @@ The response omits `detail`. Unexpected errors return HTTP **500** with
   `main` if that entry exists, both as `{ primary, fallbacks }`. The write creates
   `agents` and `agents.defaults` when missing and removes the primary from its
   own fallback list.
-- Streams the complete config through stdin with `docker exec -i <container> sh -c 'cat > /root/.openclaw/openclaw.json'` and a 15 s write timeout.
-  OpenClaw hot-applies the change without a Gateway restart.
+- Streams the config through stdin with a 15 s write timeout. It writes to a unique
+  temporary file beside `openclaw.json`, checks the byte count, applies the original
+  mode, and renames the file over the target. OpenClaw hot-applies the change without
+  a Gateway restart.
 - Does not check the model against the catalogue. The proxy does that when the model
   is used, so a model saved here while disabled is refused at request time.
 
@@ -1242,7 +1247,7 @@ Create a new agent container from a template. `docker run` is spawned without a 
 **Post-creation pipeline:**
 1. OpenClaw gateway starts with `--allow-unconfigured`, generating its own default config
 2. The route waits for the gateway to finish starting (`waitForGatewayReady`, up to 120 s, or 300 s when the image architecture differs from the Docker host's)
-3. Once ready, rewrites `openclaw.json` in one write — `gateway.controlUi`,
+3. Once ready, atomically replaces `openclaw.json` in one write — `gateway.controlUi`,
    `agents.defaults.model` (primary and fallbacks, always as `rev4a/<provider>/<model>`)
    and `update`. With `noModel: true` the config has no `agents.defaults.model` and the
    response reports `noModel: true`. A config failure is logged with the shared
@@ -1874,7 +1879,8 @@ Connect Telegram to an agent by saving a bot token.
 **Response (404):** `{ "error": "Agent container not found: ..." }`
 
 **Side effects:**
-- Writes `channels.telegram.botToken` and `channels.telegram.dmPolicy: "pairing"` to `/root/.openclaw/openclaw.json`
+- Atomically replaces `/root/.openclaw/openclaw.json` with the updated
+  `channels.telegram.botToken` and `channels.telegram.dmPolicy: "pairing"`
 - Creates a binding for this agent → telegram channel
 - If the token changed, wipes previous pairing data
 - The agent must be restarted for the gateway to pick up the new config
@@ -3160,7 +3166,12 @@ Write a SKILL.md file. Supports shared directory and container workspaces.
 ```
 - `containerName` is required for container skills, omitted for shared/host skills
 - Bundled skills are read-only
-- A container skill is written with the content on stdin and the path as an argument (no shell string); `containerName` must match `^[a-zA-Z0-9][a-zA-Z0-9_.-]*$`, else **400** `Invalid containerName`; the skill's directory is created when missing
+- A container skill is written to a unique temporary file beside `SKILL.md`.
+  Rev4a checks the UTF-8 byte count, applies the original mode (0600 for a new
+  file), and renames the temporary file over the target. The content travels
+  on stdin and the path is passed as an argument. The skill directory is
+  created when missing. A `containerName` that fails to match
+  `^[a-zA-Z0-9][a-zA-Z0-9_.-]*$` returns **400** `Invalid containerName`.
 - A shared path under a `rev4a-*` directory is refused with **403** `Rev4a's own skills are managed by Rev4a and cannot be edited` (the check ignores case: `Rev4a-x` is refused too)
 - `skillPath` and `content` must be strings, else **400**
 

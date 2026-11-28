@@ -21,6 +21,7 @@ import * as path from 'path';
 import { readProviderKeys } from './provider/keys';
 import { bundledCatalogueStatus, loadOfferedModels, type ModelConfigEntry } from '@/lib/model-catalogue';
 import { singleFileFromTar } from '@/lib/container-file';
+import { writeContainerFileAtomic } from '@/lib/container-file-write';
 import { detectProviderGatewayUrl } from '@/lib/docker-utils';
 import { isSupportedVersion, modelInputFor, parseOpenClawVersion } from '@/lib/agent-versions';
 import { activeUpdateAgentIds } from '@/lib/agent-update-state';
@@ -188,6 +189,12 @@ export function dockerUnreachableReason(): string | undefined {
 }
 
 
+function readCopiedConfig(target: string, maxBuffer = 1024 * 1024): { body: Buffer; mode: number } {
+  return singleFileFromTar(execFileSync('docker', ['cp', target, '-'], {
+    timeout: 8000, maxBuffer, stdio: ['ignore', 'pipe', 'pipe'],
+  }));
+}
+
 /**
  * Read and parse a container's JSON config, running or stopped.
  *
@@ -195,26 +202,23 @@ export function dockerUnreachableReason(): string | undefined {
  * with only the provider block added — so a single timed-out read replaced an
  * agent's whole config (agents, gateway, channels) with `{ models: { providers:
  * { rev4a } } }`. An empty object is refused for the same reason. Also returns
- * the file mode, so a stopped container's file is written back unchanged in that
- * respect.
+ * the original bytes and mode so a failed stopped-container write can be restored.
  */
-function readContainerJson(container: AgentContainer, remotePath: string): { config: Record<string, unknown>; mode: number } {
-  let raw: string;
+function readContainerJson(container: AgentContainer, remotePath: string): { config: Record<string, unknown>; raw: Buffer; mode: number } {
+  let raw: Buffer;
   let mode = 0o600;
   if (container.running) {
     raw = execFileSync('docker', ['exec', container.name, 'cat', remotePath], {
-      timeout: 8000, maxBuffer: 512 * 1024, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 8000, maxBuffer: 512 * 1024, stdio: ['ignore', 'pipe', 'pipe'],
     });
   } else {
-    const file = singleFileFromTar(execFileSync('docker', ['cp', `${container.name}:${remotePath}`, '-'], {
-      timeout: 8000, maxBuffer: 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'],
-    }));
-    raw = file.body.toString('utf-8');
+    const file = readCopiedConfig(`${container.name}:${remotePath}`);
+    raw = file.body;
     mode = file.mode;
   }
   let parsed: unknown;
   try {
-    parsed = JSON.parse(raw);
+    parsed = JSON.parse(raw.toString('utf-8'));
   } catch {
     // Not the parser's message: V8 quotes a slice of the input, this file holds
     // tokens, and the error ends up in the sync summary shown in the browser.
@@ -223,33 +227,71 @@ function readContainerJson(container: AgentContainer, remotePath: string): { con
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || Object.keys(parsed).length === 0) {
     throw new Error(`${remotePath} is empty or not a JSON object; refusing to overwrite it`);
   }
-  return { config: parsed as Record<string, unknown>, mode };
+  return { config: parsed as Record<string, unknown>, raw, mode };
 }
 
 /**
  * Write a container's JSON config, running or stopped.
  *
- * Running: through `docker exec`, truncating the file in place so its mode and
- * owner stay as they are, and OpenClaw hot-applies the change. Stopped: through
- * `docker cp`, the only way to reach it; the file is staged on the host with the
- * original mode, lands on the agent's volume, and is read at next start.
+ * Running: atomically replace the file through `docker exec` for hot reload.
+ * Stopped: stage with the original mode, copy to the volume and verify the bytes.
  */
-function writeContainerJson(container: AgentContainer, remotePath: string, data: Record<string, unknown>, mode: number): void {
-  const jsonStr = JSON.stringify(data, null, 2);
+function writeContainerJson(
+  container: AgentContainer,
+  remotePath: string,
+  { config, raw, mode }: ReturnType<typeof readContainerJson>,
+): void {
+  const jsonStr = JSON.stringify(config, null, 2);
   if (container.running) {
-    execFileSync('docker', ['exec', '-i', container.name, 'sh', '-c', 'cat > "$1"', 'sh', remotePath], {
-      timeout: 10000, maxBuffer: 1024 * 1024, input: jsonStr, stdio: ['pipe', 'pipe', 'pipe'],
-    });
+    writeContainerFileAtomic(container.name, remotePath, jsonStr, { timeoutMs: 10000 });
     return;
   }
+  const target = `${container.name}:${remotePath}`;
+  const bytes = Buffer.from(jsonStr, 'utf8');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rev4a-sync-'));
   const staged = path.join(dir, path.basename(remotePath));
-  try {
-    fs.writeFileSync(staged, jsonStr);
-    fs.chmodSync(staged, mode);
-    execFileSync('docker', ['cp', staged, `${container.name}:${remotePath}`], {
+  const stage = (file: string, body: Buffer) => {
+    fs.writeFileSync(file, body, { mode: 0o600 });
+    fs.chmodSync(file, mode);
+  };
+  const copy = (file: string) => {
+    execFileSync('docker', ['cp', file, target], {
       timeout: 10000, stdio: ['ignore', 'pipe', 'pipe'],
     });
+  };
+  // The file as it is now, or null when it cannot be read back (timeout, container gone).
+  const current = (): Buffer | null => {
+    try {
+      // Allow for both the new catalogue's size and the tar envelope.
+      return readCopiedConfig(target, Math.max(1024 * 1024, bytes.length, raw.length) + 64 * 1024).body;
+    } catch {
+      return null;
+    }
+  };
+  try {
+    stage(staged, bytes);
+    try {
+      copy(staged);
+    } catch {
+      // A failed copy can still have modified the target: the read-back below decides.
+    }
+    const after = current();
+    if (after?.equals(bytes)) return;
+    // Restore only a file this write is known to have damaged. A copy that failed before touching
+    // the file leaves the original in place, and an unreadable file gives no proof of damage: a
+    // second, non-atomic copy in either case could tear a file that was intact (BUG-44).
+    if (after === null) throw new Error(`${remotePath} could not be read back after the write; nothing restored`);
+    if (after.equals(raw)) throw new Error(`${remotePath} write did not apply; the previous file is unchanged`);
+
+    try {
+      const previous = `${staged}.previous`;
+      stage(previous, raw);
+      copy(previous);
+    } catch {
+      // Read back even if the restore command failed: the old bytes may be in place.
+    }
+    const result = current()?.equals(raw) ? 'restored the previous file' : 'restore failed';
+    throw new Error(`${remotePath} read-back after write did not match; ${result}`);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -486,7 +528,8 @@ function syncContainer(
   const remotePath = '/root/.openclaw/openclaw.json';
   // Read first. If this throws, the container is reported as failed and nothing
   // below runs — in particular nothing is written.
-  const { config, mode } = readContainerJson(container, remotePath);
+  const snapshot = readContainerJson(container, remotePath);
+  const { config } = snapshot;
 
   // Supported versions keep credentials in SQLite. Clean up legacy files only on
   // those versions, on the first sync after a stopped container starts.
@@ -506,7 +549,7 @@ function syncContainer(
   (models.providers as Record<string, unknown>)['rev4a'] = rev4aProviderConfig;
   config.models = models;
 
-  writeContainerJson(container, remotePath, config, mode);
+  writeContainerJson(container, remotePath, snapshot);
 
   // No gateway restart: this only writes models.providers.rev4a, and the Gateway
   // watches openclaw.json and hot-applies it. OpenClaw's own config tooling says

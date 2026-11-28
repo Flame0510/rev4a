@@ -16,6 +16,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { agentBusyReason } from '@/lib/agent-busy';
 import { execSync } from 'child_process';
 import { withAgentConfigLock } from '@/lib/agent-config-lock';
+import { writeContainerFileAtomic } from '@/lib/container-file-write';
 import { requireAuthJWT } from '@/lib/rev4a-auth';
 import { readFastStatus, statusReadFailedMessage, SubscriptionError, UNSUPPORTED_AGENT_MESSAGE } from '@/lib/subscriptions';
 import { readClaudeAgent } from '@/lib/subscription-claude';
@@ -74,15 +75,6 @@ function ensureRev4aPrefixes(ids: string[]): string[] {
 
 function dedupe<T>(arr: T[]): T[] {
   return [...new Set(arr)];
-}
-
-/** Write content to a file inside a container. */
-function writeFileToContainer(container: string, remotePath: string, content: string): void {
-  const b64 = Buffer.from(content, 'utf-8').toString('base64');
-  execSync(
-    `docker exec ${container} sh -c "echo '${b64}' | base64 -d > ${remotePath}"`,
-    { timeout: 15000, maxBuffer: 128 * 1024 },
-  );
 }
 
 /** Read file content from container (stderr goes to /dev/null). */
@@ -250,10 +242,7 @@ export async function PUT(request: NextRequest) {
 
       // Write back
       const newConfig = JSON.stringify(config, null, 2);
-      execSync(
-        `docker exec -i ${safeContainer} sh -c 'cat > /root/.openclaw/openclaw.json'`,
-        { timeout: 15000, maxBuffer: 1024 * 1024, input: newConfig, stdio: 'pipe' },
-      );
+      writeContainerFileAtomic(safeContainer, '/root/.openclaw/openclaw.json', newConfig, { timeoutMs: 15000 });
 
       // Read back under the same lock: a second save landing in between would make this one look failed.
       const verifyRaw = readFileFromContainer(safeContainer, '/root/.openclaw/openclaw.json');

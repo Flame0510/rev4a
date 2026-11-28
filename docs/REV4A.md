@@ -13,6 +13,8 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
 ## Unreleased
 
+- An agent's openclaw.json is never left half-written: model saves, Create, Telegram and Sync All write a temporary file, check its size and rename it over the old one, so a failed write keeps the previous config. Stopped agents are read back after Sync All and restored only when the copy damaged the file. Container skill files are written the same way; a new one is created with mode 0600 (BUG-44).
+
 - Gateway never rewrites an unreadable provider-keys.json: its keys are ignored, saving answers 409 and the setup wizard shows the error on the providers step; key saves are atomic (BUG-40).
 - Claude disconnect succeeds only on a proven sign-out; an unreadable sign-in state fails the job and keeps Disconnect offered (BUG-41).
 - Setup logs and model-save errors never quote openclaw.json; the Agents model panel reports a save whose read-back does not match (SEC-36, BUG-42).

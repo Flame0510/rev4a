@@ -25,6 +25,7 @@ import { execSync } from 'child_process';
 import { dockerExec, dockerExecShellNoFail } from '@/lib/docker-exec';
 import { gatewayCliArgv, gatewayShellScript } from '@/lib/gateway-cli';
 import { withAgentConfigLock } from '@/lib/agent-config-lock';
+import { writeContainerFileAtomic } from '@/lib/container-file-write';
 import { PAIRING_STORE_SCRIPT, parsePairingStoreOutput, type PairingStoreResult } from '@/lib/channel-pairing-store';
 
 // ── Types ────────────────────────────────────
@@ -73,11 +74,7 @@ function writeConfigJson(containerName: string, config: Record<string, unknown>)
   if (!json || json === 'null') {
     throw new Error('Refusing to write empty or invalid config');
   }
-  // Pipe JSON via stdin to avoid shell escaping issues
-  execSync(
-    `docker exec -i ${escapeShellArg(containerName)} sh -c 'cat > /root/.openclaw/openclaw.json.tmp && mv /root/.openclaw/openclaw.json.tmp /root/.openclaw/openclaw.json'`,
-    { input: json, encoding: 'utf-8', timeout: 15000 },
-  );
+  writeContainerFileAtomic(containerName, '/root/.openclaw/openclaw.json', json, { timeoutMs: 15000 });
 }
 
 function maskToken(token: string): string {
