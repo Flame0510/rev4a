@@ -13,6 +13,10 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
 ## Unreleased
 
+- Gateway never rewrites an unreadable provider-keys.json: its keys are ignored, saving answers 409 and the setup wizard shows the error on the providers step; key saves are atomic (BUG-40).
+- Claude disconnect succeeds only on a proven sign-out; an unreadable sign-in state fails the job and keeps Disconnect offered (BUG-41).
+- Setup logs and model-save errors never quote openclaw.json; the Agents model panel reports a save whose read-back does not match (SEC-36, BUG-42).
+- The create page checks Docker memory before Create, and a refused Create or Update explains the numbers and what to do (UX-12).
 - When the Gateway offers no models, PULSE explains its API key requirement and links to Gateway. Chat becomes available as soon as the catalogue offers a model.
 - Connecting ChatGPT or Claude on Subscriptions automatically sets the first model for an agent with no primary or fallbacks. Closing the Claude dialog before it reports the connection skips this step (the agent stays in "No model"; Use Claude from its card finishes it); when the agent cannot be read right after the sign-in, the row says so with a link to the Model section.
 

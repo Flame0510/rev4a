@@ -433,7 +433,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     } catch (e: unknown) {
       // post-creation config is non-fatal; can be synced manually. Parse and type errors quote the
       // openclaw.json they read, which holds credentials: log the error kind and exit code only.
-      console.error(`[agent:create] post-creation config failed: ${configErrorSummary(e)}; openclaw.json was not updated.`);
+      console.error(`[agent:create] post-creation config failed: ${configErrorSummary(e)}; openclaw.json may not have been updated.`);
     }
 
     // Guarantee Rev4a runtime config (hooks, shared-skills, provider).

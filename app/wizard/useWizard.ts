@@ -59,6 +59,7 @@ export function useWizard() {
       return true;
     }
     setSaving(true);
+    let savedKey = false;
     try {
       for (const [provider, apiKey] of entries) {
         const res = await fetch('/api/gateway/provider', {
@@ -71,14 +72,15 @@ export function useWizard() {
           setProviderError(typeof body?.error === 'string' && body.error ? body.error : PROVIDER_SAVE_ERROR);
           return false;
         }
+        savedKey = true;
       }
-      refreshOfferedModels();
       markStep('providers');
       return true;
     } catch {
       setProviderError(PROVIDER_SAVE_ERROR);
       return false;
     } finally {
+      if (savedKey) refreshOfferedModels();
       setSaving(false);
     }
   }, [providerKeys, markStep, refreshOfferedModels]);

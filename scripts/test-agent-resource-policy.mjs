@@ -117,7 +117,15 @@ await test('Update uses its own wording and omits the other reservation when it 
   assert.equal(policy.evaluateAgentResources(input).error,
     desktopRefusal.replaceAll('the new agent', 'this agent').replace('creating it', 'updating it'));
   assert.equal(policy.evaluateAgentResources({ ...input, dockerTotalMb: 4096, containers: [], dockerDesktop: false }).error,
-    'Not enough memory for this agent. Docker has 4 GB; updating it needs 5 GB: 4 GB for this agent (OpenClaw 2026.10.10), 1 GB kept free. To continue, stop running agents or give Docker at least 6 GB of memory. Nothing was changed.');
+    'Not enough memory for this agent. Docker has 4 GB; updating it needs 5 GB: 4 GB for this agent (OpenClaw 2026.10.10), 1 GB kept free. To continue, give Docker at least 6 GB of memory. Nothing was changed.');
+});
+
+await test('Create on an empty 4 GB Docker host suggests raising the memory allocation', () => {
+  const decision = policy.evaluateAgentResources(create({ dockerTotalMb: 4096 }));
+  assert.equal(decision.code, 'insufficient-host');
+  assert.equal(decision.breakdown.shortfallMb, 1024);
+  assert.equal(decision.breakdown.suggestion.dockerMemoryGb, 6);
+  assert.match(decision.error, /To continue, give Docker at least 6 GB of memory\./);
 });
 
 await test('the smallest eligible running agent is suggested by id when it has no display name', () => {
@@ -152,7 +160,7 @@ await test('a plain container and in-flight claims are never suggested as agents
   assert.deepEqual(decision.breakdown.suggestion, {
     stopAgentId: null, stopAgentName: null, freesMb: null, dockerMemoryGb: 9,
   });
-  assert.match(decision.error, /To continue, stop running agents/);
+  assert.match(decision.error, /To continue, give Docker at least 9 GB of memory\./);
 });
 
 // Transpile the real server modules into isolated contexts. Only declared mock dependencies exist.

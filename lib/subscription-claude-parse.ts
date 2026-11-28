@@ -362,6 +362,8 @@ export interface ClaudeRowFactsInput extends ClaudeStateInput {
 export interface ClaudeRowFacts {
   state: ClaudeState;
   error: string | null;
+  /** The installed CLI did not return a readable sign-in state. */
+  signInUnreadable?: true;
   /**
    * Claude Code is signed in with an API (Console) account. Machine-readable, so the page never
    * parses `error`: that row offers Disconnect, to sign out and connect a Claude plan.
@@ -377,7 +379,8 @@ export interface ClaudeRowFacts {
 export function describeClaudeFacts(input: ClaudeRowFactsInput): ClaudeRowFacts {
   const state = claudeState(input);
   if (input.installed && input.statusError) {
-    return { state, error: "Could not read Claude Code's sign-in state", apiAccount: false };
+    // Disconnect is offered for this state only when the configuration was read: a disconnect needs it.
+    return { state, error: "Could not read Claude Code's sign-in state", apiAccount: false, ...(input.configError ? {} : { signInUnreadable: true as const }) };
   }
   if (input.installed && input.status?.loggedIn && input.status.authMethod !== 'claude.ai') {
     return { state, error: 'Claude Code is signed in with an API account, not a Claude plan.', apiAccount: true };

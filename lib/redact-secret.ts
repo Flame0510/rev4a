@@ -31,7 +31,7 @@ export function configErrorSummary(e: unknown): string {
     const name = err?.name;
     const status = err?.status;
     const code = err?.code;
-    const kind = typeof name === 'string' && /^[A-Za-z][A-Za-z0-9_]{0,40}$/.test(name) ? name : 'Error';
+    const kind = typeof name === 'string' && /^(?:[A-Z][A-Za-z0-9]{0,40})?Error$/.test(name) ? name : 'Error';
     const exit = Number.isSafeInteger(status) ? status : Number.isSafeInteger(code) ? code : undefined;
     if (exit !== undefined) return `${kind} (exit ${exit})`;
     const cause = dockerExecCause(err?.message);

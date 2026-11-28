@@ -3,6 +3,11 @@ interface StoredModel {
   fallbacks?: unknown;
 }
 
+interface ExpectedModel {
+  primary: string;
+  fallbacks: string[];
+}
+
 interface StoredAgentConfig {
   agents?: {
     defaults?: { model?: StoredModel };
@@ -10,10 +15,18 @@ interface StoredAgentConfig {
   };
 }
 
+function matchesModel(model: StoredModel | undefined, expected: ExpectedModel): boolean {
+  if (model?.primary !== expected.primary) return false;
+  // An empty list may be dropped by a later rewrite of the file: missing reads as [].
+  const fallbacks = model.fallbacks === undefined ? [] : model.fallbacks;
+  return Array.isArray(fallbacks) && fallbacks.length === expected.fallbacks.length
+    && fallbacks.every((fallback, index) => fallback === expected.fallbacks[index]);
+}
+
 /** Check the model fields written by PUT against a fresh read of openclaw.json. */
 export function modelWriteVerified(
   raw: string,
-  expected: { primary: string; fallbacks: string[]; mainPrimary?: string },
+  expected: ExpectedModel & { main?: ExpectedModel },
 ): boolean {
   let config: StoredAgentConfig | null;
   try {
@@ -23,14 +36,9 @@ export function modelWriteVerified(
   }
 
   const agents = config?.agents;
-  const model = agents?.defaults?.model;
-  if (model?.primary !== expected.primary) return false;
-  // An empty list may be dropped by a later rewrite of the file: missing reads as [].
-  const fallbacks = model.fallbacks === undefined ? [] : model.fallbacks;
-  if (!Array.isArray(fallbacks) || fallbacks.length !== expected.fallbacks.length
-    || !fallbacks.every((fallback, index) => fallback === expected.fallbacks[index])) return false;
+  if (!matchesModel(agents?.defaults?.model, expected)) return false;
 
-  if (expected.mainPrimary === undefined) return true;
+  if (!expected.main) return true;
   const main = Array.isArray(agents?.list) ? agents.list.find((entry) => entry?.id === 'main') : undefined;
-  return main?.model?.primary === expected.mainPrimary;
+  return matchesModel(main?.model, expected.main);
 }

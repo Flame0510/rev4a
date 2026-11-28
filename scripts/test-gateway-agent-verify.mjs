@@ -12,10 +12,11 @@ const code = ts.transpileModule(source, {
 const exports = {};
 vm.runInNewContext(code, { exports });
 const { modelWriteVerified } = exports;
-const expected = { primary: 'rev4a/new', fallbacks: ['rev4a/first', 'openai/second'], mainPrimary: 'rev4a/new' };
-const model = { primary: expected.primary, fallbacks: expected.fallbacks };
+const model = { primary: 'rev4a/new', fallbacks: ['rev4a/first', 'openai/second'] };
+const mainModel = { primary: 'rev4a/new', fallbacks: ['anthropic/main-first', 'rev4a/main-second'] };
+const expected = { ...model, main: mainModel };
 const defaults = { model };
-const main = { id: 'main', model };
+const main = { id: 'main', model: mainModel };
 const list = [main];
 const verify = (config) => modelWriteVerified(JSON.stringify(config), expected);
 
@@ -27,6 +28,15 @@ for (const fallbacks of [undefined, 'rev4a/first', ['rev4a/first'], ['rev4a/firs
   assert.equal(verify({ agents: { defaults: { model: { ...model, fallbacks } }, list } }), false, 'different fallbacks');
 }
 assert.equal(verify({ agents: { defaults, list: [{ id: 'main', model: { primary: 'rev4a/old' } }] } }), false, 'different main primary');
+for (const fallbacks of [undefined, null, [], model.fallbacks, [...mainModel.fallbacks].reverse()]) {
+  const wrongMain = { ...main, model: { ...mainModel, fallbacks } };
+  assert.equal(verify({ agents: { defaults, list: [wrongMain] } }), false, 'different main fallbacks');
+}
+const mainWithoutFallbacks = { ...main, model: { primary: mainModel.primary } };
+assert.equal(modelWriteVerified(
+  JSON.stringify({ agents: { defaults, list: [mainWithoutFallbacks] } }),
+  { ...model, main: { primary: mainModel.primary, fallbacks: [] } },
+), true, 'missing main fallbacks read as []');
 for (const list of [undefined, {}, [null, { id: 'worker', model }]]) {
   assert.equal(verify({ agents: { defaults, list } }), false, 'missing main entry');
 }

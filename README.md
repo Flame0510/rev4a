@@ -189,6 +189,31 @@ If the proxy runs in a container and `ufw` is on, allow the Docker bridge to rea
 
 **Login lock:** from the 6th wrong password within an hour the dashboard locks that client address (30 s, doubling up to 15 minutes). Behind a reverse proxy, the proxy must send the real client in `X-Forwarded-For` and its address must be set in `REV4A_TRUSTED_PROXIES` (`127.0.0.1` for a proxy on the same host); without it every visitor shares one login-throttle key.
 
+**BUG-40 update note.** Rev4a no longer rewrites an unreadable
+`<REV4A_DATA_DIR>/data/provider-keys.json` (invalid JSON, invalid UTF-8, a broken
+symlink): its keys are ignored until the file is fixed, a warning is logged once, and
+saving or removing a key in Gateway (or in the setup wizard) answers 409 with
+"provider-keys.json could not be read" instead of replacing the file. Fix its JSON rather
+than deleting it: it also holds the Gateway key. Legacy `PROVIDER_*_API_KEY` env keys are
+imported only into a missing file. Key saves are now written to a temporary file first and then
+renamed (or, for a new file, linked) into place, so a failed write keeps the previous keys. Keys already lost to this defect cannot be restored.
+
+**BUG-41 update note.** Disconnect for Claude reports success only when the agent is
+proven signed out. When Claude Code's sign-in state cannot be read, the job fails with
+"Could not confirm the sign-out. Try again." and the row keeps offering Disconnect;
+retrying is safe.
+
+**SEC-36 / BUG-42 update note.** Agent setup, create, edit, recreate and update logs no
+longer quote `openclaw.json` or command output: a failure is logged by its kind and exit code
+(for example `config patch failed on agent_x: Error (exit 2)`). Saving a model checks the
+stored value: a save whose read-back does not match is reported as an error ("Could not
+confirm the saved model"), and unexpected failures answer "Could not set the model." Nothing
+to do after updating; earlier log lines are not rewritten.
+
+**UX-12 update note.** The memory rules for creating and updating agents are unchanged.
+A refusal now explains them with numbers and what to do (which agent to stop, or how much
+memory to give Docker), and the create page shows the same check before **Create**.
+
 **BUG-38 update note.** Disconnect for ChatGPT works again on OpenClaw 2026.10.10
 agents. No action is needed after updating.
 

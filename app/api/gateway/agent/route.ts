@@ -234,14 +234,12 @@ export async function PUT(request: NextRequest) {
       const requestFallbacks = onlyIfUnset ? undefined : body.fallbacks;
       const mainAgent = list.find((a) => a.id === 'main');
       const primary = ensureRev4aPrefix(requestedModel);
+      let mainModel: { primary: string; fallbacks: string[] } | undefined;
       if (mainAgent) {
-        let fallbacks = dedupe(requestFallbacks ? ensureRev4aPrefixes(requestFallbacks) : existingFallbacks(mainAgent.model));
+        const fallbacks = dedupe(requestFallbacks ? ensureRev4aPrefixes(requestFallbacks) : existingFallbacks(mainAgent.model));
         // The primary never doubles as its own fallback.
-        fallbacks = fallbacks.filter((fb) => fb !== primary);
-        mainAgent.model = {
-          primary,
-          fallbacks,
-        };
+        mainModel = { primary, fallbacks: fallbacks.filter((fb) => fb !== primary) };
+        mainAgent.model = mainModel;
       }
 
       const fallbacks = dedupe(requestFallbacks ? ensureRev4aPrefixes(requestFallbacks) : existingFallbacks(defaults.model));
@@ -259,8 +257,7 @@ export async function PUT(request: NextRequest) {
 
       // Read back under the same lock: a second save landing in between would make this one look failed.
       const verifyRaw = readFileFromContainer(safeContainer, '/root/.openclaw/openclaw.json');
-      const mainPrimary = mainAgent ? primary : undefined;
-      return { model, verifyOk: modelWriteVerified(verifyRaw, { ...model, mainPrimary }), verifyBytes: verifyRaw.length };
+      return { model, verifyOk: modelWriteVerified(verifyRaw, { ...model, main: mainModel }), verifyBytes: verifyRaw.length };
     });
     if (locked instanceof NextResponse) return locked;
     // No gateway restart: the Gateway watches openclaw.json and hot-applies this.

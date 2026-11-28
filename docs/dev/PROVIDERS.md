@@ -200,8 +200,8 @@ The proxy authenticates using the provider's real API key from
 
 Rev4a ignores an unreadable key file, logs one warning per unreadable file state
 and leaves its content as is. Reads still tighten permissions on regular key files
-to `0600` when needed. Saving or removing a key returns HTTP `409` until the file
-is fixed or removed. The setup wizard displays the save error and stays on the
+to `0600` when needed. Saving or removing a key returns HTTP `409` until its JSON
+is fixed (do not delete the file: it also holds the Gateway key). The setup wizard displays the save error and stays on the
 Providers step. Legacy environment keys are migrated only when the file is missing,
 using exclusive creation. Saving also returns `409` if the final read fails,
 the bytes differ or another writer creates the file first, though an edit can still
@@ -251,6 +251,15 @@ rejected with `400` and the list of known providers.
 API keys containing any ASCII control character (`U+0000`–`U+001F` or `U+007F`)
 are rejected with `400` before trimming, saving or syncing. Ordinary surrounding
 spaces are still trimmed, and an empty or space-only value still removes the key.
+
+Saving or removing a key can return either of these HTTP `409` bodies:
+
+- `{"status":"error","error":"provider-keys.json could not be read. Fix its JSON, then try again; it also holds the Gateway key, so do not delete it."}` when the existing file is unreadable.
+- `{"status":"error","error":"provider-keys.json changed while saving. Try again."}` when its bytes differ on the final read or another writer creates a missing file first.
+
+A `409` skips agent sync. The setup wizard displays the error and stays on the
+Providers step. During an overwrite, Rev4a writes a private temporary file next to
+the resolved key file and renames it over the target after checking the original bytes.
 
 **Auth:** browser cookie or bearer token
 

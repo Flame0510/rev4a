@@ -2,13 +2,12 @@
  * /api/subscriptions/anthropic/logout
  *
  * POST { agentId }   start the disconnect of an agent as a background job and answer 202 with
- *                    `{ job }` at once: stop using the `anthropic/` models (the agent goes back
- *                    to its own model), remove the Claude Code runtime rule, run Claude Code's own
+ *                    `{ job }` at once: revert the `anthropic/` models or clear an entry with no
+ *                    replacement, remove the Claude Code runtime rule, run Claude Code's own
  *                    `auth logout` and read the status back. 409 when the agent is busy, stopped,
  *                    or another subscription change is running.
  * GET ?agentId=      `{ job }`: `running` then `done` | `failed` (with `error`); null when there
- *                    is no disconnect job for the agent. A job that failed because the agent uses
- *                    the subscription model with no model of its own says so.
+ *                    is no disconnect job for the agent.
  *
  * The jobs live in memory (lib/subscription-actions.ts), one per agent across both providers.
  * Every answer carries `Cache-Control: no-store`.
