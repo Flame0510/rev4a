@@ -2,11 +2,12 @@
 
 import { useState, useMemo, useEffect, useRef, useCallback } from 'react';
 import { useRouter } from 'next/navigation';
-import { Button, Input, MemoryLimitPicker, Surface, TemplateOption, useDockerTotalMb } from '../../components/ui';
+import { Button, Input, MemoryLimitPicker, Surface, TemplateOption, showToast, useDockerTotalMb } from '../../components/ui';
 import { OpenControlUiButton, useControlUiPublicUrl } from '../BrowserAccessSection';
 import { DEFAULT_BLOCK_SIZE, findAvailablePortBlock, validatePortInput } from '@/lib/agent-ports';
 import { gb, memoryLimitPolicyError } from '@/lib/agent-resource-policy';
 import type { AgentResourcePreview } from '@/lib/agent-resource-preflight';
+import type { CreateWarning } from '@/lib/agent-create-warnings';
 
 interface TemplateInfo {
   id: string;
@@ -30,6 +31,12 @@ interface Props {
 }
 
 type Step = 'template' | 'config' | 'creating' | 'done' | 'error';
+
+const WARNING_ACTIONS: Record<CreateWarning['step'], { label: string; href: (agentPath: string) => string }> = {
+  config: { label: 'Set up the model', href: (agentPath) => `${agentPath}&setup=1` },
+  runtime: { label: 'Open the agent', href: (agentPath) => agentPath },
+  provider: { label: 'Open Gateway', href: () => '/gateway' },
+};
 
 const REV4A_PORT = 3740;
 
@@ -160,7 +167,7 @@ export default function CreatePageClient({ templates, models, usedNames, usedPor
   const [fallbacks] = useState<string[]>([]);
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
-  const [result, setResult] = useState<{ containerName: string; displayName: string; containerId: string; port: number; noModel: boolean } | null>(null);
+  const [result, setResult] = useState<{ containerName: string; displayName: string; containerId: string; port: number; noModel: boolean; warnings: CreateWarning[] } | null>(null);
   const publicUrl = useControlUiPublicUrl(result?.noModel ? undefined : result?.containerName);
   const [toast, setToast] = useState<{ message: string; type: 'success' | 'error' } | null>(null);
 
@@ -232,9 +239,18 @@ export default function CreatePageClient({ templates, models, usedNames, usedPor
       }
 
       setSubmitting(false);
-      setResult(data);
+      // Only steps this page knows how to explain; anything else (an older or newer server) is ignored.
+      const warnings: CreateWarning[] = Array.isArray(data.warnings)
+        ? data.warnings.filter((w: unknown): w is CreateWarning => !!w && typeof w === 'object'
+          && Object.hasOwn(WARNING_ACTIONS, (w as CreateWarning).step) && typeof (w as CreateWarning).message === 'string')
+        : [];
+      setResult({ ...data, warnings });
       setStep('done');
-      setToast({ message: `Agent "${agentName}" deployed successfully`, type: 'success' });
+      if (warnings.length) {
+        showToast(`Agent "${agentName}" created with warnings`, 'info');
+      } else {
+        setToast({ message: `Agent "${agentName}" deployed successfully`, type: 'success' });
+      }
     } catch (e: unknown) {
       setErrorMsg((e as Error).message || 'Network error');
       setStep('error');
@@ -498,26 +514,65 @@ export default function CreatePageClient({ templates, models, usedNames, usedPor
       {/* ─── Step: Done ─── */}
       {step === 'done' && result && (
         <div>
-          <div style={{
-            border: '1px solid #22c55e', borderRadius: 0, padding: 20, background: 'rgba(34,197,94,0.06)', marginBottom: 20,
-          }}>
-            <div style={{ color: '#22c55e', fontSize: 16, fontWeight: 500, marginBottom: 8 }}>✓ Agent deployed</div>
-            <div style={{ fontSize: 13, color: '#888', marginBottom: 4 }}>
-              Container: <span style={{ color: 'var(--text)', fontFamily: 'var(--font-mono-stack)' }}>{result.containerId}</span>
+          {result.warnings.length > 0 ? (
+            <div style={{ marginBottom: 20 }}>
+              <Surface tone="warning" compact>
+                <h2 style={{ color: 'var(--yellow)', fontSize: 16, fontWeight: 500, margin: '0 0 8px' }}>
+                  Agent created with warnings
+                </h2>
+                <ul className="ui-text-small" style={{ margin: '8px 0', paddingLeft: 20 }}>
+                  {result.warnings.map(({ step, message }, index) => <li key={`${step}-${index}`}>{message}</li>)}
+                </ul>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+                  {[...new Set(result.warnings.map(({ step }) => step))].map((step) => {
+                    const { label, href } = WARNING_ACTIONS[step];
+                    const agentPath = `/agents?agent=${encodeURIComponent(result.containerName)}`;
+                    return (
+                      <Button key={step} type="button" size="sm" onClick={() => router.push(href(agentPath))}>
+                        {label}
+                      </Button>
+                    );
+                  })}
+                </div>
+                <div className="ui-text-small" style={{ marginTop: 12 }}>
+                  Container: <span style={{ fontFamily: 'var(--font-mono-stack)' }}>{result.containerId}</span>
+                </div>
+                <div className="ui-text-small">Name: {result.displayName || result.containerName}</div>
+                <div style={{ marginTop: 8 }}>
+                  {result.noModel ? (
+                    !result.warnings.some(({ step }) => step === 'config') && (
+                      <Button type="button" variant="primary" onClick={() => router.push(`/agents?agent=${encodeURIComponent(result.containerName)}&setup=1`)}>
+                        Set up the model
+                      </Button>
+                    )
+                  ) : (
+                    <OpenControlUiButton agentId={result.containerName} publicUrl={publicUrl} label="Open Control UI ↗" />
+                  )}
+                </div>
+              </Surface>
             </div>
-            <div style={{ fontSize: 13, color: '#888', marginBottom: 4 }}>
-              Name: <span style={{ color: 'var(--text)' }}>{result.displayName || result.containerName}</span>
+          ) : (
+            <div style={{
+              border: '1px solid #22c55e', borderRadius: 0, padding: 20, background: 'rgba(34,197,94,0.06)', marginBottom: 20,
+            }}>
+              <div style={{ color: '#22c55e', fontSize: 16, fontWeight: 500, marginBottom: 8 }}>✓ Agent deployed</div>
+              <div style={{ fontSize: 13, color: '#888', marginBottom: 4 }}>
+                Container: <span style={{ color: 'var(--text)', fontFamily: 'var(--font-mono-stack)' }}>{result.containerId}</span>
+              </div>
+              <div style={{ fontSize: 13, color: '#888', marginBottom: 4 }}>
+                Name: <span style={{ color: 'var(--text)' }}>{result.displayName || result.containerName}</span>
+              </div>
+              <div style={{ marginTop: 8 }}>
+                {result.noModel ? (
+                  <Button type="button" variant="primary" onClick={() => router.push(`/agents?agent=${encodeURIComponent(result.containerName)}&setup=1`)}>
+                    Set up the model
+                  </Button>
+                ) : (
+                  <OpenControlUiButton agentId={result.containerName} publicUrl={publicUrl} label="Open Control UI ↗" />
+                )}
+              </div>
             </div>
-            <div style={{ marginTop: 8 }}>
-              {result.noModel ? (
-                <Button type="button" variant="primary" onClick={() => router.push(`/agents?agent=${encodeURIComponent(result.containerName)}&setup=1`)}>
-                  Set up the model
-                </Button>
-              ) : (
-                <OpenControlUiButton agentId={result.containerName} publicUrl={publicUrl} label="Open Control UI ↗" />
-              )}
-            </div>
-          </div>
+          )}
           <div style={{ display: 'flex', gap: 12 }}>
             <Button variant="ghost" size="md" onClick={() => { setToast(null); router.push('/agents'); }} style={{ flex: 1 }}>
               View All Agents

@@ -1215,7 +1215,7 @@ Create a new agent container from a template. `docker run` is spawned without a 
 | `fallbacks` | no | Array of fallback model IDs. Allowed when `noModel` is absent or false |
 | `memoryLimitMb` | no | Memory limit in MB, an integer from 256 to 1048576 (1 TiB); absent, `null`, `0` or `''` mean no limit and the `docker run` command is exactly what it was. Validated before anything is created (`400` on a bad value); when set, adds `--memory <bytes> --memory-swap <bytes>` (swap equal to the limit) built from the validated integer only |
 
-**A failed create leaves nothing behind.** Once `docker run` has been attempted, any failure (a run error, the Gateway not ready in time, an unexpected error) removes the container and the data volume `agent-<container>-data`, but only when this request created the volume (it is looked up before the run; if it existed or Docker could not say, it is kept). The error message says what was removed ("The agent and its data were removed.") and the removal is logged (`[agent:create] rollback: …`). Cleanup uses immediate force removal, with a 30 s deadline. The Gateway readiness window is 120 s, or 300 s when the image's architecture differs from the Docker host's (`/images/<ref>/json` against `/info`: emulation, several times slower); the timeout error names the window used. The route allows up to 480 s.
+**Rollback.** After `docker run` is attempted, a failed run or readiness check triggers cleanup of the container and the data volume `agent-<container>-data`. Cleanup keeps a volume if it existed before the request or Docker could not confirm its prior state. The error message says what was removed ("The agent and its data were removed.") and the removal is logged (`[agent:create] rollback: …`). Cleanup uses immediate force removal, with a 30 s deadline. The Gateway readiness window is 120 s, or 300 s when the image's architecture differs from the Docker host's (`/images/<ref>/json` against `/info`: emulation, several times slower); the timeout error names the window used. The route allows up to 480 s.
 
 **Every agent is created with a host port mapping:**
 - Port block: `-p <start>-<end>:3000-<3000+offset>` — maps a range of host ports to the same range starting at container port 3000
@@ -1240,9 +1240,21 @@ Create a new agent container from a template. `docker run` is spawned without a 
   "portEnd": 3709,
   "isBlock": true,
   "portDisplay": "3700-3709",
-  "noModel": false
+  "noModel": false,
+  "warnings": []
 }
 ```
+
+A successful response always includes `warnings`, an array of entries with a
+`step` and a fixed, credential-free `message`. An empty array means none of the
+three steps below reported a failure. If one fails after readiness, the response keeps
+`success: true` and the container and volume stay in place.
+
+| `step` | Failed operation | Recovery action |
+|---|---|---|
+| `config` | Create-specific configuration write | Set the model again from the agent's Model section |
+| `runtime` | At least one Rev4a runtime patch | Recreate the agent |
+| `provider` | Write of the Rev4a provider block | Run **Sync All Agents** on the Gateway page |
 
 **Post-creation pipeline:**
 1. OpenClaw gateway starts with `--allow-unconfigured`, generating its own default config
@@ -1258,15 +1270,17 @@ Create a new agent container from a template. `docker run` is spawned without a 
    or `Docker not available`. It omits raw messages, command output and configuration
    contents. Update resolution notes also use this summary. The Gateway reloads
    the file by itself after a successful write.
-4. Applies the runtime config (hooks, shared skills) and writes `models.providers.rev4a`
-   with `openclaw config patch --stdin`. No restart for this step: `gateway.reload`
+4. Applies the runtime config (hooks, shared skills, Control UI access) with
+   `openclaw config patch --stdin`. The remaining patches still run when a patch fails.
+5. Writes `models.providers.rev4a` independently of runtime patch outcomes.
+   These patches need no restart. `gateway.reload`
    defaults to `hybrid`, which hot-applies changes under `agents`, `models` and
    `routing`. `rev4a serve` generates the shared Gateway key at startup when it is
-   missing, so the provider block can be written at create. If the key or catalogue
-   is unavailable at create, the route logs the skipped patch. A successful sync
-   writes the block once both are available.
-
-Failures in steps 3 and 4 do not fail the request.
+   missing, so the provider block can be written at create. A missing key skips
+   the patch without a warning; an unreadable `provider-keys.json` skips it with the
+   `provider` warning. With a key present, an unreadable catalogue or a
+   failed write produces a provider warning. A successful sync writes the block
+   once the key and catalogue are available.
 
 **Side effects:**
 - Template files (`AGENTS.md`, `SOUL.md`, etc.) are copied into the container workspace via `docker cp`

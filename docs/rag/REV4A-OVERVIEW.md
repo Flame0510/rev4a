@@ -114,6 +114,11 @@ A subscription needs no Gateway key. After a Gateway save, **Back to the agent's
 opens its Model section for manual selection. Until a primary is set, the agent card
 shows **No model** and **Connect subscription**, and Channel Manager blocks adding a channel.
 
+**Agent created with warnings** means the agent was kept after a setup failure.
+For a config warning, use **Set up the model**. For a runtime warning, use
+**Open the agent** and choose **Recreate**. For a provider warning, use
+**Open Gateway** and choose **Sync All Agents**.
+
 ### Lineage (`/lineage`)
 Interactive graph showing session family trees (read from each agent's container) — which agent spawned which child agent, across configurable time periods: 15m, 1h, 6h, 1d (the default), 7d, 30d, and all. The chosen period is remembered in the browser. Click any node to inspect. Includes a live feed side panel. A session running on a ChatGPT subscription shows `subscription` instead of a dollar amount (its recorded list price is not a spend).
 
