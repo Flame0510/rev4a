@@ -6,10 +6,11 @@
  * the container). The container name is checked separately, before it reaches docker.
  */
 
-/** Rule for a container name taken from a request body. */
-export const CONTAINER_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/;
+import { atomicWriteArgv } from './container-file-write';
 
-/** The argv for `docker exec -i <container> …` that writes stdin to `path` (creating its directory). */
-export function containerSkillWriteArgv(path: string): string[] {
-  return ['sh', '-c', 'mkdir -p -- "$(dirname -- "$1")" && cat > "$1"', 'sh', path];
+export { CONTAINER_NAME_RE } from './container-file-write';
+
+/** The argv that atomically writes stdin to `path` and creates its directory if needed. */
+export function containerSkillWriteArgv(path: string, expectedBytes: number): string[] {
+  return atomicWriteArgv(path, expectedBytes, { mkdir: true });
 }

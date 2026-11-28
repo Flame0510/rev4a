@@ -43,6 +43,7 @@ function load(relative, expose = '') {
       buildExecArgs: forbidden, clientTimeoutMs: forbidden, isWrapperMissing: forbidden,
       unwrappedContainers: forbidden, mapWithConcurrency: forbidden,
     };
+    if (name === '@/lib/container-file-write') return { writeContainerFileAtomic: forbidden, CONTAINER_NAME_RE: /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/ };
     if (name === '@/lib/docker-socket') return { dockerFetch: forbidden };
     if (name === '@/lib/container') return { isValidAgentId: forbidden };
     if (name === '@/lib/agent-config-lock') return { withAgentConfigLock: forbidden };

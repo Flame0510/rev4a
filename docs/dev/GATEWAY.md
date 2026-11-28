@@ -1,6 +1,6 @@
 # Gateway Page
 
-> **Last updated:** 2026-11-27
+> **Last updated:** 2026-11-28
 
 The Gateway page (`/gateway`) is the control panel for provider configuration:
 API keys and the model catalogue offered to every agent container. It does not
@@ -25,8 +25,8 @@ models the fleet is offered. Assigning a model to one agent is that agent's
 configuration, so it lives in the agent's detail panel (`app/agents/ModelSection.tsx`)
 and not here.
 
-The Gateway talks to each agent container directly via `docker exec`, reading and
-writing to `/root/.openclaw/openclaw.json` inside the container.
+The Gateway reads and writes `/root/.openclaw/openclaw.json` through `docker exec`
+on running agents and `docker cp` on stopped, paused, or created agents.
 
 ---
 
@@ -95,14 +95,22 @@ the Gateway:
    back an old catalogue
 4. **Reads** each container's `/root/.openclaw/openclaw.json` — through
    `docker exec` when running, through `docker cp` otherwise (stopped, paused, created), since `exec`
-   cannot reach them. A read that fails, or returns an empty object, stops
-   there: **nothing is written** and the container is reported in `sync.failed`
+   cannot reach them. An unreadable file, invalid JSON, or empty object stops
+   the sync for that container. It is reported in `sync.failed` and its file is left intact
 5. **Cleans up** stale `models.json` and `auth-profiles.json` on running containers
    with a supported OpenClaw version, which stores credentials in SQLite
-6. **Writes** the file back with only `models.providers.rev4a` replaced — **does NOT
-   touch** `agents.defaults.model` or `agents.list[].model`. Running containers get
-   it through `docker exec` and hot-apply it; the others through `docker cp`, with
-   the file's original mode, and apply it when started or resumed
+6. **Writes** the file back with only `models.providers.rev4a` replaced. For a
+   running container, `docker exec` streams the config to a unique
+   `.openclaw.json.XXXXXX` file beside the target. Rev4a checks the UTF-8 byte
+   count, applies the target's mode, and renames the complete file over it for
+   hot reload. An incomplete stream leaves the previous file available. For a
+   stopped, paused, or created container, Rev4a stages the file with its original
+   mode, uses `docker cp`, and reads the result back to verify the bytes. If the
+   read-back shows a damaged file, Rev4a copies back the original bytes, verifies
+   the restoration, and reports the sync failure. A copy that left the file
+   unchanged, or a file that cannot be read back, is reported without a second
+   copy: a non-atomic restore could tear a file that was intact. These containers apply a
+   verified update when started or resumed
 7. **Does NOT restart** the gateway
 
 Steps 4–6 for one container run inside that agent's `openclaw.json` write queue
@@ -343,6 +351,10 @@ Saving calls `PUT /api/gateway/agent`, which writes the container's
 - `fallbacks` omitted and `fallbacks: []` are different requests: omitted leaves the
   container's existing list untouched, `[]` clears it. The Model panel is the only
   UI that sets them; the create wizard does not
+- Rev4a streams the new config into a unique temporary file beside
+  `openclaw.json`. It checks the byte count and applies the target's mode before
+  renaming the temporary file over it. It reads back the saved model and fallbacks
+  while still holding the config lock
 - **no restart** — `agents` is in OpenClaw's hot-reload column, so the write
   applies on the agent's next turn. Current OpenClaw reads the configuration per
   message; the Control UI picks the change up at once.

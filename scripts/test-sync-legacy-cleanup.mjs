@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import path from 'node:path';
 import { test } from 'node:test';
 import vm from 'node:vm';
 import ts from 'typescript';
@@ -14,7 +15,7 @@ function load(file, dependencies) {
   });
   const module = { exports: {} };
   vm.runInNewContext(outputText, {
-    module, exports: module.exports,
+    module, exports: module.exports, Buffer,
     require(name) {
       assert.ok(Object.hasOwn(dependencies, name), `Unmocked dependency: ${name}`);
       return dependencies[name];
@@ -30,8 +31,30 @@ const versions = load('lib/agent-versions.ts', {
 const configPath = '/root/.openclaw/openclaw.json';
 const marker = '/root/.openclaw/.last-version';
 const config = { agents: { defaults: { model: 'rev4a/example' } } };
+const container = 'openclaw-atlas';
+const supportedImage = `openclaw-agent-base:${versions.newestSupportedVersion()}`;
+const syncDefaults = {
+  fs: {}, os: {}, path,
+  './provider/keys': { readProviderKeys: () => ({ rev4a: 'fixture-key' }) },
+  '@/lib/agent-config-lock': { withAgentConfigLock: async (_name, fn) => fn() },
+  '@/lib/docker-exec': {},
+  '@/lib/gateway-cli': {},
+  '@/lib/model-catalogue': { bundledCatalogueStatus: () => 'available', loadOfferedModels: () => [] },
+  '@/lib/container-file': load('lib/container-file.ts', {}),
+  '@/lib/container-file-write': { writeContainerFileAtomic: () => assert.fail('Unexpected atomic write') },
+  '@/lib/docker-utils': { detectProviderGatewayUrl: () => 'http://fixture.test/api/provider/v1' },
+  '@/lib/agent-versions': versions,
+  '@/lib/agent-update-state': { activeUpdateAgentIds: () => [] },
+  '@/lib/agent-recreate-state': { activeRecreateAgentIds: () => [] },
+  '@/lib/agent-restore-state': { activeRestoreAgentIds: () => [] },
+  '@/lib/agent-edit-state': { activeEditAgentIds: () => [] },
+  '@/lib/agent-names': { getAgentDisplayNames: async () => new Map() },
+  '@/lib/model-pricing': {},
+  '@/lib/proxy-usage': { AGENT_HEADER: 'X-Rev4a-Agent' },
+  '@/lib/agent-proxy-token': { deriveAgentProxyToken: () => 'fixture-agent-token' },
+};
 const cases = [
-  ['supported image tag', `openclaw-agent-base:${versions.newestSupportedVersion()}`, '', true],
+  ['supported image tag', supportedImage, '', true],
   ['supported version marker', 'locally-built:latest', versions.newestSupportedVersion(), true],
   ['older unsupported version', 'openclaw-agent-base:2026.8.1', '2026.8.1', false],
   ['unknown version', 'locally-built:latest', '', false],
@@ -39,45 +62,35 @@ const cases = [
 
 for (const [name, image, lastVersion, shouldClean] of cases) {
   test(`sync ${shouldClean ? 'removes' : 'preserves'} legacy files for ${name}`, async () => {
-    const container = 'openclaw-atlas';
     const removals = [];
     const writes = [];
     const { syncAllAgents } = load('app/api/gateway/sync.ts', {
+      ...syncDefaults,
       child_process: {
         execSync(command) {
           if (command.startsWith('docker ps -a')) return `${container}\trunning\tatlas`;
           assert.match(command, /^docker ps --filter.*rev4a\.backup\.agent/);
           return '';
         },
-        execFileSync(command, args, options) {
+        execFileSync(command, args) {
           assert.equal(command, 'docker');
           if (args[0] === 'inspect') return image;
           if (args[0] === 'cp') throw new Error('No saved version marker');
           assert.equal(args[0], 'exec');
-          if (args[3] === configPath) return JSON.stringify(config);
+          if (args[3] === configPath) return Buffer.from(JSON.stringify(config));
           if (args[3] === marker) return lastVersion;
           if (args[2] === 'rm') { removals.push(Array.from(args)); return ''; }
-          if (args[1] === '-i') { writes.push(JSON.parse(options.input)); return ''; }
           assert.fail(`Unexpected Docker arguments: ${args}`);
         },
       },
-      fs: {}, os: {}, path: {},
-      './provider/keys': { readProviderKeys: () => ({ rev4a: 'fixture-key' }) },
-      '@/lib/agent-config-lock': { withAgentConfigLock: async (_name, fn) => fn() },
-      '@/lib/docker-exec': {},
-      '@/lib/gateway-cli': {},
-      '@/lib/model-catalogue': { bundledCatalogueStatus: () => 'available', loadOfferedModels: () => [] },
-      '@/lib/container-file': {},
-      '@/lib/docker-utils': { detectProviderGatewayUrl: () => 'http://fixture.test/api/provider/v1' },
-      '@/lib/agent-versions': versions,
-      '@/lib/agent-update-state': { activeUpdateAgentIds: () => [] },
-      '@/lib/agent-recreate-state': { activeRecreateAgentIds: () => [] },
-      '@/lib/agent-restore-state': { activeRestoreAgentIds: () => [] },
-      '@/lib/agent-edit-state': { activeEditAgentIds: () => [] },
-      '@/lib/agent-names': {},
-      '@/lib/model-pricing': {},
-      '@/lib/proxy-usage': { AGENT_HEADER: 'X-Rev4a-Agent' },
-      '@/lib/agent-proxy-token': { deriveAgentProxyToken: () => 'fixture-agent-token' },
+      '@/lib/container-file-write': {
+        writeContainerFileAtomic(name, path, input, options) {
+          assert.equal(name, container);
+          assert.equal(path, configPath);
+          assert.equal(options.timeoutMs, 10000);
+          writes.push(JSON.parse(input));
+        },
+      },
     });
 
     const outcome = await syncAllAgents();
@@ -90,5 +103,108 @@ for (const [name, image, lastVersion, shouldClean] of cases) {
       '/root/.openclaw/agents/main/agent/models.json',
       '/root/.openclaw/agents/main/agent/auth-profiles.json',
     ]] : []);
+  });
+}
+
+function archive(body, mode) {
+  const header = Buffer.alloc(512);
+  header.write(mode.toString(8), 100);
+  header.write(body.length.toString(8), 124);
+  return Buffer.concat([header, body]);
+}
+
+const stoppedCases = [
+  { scenario: 'successful copy', reads: 2 },
+  { scenario: 'short copy', shortCopy: true, reads: 3 },
+  { scenario: 'failed copy that tore the file', shortCopy: true, copyFailed: true, reads: 3 },
+  // BUG-44 checker finding: a copy that fails before touching the file must not be "restored" by
+  // a second, non-atomic copy that could tear the intact original.
+  { scenario: 'failed copy that left the file untouched', untouched: true, copyFailed: true, reads: 2 },
+  { scenario: 'failed copy that applied fully', copyFailed: true, reads: 2 },
+  { scenario: 'failed read-back', readBackFailed: true, reads: 2 },
+  { scenario: 'failed restore', shortCopy: true, restoreFailed: true, reads: 3 },
+  { scenario: 'invalid original', invalidOriginal: true, reads: 1 },
+];
+
+for (const { scenario, shortCopy, copyFailed, readBackFailed, restoreFailed, invalidOriginal, untouched, reads } of stoppedCases) {
+  test(`stopped sync verifies or restores the config after a ${scenario}`, async () => {
+    const mode = 0o640;
+    // This byte in a quoted string is replaced during UTF-8 decoding. Restoration
+    // must use the bytes we read, including whitespace and the undecodable byte.
+    const original = invalidOriginal
+      ? Buffer.from('{"token":"fixture-secret"')
+      : Buffer.concat([Buffer.from('{ "fixture": "'), Buffer.from([0x80]), Buffer.from('" }\r\n')]);
+    let remote = original;
+    let readCount = 0;
+    const writes = [];
+    const staged = new Map();
+    const target = `${container}:${configPath}`;
+    const { syncAllAgents } = load('app/api/gateway/sync.ts', {
+      ...syncDefaults,
+      fs: {
+        mkdtempSync: () => '/virtual/sync',
+        writeFileSync: (file, bytes, options) => staged.set(file, { bytes, mode: options.mode }),
+        chmodSync: (file, nextMode) => { staged.get(file).mode = nextMode; },
+        rmSync: () => staged.clear(),
+      },
+      os: { tmpdir: () => '/virtual' },
+      child_process: {
+        execSync(command) {
+          if (command.startsWith('docker ps -a')) return `${container}\texited\tatlas`;
+          assert.match(command, /^docker ps --filter.*rev4a\.backup\.agent/);
+          return '';
+        },
+        execFileSync(command, args) {
+          assert.equal(command, 'docker');
+          if (args[0] === 'inspect') return supportedImage;
+          if (args[2] === '-') {
+            assert.deepEqual(Array.from(args), ['cp', target, '-']);
+            readCount++;
+            if (readBackFailed && readCount === 2) throw new Error('fixture-secret');
+            return archive(remote, mode);
+          }
+          assert.equal(args[0], 'cp');
+          assert.equal(args[2], target);
+          const file = staged.get(args[1]);
+          assert.equal(file.mode, mode);
+          writes.push(file.bytes);
+          const first = writes.length === 1;
+          if (!(first && untouched)) remote = (first ? shortCopy : restoreFailed) ? file.bytes.subarray(0, 5) : file.bytes;
+          if (first && copyFailed) throw new Error('fixture-secret');
+          return Buffer.alloc(0);
+        },
+      },
+    });
+
+    const outcome = await syncAllAgents();
+    assert.equal(readCount, reads);
+    assert.equal(staged.size, 0);
+    if (invalidOriginal) {
+      assert.equal(writes.length, 0);
+      assert.deepEqual(remote, original);
+      assert.equal(outcome.failed[0].error, `${configPath} is not valid JSON; refusing to overwrite it`);
+    } else if (untouched) {
+      assert.equal(writes.length, 1);
+      assert.deepEqual(remote, original);
+      assert.equal(outcome.failed[0].error, `${configPath} write did not apply; the previous file is unchanged`);
+    } else if (readBackFailed) {
+      assert.equal(writes.length, 1);
+      assert.equal(outcome.failed[0].error, `${configPath} could not be read back after the write; nothing restored`);
+      assert.deepEqual(Array.from(outcome.stopped), []);
+    } else if (shortCopy) {
+      assert.equal(writes.length, 2);
+      assert.deepEqual(writes[1], original);
+      assert.deepEqual(remote, restoreFailed ? original.subarray(0, 5) : original);
+      const result = restoreFailed ? 'restore failed' : 'restored the previous file';
+      assert.equal(outcome.failed[0].error, `${configPath} read-back after write did not match; ${result}`);
+      assert.deepEqual(Array.from(outcome.stopped), []);
+    } else {
+      assert.equal(outcome.ok, true, outcome.summary);
+      assert.deepEqual(Array.from(outcome.stopped), [container]);
+      assert.equal(writes.length, 1);
+      assert.deepEqual(remote, writes[0]);
+      assert.equal(JSON.parse(remote).models.providers.rev4a.apiKey, 'fixture-agent-token');
+    }
+    assert.ok(!outcome.summary.includes('fixture-secret'));
   });
 }

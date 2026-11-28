@@ -264,6 +264,8 @@ let containerListing = fleet;
 let catalogueStatus = 'available';
 let busy = [];
 let backup = '';
+// The stopped container's file as docker cp would read it back (BUG-44 read-back check).
+let stoppedBody = null;
 const config = { agents: { defaults: { model: 'unchanged' } }, padding: 'x'.repeat(400_000), models: { providers: { custom: { apiKey: 'fixture-custom' } } } };
 const sync = load('app/api/gateway/sync.ts', {
   child_process: {
@@ -286,12 +288,13 @@ const sync = load('app/api/gateway/sync.ts', {
       if (args[0] === 'exec' && args[1] === '-i') { writes.set(args[2], JSON.parse(options.input)); return ''; }
       if (args[0] === 'cp' && args.at(-1) === '-') {
         if (failRead) throw new Error('fixture read failure');
-        return Buffer.from('fixture-tar');
+        return Buffer.from(stoppedBody ?? JSON.stringify(config));
       }
       if (args[0] === 'cp') {
         if (failWrite) throw new Error('fixture write failure');
         assert.ok(stagedFiles.has(args[1]));
-        writes.set('c-beta', JSON.parse(stagedFiles.get(args[1]))); return '';
+        stoppedBody = String(stagedFiles.get(args[1]));
+        writes.set('c-beta', JSON.parse(stoppedBody)); return '';
       }
       assert.fail(`Unexpected mock args: ${args}`);
     },
@@ -302,7 +305,12 @@ const sync = load('app/api/gateway/sync.ts', {
   '@/lib/docker-exec': { dockerExecWithInput: async (...args) => { patches.push(args); } },
   './provider/keys': { readProviderKeys: () => stored },
   '@/lib/model-catalogue': { bundledCatalogueStatus: () => catalogueStatus, loadOfferedModels: () => [] },
-  '@/lib/container-file': { singleFileFromTar: () => ({ body: Buffer.from(JSON.stringify(config)), mode: 0o600 }) },
+  '@/lib/container-file': { singleFileFromTar: (body) => ({ body: Buffer.from(body), mode: 0o600 }) },
+  '@/lib/container-file-write': { writeContainerFileAtomic: (container, file, content, opts) => {
+    writes.set(container, JSON.parse(content));
+    assert.equal(file, '/root/.openclaw/openclaw.json');
+    assert.equal(opts.timeoutMs, 10000);
+  } },
   '@/lib/docker-utils': { detectProviderGatewayUrl: () => 'http://fixture/api/provider/v1' },
   '@/lib/agent-versions': { parseOpenClawVersion: () => '2026.11.2', isSupportedVersion: () => true },
   '@/lib/agent-update-state': { activeUpdateAgentIds: () => busy },
@@ -431,10 +439,12 @@ await test('sync: failed reads write nothing; failed stopped writes clean stagin
   assert.equal(writes.size, 0);
   failRead = false;
   failWrite = true;
+  stoppedBody = null; // the stopped file holds its original bytes again
   const outcome = await sync.syncAllAgents();
   assert.equal(outcome.ok, false);
   assert.equal(outcome.failed[0].container, 'c-beta');
-  assert.match(outcome.summary, /fixture write failure/);
+  // BUG-44: a copy that failed without touching the file is read back and reported; no second copy.
+  assert.match(outcome.summary, /write did not apply; the previous file is unchanged/);
   assert.equal(stagedFiles.size, 0);
   failWrite = false;
 });

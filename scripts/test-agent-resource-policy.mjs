@@ -251,7 +251,7 @@ function createRoute(admit) {
     'child_process': { execSync: (cmd) => { calls.push(cmd); return ''; }, execFileSync: () => { throw new Error('Unexpected Docker mutation'); } },
     crypto: { randomBytes: () => Buffer.from('00000001', 'hex') }, fs, path,
     '../../gateway/sync': {}, '../../gateway/provider/keys': { readProviderKeys: () => ({}) },
-    '@/lib/agent-config-lock': {},
+    '@/lib/agent-config-lock': {}, '@/lib/container-file-write': {},
     '@/lib/agent-model-setup': load('lib/agent-model-setup.ts', {}),
     '@/app/api/provider/upstream': { extractProviderAndModel: () => ({ provider: 'deepseek', model: 'deepseek-flash' }) },
     '@/lib/rev4a-paths': { AGENTS_TOKEN_FILE: path.join(root, 'does-not-exist-resource-test'), templatesDir: () => path.join(root, 'agent-templates') },

@@ -7,6 +7,7 @@ import { patchRev4aProvider } from '../../gateway/sync';
 import { readProviderKeys } from '../../gateway/provider/keys';
 import { resolveCreateModel } from '@/lib/agent-model-setup';
 import { withAgentConfigLock } from '@/lib/agent-config-lock';
+import { writeContainerFileAtomic } from '@/lib/container-file-write';
 import { extractProviderAndModel } from '@/app/api/provider/upstream';
 import { DB_FILE, AGENTS_TOKEN_FILE, PROVIDER_KEYS_FILE, templatesDir } from '@/lib/rev4a-paths';
 import { getMountFlags, applyRuntimeConfig, withControlUiPolicy } from '@/lib/agent-setup';
@@ -421,10 +422,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
         // Merge model + update + gateway settings (create-specific, not in applyRuntimeConfig)
 
         // Single write
-        execSync(
-          `docker exec -i ${containerName} sh -c 'cat > /root/.openclaw/openclaw.json'`,
-          { timeout: 15000, input: JSON.stringify(config, null, 2), stdio: 'pipe' },
-        );
+        writeContainerFileAtomic(containerName, '/root/.openclaw/openclaw.json', JSON.stringify(config, null, 2), { timeoutMs: 15000 });
       });
 
       // No restart: the Gateway watches openclaw.json and reloads it by itself
