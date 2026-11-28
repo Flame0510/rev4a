@@ -141,6 +141,7 @@ export interface ClaudeAgentSubscription extends AgentSubscription {
     version: string | null;
     /** Signed in with an API (Console) account: the row shows the error and offers Disconnect. */
     apiAccount?: true;
+    signInUnreadable?: true;
   };
 }
 
@@ -240,6 +241,7 @@ function describeClaude(a: AgentContainer, raw: ClaudeRaw): ClaudeAgentSubscript
     installed: raw.installed,
     version: raw.version,
     ...(facts.apiAccount ? { apiAccount: true as const } : {}),
+    ...(facts.signInUnreadable ? { signInUnreadable: true as const } : {}),
   };
   out.connected = facts.state === 'connected';
   out.email = status?.email ?? null;

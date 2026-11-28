@@ -38,6 +38,7 @@ assert.equal(configErrorSummary(new SyntaxError(rawConfig)), 'SyntaxError');
 assert.equal(configErrorSummary(patchError), 'Error (exit 2)');
 assert.equal(configErrorSummary(fixtureCredential), 'Error');
 assert.equal(configErrorSummary({ name: 'Invalid config name' }), 'Error');
+assert.equal(configErrorSummary({ name: 'sk_live_ABCDEF123' }), 'Error');
 // lib/docker-exec.ts failures carry no exit field: only the fixed prefix of the message is used.
 assert.equal(configErrorSummary(new Error(`docker exec agent_x: exit 2 — ${rawConfig}`)), 'Error (exit 2)');
 assert.equal(configErrorSummary(new Error(`docker exec agent_x: timed out or was killed (exit 137) — ${rawConfig}`)), 'Error (timed out)');
@@ -47,7 +48,8 @@ assert.equal(configErrorSummary(new Error(`${fixtureCredential} docker exec agen
 let reads = 0;
 assert.equal(configErrorSummary({ get name() { return reads++ < 1 ? 'Error' : fixtureCredential; } }), 'Error', 'name is read once');
 assert.equal(configErrorSummary({ get name() { throw new Error(fixtureCredential); } }), 'Error', 'a throwing getter');
-assert.equal(configErrorSummary({ name: 'Patch_Error', status: 0, code: 3 }), 'Patch_Error (exit 0)');
+assert.equal(configErrorSummary({ name: 'Patch_Error', status: 0, code: 3 }), 'Error (exit 0)');
+assert.equal(configErrorSummary({ name: 'SubscriptionError', status: 0, code: 3 }), 'SubscriptionError (exit 0)');
 assert.equal(configErrorSummary({ name: 'Error', status: 1.5, code: 4 }), 'Error (exit 4)');
 assert.equal(configErrorSummary({ name: 'Error', status: Infinity, code: '4' }), 'Error');
 console.log('ok   config error summaries use a safe name and an optional integer exit code');

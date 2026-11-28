@@ -67,11 +67,20 @@ await test('row: the read error wins over the state, as on ChatGPT', () => {
   assert.deepEqual(view, { status: 'Error', tone: 'danger', action: 'connect', disconnect: false, account: false });
 });
 
-await test('row: an API account shows the error and offers Disconnect, other errors do not', () => {
+await test('row: an API account shows the error and offers Disconnect', () => {
   const api = copy.claudeRowView({ running: true, connected: false, error: 'Claude Code is signed in with an API account, not a Claude plan.', claude: { state: 'signed-out', apiAccount: true } }, anthropic, formatDate);
   assert.deepEqual(api, { status: 'Error', tone: 'danger', action: 'connect', disconnect: true, account: false });
   const stopped = copy.claudeRowView({ running: false, connected: false, error: 'x', claude: { state: 'signed-out', apiAccount: true } }, anthropic, formatDate);
   assert.equal(stopped.disconnect, false);
+});
+
+await test('row: Disconnect is offered for an unreadable sign-in on an installed CLI only', () => {
+  const view = (error, claude) => copy.claudeRowView({ running: true, connected: false, error, claude }, anthropic, formatDate);
+  const installed = { state: 'needs-reconnect', installed: true };
+  assert.equal(view('Unreadable sign-in', { ...installed, signInUnreadable: true }).disconnect, true);
+  assert.equal(view("Could not read Claude Code's sign-in state", { ...installed, installed: false, signInUnreadable: true }).disconnect, false);
+  assert.equal(view('Could not read the agent configuration.', installed).disconnect, false);
+  assert.equal(view('Unsupported OpenClaw version.', { state: 'not-installed', installed: false }).disconnect, false);
 });
 
 await test('row: an unknown or missing state is "Not connected", never invented', () => {

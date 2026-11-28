@@ -291,9 +291,13 @@ test('status: a failed sign-in state read is an error, never a plain sign-out', 
   const off = claude.describeClaudeFacts({ ...failedRead, routeOn: false });
   assert.equal(off.state, 'signed-out');
   assert.equal(off.error, "Could not read Claude Code's sign-in state");
+  assert.equal(off.signInUnreadable, true);
   const on = claude.describeClaudeFacts({ ...failedRead, routeOn: true });
   assert.equal(on.state, 'needs-reconnect');
   assert.equal(on.error, "Could not read Claude Code's sign-in state");
+  assert.equal(on.signInUnreadable, true);
+  // Sign-in AND configuration unreadable: Disconnect needs the configuration, so it is not offered.
+  assert.equal(claude.describeClaudeFacts({ ...failedRead, routeOn: false, configError: true }).signInUnreadable, undefined);
   // Not installed and no read attempted: no read error.
   assert.equal(
     claude.describeClaudeFacts({ installed: false, status: null, routeOn: false, statusError: false, now }).error,
@@ -306,10 +310,11 @@ test('status: a failed sign-in state read is an error, never a plain sign-out', 
   assert.equal(api.state, 'needs-reconnect');
   assert.equal(api.error, 'Claude Code is signed in with an API account, not a Claude plan.');
   // A configuration that cannot be read is still reported.
-  assert.equal(
-    claude.describeClaudeFacts({ installed: true, status: statusOf(), routeOn: true, statusError: false, configError: true, now }).error,
-    'Could not read the agent configuration.',
-  );
+  const config = claude.describeClaudeFacts({
+    installed: true, status: statusOf(), routeOn: true, statusError: false, configError: true, now,
+  });
+  assert.equal(config.error, 'Could not read the agent configuration.');
+  assert.equal(config.signInUnreadable, undefined);
 });
 
 // ---- claudeRouteOn / routeRemovalPatch -----------------------------------------------------

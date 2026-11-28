@@ -104,7 +104,9 @@ reported even when it happened while the Agents page was closed or reloading, if
 less than 30 seconds old. Status is polled every 2 seconds.
 
 ### Create Agent (`/agents/create`)
-Wizard to spin up a new agent. Steps: choose a template (Prometheus, Argus, Atlas, etc.), name your agent, pick a model if one is offered, and set an optional port range (default: auto-assigned 10-port block, e.g. 3700-3709). An optional **memory limit** can be picked in the same step (No limit, 1.5 to 16 GB, or a custom size in GB; below 2 GB the picker warns that the agent may be killed while it starts). The default it offers is set on the Config page (Agent defaults). The agent is created as a Docker container with a persistent volume — all config, workspace files, and credentials survive container restarts.
+Choose a template (Prometheus, Argus, Atlas, etc.), name your agent, pick a model if one is offered, and set an optional port range. The default is an auto-assigned 10-port block, for example 3700–3709. The optional **memory limit** offers No limit, 1.5 to 16 GB, or a custom size in GB. Set the default on the Config page under Agent defaults. On OpenClaw 2026.10.10, Create refuses a limit below 4 GB. On OpenClaw 2026.9.x, the picker warns below 2 GB.
+
+The **Memory check** compares the planned memory with Docker's capacity. When memory is insufficient, it breaks down the new agent's reservation, other reservations, and the memory kept free. **Check again** is available after a refusal or an unavailable check. The server checks admission again on Create. The agent is created as a Docker container with a persistent volume that keeps its config, workspace files, and credentials across restarts.
 
 With an empty catalogue, deploy first and select **Set up the model**. Connect a ChatGPT
 or Claude subscription (Claude is Experimental), or add an API key in the Gateway.

@@ -4,7 +4,7 @@ import { useState, useMemo, useEffect, useRef, useCallback } from 'react';
 import { useRouter } from 'next/navigation';
 import { Button, Input, MemoryLimitPicker, Surface, TemplateOption, useDockerTotalMb } from '../../components/ui';
 import { OpenControlUiButton, useControlUiPublicUrl } from '../BrowserAccessSection';
-import { findAvailablePortBlock, validatePortInput } from '@/lib/agent-ports';
+import { DEFAULT_BLOCK_SIZE, findAvailablePortBlock, validatePortInput } from '@/lib/agent-ports';
 import { gb, memoryLimitPolicyError } from '@/lib/agent-resource-policy';
 import type { AgentResourcePreview } from '@/lib/agent-resource-preflight';
 
@@ -71,14 +71,14 @@ export default function CreatePageClient({ templates, models, usedNames, usedPor
   }, [step]);
   const [selectedTemplate, setSelectedTemplate] = useState<string>('');
   const [agentName, setAgentName] = useState('');
-  const [portRange, setPortRange] = useState<string>('');
+  const [portRangeOverride, setPortRangeOverride] = useState<string | null>(null);
   // null means no limit. The picker opens on the global default, which is none unless set.
   const [memoryLimitMb, setMemoryLimitMb] = useState<number | null>(defaultMemoryLimitMb ?? null);
   const [memoryError, setMemoryError] = useState('');
   const dockerTotalMb = useDockerTotalMb();
   const [memoryCheck, setMemoryCheck] = useState<AgentResourcePreview | null>(null);
   const [checkingMemory, setCheckingMemory] = useState<'automatic' | 'retry' | null>('automatic');
-  const [checkNonce, setCheckNonce] = useState(0);
+  const [newAgentNonce, setNewAgentNonce] = useState(0);
   const memoryCheckAbort = useRef<AbortController | null>(null);
   const checkMemory = useCallback(async (limitMb: number | null, signal: AbortSignal) => {
     if (signal.aborted) return;
@@ -117,7 +117,7 @@ export default function CreatePageClient({ templates, models, usedNames, usedPor
       clearTimeout(timer);
       memoryCheckAbort.current?.abort();
     };
-  }, [checkMemory, memoryLimitMb, memoryError, checkNonce]);
+  }, [checkMemory, memoryLimitMb, memoryError, newAgentNonce]);
 
   const checkMemoryAgain = () => {
     memoryCheckAbort.current?.abort();
@@ -128,22 +128,32 @@ export default function CreatePageClient({ templates, models, usedNames, usedPor
   };
 
   const memoryRefusal = memoryCheck?.ok === false && memoryCheck.code === 'insufficient-host' ? memoryCheck.breakdown : undefined;
+  const retryMemoryButton = (
+    <Button type="button" size="sm" onClick={checkMemoryAgain} loading={checkingMemory === 'retry'}>
+      {checkingMemory === 'retry' ? 'Checking…' : 'Check again'}
+    </Button>
+  );
   // The picker remounts when the step is revisited and opens on the chosen size (none if it was invalid): drop the stale error.
   useEffect(() => { if (step !== 'config') setMemoryError(''); }, [step]);
   // The server render seeds this; the same endpoint the Edit panel uses refreshes it, so
   // both flows validate against the same numbers (every container, running or stopped).
-  const [usedPorts, setUsedPorts] = useState<number[]>(initialUsedPorts);
+  // On reset, leave the range blank until the refreshed ports arrive.
+  const [usedPorts, setUsedPorts] = useState<number[] | null>(initialUsedPorts);
+  const portsAbort = useRef<AbortController | null>(null);
+  const defaultPort = useMemo(() => usedPorts ? findAvailablePortBlock(new Set(usedPorts)) : null, [usedPorts]);
+  const portRange = portRangeOverride ?? (defaultPort === null ? '' : `${defaultPort}-${defaultPort + DEFAULT_BLOCK_SIZE - 1}`);
 
   useEffect(() => {
     const controller = new AbortController();
-    fetch('/api/agents/ports', { signal: controller.signal })
+    portsAbort.current = controller;
+    fetch('/api/agents/ports', { signal: controller.signal, cache: 'no-store' })
       .then((res) => (res.ok ? res.json() : null))
       .then((data: { ports?: number[] } | null) => {
-        if (data && Array.isArray(data.ports)) setUsedPorts(data.ports);
+        if (!controller.signal.aborted && data && Array.isArray(data.ports)) setUsedPorts(data.ports);
       })
       .catch(() => { /* the server still validates on submit */ });
     return () => controller.abort();
-  }, []);
+  }, [newAgentNonce]);
   const [selectedModel, setSelectedModel] = useState<string>(
     models.length > 0 ? models[0].id : ''
   );
@@ -157,14 +167,7 @@ export default function CreatePageClient({ templates, models, usedNames, usedPor
   const handleSelectTemplate = (id: string) => {
     setSelectedTemplate(id);
     setAgentName('');
-    // Auto-assign port block: find first free 10-port block
-    if (usedPorts.length === 0) {
-      setPortRange('3700-3709');
-    } else {
-      // Same block finder as the server: the first free 10-port block.
-      const block = findAvailablePortBlock(new Set(usedPorts));
-      setPortRange(block ? `${block}-${block + 9}` : '');
-    }
+    setPortRangeOverride(null);
   };
 
   const nameError = useMemo(() => {
@@ -384,7 +387,7 @@ export default function CreatePageClient({ templates, models, usedNames, usedPor
             <Input
               label="Host Port"
               value={portRange}
-              onChange={(e) => setPortRange(e.target.value.replace(/[^0-9-]/g, '').slice(0, 11))}
+              onChange={(e) => setPortRangeOverride(e.target.value.replace(/[^0-9-]/g, '').slice(0, 11))}
               placeholder="3700-3709"
               error={portError}
             />
@@ -428,12 +431,13 @@ export default function CreatePageClient({ templates, models, usedNames, usedPor
                       <li>Kept free · {gb(memoryRefusal.headroomMb)}</li>
                       <li>Total · {gb(memoryRefusal.requiredMb)} needed of {gb(memoryRefusal.dockerTotalMb)} available in Docker</li>
                     </ul>
-                    <Button type="button" size="sm" onClick={checkMemoryAgain} loading={checkingMemory === 'retry'}>
-                      {checkingMemory === 'retry' ? 'Checking…' : 'Check again'}
-                    </Button>
+                    {retryMemoryButton}
                   </Surface>
                 ) : (
-                  <div className="ui-muted">Memory check unavailable: {memoryCheck.error}</div>
+                  <div>
+                    <div className="ui-muted">Memory check unavailable: {memoryCheck.error}</div>
+                    {retryMemoryButton}
+                  </div>
                 )
               )}
             </div>
@@ -520,14 +524,16 @@ export default function CreatePageClient({ templates, models, usedNames, usedPor
             </Button>
             <Button variant="primary" size="md" onClick={() => {
               memoryCheckAbort.current?.abort();
+              portsAbort.current?.abort();
               setMemoryCheck(null);
               setCheckingMemory('automatic');
-              setCheckNonce((nonce) => nonce + 1);
+              setNewAgentNonce((nonce) => nonce + 1);
               setToast(null);
               setStep('template');
               setSelectedTemplate('');
               setAgentName('');
-              setPortRange('');
+              setPortRangeOverride(null);
+              setUsedPorts(null);
               setSelectedModel('');
               setResult(null);
             }} style={{ flex: 1 }}>

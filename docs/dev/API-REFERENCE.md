@@ -403,12 +403,14 @@ works.
 
 `verify.ok` is true when the read-back parses as JSON and
 `agents.defaults.model` has the primary and ordered fallback list just written.
-If the save updated the `main` entry in `agents.list`, its model primary must
-also match. An empty, failed or invalid read-back, or a mismatch, gives
-`verify.ok: false` with HTTP **200** and `status: "ok"`. The subscription
-model setup flow treats that result as a failed save. `verify.bytes` still
-reports the length of the trimmed read-back in UTF-16 code units, or 0 when
-the read is empty or fails.
+If the save updated the `main` entry in `agents.list`, its model primary and
+ordered fallbacks must also match the values written to that entry. Missing
+`fallbacks` reads as `[]` in either entry. An empty, failed or invalid read-back,
+or a mismatch, gives `verify.ok: false` with HTTP **200** and `status: "ok"`.
+The Agents model panel and subscription setup both treat that result as a failed
+save. The Agents model panel says "Could not confirm the saved model. Reload and check it."
+`verify.bytes` reports the length of the trimmed read-back in UTF-16 code units,
+or 0 when the read is empty or fails.
 
 If the initial config is invalid JSON, the endpoint returns HTTP **500** with
 `{ "status": "error", "error": "Failed to parse config from container" }`.
@@ -1185,7 +1187,7 @@ has it — so `offered` with `resolvable: false` means the container is out of s
 ### `POST /api/agents/create`
 Create a new agent container from a template. `docker run` is spawned without a shell and the gateway token is handed to docker through its environment (`-e OPENCLAW_GATEWAY_TOKEN`), so it never appears in argv; error messages returned or logged have the token replaced with `***`. Since 1.30.0 the success response no longer returns the gateway token (`controlToken`); Open builds the Control UI link server-side.
 
-**Auth:** browser cookie
+**Auth:** `requireAuthJWT` accepts a session cookie or the configured `REV4A_TOKEN` as a bearer token.
 
 **Body:**
 ```json
@@ -1243,9 +1245,14 @@ Create a new agent container from a template. `docker run` is spawned without a 
 3. Once ready, rewrites `openclaw.json` in one write — `gateway.controlUi`,
    `agents.defaults.model` (primary and fallbacks, always as `rev4a/<provider>/<model>`)
    and `update`. With `noModel: true` the config has no `agents.defaults.model` and the
-   response reports `noModel: true`. A config write failure is logged as its error kind and exit code only
-   (never the message: parse and type errors quote openclaw.json, which holds
-   credentials), and creation still returns the requested `noModel` status. The Gateway reloads the file by itself after a successful write.
+   response reports `noModel: true`. A config failure is logged with the shared
+   `configErrorSummary`, and creation still returns the requested `noModel` status.
+   The summary reports an error kind matching `/^(?:[A-Z][A-Za-z0-9]{0,40})?Error$/`
+   (such as `SyntaxError` or `SubscriptionError`) and uses `Error` for other names.
+   It can append one cause in parentheses: `exit N`, `timed out`, `output too large`,
+   or `Docker not available`. It omits raw messages, command output and configuration
+   contents. Update resolution notes also use this summary. The Gateway reloads
+   the file by itself after a successful write.
 4. Applies the runtime config (hooks, shared skills) and writes `models.providers.rev4a`
    with `openclaw config patch --stdin`. No restart for this step: `gateway.reload`
    defaults to `hybrid`, which hot-applies changes under `agents`, `models` and
@@ -1269,9 +1276,11 @@ For `insufficient-host`, `resources` contains the same breakdown as the preview 
 
 ### `GET /api/agents/create/resources?limitMb=<n>`
 
-Requires the same authentication as Create. Omit `limitMb` or leave it empty for
-an unlimited agent. The Create memory-limit parser also accepts `0` for unlimited
-and returns `400` for an invalid value.
+**Auth:** `requireAuthJWT` accepts a session cookie or the configured `REV4A_TOKEN` as a bearer token.
+
+Omit `limitMb` or leave it empty for an unlimited agent. The Create memory-limit
+parser also accepts `0` for unlimited. An invalid value returns `400` with
+`{ ok: false, error }`.
 
 The route previews admission for the newest supported local image from current
 Docker data and in-flight reservations. It performs Docker reads only. A failed
@@ -1281,14 +1290,19 @@ When a successful lookup finds no supported image, it returns `200` with `{ ok: 
 error: 'No supported agent image is downloaded. Download it from the Agents page first.' }`.
 With an image, it returns `200` with `ok` and `version`, plus `code` and `error` on refusal.
 
-Success and `insufficient-host` include `breakdown` with `dockerTotalMb`, `requiredMb`,
-`shortfallMb`, `headroomMb`, the target reservation and its basis, and the other
-reservations sorted by size. Each other entry includes `agentId`, `name`,
-`reservedMb`, `basis`, and `kind`. A running agent with an in-flight reservation
-also has `claimed: true` and is excluded from stop suggestions. The suggestion
-includes `dockerMemoryGb` and, when stopping one eligible agent would cover
-the shortfall, its `stopAgentId`, `stopAgentName`, and `freesMb`. Create checks
-admission again on submission.
+Success and `insufficient-host` include `breakdown`. Create returns the same
+fields under `resources` on an `insufficient-host` 409.
+
+- `dockerTotalMb`, `requiredMb`, `shortfallMb`, and `headroomMb`
+- `target` with `reserveMb` and `basis`
+- `others` sorted by reserved size, with `agentId`, `name`, `reservedMb`,
+  `basis`, and `kind` on each entry. A running agent with an in-flight reservation
+  also has `claimed: true` and is excluded from stop suggestions.
+- `suggestion` with `stopAgentId`, `stopAgentName`, `freesMb`, and `dockerMemoryGb`.
+  The first three are `null` when stopping any single eligible agent would
+  fail to cover the shortfall.
+
+Create checks admission again on submission.
 
 ---
 
@@ -3765,9 +3779,14 @@ The job verifies each model change before proceeding. It removes the Claude Code
 `openclaw config patch --stdin` (the `anthropic/*` key is sent as `null`; when it was the only key
 `models` itself is nulled, so no empty `models` object is left behind), runs
 `timeout 60 /root/.local/bin/claude auth logout` when Claude Code is installed, and reads the status
-back. The job succeeds if the read-back shows Claude Code is missing or explicitly signed out.
-If the read-back shows Claude Code is installed but provides no sign-in status, the disconnect
-raises a **502** and the job fails with "Could not confirm the sign-out. Try again."
+back. Rev4a accepts the CLI status after exit 0 or 1 with no signal or execution
+error and a JSON object containing a boolean `loggedIn`. The job succeeds when
+the read-back shows Claude Code is missing or explicitly signed out. A read-back
+with `loggedIn: true` gives "The sign-out did not complete. Try again." When the
+read-back shows Claude Code is installed and the CLI sign-in state is unreadable,
+the job reports "Could not confirm the sign-out. Try again." When the overall
+read-back fails or lacks a boolean `installed`, it reports "Could not read the
+subscription status from this agent."
 The binary stays: it is the runtime the agent uses again on the next connect. 409 when the agent is
 stopped, busy (a running login included) or already has a subscription change running.
 
@@ -3775,6 +3794,8 @@ stopped, busy (a running login included) or already has a subscription change ru
 **Response:** `{ job }`, `{ job: null }` when there is none: `{ agentId, kind: "claude-logout", state,
 error }`, `state` `running` then `done` or `failed`. In memory, one per agent across both providers,
 kept 30 minutes after it ends; while it runs the agent counts as busy.
+Polling returns HTTP **200**, including on failure, with `job.state: "failed"`
+and the failure message in `job.error`.
 
 Both disconnect jobs apply model changes with `openclaw config patch --stdin`.
 Each patch allows up to 150 s (`OPENCLAW_RELOAD_TIMEOUT_MS`). The job reads back

@@ -1,4 +1,6 @@
 import * as fs from 'fs';
+import { randomBytes } from 'node:crypto';
+import { discardFile, writePrivateFile } from '@/lib/gateway-key-seed.js';
 import { PROVIDER_KEYS_FILE } from '@/lib/rev4a-paths';
 import * as path from 'path';
 
@@ -25,7 +27,7 @@ export class ProviderKeysChangedError extends Error {
 
 export class ProviderKeysUnreadableError extends Error {
   constructor() {
-    super('provider-keys.json could not be read. Fix or remove the file, then try again.');
+    super('provider-keys.json could not be read. Fix its JSON, then try again; it also holds the Gateway key, so do not delete it.');
     this.name = 'ProviderKeysUnreadableError';
   }
 }
@@ -115,14 +117,54 @@ export function readProviderKeys(): ProviderKeys {
 
 function createProviderKeys(keys: ProviderKeys): boolean {
   ensureDir();
+  // Written aside, then linked into place: link() fails with EEXIST when the file appeared meanwhile,
+  // and a crash mid-write leaves only a stray temp file, never a partial key file.
+  const temp = `${KEYS_PATH}.tmp-${process.pid}-${randomBytes(8).toString('hex')}`;
+  writePrivateFile(temp, JSON.stringify(keys, null, 2));
   try {
-    fs.writeFileSync(KEYS_PATH, JSON.stringify(keys, null, 2), { encoding: 'utf-8', flag: 'wx', mode: 0o600 });
+    fs.linkSync(temp, KEYS_PATH);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'EEXIST') return false;
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'EEXIST') return false;
+    if (code !== 'EPERM' && code !== 'ENOTSUP' && code !== 'EOPNOTSUPP' && code !== 'EXDEV') throw error;
+    // A filesystem without hard links: the exclusive create of before (it unlinks a partial file on a failed write).
+    discardFile(temp);
+    try {
+      writePrivateFile(KEYS_PATH, JSON.stringify(keys, null, 2));
+    } catch (fallbackError) {
+      if ((fallbackError as NodeJS.ErrnoException).code === 'EEXIST') return false;
+      throw fallbackError;
+    }
+  } finally {
+    discardFile(temp);
+  }
+  return true;
+}
+
+function replaceProviderKeys(target: string, keys: ProviderKeys, original?: Buffer): void {
+  // Renaming over a file only requires write access to its directory.
+  fs.accessSync(target, fs.constants.W_OK);
+  const temp = `${target}.tmp-${process.pid}-${randomBytes(8).toString('hex')}`;
+  writePrivateFile(temp, JSON.stringify(keys, null, 2));
+  try {
+    if (original) {
+      // Compare-and-write: the link must still point at the same file, and that file must still hold
+      // what was loaded. An unreadable file at this point is a change too, never a raw error.
+      let current: Buffer;
+      try {
+        if (fs.realpathSync(KEYS_PATH) !== target) throw new ProviderKeysChangedError();
+        current = fs.readFileSync(target);
+      } catch (error) {
+        if (error instanceof ProviderKeysChangedError) throw error;
+        throw new ProviderKeysChangedError();
+      }
+      if (!current.equals(original)) throw new ProviderKeysChangedError();
+    }
+    fs.renameSync(temp, target);
+  } catch (error) {
+    discardFile(temp);
     throw error;
   }
-  fs.chmodSync(KEYS_PATH, 0o600);
-  return true;
 }
 
 export function saveProviderKeys(snapshot: ProviderKeysSnapshot): void {
@@ -131,21 +173,23 @@ export function saveProviderKeys(snapshot: ProviderKeysSnapshot): void {
     return;
   }
 
-  let current: Buffer;
+  let target: string;
   try {
-    current = fs.readFileSync(KEYS_PATH);
+    target = fs.realpathSync(KEYS_PATH);
   } catch {
     throw new ProviderKeysChangedError();
   }
-  if (!current.equals(snapshot.raw)) throw new ProviderKeysChangedError();
-  writeProviderKeys(snapshot.keys);
+  replaceProviderKeys(target, snapshot.keys, snapshot.raw);
 }
 
 export function writeProviderKeys(keys: ProviderKeys): void {
-  ensureDir();
-  // Every upstream credential and the gateway password live here: owner-only, like
-  // the .env file. `mode` applies only when the file is created, so an existing
-  // file is tightened explicitly.
-  fs.writeFileSync(KEYS_PATH, JSON.stringify(keys, null, 2), { encoding: 'utf-8', mode: 0o600 });
-  fs.chmodSync(KEYS_PATH, 0o600);
+  let target: string;
+  try {
+    target = fs.realpathSync(KEYS_PATH);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    if (createProviderKeys(keys)) return;
+    target = fs.realpathSync(KEYS_PATH);
+  }
+  replaceProviderKeys(target, keys);
 }

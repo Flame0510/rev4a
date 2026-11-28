@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import * as crypto from 'node:crypto';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -17,7 +18,7 @@ const legacyKeys = { deepseek: env.PROVIDER_DEEPSEEK_API_KEY, openrouter: env.PR
 const fakeKey = 'sk-test-SECRET123';
 const warning = (reason) =>
   `[provider-keys] provider-keys.json could not be read (${reason}); keys ignored until it is fixed. Its content was not changed.`;
-const unreadableError = 'provider-keys.json could not be read. Fix or remove the file, then try again.';
+const unreadableError = 'provider-keys.json could not be read. Fix its JSON, then try again; it also holds the Gateway key, so do not delete it.';
 const changedError = 'provider-keys.json changed while saving. Try again.';
 
 function transpile(file) {
@@ -31,18 +32,21 @@ function transpile(file) {
 
 const keysScript = transpile('app/api/gateway/provider/keys.ts');
 const routeScript = transpile('app/api/gateway/provider/route.ts');
+const seedScript = new vm.Script(fs.readFileSync(new URL('../lib/gateway-key-seed.js', import.meta.url), 'utf8'));
 
 function load(script, dependencies, globals = {}) {
   const exports = {};
+  const module = { exports };
   script.runInNewContext({
     ...globals,
     exports,
+    module,
     require: (name) => {
       assert.ok(Object.hasOwn(dependencies, name), `Unexpected dependency: ${name}`);
       return dependencies[name];
     },
   });
-  return exports;
+  return module.exports;
 }
 
 function fixture(t, { environment = env, filesystem = fs } = {}) {
@@ -54,8 +58,13 @@ function fixture(t, { environment = env, filesystem = fs } = {}) {
     level,
     (...args) => output.push([level, format(...args)]),
   ]));
-  const keys = load(keysScript, { fs: filesystem, path, '@/lib/rev4a-paths': { PROVIDER_KEYS_FILE: file } }, {
-    process: { env: environment },
+  const seed = load(seedScript, { 'node:fs': filesystem, 'node:path': path, 'node:crypto': crypto, 'node:util': { TextDecoder } }, { process });
+  const keys = load(keysScript, {
+    fs: filesystem, path, 'node:crypto': crypto,
+    '@/lib/gateway-key-seed.js': seed,
+    '@/lib/rev4a-paths': { PROVIDER_KEYS_FILE: file },
+  }, {
+    process: { env: environment, pid: process.pid },
     TextDecoder,
     console: capture,
   });
@@ -335,10 +344,11 @@ test('legacy migration reloads a truncated file created by a concurrent writer',
     filesystem: {
       ...fs,
       readFileSync(path) { reads++; return fs.readFileSync(path); },
-      writeFileSync(path, bytes, options) {
+      openSync(path, flags, mode) {
         attempts++;
-        fs.writeFileSync(path, truncated);
-        fs.writeFileSync(path, bytes, options);
+        // The concurrent writer creates the key file while Rev4a writes its temp file aside.
+        fs.writeFileSync(String(path).replace(/\.tmp-[^/]*$/, ''), truncated);
+        return fs.openSync(path, flags, mode);
       },
     },
   });
@@ -363,7 +373,7 @@ test('Gateway POST returns 409 when existing file bytes change before the final 
         if (++reads === 2) fs.writeFileSync(path, truncated);
         return fs.readFileSync(path);
       },
-      writeFileSync: () => assert.fail('Unexpected write'),
+      renameSync: () => assert.fail('Unexpected rename'),
     },
   });
   write('{"rev4a": "fixture-gateway"}');
@@ -372,6 +382,7 @@ test('Gateway POST returns 409 when existing file bytes change before the final 
   assert.deepEqual(fs.readFileSync(file), truncated);
   assert.equal(api.syncs, 0);
   assert.equal(reads, 2);
+  assert.deepEqual(fs.readdirSync(path.dirname(file)), ['provider-keys.json']);
   t.diagnostic(`POST compare race: HTTP 409, bytes preserved, syncs=${api.syncs}, error=${changedError}`);
 });
 
@@ -381,10 +392,11 @@ test('Gateway POST returns 409 when a concurrent writer creates the missing file
   const { file, keys } = fixture(t, {
     filesystem: {
       ...fs,
-      writeFileSync(path, bytes, options) {
+      openSync(path, flags, mode) {
         attempts++;
-        fs.writeFileSync(path, truncated);
-        fs.writeFileSync(path, bytes, options);
+        // The concurrent writer creates the key file while Rev4a writes its temp file aside.
+        fs.writeFileSync(String(path).replace(/\.tmp-[^/]*$/, ''), truncated);
+        return fs.openSync(path, flags, mode);
       },
     },
   });
@@ -395,6 +407,169 @@ test('Gateway POST returns 409 when a concurrent writer creates the missing file
   assert.equal(api.syncs, 0);
   assert.equal(attempts, 1);
   t.diagnostic('POST create race: HTTP 409, winner bytes preserved, syncs=0');
+});
+
+test('a first save on a filesystem without hard links falls back to an exclusive create', async (t) => {
+  let links = 0;
+  const { file, keys } = fixture(t, {
+    filesystem: {
+      ...fs,
+      linkSync() { links++; throw Object.assign(new Error('Operation not permitted'), { code: 'EPERM' }); },
+    },
+  });
+  const api = gateway(keys);
+  assert.equal((await api.postKey('fixture-first')).status, 200);
+  assert.equal(links, 1);
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).deepseek, 'fixture-first');
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  assert.deepEqual(fs.readdirSync(path.dirname(file)), ['provider-keys.json'], 'no temp file left behind');
+});
+
+test('a partial write preserves the existing bytes in both replacement paths', async (t) => {
+  const failure = Object.assign(new Error('Disk full'), { code: 'ENOSPC' });
+  const { file, keys, write } = fixture(t, {
+    filesystem: {
+      ...fs,
+      writeFileSync(fd, content) {
+        assert.equal(typeof fd, 'number');
+        fs.writeFileSync(fd, content.slice(0, 8));
+        throw failure;
+      },
+    },
+  });
+  const original = write('{"rev4a": "fixture-gateway"}');
+  const api = gateway(keys);
+  assert.equal((await api.postKey('fixture-replacement')).status, 500);
+  assert.equal(api.syncs, 0);
+  assert.deepEqual(fs.readFileSync(file), original);
+  assert.deepEqual(fs.readdirSync(path.dirname(file)), ['provider-keys.json']);
+  assert.throws(() => keys.writeProviderKeys({ deepseek: 'fixture-direct' }), (error) => error === failure);
+  assert.deepEqual(fs.readFileSync(file), original);
+  assert.deepEqual(fs.readdirSync(path.dirname(file)), ['provider-keys.json']);
+});
+
+test('a partial first save leaves no file and can be retried', async (t) => {
+  let fail = true;
+  const { file, keys } = fixture(t, {
+    environment: {},
+    filesystem: {
+      ...fs,
+      writeFileSync(fd, content, encoding) {
+        assert.equal(typeof fd, 'number');
+        if (fail) {
+          fs.writeFileSync(fd, content.slice(0, 8), encoding);
+          throw Object.assign(new Error('Write failed'), { code: 'EIO' });
+        }
+        fs.writeFileSync(fd, content, encoding);
+      },
+    },
+  });
+  const api = gateway(keys);
+  assert.equal((await api.postKey('fixture-first')).status, 500);
+  assert.equal(api.syncs, 0);
+  assert.equal(fs.existsSync(file), false);
+  assert.deepEqual(fs.readdirSync(path.dirname(file)), []);
+  fail = false;
+  assert.equal((await api.postKey('fixture-first')).status, 200);
+  assert.equal(api.syncs, 1);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { deepseek: 'fixture-first' });
+  assert.deepEqual(fs.readdirSync(path.dirname(file)), ['provider-keys.json']);
+});
+
+test('a failed replacement rename preserves the key file and discards the temp file', (t) => {
+  const failure = Object.assign(new Error('Rename failed'), { code: 'EIO' });
+  const { file, keys, write } = fixture(t, {
+    filesystem: { ...fs, renameSync() { throw failure; } },
+  });
+  const original = write('{"rev4a": "fixture-gateway"}');
+  const loaded = keys.loadProviderKeys();
+  loaded.keys.deepseek = 'fixture-replacement';
+  assert.throws(() => keys.saveProviderKeys(loaded), (error) => error === failure);
+  assert.deepEqual(fs.readFileSync(file), original);
+  assert.deepEqual(fs.readdirSync(path.dirname(file)), ['provider-keys.json']);
+});
+
+test('a symlink retargeted while saving answers 409 and writes neither file', { skip: process.platform === 'win32' }, async (t) => {
+  let retarget = null;
+  const { file, keys } = fixture(t, {
+    filesystem: {
+      ...fs,
+      writeFileSync(target, content, options) {
+        const out = fs.writeFileSync(target, content, options);
+        if (typeof target === 'number' && retarget) { retarget(); retarget = null; }
+        return out;
+      },
+      renameSync: () => assert.fail('Unexpected rename'),
+    },
+  });
+  fs.mkdirSync(path.dirname(file));
+  const first = path.join(path.dirname(file), 'first.json');
+  const second = path.join(path.dirname(file), 'second.json');
+  fs.writeFileSync(first, '{"rev4a":"fixture-first"}');
+  fs.writeFileSync(second, '{"rev4a":"fixture-second"}');
+  fs.symlinkSync('first.json', file);
+  retarget = () => { fs.unlinkSync(file); fs.symlinkSync('second.json', file); };
+  const api = gateway(keys);
+  await assertConflict(await api.postKey('fixture-replacement'), changedError);
+  assert.equal(api.syncs, 0);
+  assert.deepEqual(JSON.parse(fs.readFileSync(first, 'utf8')), { rev4a: 'fixture-first' });
+  assert.deepEqual(JSON.parse(fs.readFileSync(second, 'utf8')), { rev4a: 'fixture-second' });
+  assert.deepEqual(fs.readdirSync(path.dirname(file)).sort(), ['first.json', 'provider-keys.json', 'second.json']);
+});
+
+test('a final read that fails while saving answers 409, not a raw filesystem error', async (t) => {
+  let reads = 0;
+  const { file, keys, write } = fixture(t, {
+    filesystem: {
+      ...fs,
+      readFileSync(target, ...rest) {
+        if (++reads === 2) throw Object.assign(new Error('EIO: i/o error'), { code: 'EIO' });
+        return fs.readFileSync(target, ...rest);
+      },
+      renameSync: () => assert.fail('Unexpected rename'),
+    },
+  });
+  write('{"rev4a": "fixture-gateway"}');
+  const before = fs.readFileSync(file);
+  const api = gateway(keys);
+  await assertConflict(await api.postKey('fixture-replacement'), changedError);
+  assert.equal(api.syncs, 0);
+  assert.deepEqual(fs.readFileSync(file), before);
+  assert.deepEqual(fs.readdirSync(path.dirname(file)), ['provider-keys.json']);
+});
+
+test('a replacement keeps the symlink and renames in its target directory', { skip: process.platform === 'win32' }, async (t) => {
+  const renames = [];
+  const { file, keys } = fixture(t, {
+    filesystem: {
+      ...fs,
+      renameSync(temp, target) {
+        renames.push([temp, target]);
+        fs.renameSync(temp, target);
+      },
+    },
+  });
+  fs.mkdirSync(path.dirname(file));
+  const targetDir = fs.mkdtempSync(path.join(path.dirname(file), 'target-'));
+  const target = path.join(targetDir, 'keys.json');
+  fs.writeFileSync(target, '{"rev4a":"fixture-gateway"}');
+  const realTarget = fs.realpathSync(target);
+  const link = path.relative(path.dirname(file), target);
+  fs.symlinkSync(link, file);
+  assert.equal((await gateway(keys).postKey('fixture-replacement')).status, 200);
+  assert.deepEqual(JSON.parse(fs.readFileSync(target, 'utf8')), { rev4a: 'fixture-gateway', deepseek: 'fixture-replacement' });
+  keys.writeProviderKeys({ rev4a: 'fixture-direct' });
+  assert.deepEqual(JSON.parse(fs.readFileSync(target, 'utf8')), { rev4a: 'fixture-direct' });
+  assert.equal(renames.length, 2);
+  for (const [temp, destination] of renames) {
+    assert.equal(destination, realTarget);
+    assert.equal(path.dirname(temp), path.dirname(realTarget));
+    assert.match(path.basename(temp), /^keys\.json\.tmp-\d+-[a-f0-9]{16}$/);
+  }
+  assert.equal(fs.readlinkSync(file), link);
+  assert.equal(fs.statSync(target).mode & 0o777, 0o600);
+  assert.deepEqual(fs.readdirSync(targetDir), ['keys.json']);
+  assert.deepEqual(fs.readdirSync(path.dirname(file)).sort(), ['provider-keys.json', path.basename(targetDir)]);
 });
 
 test('a 16 MiB valid legacy file is read in place and its permissions are tightened', (t) => {

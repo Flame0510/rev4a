@@ -116,7 +116,9 @@ await test('a running Worker with a 4096 MB claim is excluded from stop suggesti
       assert.equal(worker.claimed, true);
       assert.equal(preview.breakdown.suggestion.stopAgentId, null);
       assert.equal(preview.breakdown.suggestion.freesMb, null);
-      assert.match(preview.error, /To continue, stop running agents/);
+      // The only agent holds a claim: stopping it would not free that memory, so only Docker memory is offered.
+      assert.match(preview.error, /To continue, give Docker at least \d+ GB/);
+      assert.doesNotMatch(preview.error, /stop running agents/);
       if (limitMb === 4096) {
         assert.equal(preview.breakdown.requiredMb, 9216);
         const stopped = await preflight.previewAgentResources(input, emptyHost);
