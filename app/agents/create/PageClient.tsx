@@ -242,7 +242,8 @@ export default function CreatePageClient({ templates, models, usedNames, usedPor
       // Only steps this page knows how to explain; anything else (an older or newer server) is ignored.
       const warnings: CreateWarning[] = Array.isArray(data.warnings)
         ? data.warnings.filter((w: unknown): w is CreateWarning => !!w && typeof w === 'object'
-          && Object.hasOwn(WARNING_ACTIONS, (w as CreateWarning).step) && typeof (w as CreateWarning).message === 'string')
+          && typeof (w as CreateWarning).step === 'string' && Object.hasOwn(WARNING_ACTIONS, (w as CreateWarning).step)
+          && typeof (w as CreateWarning).message === 'string')
         : [];
       setResult({ ...data, warnings });
       setStep('done');

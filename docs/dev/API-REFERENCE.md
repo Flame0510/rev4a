@@ -1278,7 +1278,8 @@ three steps below reported a failure. If one fails after readiness, the response
    `routing`. `rev4a serve` generates the shared Gateway key at startup when it is
    missing, so the provider block can be written at create. A missing key skips
    the patch without a warning; an unreadable `provider-keys.json` skips it with the
-   `provider` warning. With a key present, an unreadable catalogue or a
+   `provider` warning (Sync All Agents can write the block only once the file is
+   readable again). With a key present, an unreadable catalogue or a
    failed write produces a provider warning. A successful sync writes the block
    once the key and catalogue are available.
 
