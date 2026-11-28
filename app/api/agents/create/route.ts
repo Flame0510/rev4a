@@ -4,7 +4,7 @@ import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 import { patchRev4aProvider } from '../../gateway/sync';
-import { readProviderKeys } from '../../gateway/provider/keys';
+import { loadProviderKeys } from '../../gateway/provider/keys';
 import { resolveCreateModel } from '@/lib/agent-model-setup';
 import { withAgentConfigLock } from '@/lib/agent-config-lock';
 import { writeContainerFileAtomic } from '@/lib/container-file-write';
@@ -26,6 +26,7 @@ import { agentVolumeName, isEmulated, readyTimeoutMs } from '@/lib/agent-volumes
 import { volumeExists, removeVolume, invalidateVolumesCache } from '@/lib/agent-volumes-server';
 import { dockerGet } from '@/lib/agent-volumes-server';
 import { acquireAgentResourcePreflight, AgentResourceRefusedError } from '@/lib/agent-resource-preflight';
+import { CREATE_WARNING_MESSAGES, type CreateWarning } from '@/lib/agent-create-warnings';
 
 
 
@@ -342,6 +343,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     }
 
     // ── Container is up, now seed the workspace and config ──
+    const warnings: CreateWarning[] = [];
     try {
       // Create workspace dir
       execSync(
@@ -429,29 +431,41 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       // (it logs "[reload] ..."), and gateway.controlUi is hot-applied. The
       // "openclaw gateway restart" command does nothing inside a container (no systemd).
     } catch (e: unknown) {
+      warnings.push({ step: 'config', message: CREATE_WARNING_MESSAGES.config });
       // post-creation config is non-fatal; can be synced manually. Parse and type errors quote the
       // openclaw.json they read, which holds credentials: log the error kind and exit code only.
       console.error(`[agent:create] post-creation config failed: ${configErrorSummary(e)}; openclaw.json may not have been updated.`);
     }
 
-    // Guarantee Rev4a runtime config (hooks, shared-skills, provider).
-    // These patches are idempotent deep-merges — applied AFTER the
-    // create-specific config so they're always present regardless of
-    // what was in the persistent volume.
+    // Apply the runtime patches after the create-specific config.
+    let runtimeFailed: boolean;
     try {
-      await applyRuntimeConfig(containerName);
+      runtimeFailed = (await applyRuntimeConfig(containerName)).failed.length > 0;
+    } catch (e: unknown) {
+      runtimeFailed = true;
+      console.error('[agent:create] runtime config patch failed:', configErrorSummary(e));
+    }
+    if (runtimeFailed) {
+      warnings.push({ step: 'runtime', message: CREATE_WARNING_MESSAGES.runtime });
+    }
 
-      // Also guarantee models.providers.rev4a (host-dependent, not in base image).
-      // Like the full-file write above, this needs no restart: the Gateway
-      // reloads openclaw.json by itself.
-      if (readProviderKeys().rev4a) {
+    // The host-dependent provider patch runs independently of the runtime patches.
+    // The Gateway reloads openclaw.json by itself.
+    try {
+      // An unreadable provider-keys.json is not "no Gateway key yet": the agent would keep its
+      // rev4a/ primary with no provider block, so it is reported like a failed patch.
+      const providerKeys = loadProviderKeys();
+      if (providerKeys.state === 'unreadable') {
+        warnings.push({ step: 'provider', message: CREATE_WARNING_MESSAGES.provider });
+        console.error('[agent:create] provider-keys.json could not be read; the Rev4a provider was not written.');
+      } else if (providerKeys.keys.rev4a) {
         await patchRev4aProvider(containerName);
       } else {
         console.log('[agent:create] The Rev4a provider block will be written when the first Gateway key is saved.');
       }
     } catch (e: unknown) {
-      // runtime config patch is best-effort; log but don't fail the create
-      console.error('[agent:create] runtime config patch failed:', configErrorSummary(e));
+      warnings.push({ step: 'provider', message: CREATE_WARNING_MESSAGES.provider });
+      console.error('[agent:create] Rev4a provider patch failed:', configErrorSummary(e));
     }
 
     finished = true;
@@ -471,6 +485,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       isBlock,
       portDisplay: isBlock ? `${portStart}-${portEnd}` : String(portStart),
       noModel,
+      warnings,
     });
   } catch (e: unknown) {
     let removed = '';

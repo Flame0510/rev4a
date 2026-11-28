@@ -84,9 +84,9 @@ export function ensureHostDirs(): void {
  * Ordered intentionally: provider config (which can vary per host) goes last
  * so it can reference earlier-merged keys if needed.
  */
-const GUARANTEED_CONFIG_PATCHES: object[] = [
+const GUARANTEED_CONFIG_PATCHES = {
   // Rev4a system rules hook — loads .rev4a/*.md into every session
-  {
+  'system-rules': {
     hooks: {
       internal: {
         entries: {
@@ -99,14 +99,14 @@ const GUARANTEED_CONFIG_PATCHES: object[] = [
     },
   },
   // Extra skill directories (shared across all agents)
-  {
+  'shared-skills': {
     skills: {
       load: {
         extraDirs: ['/data/.openclaw/shared-skills'],
       },
     },
   },
-];
+};
 
 const CONFIG_PATCH_TIMEOUT_MS = 15_000;
 
@@ -170,20 +170,23 @@ async function applyControlUiPolicyLocked(containerName: string): Promise<void> 
 /**
  * Apply all guaranteed config patches to a running container, then the origin policy.
  * Uses `openclaw config patch --stdin` (deep-merge) so existing
- * user customizations are never overwritten. Best-effort: a failed patch is logged
- * and the others still run. Ends by starting, in the background, the re-apply of the agent's credential assignments.
+ * user customizations are never overwritten. Reports each failed step while logging
+ * it and continuing with the others. Credential assignments are reapplied in the background.
  */
-export async function applyRuntimeConfig(containerName: string): Promise<void> {
-  for (const patch of GUARANTEED_CONFIG_PATCHES) {
+export async function applyRuntimeConfig(containerName: string): Promise<{ failed: string[] }> {
+  const failed: string[] = [];
+  for (const [step, patch] of Object.entries(GUARANTEED_CONFIG_PATCHES)) {
     try {
       await withAgentConfigLock(containerName, () => patchConfig(containerName, patch));
     } catch (e) {
+      failed.push(step);
       console.warn(`[agent-setup] config patch failed on ${containerName}:`, configErrorSummary(e));
     }
   }
   try {
     await applyControlUiPolicy(containerName);
   } catch (e) {
+    failed.push('control-ui');
     console.warn(`[agent-setup] Control UI origin policy not applied on ${containerName}:`, configErrorSummary(e));
   }
   // Credentials switched on for this agent (secret store + skill config). Not awaited: the
@@ -192,4 +195,5 @@ export async function applyRuntimeConfig(containerName: string): Promise<void> {
   void reapplyWhenReady(containerName).catch((e) => {
     console.warn(`[agent-setup] credentials not re-applied on ${containerName}:`, configErrorSummary(e));
   });
+  return { failed };
 }

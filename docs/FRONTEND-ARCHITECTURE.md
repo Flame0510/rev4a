@@ -413,6 +413,12 @@ the user to fix the field. Insufficient memory shows a danger `Surface` with the
 **Check again** button with its own loading state. Deploy uses server admission,
 and a `409` with `resources` replaces the preview on the Config step.
 
+Create's Done step shows **Agent created with warnings** in a warning `Surface`
+when the response includes setup warnings. It lists the messages and offers
+**Set up the model** for the config write, **Open the agent** to reach Recreate
+for runtime settings, and **Open Gateway** to reach Sync All Agents for the
+provider patch. The toast also says the agent was created with warnings.
+
 BACKUP loads an active restore before a cold backup, because a restore owns its cold recovery copy.
 Polling aborts an earlier request before the next tick and stale responses cannot replace new state.
 It shows preflight/recovery/startup phases, retains failure/recovery guidance after reload, and labels
