@@ -7,6 +7,8 @@ import path from 'node:path';
 import vm from 'node:vm';
 import { createRequire } from 'node:module';
 import { gatewayCliArgv } from '../lib/gateway-cli.ts';
+import { ContainerConfigError } from '../lib/container-file-write.ts';
+import { configErrorSummary } from '../lib/redact-secret.ts';
 
 const require = createRequire(import.meta.url);
 const ts = require('typescript');
@@ -306,12 +308,13 @@ const sync = load('app/api/gateway/sync.ts', {
   './provider/keys': { readProviderKeys: () => stored },
   '@/lib/model-catalogue': { bundledCatalogueStatus: () => catalogueStatus, loadOfferedModels: () => [] },
   '@/lib/container-file': { singleFileFromTar: (body) => ({ body: Buffer.from(body), mode: 0o600 }) },
-  '@/lib/container-file-write': { writeContainerFileAtomic: (container, file, content, opts) => {
+  '@/lib/container-file-write': { ContainerConfigError, writeContainerFileAtomic: (container, file, content, opts) => {
     writes.set(container, JSON.parse(content));
     assert.equal(file, '/root/.openclaw/openclaw.json');
     assert.equal(opts.timeoutMs, 10000);
   } },
   '@/lib/docker-utils': { detectProviderGatewayUrl: () => 'http://fixture/api/provider/v1' },
+  '@/lib/redact-secret': { configErrorSummary },
   '@/lib/agent-versions': { parseOpenClawVersion: () => '2026.11.2', isSupportedVersion: () => true },
   '@/lib/agent-update-state': { activeUpdateAgentIds: () => busy },
   '@/lib/agent-recreate-state': { activeRecreateAgentIds: () => [] },

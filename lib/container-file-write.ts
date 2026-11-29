@@ -3,6 +3,9 @@ import { execFileSync } from 'child_process';
 /** Rule for a container name taken from a request body. */
 export const CONTAINER_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/;
 
+/** A Rev4a-authored message safe to show to the operator. */
+export class ContainerConfigError extends Error {}
+
 export const ATOMIC_WRITE_SCRIPT = `set -e
 # Keep trailing newlines in path components through command substitution.
 d=$(dirname -- "$1" && printf .)
@@ -48,10 +51,10 @@ export function writeContainerFileAtomic(
   content: string,
   opts?: { timeoutMs?: number; mkdir?: boolean },
 ): void {
-  if (!CONTAINER_NAME_RE.test(container)) throw new Error('Invalid container name');
+  if (!CONTAINER_NAME_RE.test(container)) throw new ContainerConfigError('Invalid container name');
   // An empty agent file is never a valid write here (OpenClaw skips an empty config): refuse it
   // before Docker, so a future caller that forgets its own guard cannot install one.
-  if (content.length === 0) throw new Error('Refusing to write an empty file');
+  if (content.length === 0) throw new ContainerConfigError('Refusing to write an empty file');
   try {
     execFileSync('docker', ['exec', '-i', container, ...atomicWriteArgv(path, Buffer.byteLength(content, 'utf8'), opts)], {
       input: content,

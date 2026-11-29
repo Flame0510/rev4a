@@ -4,6 +4,7 @@ import { agentBusyReason, currentBusyReason } from '@/lib/agent-busy';
 import { listAgentContainers as listAgentRows } from '@/lib/subscriptions';
 import { waitForGatewayReady } from '@/lib/agent-readiness';
 import { LABEL_AGENT } from '../backup-helper';
+import { TOKEN_MISMATCH, withoutCommandOutput, withoutInputCommandOutput } from '../command-error';
 import { dockerRequestJson } from '../docker-socket-path';
 import { writeRefusal } from './guard';
 import { getSecret, getProfile, markSynced, markDesynced } from './vault';
@@ -315,10 +316,22 @@ async function cleanLegacy(exec: NativeExec, providerId: string): Promise<string
 
 // ── Native delivery: OpenClaw secret store + skill config ──────────────────
 
+function rethrowWithoutCommandOutput(error: unknown, sanitize = withoutCommandOutput): never {
+  const failure = error as (Error & { partialStdout?: string }) | null | undefined;
+  if (failure?.name === 'AbortError') throw error;
+  const sanitized: Error & { partialStdout?: string } = new Error(
+    sanitize(failure?.message ?? String(error)),
+  );
+  if (failure?.partialStdout !== undefined) sanitized.partialStdout = failure.partialStdout;
+  throw sanitized;
+}
+
 function execFor(container: string): NativeExec {
   return {
-    run: (argv, env, opts) => dockerExec(container, argv, { ...opts, timeoutMs: opts?.timeoutMs ?? NATIVE_TIMEOUT_MS, ...(env ? { env } : {}) }),
-    runWithInput: (argv, input, opts) => dockerExecWithInput(container, argv, input, { timeoutMs: opts?.timeoutMs ?? NATIVE_TIMEOUT_MS }),
+    run: (argv, env, opts) => dockerExec(container, argv, { ...opts, timeoutMs: opts?.timeoutMs ?? NATIVE_TIMEOUT_MS, ...(env ? { env } : {}) })
+      .catch(rethrowWithoutCommandOutput),
+    runWithInput: (argv, input, opts) => dockerExecWithInput(container, argv, input, { timeoutMs: opts?.timeoutMs ?? NATIVE_TIMEOUT_MS })
+      .catch((error) => rethrowWithoutCommandOutput(error, (message) => withoutInputCommandOutput(container, message))),
   };
 }
 
@@ -630,7 +643,6 @@ export async function reapplyAssignments(container: string): Promise<void> {
 
 /** How long the startup repair waits for one agent's Gateway before leaving it for the next start. */
 const REPAIR_READY_TIMEOUT_MS = 2 * 60_000;
-const TOKEN_MISMATCH = /gateway token mismatch/i;
 
 interface CredentialStartupRepairs {
   timedOut: CredentialAssignment[];
@@ -747,7 +759,7 @@ export async function repairCredentialTimeoutsAtStartup(): Promise<void> {
   const providerOf = (id: string): string | undefined => {
     try { return getProfile(id)?.providerId; } catch { return undefined; }
   };
-  // One read of the assignments table; most starts find nothing and return before Docker.
+  // One read for retry selection; most starts find nothing and return before Docker.
   const byAgent = selectCredentialStartupRepairs(listAllAssignments(), providerOf);
   if (!byAgent.size) return;
   const agents = await listAgentRows({ fresh: true });

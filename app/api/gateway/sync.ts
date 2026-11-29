@@ -21,7 +21,7 @@ import * as path from 'path';
 import { readProviderKeys } from './provider/keys';
 import { bundledCatalogueStatus, loadOfferedModels, type ModelConfigEntry } from '@/lib/model-catalogue';
 import { singleFileFromTar } from '@/lib/container-file';
-import { writeContainerFileAtomic } from '@/lib/container-file-write';
+import { ContainerConfigError, writeContainerFileAtomic } from '@/lib/container-file-write';
 import { detectProviderGatewayUrl } from '@/lib/docker-utils';
 import { isSupportedVersion, modelInputFor, parseOpenClawVersion } from '@/lib/agent-versions';
 import { activeUpdateAgentIds } from '@/lib/agent-update-state';
@@ -32,6 +32,7 @@ import { getAgentDisplayNames } from '@/lib/agent-names';
 import { priceAt, type ModelCost } from '@/lib/model-pricing';
 import { AGENT_HEADER } from '@/lib/proxy-usage';
 import { deriveAgentProxyToken } from '@/lib/agent-proxy-token';
+import { configErrorSummary } from '@/lib/redact-secret';
 
 const PROVIDER_GATEWAY_BASE_URL = detectProviderGatewayUrl();
 
@@ -114,7 +115,7 @@ function getActiveRev4aModels(version?: string | null): Rev4aModelEntry[] {
     });
 }
 
-/** A readable cause from a failed child process: its stderr if any, else the message. */
+/** A readable cause from Docker container discovery, which does not read agent files. */
 function firstLine(e: unknown): string {
   const err = e as { stderr?: string | Buffer; message?: string };
   const text = (err.stderr ? err.stderr.toString() : '') || err.message || 'unknown error';
@@ -232,10 +233,10 @@ function readContainerJson(container: AgentContainer, remotePath: string): { con
   } catch {
     // Not the parser's message: V8 quotes a slice of the input, this file holds
     // tokens, and the error ends up in the sync summary shown in the browser.
-    throw new Error(`${remotePath} is not valid JSON; refusing to overwrite it`);
+    throw new ContainerConfigError(`${remotePath} is not valid JSON; refusing to overwrite it`);
   }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || Object.keys(parsed).length === 0) {
-    throw new Error(`${remotePath} is empty or not a JSON object; refusing to overwrite it`);
+    throw new ContainerConfigError(`${remotePath} is empty or not a JSON object; refusing to overwrite it`);
   }
   return { config: parsed as Record<string, unknown>, raw, mode };
 }
@@ -290,11 +291,11 @@ function writeContainerJson(
     // Restore only a file this write is known to have damaged. A copy that failed before touching
     // the file leaves the original in place, and an unreadable file gives no proof of damage: a
     // second, non-atomic copy in either case could tear a file that was intact (BUG-44).
-    if (after === null) throw new Error(`${remotePath} could not be read back after the write; nothing restored`);
-    if (after.equals(raw)) throw new Error(`${remotePath} write did not apply; the previous file is unchanged`);
+    if (after === null) throw new ContainerConfigError(`${remotePath} could not be read back after the write; nothing restored`);
+    if (after.equals(raw)) throw new ContainerConfigError(`${remotePath} write did not apply; the previous file is unchanged`);
     // A complete JSON object that is neither version is not damage: the agent was started during the
     // sync and OpenClaw rewrote its config. Restoring the old bytes would discard that newer file.
-    if (isJsonObject(after)) throw new Error(`${remotePath} changed during the write; left as it is, run Sync All Agents again`);
+    if (isJsonObject(after)) throw new ContainerConfigError(`${remotePath} changed during the write; left as it is, run Sync All Agents again`);
 
     try {
       const previous = `${staged}.previous`;
@@ -304,7 +305,7 @@ function writeContainerJson(
       // Read back even if the restore command failed: the old bytes may be in place.
     }
     const result = current()?.equals(raw) ? 'restored the previous file' : 'restore failed';
-    throw new Error(`${remotePath} read-back after write did not match; ${result}`);
+    throw new ContainerConfigError(`${remotePath} read-back after write did not match; ${result}`);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -509,7 +510,8 @@ export async function syncAllAgents(): Promise<SyncOutcome> {
       outcome.synced.push(container.name);
       if (!container.running) outcome.stopped.push(container.name);
     } catch (e: unknown) {
-      outcome.failed.push({ container: container.name, error: firstLine(e) });
+      const error = e instanceof ContainerConfigError && !('stderr' in e) ? e.message : configErrorSummary(e);
+      outcome.failed.push({ container: container.name, error });
     }
   }
 
