@@ -72,7 +72,7 @@ Use one address consistently: after an HTTPS login or silent cookie upgrade, the
 
 ### Behind a reverse proxy or Tailscale
 
-By default the panel (3740) and every agent's ports (3710-3779) listen on all interfaces, and Docker
+By default the panel (3740) and every agent's ports (from 3700 up, 10 per agent, skipping 3740) listen on all interfaces, and Docker
 bypasses `ufw`, so on a VPS they are reachable from the internet. To close them, add to
 `/root/.config/rev4a/.env`:
 
@@ -223,9 +223,10 @@ devices, use a Linux VPS (above). Differences from the VPS guide:
 - **No service.** There is no systemd: run `rev4a serve` in a terminal and keep it open
   (or in tmux). When the Mac sleeps, Rev4a and the agents pause with it.
 - **Keep it on this computer.** By default the dashboard (3740) and the agents' ports
-  (3710-3779) listen on every interface, so other devices on the same Wi-Fi can reach them.
+  (from 3700 up) listen on every interface, so other devices on the same Wi-Fi can reach them.
   On a laptop, set `REV4A_LISTEN=local` and `REV4A_AGENT_PORTS_LISTEN=local` in
-  `~/.config/rev4a/.env` and restart Rev4a.
+  `~/.config/rev4a/.env`, restart Rev4a, then Recreate each existing agent (Recreate, Update
+  and Edit apply the setting; until then an agent keeps its old ports).
 - **Not on macOS:** Caddy Domain mode (`rev4a domain setup` requires Linux) and Docker
   auto-install.
 

@@ -189,6 +189,16 @@ export function dockerUnreachableReason(): string | undefined {
 }
 
 
+/** True for a parseable, non-empty JSON object (the only shape an intact openclaw.json has). */
+function isJsonObject(body: Buffer): boolean {
+  try {
+    const parsed: unknown = JSON.parse(body.toString('utf-8'));
+    return !!parsed && typeof parsed === 'object' && !Array.isArray(parsed) && Object.keys(parsed).length > 0;
+  } catch {
+    return false;
+  }
+}
+
 function readCopiedConfig(target: string, maxBuffer = 1024 * 1024): { body: Buffer; mode: number } {
   return singleFileFromTar(execFileSync('docker', ['cp', target, '-'], {
     timeout: 8000, maxBuffer, stdio: ['ignore', 'pipe', 'pipe'],
@@ -282,6 +292,9 @@ function writeContainerJson(
     // second, non-atomic copy in either case could tear a file that was intact (BUG-44).
     if (after === null) throw new Error(`${remotePath} could not be read back after the write; nothing restored`);
     if (after.equals(raw)) throw new Error(`${remotePath} write did not apply; the previous file is unchanged`);
+    // A complete JSON object that is neither version is not damage: the agent was started during the
+    // sync and OpenClaw rewrote its config. Restoring the old bytes would discard that newer file.
+    if (isJsonObject(after)) throw new Error(`${remotePath} changed during the write; left as it is, run Sync All Agents again`);
 
     try {
       const previous = `${staged}.previous`;

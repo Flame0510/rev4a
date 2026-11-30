@@ -415,7 +415,7 @@ and a `409` with `resources` replaces the preview on the Config step.
 
 Create's Done step shows **Agent created with warnings** in a warning `Surface`
 when the response includes setup warnings. It lists the messages and offers
-**Set up the model** for the config write, **Open the agent** to reach Recreate
+**Check the model** for the config write (`&setup=1#model-section`: model setup when there is no primary, the Model section otherwise), **Open the agent** to reach Recreate
 for runtime settings, and **Open Gateway** to reach Sync All Agents for the
 provider patch. The toast also says the agent was created with warnings.
 

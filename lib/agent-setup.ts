@@ -169,8 +169,9 @@ async function applyControlUiPolicyLocked(containerName: string): Promise<void> 
 
 /**
  * Apply all guaranteed config patches to a running container, then the origin policy.
- * Uses `openclaw config patch --stdin` (deep-merge) so existing
- * user customizations are never overwritten. Reports each failed step while logging
+ * Uses `openclaw config patch --stdin` (deep-merge) so existing user customizations are kept,
+ * except what the origin policy enforces (Host-header fallback, no wildcard origins, no retired
+ * dangerouslyDisableDeviceAuth). Reports each failed step while logging
  * it and continuing with the others. Credential assignments are reapplied in the background.
  */
 export async function applyRuntimeConfig(containerName: string): Promise<{ failed: string[] }> {
