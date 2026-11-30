@@ -3185,7 +3185,9 @@ Write a SKILL.md file. Supports shared directory and container workspaces.
   Rev4a checks the UTF-8 byte count, applies the original mode (0600 for a new
   file), and renames the temporary file over the target. The content travels
   on stdin and the path is passed as an argument. The skill directory is
-  created when missing. A `containerName` that fails to match
+  created when missing. A `SKILL.md` that is a symlink or not a regular file is
+  refused (the save answers with the error `target is a symlink` or `target is not
+  a regular file`) instead of written through. A `containerName` that fails to match
   `^[a-zA-Z0-9][a-zA-Z0-9_.-]*$` returns **400** `Invalid containerName`.
 - A shared path under a `rev4a-*` directory is refused with **403** `Rev4a's own skills are managed by Rev4a and cannot be edited` (the check ignores case: `Rev4a-x` is refused too)
 - `skillPath` and `content` must be strings, else **400**

@@ -124,9 +124,12 @@ const stoppedCases = [
   { scenario: 'failed read-back', readBackFailed: true, reads: 2 },
   { scenario: 'failed restore', shortCopy: true, restoreFailed: true, reads: 3 },
   { scenario: 'invalid original', invalidOriginal: true, reads: 1 },
+  // Deep review dr-1350: the agent started mid-sync and OpenClaw wrote a newer, valid config.
+  // Restoring the old bytes would discard it.
+  { scenario: 'concurrent rewrite by OpenClaw', concurrent: true, reads: 2 },
 ];
 
-for (const { scenario, shortCopy, copyFailed, readBackFailed, restoreFailed, invalidOriginal, untouched, reads } of stoppedCases) {
+for (const { scenario, shortCopy, copyFailed, readBackFailed, restoreFailed, invalidOriginal, untouched, concurrent, reads } of stoppedCases) {
   test(`stopped sync verifies or restores the config after a ${scenario}`, async () => {
     const mode = 0o640;
     // This byte in a quoted string is replaced during UTF-8 decoding. Restoration
@@ -169,7 +172,8 @@ for (const { scenario, shortCopy, copyFailed, readBackFailed, restoreFailed, inv
           assert.equal(file.mode, mode);
           writes.push(file.bytes);
           const first = writes.length === 1;
-          if (!(first && untouched)) remote = (first ? shortCopy : restoreFailed) ? file.bytes.subarray(0, 5) : file.bytes;
+          if (first && concurrent) remote = Buffer.from('{"workspace":"/new"}');
+          else if (!(first && untouched)) remote = (first ? shortCopy : restoreFailed) ? file.bytes.subarray(0, 5) : file.bytes;
           if (first && copyFailed) throw new Error('fixture-secret');
           return Buffer.alloc(0);
         },
@@ -187,6 +191,10 @@ for (const { scenario, shortCopy, copyFailed, readBackFailed, restoreFailed, inv
       assert.equal(writes.length, 1);
       assert.deepEqual(remote, original);
       assert.equal(outcome.failed[0].error, `${configPath} write did not apply; the previous file is unchanged`);
+    } else if (concurrent) {
+      assert.equal(writes.length, 1);
+      assert.equal(remote.toString(), '{"workspace":"/new"}');
+      assert.equal(outcome.failed[0].error, `${configPath} changed during the write; left as it is, run Sync All Agents again`);
     } else if (readBackFailed) {
       assert.equal(writes.length, 1);
       assert.equal(outcome.failed[0].error, `${configPath} could not be read back after the write; nothing restored`);

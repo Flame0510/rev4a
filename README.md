@@ -178,7 +178,7 @@ already filled in — you normally never set these by hand. See
 The Linux root setup command configures Caddy and saves local listen settings. See [Domain mode setup](./CONNECT.md#caddy-domain-mode-1300).
 
 **Behind a reverse proxy or Tailscale (1.28.0):** by default the panel (port 3740) listens on every network
-interface and every agent publishes its ports (3710-3779) on `0.0.0.0`; Docker bypasses `ufw`, so on a VPS both are
+interface and every agent publishes its ports (from 3700 up, skipping 3740) on `0.0.0.0`; Docker bypasses `ufw`, so on a VPS both are
 reachable from the internet. Set `REV4A_LISTEN=local`, `REV4A_AGENT_PORTS_LISTEN=local` and
 `REV4A_TRUSTED_PROXIES=127.0.0.1,::1` (Config page or `.env`; the last so the login lock sees the real client behind
 your proxy), restart Rev4a, and Recreate each agent (Recreate, Update and Edit all apply the agent setting): the panel then answers only on this host (plus the Docker gateway on Linux,

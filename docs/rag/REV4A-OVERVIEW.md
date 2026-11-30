@@ -115,7 +115,7 @@ opens its Model section for manual selection. Until a primary is set, the agent 
 shows **No model** and **Connect subscription**, and Channel Manager blocks adding a channel.
 
 **Agent created with warnings** means the agent was kept after a setup failure.
-For a config warning, use **Set up the model**. For a runtime warning, use
+For a config warning, use **Check the model** (it opens model setup, or the Model section when a model is set; OpenClaw may then show its own update notice, which can be ignored). For a runtime warning, use
 **Open the agent** and choose **Recreate**. For a provider warning, use
 **Open Gateway** and choose **Sync All Agents**.
 

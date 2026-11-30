@@ -33,7 +33,8 @@ interface Props {
 type Step = 'template' | 'config' | 'creating' | 'done' | 'error';
 
 const WARNING_ACTIONS: Record<CreateWarning['step'], { label: string; href: (agentPath: string) => string }> = {
-  config: { label: 'Set up the model', href: (agentPath) => `${agentPath}&setup=1` },
+  // setup=1 opens model setup when the agent has no primary; the hash scrolls to the Model section otherwise.
+  config: { label: 'Check the model', href: (agentPath) => `${agentPath}&setup=1#model-section` },
   runtime: { label: 'Open the agent', href: (agentPath) => agentPath },
   provider: { label: 'Open Gateway', href: () => '/gateway' },
 };
