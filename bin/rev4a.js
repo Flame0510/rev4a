@@ -35,6 +35,7 @@ const {
 } = require('../lib/port-owner.js');
 const { DOCKER_RUNTIME_PATHS, decideDockerInstall } = require('../lib/docker-install-policy.js');
 const { seedGatewayKey } = require('../lib/gateway-key-seed.js');
+const { macosRootWarning } = require('../lib/macos-root-warning.js');
 
 const ROOT = join(__dirname, '..');
 const NEXT_DIR = join(ROOT, '.next');
@@ -1124,6 +1125,7 @@ async function supervise(port) {
 
 if (cmd === 'serve') {
   console.log(BANNER);
+  for (const line of macosRootWarning({ platform: process.platform, isRoot: isRoot(), sudoUser: process.env.SUDO_USER, dataDir: CONFIG_DIR })) log('SERVE', line);
   const portIdx = args.findIndex((arg) => arg === '--port' || arg.startsWith('--port='));
   const source = portIdx >= 0 ? '--port' : 'PORT';
   const rawPort = portIdx < 0 ? process.env.PORT ?? String(DEFAULT_PORT)

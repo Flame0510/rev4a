@@ -1,6 +1,6 @@
 # CONNECT.md — Getting Started with Rev4a
 
-> **Last updated:** 2026-11-18
+> **Last updated:** 2026-11-30
 
 **1.29.0:** Choose guarded presets on the **Remote access** page of the dashboard (`/remote-access`, guide: [rev4a.app](https://rev4a.app/en/docs/remote-access)) or in the Access step of the first run; Save & Restart works under systemd and under `rev4a serve` (a direct `next dev` asks for a manual restart).
 
@@ -17,7 +17,7 @@ account or as root. Rev4a runs as root in this guide: `~/.config/rev4a` means
 
 | Dependency | Minimum | Notes |
 |---|---|---|
-| Linux | Ubuntu 20.04+ / Debian 11+ | This guide was verified on Ubuntu 24.04.5 x86-64; macOS works for development |
+| Linux | Ubuntu 20.04+ / Debian 11+ | This guide was verified on Ubuntu 24.04.5 x86-64. For a Mac, see [Run on macOS](#run-on-macos-personal-use) |
 | Node.js | 22 | Install first; Rev4a does not install Node.js |
 | npm | 10+ | Comes with Node.js |
 | Build tools | `make`, `g++`, `python3` | Native modules (`better-sqlite3`, `node-pty`) compile on Linux. Install `build-essential` on Debian/Ubuntu; Ubuntu 24.04 already includes `python3` |
@@ -201,6 +201,51 @@ sudo systemctl restart rev4a
 
 For a custom service port, change `ExecStart` to `/usr/bin/rev4a serve --port 8080`,
 then run `sudo systemctl daemon-reload` and `sudo systemctl restart rev4a`.
+
+## Run on macOS (personal use)
+
+Rev4a runs on a Mac (Apple Silicon or Intel) with Docker Desktop, for personal or local
+use: your own agents on your own machine. For an always-on fleet reachable from other
+devices, use a Linux VPS (above). Differences from the VPS guide:
+
+- **No sudo.** Install and start Rev4a as your own user. Its data lives in
+  `~/.config/rev4a` in your home folder, and Docker Desktop's socket
+  (`~/.docker/run/docker.sock`) belongs to you. Started with sudo, Rev4a would keep its data
+  in `/var/root/.config/rev4a` and usually could not reach Docker; `rev4a serve` prints a
+  warning when it runs as root on macOS.
+- **Node.js from Homebrew or nvm.** `npm i -g` must work without sudo, so that the
+  dashboard's update banner can install new versions too. The installer from nodejs.org
+  puts global packages in a folder only root can write; use Homebrew or nvm instead.
+- **Docker Desktop, installed by you.** Rev4a installs Docker on its own only on Debian or
+  Ubuntu. Install [Docker Desktop](https://docs.docker.com/desktop/setup/install/mac-install/)
+  and start it before Rev4a. Agents share the memory of Docker Desktop's virtual machine
+  (Settings → Resources), not the Mac's total memory.
+- **No service.** There is no systemd: run `rev4a serve` in a terminal and keep it open
+  (or in tmux). When the Mac sleeps, Rev4a and the agents pause with it.
+- **Keep it on this computer.** By default the dashboard (3740) and the agents' ports
+  (3710-3779) listen on every interface, so other devices on the same Wi-Fi can reach them.
+  On a laptop, set `REV4A_LISTEN=local` and `REV4A_AGENT_PORTS_LISTEN=local` in
+  `~/.config/rev4a/.env` and restart Rev4a.
+- **Not on macOS:** Caddy Domain mode (`rev4a domain setup` requires Linux) and Docker
+  auto-install.
+
+```bash
+# Node.js 22 with Homebrew (https://brew.sh), then Rev4a — no sudo
+brew install node@22
+echo 'export PATH="$(brew --prefix node@22)/bin:$PATH"' >> ~/.zshrc && source ~/.zshrc
+npm i -g rev4a
+
+# Start Docker Desktop, then:
+rev4a serve
+```
+
+If npm reports a compile error for `better-sqlite3` or `node-pty`, install Apple's
+command-line tools with `xcode-select --install` and run `npm i -g rev4a` again.
+
+Open `http://localhost:3740`, enter the `[SETUP]` code printed in the terminal and complete
+the wizard. Updates from the dashboard banner and `rev4a update` work as on Linux. The
+backup scripts in [Backup & Restore](#backup--restore) run without sudo; archives go to
+`~/rev4a-backups/`, and you stop `rev4a serve` yourself (Ctrl+C) before a restore.
 
 ## Configuration
 

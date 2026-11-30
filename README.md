@@ -4,7 +4,7 @@
 [![CI](https://github.com/Flame0510/rev4a/actions/workflows/ci.yml/badge.svg)](https://github.com/Flame0510/rev4a/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
 
-> **Last updated:** 2026-11-27
+> **Last updated:** 2026-11-30
 
 > **A self-hosted control plane for your OpenClaw agent fleet.**
 > Each agent in its own Docker container; providers, credentials, costs and
@@ -16,6 +16,9 @@
 sudo npm i -g rev4a   # on a Debian/Ubuntu VPS with Node.js 22 and build tools
 sudo rev4a serve      # dashboard on port 3740
 ```
+
+On a Mac, for personal use: the same two commands **without sudo**, with Docker Desktop
+running ([Run on macOS](./CONNECT.md#run-on-macos-personal-use)).
 
 The full steps, prerequisites included, are in [Quick Start](#quick-start).
 
@@ -97,6 +100,11 @@ sudo rev4a serve --port 8080
 sudo env PORT=8080 rev4a serve
 ```
 
+**On a Mac** (personal use, with Docker Desktop): install Node.js 22 with Homebrew or nvm, then
+run `npm i -g rev4a` and `rev4a serve` **without sudo**, and open `http://localhost:3740`.
+[CONNECT.md → Run on macOS](./CONNECT.md#run-on-macos-personal-use) lists what differs from a VPS
+(no service, Docker Desktop's memory, keeping the ports on this computer).
+
 > **Production install:** see `CONNECT.md` for systemd deployment on a VPS.
 >
 > **Container deploy:** on hold. The root `Dockerfile` (dashboard packaging using
@@ -110,8 +118,8 @@ sudo env PORT=8080 rev4a serve
 | Dependency | Minimum | Notes |
 |---|---|---|
 | Node.js | 22 | Required for the dashboard server |
-| Build tools | `make`, `g++`, `python3` | Native modules (`better-sqlite3`, `node-pty`) compile on Linux. Install `build-essential` on Debian/Ubuntu; Ubuntu 24.04 already includes `python3` |
-| Docker | 24+ | Required for creating agent containers. See [Quick Start](#quick-start) for auto-install conditions |
+| Build tools | `make`, `g++`, `python3` | Native modules (`better-sqlite3`, `node-pty`) compile on Linux. Install `build-essential` on Debian/Ubuntu; Ubuntu 24.04 already includes `python3`. On macOS, `xcode-select --install` if npm reports a compile error |
+| Docker | 24+ | Required for creating agent containers. See [Quick Start](#quick-start) for auto-install conditions; on macOS, Docker Desktop |
 | npm | 10+ | Comes with Node.js |
 
 **That's it.** No PostgreSQL, no Redis, no external services.
