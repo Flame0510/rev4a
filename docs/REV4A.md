@@ -13,6 +13,7 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
 ## Unreleased
 
+- macOS is documented for personal use (CONNECT.md → Run on macOS: no sudo, Node.js from Homebrew or nvm, Docker Desktop, no service, ports kept local on a laptop). `rev4a serve` warns when it runs as root on macOS, where the data would go to root's home and Docker Desktop is usually unreachable; it still starts.
 - Create keeps the new agent and shows a warning with a recovery action when post-start model configuration, runtime settings, or the Gateway provider write fails (BUG-31).
 - An agent's openclaw.json is never left half-written: model saves, Create, Telegram and Sync All write a temporary file, check its size and rename it over the old one, so a failed write keeps the previous config. Stopped agents are read back after Sync All and restored only when the copy damaged the file. Container skill files are written the same way; a new one is created with mode 0600 (BUG-44).
 
