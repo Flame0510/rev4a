@@ -901,8 +901,8 @@ latest breakdown. Update refusals also show the numbers and suggested actions.
 1. The container boots with the newest supported OpenClaw version downloaded here, `openclaw-agent-base:<version>`; the create answers `409` when none is — see [Agent Templates](#agent-templates) below.
 2. OpenClaw gateway starts automatically with `--allow-unconfigured`, generating its own default config.
 3. Create waits up to 300 s on both native and emulated images for `/startupz` to report
-   `started`. It stops early if the container has exited, is restarting, or has
-   disappeared. A running Gateway that is ready after an earlier restart is kept
+   `started`. It stops early if the container has exited, is restarting, or the
+   Docker CLI says it no longer exists. A running Gateway that is ready after an earlier restart is kept
    and the server logs its restart count. Before cleanup, Create saves the
    last 50 container log lines to `<REV4A_DATA>/create-failures/` (0600 files, 5 kept,
    known secrets and credential shapes masked); the server log only names the file.
