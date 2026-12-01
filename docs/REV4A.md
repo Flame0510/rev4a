@@ -13,6 +13,8 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
 ## Unreleased
 
+## 1.37.0 — Create that waits for busy hosts, subscriptions without a Gateway model, mobile pages that scroll to the end
+
 - Dashboard, Create Agent, Configuration, Costs, Credentials, Gateway, Remote Access, Subscriptions and System now scroll in the dashboard shell, with room to reach the final controls above the navigation and Wizard/PULSE launchers (UX-17).
 - Removed the `atlas`, `argus`, and `prometheus` templates (UX-15). The template system still discovers template directories and copies their files at creation. Create API requests that pass a removed name in `template` receive the existing HTTP 400 “Template … not found” response. Existing agents created from these templates keep working with their copied workspace files.
 - Create Agent can skip the Gateway model so you can connect a ChatGPT or Claude subscription after deployment (UX-14).
