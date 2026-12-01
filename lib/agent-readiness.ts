@@ -167,7 +167,7 @@ async function readCreatedContainer(container: string): Promise<CreatedContainer
   const { execFile } = await import('node:child_process');
   return new Promise((resolve, reject) => {
     execFile('docker', ['inspect', '--type', 'container', '--format', '{{json .State}}\t{{.RestartCount}}', container],
-      { timeout: ATTEMPT_TIMEOUT_MS, killSignal: 'SIGKILL', maxBuffer: 64 * 1024 }, (error, stdout, stderr) => {
+      { timeout: POLL_INTERVAL_MS, killSignal: 'SIGKILL', maxBuffer: 64 * 1024 }, (error, stdout, stderr) => {
         if (error) {
           reject(new Error(/no such (object|container)/i.test(String(stderr)) ? MISSING : 'Docker inspect failed'));
           return;

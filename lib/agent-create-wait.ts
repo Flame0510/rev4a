@@ -74,6 +74,8 @@ function maskKnown(text: string, secrets: readonly string[]): string {
  * that does not follow that shape, without splitting megabytes of text into an array.
  */
 const STREAM_TAIL_LINES = 200;
+/** Bytes kept from the end of each stream before masking (bounds the work per known secret). */
+const STREAM_TAIL_BYTES = 1024 * 1024;
 
 /** The last `count` lines of `text`, found by scanning back for line breaks. */
 function lastLines(text: string, count: number): string {
@@ -110,7 +112,9 @@ function logRecords(streams: string[], secrets: readonly string[]) {
   const records: Array<{ time: string; index: number; lines: string[] }> = [];
   for (const stream of streams) {
     let record: (typeof records)[number] | undefined;
-    const tail = lastLines(stream, STREAM_TAIL_LINES);
+    // At most the last STREAM_TAIL_BYTES of a stream are kept (docker logs --tail 50 is normally far
+    // smaller); known-secret masking then runs on that bounded text only.
+    const tail = lastLines(stream.length > STREAM_TAIL_BYTES ? stream.slice(-STREAM_TAIL_BYTES) : stream, STREAM_TAIL_LINES);
     if (!tail) continue;
     const raw = tail.split('\n');
     const stamps = raw.map((line) => LOG_TIMESTAMP.exec(line.slice(0, 64))?.[1] ?? null);
@@ -143,15 +147,21 @@ export function gatewayLogTail(stdout: string, stderr: string, tokens: readonly 
 function saveFailureLog(container: string, lines: string[], dataDir: string): string | null {
   const dir = createFailuresDir(dataDir);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  // Never follow a link: an existing create-failures that is not a real directory is left alone.
+  if (!fs.lstatSync(dir).isDirectory()) throw new Error('create-failures is not a directory');
   fs.chmodSync(dir, 0o700);
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
   const name = `${container.replace(/[^A-Za-z0-9_.-]/g, '_')}-${stamp}.log`;
   fs.writeFileSync(path.join(dir, name), lines.join('\n') + '\n', { mode: 0o600, flag: 'wx' });
   try {
-    const files = fs.readdirSync(dir).filter((f) => f.endsWith('.log')).flatMap((f) => {
-      try { return [{ f, at: fs.lstatSync(path.join(dir, f)).mtimeMs }]; } catch { return []; }
-    }).sort((a, b) => a.at - b.at);
-    for (const { f } of files.slice(0, Math.max(0, files.length - LOG_FILES_KEPT))) {
+    // Only the files this code writes (<container>-<ISO time>.log), oldest first by the time in their
+    // name; the file just written is never removed.
+    const ours = /^[A-Za-z0-9_.-]+-(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z)\.log$/;
+    const files = fs.readdirSync(dir).flatMap((f) => {
+      const m = ours.exec(f);
+      return m && f !== name ? [{ f, at: m[1] }] : [];
+    }).sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : 0));
+    for (const { f } of files.slice(0, Math.max(0, files.length - (LOG_FILES_KEPT - 1)))) {
       try { fs.rmSync(path.join(dir, f), { force: true }); } catch { /* One entry never stops the others. */ }
     }
   } catch { /* Pruning is best effort. */ }
@@ -267,12 +277,17 @@ async function dockerAgentNames(names: string[]): Promise<Map<string, string>> {
 }
 
 /** Rows of `docker stats --no-stream`, busiest first, without the new container. */
-export function rankStats(stdout: string, exclude: string): Array<{ name: string; percent: number }> {
-  return stdout.split('\n').flatMap((line) => {
+export function rankStats(stdout: string, exclude: string): Array<{ name: string; percent: number }> | null {
+  const rows: Array<{ name: string; percent: number }> = [];
+  for (const line of stdout.split('\n')) {
     const [name, cpu] = line.trim().split('\t');
+    if (!name || name === exclude) continue;
     const percent = Number.parseFloat(String(cpu).replace('%', ''));
-    return name && name !== exclude && Number.isFinite(percent) && percent > 0 ? [{ name, percent }] : [];
-  }).sort((a, b) => b.percent - a.percent);
+    // A row Docker could not measure ("--") means the ranking would be incomplete: no names.
+    if (!Number.isFinite(percent)) return null;
+    if (percent > 0) rows.push({ name, percent });
+  }
+  return rows.sort((a, b) => b.percent - a.percent);
 }
 
 /**
@@ -291,7 +306,7 @@ export async function measureCreateCpu(
     runStats = dockerStatsNoStream, agentNames = dockerAgentNames,
   }: CpuDeps = {},
 ): Promise<CreateCpuSample | null> {
-  if (platform !== 'linux' || env.DOCKER_HOST || env.DOCKER_CONTEXT) return null;
+  if (platform !== 'linux' || env.DOCKER_HOST || env.DOCKER_CONTEXT || env.DOCKER_CONFIG) return null;
   const context = currentContext();
   if (context !== null && context !== 'default') return null;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -309,11 +324,16 @@ export async function measureCreateCpu(
     // host reading intact (the whole measurement still ends before CPU_TIMEOUT_MS).
     let rankTimer: ReturnType<typeof setTimeout> | undefined;
     const rankBudget = new Promise<null>((resolve) => { rankTimer = setTimeout(() => resolve(null), CPU_TIMEOUT_MS - CPU_SAMPLE_MS - 1_000); });
-    const out = await Promise.race([stats, rankBudget]).finally(() => { if (rankTimer) clearTimeout(rankTimer); });
-    if (out === null) return sample;
-    const top = rankStats(out, container).slice(0, 3).map((r) => r.name);
-    const names = await agentNames(top).catch(() => new Map<string, string>());
-    sample.busiest = top.map((n) => names.get(n) ?? n);
+    const rank = async (): Promise<string[] | null> => {
+      const out = await stats;
+      const ranked = out === null ? null : rankStats(out, container);
+      if (!ranked) return null;
+      const top = ranked.slice(0, 3).map((r) => r.name);
+      const names = await agentNames(top).catch(() => new Map<string, string>());
+      return top.map((n) => names.get(n) ?? n);
+    };
+    // Stats and the name lookup share one budget; when it runs out the host reading still stands.
+    sample.busiest = await Promise.race([rank().catch(() => null), rankBudget]).finally(() => { if (rankTimer) clearTimeout(rankTimer); });
     return sample;
   };
   try {

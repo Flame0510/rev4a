@@ -345,8 +345,9 @@ test('a stalled or failing docker stats costs only the ranking, never the host r
 
 test('docker stats rows are ranked without the new container and without idle rows', () => {
   const { rankStats } = diagnostics();
-  assert.deepEqual(structuredClone(rankStats(`a\t1.5%\n${container}\t300%\nb\t--\nc\t250.00%\nd\t0.00%\n`, container)),
+  assert.deepEqual(structuredClone(rankStats(`a\t1.5%\n${container}\t300%\nc\t250.00%\nd\t0.00%\n`, container)),
     [{ name: 'c', percent: 250 }, { name: 'a', percent: 1.5 }]);
+  assert.equal(rankStats(`a\t1.5%\nb\t--\n`, container), null, 'an unmeasured row drops the ranking');
 });
 
 // ── Checker round 3 (2026-12-01) ──────────────────────────────────────────────────────────────
@@ -391,7 +392,9 @@ test('an unreadable entry does not stop pruning', async (t) => {
     await log(container, [], () => '', dataDir);
     await new Promise((r) => setTimeout(r, 5));
   }
-  assert.equal(fs.readdirSync(dir).length, 5);
+  // Five files of ours are kept; the foreign dangling entry is never touched.
+  assert.equal(fs.readdirSync(dir).filter((f) => f.startsWith('agent_')).length, 5);
+  assert.ok(fs.readdirSync(dir).includes('aaa-dangling.log'));
 });
 
 // ── Final checker (2026-12-01) ────────────────────────────────────────────────────────────────
@@ -429,4 +432,54 @@ test('a docker logs failure with only its own error is not saved as gateway outp
   assert.equal(await log(container, [], () => '', dataDir), null);
   assert.ok(!fs.existsSync(path.join(dataDir, 'create-failures')));
   assert.match(logs.at(-1), /gateway output could not be saved/);
+});
+
+// ── Final checker 2 (2026-12-01) ──────────────────────────────────────────────────────────────
+
+test('no CPU reading when DOCKER_CONFIG points the CLI elsewhere', async () => {
+  const { measureCreateCpu } = diagnostics();
+  assert.equal(await measureCreateCpu(container, '', { ...linux, env: { DOCKER_CONFIG: '/docker-config' }, cpus: () => assert.fail('no read') }), null);
+});
+
+test('a stalled name lookup keeps the saturation reading (names dropped)', async () => {
+  let reads = 0;
+  const { measureCreateCpu } = diagnostics({ delay: async () => {} });
+  const cpu = await measureCreateCpu(container, '', { ...linux, cpus: () => (reads++ ? host(8, 90, 10) : host(8, 0, 0)),
+    runStats: async () => 'busy\t500%\n', agentNames: () => new Promise(() => {}) });
+  assert.ok(Math.abs(cpu.busyShare - 0.9) < 1e-9);
+  assert.equal(cpu.busiest, null);
+});
+
+test('a create-failures symlink is never followed; nothing is written through it', async (t) => {
+  const dataDir = tmpData(t);
+  const target = path.join(dataDir, 'elsewhere');
+  fs.mkdirSync(target, { mode: 0o755 });
+  fs.writeFileSync(path.join(target, 'unrelated.log'), 'keep');
+  fs.symlinkSync(target, path.join(dataDir, 'create-failures'));
+  const logs = [];
+  const log = diagnostics({ logs, runLogs: async () => ({ stdout: record(0, 'x'), stderr: '' }) }).logCreateGatewayFailure;
+  assert.equal(await log(container, [], () => '', dataDir), null);
+  assert.equal(fs.statSync(target).mode & 0o777, 0o755);
+  assert.deepEqual(fs.readdirSync(target), ['unrelated.log']);
+});
+
+test('future-dated files never make pruning delete the file just written', async (t) => {
+  const dataDir = tmpData(t);
+  const dir = path.join(dataDir, 'create-failures');
+  fs.mkdirSync(dir, { recursive: true });
+  for (let i = 0; i < 5; i++) fs.writeFileSync(path.join(dir, `agent_old-2099-01-0${i + 1}T00-00-00-000Z.log`), 'x');
+  const log = diagnostics({ logs: [], runLogs: async () => ({ stdout: record(0, 'new'), stderr: '' }) }).logCreateGatewayFailure;
+  const name = await log(container, [], () => '', dataDir);
+  assert.ok(fs.existsSync(path.join(dir, name)));
+  assert.equal(fs.readdirSync(dir).length, 5);
+});
+
+test('masking 480 provider keys over two near-8 MiB streams stays bounded', () => {
+  const keys = Object.fromEntries(Array.from({ length: 480 }, (_, i) => [`k${i}`, `shared-prefix-credential-${String(i).padStart(4, '0')}`]));
+  const { gatewayLogTail } = diagnostics({ providerKeys: keys });
+  const stream = record(0, 'shared-prefix-cred '.repeat(400_000));
+  const started = performance.now();
+  gatewayLogTail(stream, stream, []);
+  const ms = performance.now() - started;
+  assert.ok(ms < 2000, `took ${ms} ms`);
 });
