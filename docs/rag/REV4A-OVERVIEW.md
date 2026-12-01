@@ -104,11 +104,11 @@ reported even when it happened while the Agents page was closed or reloading, if
 less than 30 seconds old. Status is polled every 2 seconds.
 
 ### Create Agent (`/agents/create`)
-Select **Custom Agent**, then click **Next** to name your agent, pick a model if one is offered, and set an optional port range. The default is an auto-assigned 10-port block, for example 3700–3709. The optional **memory limit** offers No limit, 1.5 to 16 GB, or a custom size in GB. Set the default on the Config page under Agent defaults. On OpenClaw 2026.10.10, Create refuses a limit below 4 GB. On OpenClaw 2026.9.x, the picker warns below 2 GB.
+Select **Custom Agent**, then click **Next** to name your agent, pick a model if one is offered (or turn on **No model — I will use a subscription** to set it up after deployment), and set an optional port range. The default is an auto-assigned 10-port block, for example 3700–3709. The optional **memory limit** offers No limit, 1.5 to 16 GB, or a custom size in GB. Set the default on the Config page under Agent defaults. On OpenClaw 2026.10.10, Create refuses a limit below 4 GB. On OpenClaw 2026.9.x, the picker warns below 2 GB.
 
 The **Memory check** compares the planned memory with Docker's capacity. When memory is insufficient, it breaks down the new agent's reservation, other reservations, and the memory kept free. **Check again** is available after a refusal or an unavailable check. The server checks admission again on Create. The agent is created as a Docker container with a persistent volume that keeps its config, workspace files, and credentials across restarts.
 
-With an empty catalogue, deploy first and select **Set up the model**. Connect a ChatGPT
+If you skip the model or the catalogue is empty, deploy first and select **Set up the model**. Connect a ChatGPT
 or Claude subscription (Claude is Experimental), or add an API key in the Gateway.
 A subscription needs no Gateway key. After a Gateway save, **Back to the agent's model**
 opens its Model section for manual selection. Until a primary is set, the agent card

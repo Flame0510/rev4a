@@ -30,7 +30,7 @@ function Card({ square, lines, padding }: { square: boolean; lines: number; padd
 
 export default function CreateAgentLoading() {
   return (
-    <div aria-busy="true" style={{ minHeight: '100dvh', overflowY: 'auto', paddingBottom: 72, boxSizing: 'border-box', width: '100%' }}>
+    <div aria-busy="true" className="create-agent-scroll">
       <div style={{ width: '100%', maxWidth: 760, margin: '0 auto', padding: '24px 16px', boxSizing: 'border-box' }}>
         <div style={{ fontSize: 20, fontWeight: 500, marginBottom: 24 }}>
           <Skeleton as="span" inline width={150} height={20} accent />
