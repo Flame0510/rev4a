@@ -78,11 +78,11 @@ test('architectures: Docker and image spellings compare equal', () => {
   assert.equal(m.isEmulated('arm64', 'x86_64'), true);
 });
 
-test('readiness window: 300 s under emulation, 120 s native or unknown', () => {
+test('readiness window: 300 s for native, emulated and unknown architectures', () => {
   assert.equal(m.readyTimeoutMs('amd64', 'aarch64'), 300_000);
-  assert.equal(m.readyTimeoutMs('arm64', 'aarch64'), 120_000);
-  assert.equal(m.readyTimeoutMs(undefined, 'aarch64'), 120_000);
-  assert.equal(m.readyTimeoutMs('amd64', null), 120_000);
+  assert.equal(m.readyTimeoutMs('arm64', 'aarch64'), 300_000);
+  assert.equal(m.readyTimeoutMs(undefined, 'aarch64'), 300_000);
+  assert.equal(m.readyTimeoutMs('amd64', null), 300_000);
 });
 
 

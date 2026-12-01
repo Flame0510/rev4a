@@ -1,6 +1,6 @@
 # Rev4a API Reference
 
-> **Last updated:** 2026-11-27
+> **Last updated:** 2026-12-01
 
 All routes are under `/api/`. Authentication is required on every endpoint
 unless otherwise noted.
@@ -1219,7 +1219,15 @@ Create a new agent container from a template. `docker run` is spawned without a 
 | `fallbacks` | no | Array of fallback model IDs. Allowed when `noModel` is absent or false |
 | `memoryLimitMb` | no | Memory limit in MB, an integer from 256 to 1048576 (1 TiB); absent, `null`, `0` or `''` mean no limit and the `docker run` command is exactly what it was. Validated before anything is created (`400` on a bad value); when set, adds `--memory <bytes> --memory-swap <bytes>` (swap equal to the limit) built from the validated integer only |
 
-**Rollback.** After `docker run` is attempted, a failed run or readiness check triggers cleanup of the container and the data volume `agent-<container>-data`. Cleanup keeps a volume if it existed before the request or Docker could not confirm its prior state. The error message says what was removed ("The agent and its data were removed.") and the removal is logged (`[agent:create] rollback: …`). Cleanup uses immediate force removal, with a 30 s deadline. The Gateway readiness window is 120 s, or 300 s when the image's architecture differs from the Docker host's (`/images/<ref>/json` against `/info`: emulation, several times slower); the timeout error names the window used. The route allows up to 480 s.
+**Gateway readiness.** Create waits up to 300 s for `/startupz` on native and emulated images. During the wait it checks Docker for a container that has exited, is restarting, or is confirmed missing. A Gateway that answers ready on a running container is kept even after an earlier restart; the server logs the restart count. A failed state read without a confirmed exit or removal lets the wait continue. The route allows up to 480 s.
+
+**Rollback.** After `docker run` is attempted, a failed run or readiness check triggers cleanup of the container and the data volume `agent-<container>-data`. Cleanup keeps a volume if it existed before the request or Docker could not confirm its prior state. The response describes what was removed, for example "The agent and its data were removed." The server logs the removal (`[agent:create] rollback: …`). Container removal uses immediate force removal with a 30 s deadline. Before cleanup on a readiness failure, Create tries for up to 10 s to read the last 50 container log lines and saves them to `<REV4A_DATA>/create-failures/<container>-<time>.log` (directory 0700, file 0600; the 5 newest files are kept). Gateway output can quote configuration and credentials, so it never goes to the server log, which gets one line with the file path; the file sits next to `data/provider-keys.json` and adds no reader. Known Gateway tokens and provider keys (raw and JSON-escaped) and common credential shapes are also masked, and each line is capped at 500 characters before any pattern runs.
+
+**Readiness errors (500).** The examples below show the response when cleanup removes both the container and its volume. Emulated images include the hint "(the image runs under emulation on this host, so it is slower)".
+
+- "The agent's gateway stopped while starting (the container exited or restarted). The agent and its data were removed. The gateway's last output was saved as create-failures/<file> in the Rev4a data directory." (the last sentence is present only when the file was written; it is appended to the timeout messages too)
+- "Container started but its gateway did not finish starting within 300s. The agent and its data were removed. Try again."
+- "Container started but its gateway did not finish starting within 300s: the host CPU was saturated (7.2 of 8 cores busy; busiest: Giroso, build-worker). The agent and its data were removed. Try again when the busy agents have finished, or stop them." On timeout Create reads the host's own CPU counters (`os.cpus()`) twice, 1 s apart, within 6 s: saturated means at least 80% of the host's CPU time was busy. This is measured only on Linux, where Node runs on the Docker host; on Docker Desktop and other platforms no CPU sentence is added. The container stats (two one-shot snapshots of up to 32 other running containers) only rank the busiest; with any container unmeasured the names are left out.
 
 **Every agent is created with a host port mapping:**
 - Port block: `-p <start>-<end>:3000-<3000+offset>` — maps a range of host ports to the same range starting at container port 3000
@@ -1262,7 +1270,10 @@ three steps below reported a failure. If one fails after readiness, the response
 
 **Post-creation pipeline:**
 1. OpenClaw gateway starts with `--allow-unconfigured`, generating its own default config
-2. The route waits for the gateway to finish starting (`waitForGatewayReady`, up to 120 s, or 300 s when the image architecture differs from the Docker host's)
+2. The route waits up to 300 s for the gateway on both native and emulated hosts. Docker
+   ends the wait early if the container has exited, is restarting, or has disappeared.
+   If the Gateway is ready after an earlier restart and the container is running, Create
+   continues and records the restart count in the server log.
 3. Once ready, atomically replaces `openclaw.json` in one write — `gateway.controlUi`,
    `agents.defaults.model` (primary and fallbacks, always as `rev4a/<provider>/<model>`)
    and `update`. With `noModel: true` the config has no `agents.defaults.model` and the

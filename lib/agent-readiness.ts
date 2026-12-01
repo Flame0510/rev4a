@@ -11,7 +11,7 @@
  * soon as this returns. A Gateway that refused readiness — for instance one that
  * found a legacy session store and wants `doctor --fix` — still answers 200 on
  * `/health`. `/readyz` would fail on an expired channel token, and the create
- * route deletes the container when this probe times out, so a false negative
+ * route deletes the container when its readiness wait times out, so a false negative
  * there destroys a healthy agent over an unrelated channel.
  *
  * **The endpoint used.** `/startupz` is the probe on every supported version (2026.9.x): 503 while starting or
@@ -23,12 +23,14 @@
  * migrating.
  *
  * **One rule, one place.** {@link probeGateway} is the single attempt that applies the
- * rule above; {@link waitForGatewayReady} polls it, and the Agents page status
- * (lib/gateway-status.ts) and the Open route call it once. Nothing else reads
- * `/startupz` to decide readiness.
+ * rule above. {@link waitForCreatedGateway} polls it during Create and checks
+ * Docker for an exit, active restart, or disappearance. A past restart is
+ * reported to the caller when the Gateway recovers. {@link waitForGatewayReady} is the general
+ * readiness wait. The Agents page status (lib/gateway-status.ts) and the Open
+ * route call the probe once.
  *
- * **Async.** A request path must not hold Node's single thread for up to a
- * minute; see docs/ARCHITECTURE.md §3.1.
+ * **Async.** Create can wait up to 300 seconds without blocking Node's
+ * event loop. See docs/ARCHITECTURE.md §3.1.
  */
 import { dockerExec } from '@/lib/docker-exec';
 
@@ -137,4 +139,112 @@ export async function waitForGatewayReady(
   }
 
   return false;
+}
+
+type CreatedContainer = { State?: { Running?: boolean; Restarting?: boolean }; RestartCount?: number };
+type CreateOutcome = 'ready' | 'crashed' | 'timeout';
+
+/**
+ * A 404 from the Docker API counts as "gone" only when the CLI agrees (the last probe was an exec
+ * failure): the API socket and the CLI can point at different engines (DOCKER_HOST vs DOCKER_CONTEXT),
+ * and a 404 from the wrong one must never roll back a healthy agent.
+ */
+function containerCrashed(state: CreatedContainer | 'missing' | null, lastProbe: GatewayProbe): boolean {
+  if (state === 'missing') return lastProbe === 'error';
+  return state?.State?.Running === false || state?.State?.Restarting === true;
+}
+
+interface CreateWaitDeps {
+  probe?: typeof probeGateway;
+  readState?: (container: string) => Promise<CreatedContainer>;
+  sleep?: typeof sleep;
+  now?: () => number;
+}
+
+async function readCreatedContainer(container: string): Promise<CreatedContainer> {
+  const { dockerRequestJson } = await import('@/lib/docker-socket-path');
+  // Use the Docker socket client behind dockerGet with a shorter absolute deadline for polling.
+  return dockerRequestJson('GET', `/containers/${encodeURIComponent(container)}/json`, 0, AbortSignal.timeout(POLL_INTERVAL_MS));
+}
+
+/** Create checks Docker independently so a slow exec cannot delay detecting a crash. */
+export async function waitForCreatedGateway(
+  container: string,
+  timeoutMs: number,
+  {
+    probe: attempt = probeGateway,
+    readState = readCreatedContainer,
+    sleep: pause = sleep,
+    now = () => performance.now(),
+  }: CreateWaitDeps = {},
+): Promise<{ outcome: CreateOutcome; lastProbe: GatewayProbe; elapsedMs: number; restartCount: number }> {
+  const started = now();
+  const deadline = started + timeoutMs;
+  let lastProbe: GatewayProbe = 'no_answer';
+  let finished = false;
+  let inspecting: Promise<CreatedContainer | 'missing' | null> | undefined;
+  let restartCount = 0;
+  const active = () => !finished && now() < deadline;
+  // At the deadline a pending inspect is unknown. A ready probe already received still counts.
+  const deadlineOutcome = (): CreateOutcome => lastProbe === 'ready' ? 'ready' : 'timeout';
+  const pauseUntilNextPoll = (polledAt: number) =>
+    pause(Math.max(0, Math.min(polledAt + POLL_INTERVAL_MS, deadline) - now()));
+
+  // Share an in-flight inspect between the periodic check and an explicit probe check.
+  const checkContainer = () => inspecting ??= (async () => {
+    try {
+      return await readState(container);
+    } catch (e) {
+      // Docker's explicit 404 confirms removal. A failed Docker read is unknown.
+      return e instanceof Error && /^Docker error 404:/.test(e.message) ? 'missing' as const : null;
+    }
+  })().finally(() => { inspecting = undefined; });
+
+  const watchProbes = async (): Promise<CreateOutcome> => {
+    while (active()) {
+      const polledAt = now();
+      let result: GatewayProbe;
+      try {
+        result = await attempt(container, Math.min(ATTEMPT_TIMEOUT_MS, deadline - polledAt));
+      } catch {
+        result = 'error';
+      }
+      if (!active()) break;
+      lastProbe = result;
+      if (result === 'ready' || result === 'error') {
+        const state = await checkContainer();
+        if (containerCrashed(state, lastProbe)) return 'crashed';
+        if (result === 'ready') {
+          if (state && state !== 'missing') restartCount = state.RestartCount ?? 0;
+          return 'ready';
+        }
+      }
+      if (active()) await pauseUntilNextPoll(polledAt);
+    }
+    return deadlineOutcome();
+  };
+
+  const watchContainer = async (): Promise<CreateOutcome> => {
+    while (active()) {
+      const polledAt = now();
+      if (containerCrashed(await checkContainer(), lastProbe)) return 'crashed';
+      if (active()) await pauseUntilNextPoll(polledAt);
+    }
+    return deadlineOutcome();
+  };
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const expired = new Promise<CreateOutcome>((resolve) => {
+    timer = setTimeout(() => resolve(deadlineOutcome()), timeoutMs);
+  });
+  let outcome: CreateOutcome = 'timeout';
+  try {
+    outcome = await Promise.race([watchProbes(), watchContainer(), expired]);
+  } catch {
+    // A failed check cannot turn the wait into an exception.
+  } finally {
+    finished = true;
+    clearTimeout(timer);
+  }
+  return { outcome, lastProbe, elapsedMs: Math.round(now() - started), restartCount };
 }
