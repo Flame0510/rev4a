@@ -27,7 +27,7 @@ Manage Docker containers running OpenClaw agents. See which agents are running, 
 The RESOURCES section of an agent's panel starts with its **memory limit**: the limit, the memory in use against it and an Edit button. A size is applied live without a restart; removing the limit rebuilds the container (the agent restarts, its data is kept). An "Out of memory" note shows when a process in that agent was killed for lack of memory in the last 24 hours.
 
 **Agent Creation Wizard** (`/agents/create`) — two-step flow:
-1. Pick a template: **Atlas** (general dev), **Argus** (security/audit), **Prometheus** (client-facing), or **Custom** (blank slate)
+1. Select **Custom Agent** under **Start from scratch**, then click **Next**. Additional installed templates appear under **Pre-built templates**.
 2. Configure: name, optional port, optional model → Deploy
 
 The create page checks Docker memory before Create and explains a refusal with the numbers and what to do.
@@ -104,7 +104,7 @@ reported even when it happened while the Agents page was closed or reloading, if
 less than 30 seconds old. Status is polled every 2 seconds.
 
 ### Create Agent (`/agents/create`)
-Choose a template (Prometheus, Argus, Atlas, etc.), name your agent, pick a model if one is offered, and set an optional port range. The default is an auto-assigned 10-port block, for example 3700–3709. The optional **memory limit** offers No limit, 1.5 to 16 GB, or a custom size in GB. Set the default on the Config page under Agent defaults. On OpenClaw 2026.10.10, Create refuses a limit below 4 GB. On OpenClaw 2026.9.x, the picker warns below 2 GB.
+Select **Custom Agent**, then click **Next** to name your agent, pick a model if one is offered, and set an optional port range. The default is an auto-assigned 10-port block, for example 3700–3709. The optional **memory limit** offers No limit, 1.5 to 16 GB, or a custom size in GB. Set the default on the Config page under Agent defaults. On OpenClaw 2026.10.10, Create refuses a limit below 4 GB. On OpenClaw 2026.9.x, the picker warns below 2 GB.
 
 The **Memory check** compares the planned memory with Docker's capacity. When memory is insufficient, it breaks down the new agent's reservation, other reservations, and the memory kept free. **Check again** is available after a refusal or an unavailable check. The server checks admission again on Create. The agent is created as a Docker container with a persistent volume that keeps its config, workspace files, and credentials across restarts.
 

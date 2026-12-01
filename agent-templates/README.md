@@ -112,6 +112,8 @@ docker run -d --init \
 
 ## Template directories
 
-Each subdirectory (`atlas/`, `argus/`, `prometheus/`, `custom/`) holds the files
-copied into a new agent's workspace. See
+The bundled `custom/` template contains `AGENTS.md`, `MEMORY.md`, and `BOOTSTRAP.md`.
+To add a template, place its files in a new subdirectory of `agent-templates/`. Its name must start with a letter or digit and use only letters, digits, `.`, `_` and `-` (the create API refuses any other name).
+The creation wizard discovers the directory and copies its supported files into
+the new agent's workspace. See
 [docs/REV4A.md](../docs/REV4A.md#template-directories).

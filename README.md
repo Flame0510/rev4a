@@ -27,7 +27,7 @@ The full steps, prerequisites included, are in [Quick Start](#quick-start).
 ## ✨ Features
 
 - **Multi-container agent management** — Create, monitor, and manage OpenClaw agents in isolated Docker containers from a single UI
-- **Agent creation wizard** — Pick a template (Atlas, Prometheus, Argus), choose an offered model or set one up after deployment
+- **Agent creation wizard** — Start from the custom template (or one you add to `agent-templates/`), choose an offered model or set one up after deployment
 - **Provider sync** — Add API keys once, push them to all agent containers with one click
 - **Model configuration** — Change the primary model and fallbacks per agent, from the detail panel on the Agents page. Providers: OpenAI, Anthropic, Google, DeepSeek, Groq, Kimi, GLM, Qwen, plus OpenRouter as an aggregator.
 - **Model details** — Every model row opens a modal with its description, price and provider, architecture and parameter count (mixture of experts, context, vision encoder, precision, weights on disk), reasoning modes, capabilities, benchmarks with sources and licence. Numbers come from the model card on Hugging Face plus curated entries that cite a source; nothing is estimated
@@ -379,14 +379,12 @@ scan of stored data is added, and older releases can still read the resulting fi
 
 ## Agent Templates
 
-| Template | Role | Description |
-|---|---|---|
-| **Atlas** | Developer Lead | Coding, software architecture, PR reviews, code review |
-| **Prometheus** | Tech Lead / PM | Client projects, deadlines, Trello, deliverables |
-| **Argus** | Ops Lead | Infrastructure monitoring, backups, cron, alerting |
+Rev4a ships one template, **custom**: a blank slate where the agent introduces itself and
+you define its identity together (`BOOTSTRAP.md`). Any other directory you add to
+`agent-templates/` appears in Create as a pre-built template.
 
 Templates are plain Markdown files (SOUL.md, AGENTS.md, IDENTITY.md, etc.) that
-define the agent's personality and rules. They mount into `/root/.openclaw/workspace/`
+define the agent's personality and rules. They are copied into `/root/.openclaw/workspace/`
 at container creation time.
 
 ---

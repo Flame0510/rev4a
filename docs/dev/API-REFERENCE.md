@@ -1052,7 +1052,7 @@ List running and stopped agent containers (Docker containers with `AGENT_ID` lab
   (empty or wildcard: every interface). Set by `REV4A_AGENT_PORTS_LISTEN`; the Open button uses it to offer the SSH
   tunnel when the port is not reachable from the browser. Never a token.
 - Containers are discovered via Docker API with label filter `AGENT_ID`
-- Template is inferred from the container image name + agent ID directory match in `agent-templates/`
+- OpenClaw agent templates are reported from the container's `AGENT_TEMPLATE` environment variable, with `custom` as the fallback when the variable is absent.
 
 ---
 
@@ -1202,7 +1202,7 @@ Create a new agent container from a template. `docker run` is spawned without a 
 ```json
 {
   "name": "my-agent",
-  "template": "prometheus",
+  "template": "custom",
   "portRange": "3700-3709",
   "model": "deepseek/deepseek-flash",
   "fallbacks": []
@@ -1295,6 +1295,8 @@ three steps below reported a failure. If one fails after readiness, the response
 
 **Errors** include `400` for validation errors and explicitly requested ports
 already in use, and `409` for an existing agent name or an unavailable base image.
+A template directory that does not exist returns `400` with
+`Template '<name>' not found. Available: <templates>`.
 A memory admission refusal also returns `409` with `{ success: false, error, code }`.
 For `insufficient-host`, `resources` contains the same breakdown as the preview below.
 

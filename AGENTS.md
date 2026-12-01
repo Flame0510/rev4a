@@ -27,7 +27,7 @@ If you are an AI agent arriving on this repo for the first time:
 
 > **Additional resources:**
 > - `docs/rag/` — LLM-facing knowledge base for RAG-powered responses
-> - `agent-templates/` — reusable agent protocols for Atlas, Argus, Prometheus, Custom
+> - `agent-templates/` — agent workspace templates (only `custom` ships; add a directory to offer another)
 > - `skills/` — agent skills for this workspace (see §2.2a below)
 >
 > **Rule:** After reading, if a file is stale (wrong dates, missing info), update it.
