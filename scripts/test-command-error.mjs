@@ -69,3 +69,22 @@ test('a legacy stored error keeps nothing but the repair markers', () => {
   const once = legacyStoredErrorText('gateway token mismatch, exit 137');
   assert.equal(legacyStoredErrorText(once), once);
 });
+
+test('a CLI that reports its own timeout stays a timeout for the read-back, not a kill', () => {
+  const cli = withoutCommandOutput('docker exec agent-x: exit 1 — Error: Gateway call timed out after 10000ms {"apiKey":"sk-other"}');
+  assert.equal(cli, 'docker exec agent-x: exit 1 — command timed out');
+  assert.match(cli, /timed out/i); // lib/credentials/native.ts and mongodb.ts isTimeout
+  assert.doesNotMatch(cli, /timed out or was killed|exit 137/i); // the startup repair's kill selector
+  assert.equal(withoutCommandOutput(cli), cli);
+  assert.equal(withoutInputCommandOutput('agent-x', 'gateway request timed out sk-other'), 'docker exec agent-x: failed — command timed out');
+  assert.equal(withoutCommandOutput('docker exec agent-x: exit 1 — timed out; gateway token mismatch'),
+    'docker exec agent-x: exit 1 — gateway token mismatch');
+});
+
+test('the stored cut never splits a surrogate pair', () => {
+  for (const pad of [489, 490, 491]) {
+    const cut = storedErrorText('x'.repeat(pad) + '😀'.repeat(20));
+    assert.ok(!/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(cut), `lone surrogate at pad ${pad}`);
+    assert.ok(cut.length <= STORED_ERROR_MAX);
+  }
+});

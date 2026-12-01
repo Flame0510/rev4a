@@ -1,10 +1,7 @@
 #!/usr/bin/env node
 /** Execute the real startup hook with offline boundaries and a suspended credential repair. */
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
 import { register as registerLoader } from 'node:module';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const modules = {
@@ -98,4 +95,3 @@ try {
   else process.env.NEXT_RUNTIME = previousRuntime;
   delete globalThis.__credentialStartupTest;
 }
-

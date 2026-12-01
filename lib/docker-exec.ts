@@ -70,9 +70,9 @@ function envKeys(opts?: DockerExecOptions): string[] {
  *
  * Node composes its own message as `Command failed: <argv…>\n<stderr>`, and the
  * argv holds whatever the caller put in the script. For credential delivery that
- * is the secret — base64 is encoding, not protection — and the message travels:
- * `syncProfileToAgents` puts it in `SyncResult.error`, which the sync route
- * returns to the browser. The most common failure of all, a revoked or expired
+ * is the secret — base64 is encoding, not protection — and the message travels
+ * (credential delivery hides the stderr part before storing or returning it:
+ * lib/command-error.ts). The most common failure of all, a revoked or expired
  * token, is exactly the one that triggers it.
  *
  * `stderr` is kept because that is the part that actually explains the failure.

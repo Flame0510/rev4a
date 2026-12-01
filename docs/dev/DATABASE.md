@@ -700,7 +700,8 @@ repair selects on survive. Schema version 1 (`PRAGMA user_version`): the first
 open of a database written by an earlier release replaces every non-null
 `last_error` once with a fixed text that keeps only those markers, in one
 transaction with the version bump, and logs the count. A failure leaves the
-database at version 0 and the next start tries again. Earlier releases ignore
+database at version 0 and the next start tries again; until then every stored
+error is returned in that fixed form (`storedErrorsClean()` in `lib/credentials/db.ts`). Earlier releases ignore
 `user_version`, so a rollback reads the replaced rows as ordinary text. An error an
 earlier release stores after a rollback is not replaced again on the next upgrade
 (the database is already at version 1); it is overwritten by the next attempt of

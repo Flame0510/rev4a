@@ -5,7 +5,12 @@ export const TOKEN_MISMATCH = /gateway token mismatch/i;
 const EXEC_OUTPUT = /\bdocker exec [^\s:]+: (?:timed out(?: or was killed \(exit 137\))?|exit (?:-?\d+|null|[A-Z][A-Z0-9_]*)|failed) — /;
 
 function outputClassification(output: string): string {
-  return TOKEN_MISMATCH.test(output) ? 'gateway token mismatch' : 'command output hidden';
+  if (TOKEN_MISMATCH.test(output)) return 'gateway token mismatch';
+  // The CLI can time out after the Gateway applied the change ("Gateway call timed out").
+  // Callers that read the result back on /timed out/i (lib/credentials/native.ts,
+  // mongodb.ts) must still see it. Not "timed out or was killed": that marker means a kill.
+  if (/timed out/i.test(output)) return 'command timed out';
+  return 'command output hidden';
 }
 
 export function withoutCommandOutput(message: string): string {
@@ -45,7 +50,10 @@ export function storedErrorText(text: string): string {
   if (text.length <= STORED_ERROR_MAX) return text;
   const markers = repairMarkers(text);
   const tail = markers.length ? ` … (${markers.join(', ')})` : ' …';
-  return text.slice(0, STORED_ERROR_MAX - tail.length) + tail;
+  let cut = STORED_ERROR_MAX - tail.length;
+  // Never split a surrogate pair: half of one is not valid text.
+  if (/[\uDC00-\uDFFF]/.test(text[cut] ?? '')) cut -= 1;
+  return text.slice(0, cut) + tail;
 }
 
 /**

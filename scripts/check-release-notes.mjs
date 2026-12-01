@@ -13,19 +13,25 @@ export function releaseNotesProblems(notes, version) {
   const v = String(version).replace(/^v/, '');
   if (v.includes('-')) return [];
   const problems = [];
-  const lines = notes.split(/\r?\n/);
+  // Lines inside a fenced code block are examples, not headings.
+  let fenced = false;
+  const lines = notes.split(/\r?\n/).map((l) => {
+    if (/^\s*(```|~~~)/.test(l)) { fenced = !fenced; return ''; }
+    return fenced ? '' : l;
+  });
   const heading = new RegExp(`^## ${escape(v)}(?:\\s|$)`);
   if (!lines.some((l) => heading.test(l))) {
     problems.push(`docs/REV4A.md has no "## ${v} — <title>" section. Move the Unreleased lines under it.`);
   }
-  const start = lines.findIndex((l) => /^## Unreleased\s*$/.test(l));
-  if (start !== -1) {
+  let left = 0;
+  lines.forEach((l, start) => {
+    if (!/^## Unreleased\s*$/.test(l)) return;
     const rest = lines.slice(start + 1);
-    const end = rest.findIndex((l) => /^## /.test(l));
-    const body = (end === -1 ? rest : rest.slice(0, end)).filter((l) => l.trim() !== '');
-    if (body.length > 0) {
-      problems.push(`"## Unreleased" in docs/REV4A.md still has ${body.length} line(s). Move them under "## ${v}".`);
-    }
+    const end = rest.findIndex((x) => /^## /.test(x));
+    left += (end === -1 ? rest : rest.slice(0, end)).filter((x) => x.trim() !== '').length;
+  });
+  if (left > 0) {
+    problems.push(`"## Unreleased" in docs/REV4A.md still has ${left} line(s). Move them under "## ${v}".`);
   }
   return problems;
 }

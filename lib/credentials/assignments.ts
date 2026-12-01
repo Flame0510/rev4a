@@ -1,5 +1,5 @@
-import { storedErrorText } from '../command-error';
-import { openCredentialsDb } from './db';
+import { legacyStoredErrorText, storedErrorText } from '../command-error';
+import { openCredentialsDb, storedErrorsClean } from './db';
 import { ASSIGNMENT_MODES, type AssignmentMode } from './native';
 
 /** A stored profile → agent assignment. `agentId` is the agent's container name. */
@@ -36,7 +36,8 @@ function shape(r: Row): CredentialAssignment {
     enabled: r.enabled === 1,
     mode: (ASSIGNMENT_MODES as readonly string[]).includes(r.mode) ? (r.mode as AssignmentMode) : 'env',
     syncedAt: r.syncedAt,
-    lastError: r.lastError,
+    // A cleanup that failed at startup leaves raw CLI output in older rows: show them hidden.
+    lastError: r.lastError != null && !storedErrorsClean() ? legacyStoredErrorText(r.lastError) : r.lastError,
     pendingRemoval: r.pendingRemoval === 1,
   };
 }

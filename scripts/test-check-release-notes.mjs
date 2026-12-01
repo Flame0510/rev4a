@@ -54,3 +54,13 @@ test('the real docs/REV4A.md parses', async () => {
   const notes = readFileSync(new URL('../docs/REV4A.md', import.meta.url), 'utf8');
   assert.deepEqual(releaseNotesProblems(notes, '1.35.0').filter((p) => /no "## /.test(p)), []);
 });
+
+test('a version heading inside a fenced example does not count', () => {
+  const fenced = '## Unreleased\n\n## 1.35.0 — Older\n\n```md\n## 1.36.0 — Example\n```\n';
+  assert.equal(releaseNotesProblems(fenced, '1.36.0').length, 1);
+});
+
+test('every Unreleased section is checked', () => {
+  const two = `${ready}\n## Unreleased\n\n- Left in a second section.\n`;
+  assert.match(releaseNotesProblems(two, '1.36.0')[0], /still has 1 line/);
+});

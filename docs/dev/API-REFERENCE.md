@@ -3008,7 +3008,7 @@ Write content to a workspace file. Exactly `content` is written (no newline adde
 **Response:** `{ "ok": true, "mtimeMs": 1750000000000 }`
 
 **Errors:** as above, plus `409` (`expectedMtimeMs` given and the file changed, or was deleted: then `deleted: true`; nothing is written), `423` when the target is in a read-only mount (the Rev4a rules at `/root/.openclaw/workspace/.rev4a`)
-and `400` when the body is not valid JSON, `workspace`, `path` or `content` is not a string, or the path is a directory. If the temporary file's byte count differs from the expected UTF-8 size, the API returns `500` with `{"error":"The save did not complete. The file on the agent is unchanged. Try again."}`.
+and `400` when the body is not valid JSON, `workspace`, `path` or `content` is not a string, or the path is a directory. If the temporary file's byte count differs from the expected UTF-8 size, the API returns `500` with `{"error":"The save did not complete. The file on the agent is unchanged. Try again."}`. A save cut by the host-side exec timeout returns `502` ("Agent … did not answer in time") instead; the in-container check still keeps the previous file.
 
 ---
 
@@ -3402,7 +3402,8 @@ Switch the credential on or off for agents.
 
 Delivery and removal errors omit CLI stderr from both the per-agent result and
 `lastError`. A token mismatch is reported with the fixed text
-`gateway token mismatch`.
+`gateway token mismatch`, a timeout the CLI reports itself with `command timed out`, and any
+other output with `command output hidden`.
 
 Enabling needs OpenClaw 2026.9.0 or newer on the agent (Trello and MongoDB need 2026.9.9: Trello's image ships the `jq` its skill requires, MongoDB is the only release it was verified on); an older agent returns a per-agent version refusal without creating an enabled assignment or changing a prior assignment. A success updates `last_synced_at` and the profile status and writes a `sync` audit entry. A failed delivery sets the error status without changing `last_synced_at`, which records the last successful delivery. A result may carry `warning` when the switch worked but something an earlier release wrote (old CLI files, the TOOLS.md row) could not be removed.
 
