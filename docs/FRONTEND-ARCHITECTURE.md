@@ -25,7 +25,7 @@ All shared UI primitives live in `app/components/ui/` and are exported from `app
 | `Button` | `Button.tsx` | Action button, 5 variants (`primary`, `secondary`, `danger`, `ghost`, `success`), 2 sizes (`sm`, `md`), loading spinner. |
 | `Switch` | `Switch.tsx` | The one on/off control (`<button role="switch" aria-checked>`): `checked`, `onChange(next)`, `disabled`, `loading` (spinner in the thumb, `aria-busy`, clicks ignored), `label`, `ariaLabel` (required without a label), `tone` (`default` / `danger` for a failed or pending state), `size` (`sm` / `md`). Square track and thumb, violet when on; styles are the `.ui-switch` family in `globals.css`. Clicks never reach a clickable parent. Used for agent start/stop, cron job enabled, plugin enabled and the per-agent credential delivery. |
 | `Input` | `Input.tsx` | Text input with label, error state, placeholder. |
-| `Select` | `Select.tsx` | Native select with typed options, label, error state; its own chevron (`appearance: none`, an inline SVG 12 px from the right edge, 36 px right padding) instead of the browser arrow that sat flush right. An option can be `disabled`, to display a current value that may not be chosen again. The optional `groups` prop (`{ label, options }[]`) renders `<optgroup>`s after `options`; an empty group is skipped. |
+| `Select` | `Select.tsx` | Native select with typed options, label, error state; its own chevron (`appearance: none`, an inline SVG 12 px from the right edge, 36 px right padding) instead of the browser arrow that sat flush right. An option can be `disabled`, to display a current value that may not be chosen again. A disabled `Select` is dimmed to 50% opacity (`.ui-select:disabled` in `globals.css`). The optional `groups` prop (`{ label, options }[]`) renders `<optgroup>`s after `options`; an empty group is skipped. |
 | `RemoveButton` | `RemoveButton.tsx` | The `×` that removes an item from a list — one `danger` style everywhere. Whether the removal is immediate or pending goes in `title`, not in the colour. Not for dismissing dialogs — see rule 8. |
 | `Modal` | `Modal.tsx` | Overlay modal, Escape-to-close, ReactNode title, maxWidth prop, `type="button"` on close. |
 | `Toast` | `Toast.tsx` | Lightweight toast notification with auto-dismiss (4s), `success` / `error` variants. |
@@ -270,8 +270,12 @@ explains how to accept them and automatic setup is skipped.
 
 ## Agent model setup (FEAT-28)
 
-When the create catalogue is empty, the wizard sends `noModel: true`. **Set up
-the model** opens `/agents?agent=<id>&setup=1`. The Agents page consumes the
+When the create catalogue offers models, the wizard uses a shared `Select` and a
+**No model — I will use a subscription** `Switch`. The switch starts off on each
+visit and after **Create Another**. Turning it on disables the picker while
+retaining its selection. With the switch on or the catalogue empty, the wizard
+sends `noModel: true` and omits `model` and `fallbacks`. **Set up the model**
+opens `/agents?agent=<id>&setup=1`. The Agents page consumes the
 setup parameter once the target is listed and its model summary is known.
 It opens the dialog for `health: 'unset'` and drops the parameter if the
 target is absent from the first three agent lists. The same model status

@@ -784,6 +784,20 @@ html, body { height: 100%; height: 100dvh; background: var(--bg); color: var(--t
   .cockpit__metrics, .cockpit__main, .cockpit__checks { grid-template-columns: 1fr; }
 }
 
+/* Create Agent (page and its loading skeleton): its own scroll area that fills the shell's content
+   box (flex: 1) instead of a full-screen 100dvh box, which overflowed the mobile top bar and bottom nav
+   so the end of the form could not be scrolled into view. The bottom padding clears the floating
+   Wizard and Pulse buttons. */
+.create-agent-scroll {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  box-sizing: border-box;
+  padding-bottom: calc(96px + env(safe-area-inset-bottom, 0px));
+}
+
 /* ── Floating actions container (Wizard + Pulse) ──────────────── */
 .floating-actions {
   position: fixed;
@@ -1192,7 +1206,7 @@ html, body { height: 100%; height: 100dvh; background: var(--bg); color: var(--t
   padding-right: 36px;
   cursor: pointer;
 }
-.ui-select:disabled { cursor: default; }
+.ui-select:disabled { cursor: default; opacity: 0.5; }
 .ui-input--error,
 .ui-select--error { border-color: var(--red); }
 .ui-input::placeholder { color: #555; }

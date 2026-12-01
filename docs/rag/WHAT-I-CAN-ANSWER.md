@@ -46,7 +46,7 @@ ChatGPT or Claude subscriptions without a Gateway key.
 
 ## How-To Questions
 
-- "How do I create an agent?" — In **Agents → New**, choose a template, name the agent, and deploy it. With no offered model, use **Set up the model** after deployment. Connect ChatGPT or Claude (Experimental), or add an API key in the Gateway. From Gateway, use **Back to the agent's model** to select a model.
+- "How do I create an agent?" — In **Agents → New**, choose a template and name the agent. If the Gateway offers models, pick one or turn on **No model — I will use a subscription**. If you deploy without a model, use **Set up the model** to connect ChatGPT or Claude (Experimental), or add an API key in the Gateway. From Gateway, use **Back to the agent's model** to select a model.
 - "Why does my agent say No model?" — Its primary model is unset. Use **Connect subscription** on its card or in its detail panel. The card and panel replace their Control UI buttons until a primary is set. Existing channels remain visible and removable in Channel Manager, and adding one requires a model.
 - "How do I set up Rev4a for the first time?"
 - "How do I complete the first-run wizard?"

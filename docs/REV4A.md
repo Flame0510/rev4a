@@ -14,6 +14,7 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 ## Unreleased
 
 - Removed the `atlas`, `argus`, and `prometheus` templates (UX-15). The template system still discovers template directories and copies their files at creation. Create API requests that pass a removed name in `template` receive the existing HTTP 400 “Template … not found” response. Existing agents created from these templates keep working with their copied workspace files.
+- Create Agent can skip the Gateway model so you can connect a ChatGPT or Claude subscription after deployment (UX-14).
 
 ## 1.36.0 — Agent command output kept out of errors, saves that cannot be truncated
 
@@ -881,7 +882,7 @@ A memory limit is **always the operator's choice**: no agent gets one by itself,
 
 **Step 1 — Template.** Select **Custom Agent** under **Start from scratch**, then click **Next**. Custom is the bundled template. On first run, the agent introduces itself and works with the user to define its name, personality, tone, and boundaries. It writes SOUL.md, IDENTITY.md, and USER.md, then deletes BOOTSTRAP.md. Additional template directories appear under **Pre-built templates** when available.
 
-**Step 2 — Config.** Enter an agent name, an optional port and an optional **Memory limit**. The memory picker uses the Configuration page's default and sends the chosen size in MB as `memoryLimitMb`. The first offered model is pre-selected. If the catalogue is empty, you can deploy and set up the model afterwards.
+**Step 2 — Config.** Enter an agent name, an optional port and an optional **Memory limit**. The memory picker uses the Configuration page's default and sends the chosen size in MB as `memoryLimitMb`. The first offered model is pre-selected. Turn on **No model — I will use a subscription** to disable the picker and connect ChatGPT or Claude after deployment. Turning the switch off restores your selection. On each visit and after **Create Another**, the switch starts off with the first offered model selected. If the catalogue is empty, the wizard shows a notice and you can deploy and set up the model afterwards.
 
 **Memory check** below the picker shows how much Docker memory the new agent needs.
 It refreshes after valid limit changes and when you choose **Create Another**.

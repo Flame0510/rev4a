@@ -2,7 +2,7 @@
 
 import { useState, useMemo, useEffect, useRef, useCallback } from 'react';
 import { useRouter } from 'next/navigation';
-import { Button, Input, MemoryLimitPicker, Surface, TemplateOption, showToast, useDockerTotalMb } from '../../components/ui';
+import { Button, Input, MemoryLimitPicker, Select, Surface, Switch, TemplateOption, showToast, useDockerTotalMb } from '../../components/ui';
 import { OpenControlUiButton, useControlUiPublicUrl } from '../BrowserAccessSection';
 import { DEFAULT_BLOCK_SIZE, findAvailablePortBlock, validatePortInput } from '@/lib/agent-ports';
 import { gb, memoryLimitPolicyError } from '@/lib/agent-resource-policy';
@@ -162,9 +162,8 @@ export default function CreatePageClient({ templates, models, usedNames, usedPor
       .catch(() => { /* the server still validates on submit */ });
     return () => controller.abort();
   }, [newAgentNonce]);
-  const [selectedModel, setSelectedModel] = useState<string>(
-    models.length > 0 ? models[0].id : ''
-  );
+  const [selectedModel, setSelectedModel] = useState(models[0]?.id ?? '');
+  const [noModel, setNoModel] = useState(false);
   const [fallbacks] = useState<string[]>([]);
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
@@ -208,7 +207,7 @@ export default function CreatePageClient({ templates, models, usedNames, usedPor
         template: selectedTemplate,
       };
       if (portRange.trim()) body.portRange = portRange.trim();
-      if (models.length === 0) {
+      if (noModel || models.length === 0) {
         body.noModel = true;
       } else {
         if (selectedModel) body.model = selectedModel;
@@ -256,6 +255,7 @@ export default function CreatePageClient({ templates, models, usedNames, usedPor
     } catch (e: unknown) {
       setErrorMsg((e as Error).message || 'Network error');
       setStep('error');
+      setSubmitting(false);
     }
   };
 
@@ -270,7 +270,7 @@ export default function CreatePageClient({ templates, models, usedNames, usedPor
   const prebuiltTemplates = templates.filter(t => t.id !== 'custom');
 
   return (
-    <div style={{ minHeight: '100dvh', overflowY: 'auto', WebkitOverflowScrolling: 'touch', paddingBottom: 72, boxSizing: 'border-box' }}>
+    <div className="create-agent-scroll">
     <div style={{ maxWidth: 760, margin: '0 auto', padding: '24px 16px' }}>
       {toast && <Toast message={toast.message} type={toast.type} onClose={() => setToast(null)} />}
 
@@ -466,24 +466,27 @@ export default function CreatePageClient({ templates, models, usedNames, usedPor
 
           {/* Model */}
           <div style={{ marginBottom: 16 }}>
-            <label style={{ display: 'block', fontSize: 12, color: '#888', marginBottom: 6 }}>Model (optional)</label>
             {models.length === 0 ? (
-              <Surface compact>
-                No model available yet. After creating the agent, connect your ChatGPT or Claude subscription, or add an API key in the Gateway.
-              </Surface>
+              <>
+                <label style={{ display: 'block', fontSize: 12, color: '#888', marginBottom: 6 }}>Model (optional)</label>
+                <Surface compact>
+                  No model available yet. After creating the agent, connect your ChatGPT or Claude subscription, or add an API key in the Gateway.
+                </Surface>
+              </>
             ) : (
-              <select
-                value={selectedModel}
-                onChange={(e) => setSelectedModel(e.target.value)}
-                style={{
-                  width: '100%', padding: '10px 12px', borderRadius: 0, border: '1px solid var(--border)',
-                  background: 'var(--bg)', color: 'var(--text)', fontSize: 14, outline: 'none',
-                }}
-              >
-                {models.map((m) => (
-                  <option key={m.id} value={m.id}>{m.name} ({m.provider})</option>
-                ))}
-              </select>
+              <div style={{ display: 'grid', gap: 8 }}>
+                <Select
+                  label="Model (optional)"
+                  options={models.map((m) => ({ value: m.id, label: `${m.name} (${m.provider})` }))}
+                  value={selectedModel}
+                  onChange={(e) => setSelectedModel(e.target.value)}
+                  disabled={noModel}
+                />
+                <Switch checked={noModel} onChange={setNoModel} label="No model — I will use a subscription" />
+                {noModel && (
+                  <div className="ui-muted ui-text-small">Connect a ChatGPT or Claude subscription after creating the agent.</div>
+                )}
+              </div>
             )}
           </div>
 
@@ -594,7 +597,8 @@ export default function CreatePageClient({ templates, models, usedNames, usedPor
               setAgentName('');
               setPortRangeOverride(null);
               setUsedPorts(null);
-              setSelectedModel('');
+              setSelectedModel(models[0]?.id ?? '');
+              setNoModel(false);
               setResult(null);
             }} style={{ flex: 1 }}>
               Create Another
