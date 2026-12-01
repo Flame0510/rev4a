@@ -10,7 +10,10 @@ function Line({ width, size }: { width: number | string; size: number }) {
   return <div style={{ fontSize: size }}><Skeleton as="span" inline width={width} height={Math.round(size * 0.8)} /></div>;
 }
 
-/** One card: an avatar, a name line, a description (one or two lines). */
+/**
+ * One card: an avatar, a name line, a description (one or two lines). Only the custom card is
+ * drawn: the package ships no pre-built template, and a hand-added one may simply appear on load.
+ */
 function Card({ square, lines, padding }: { square: boolean; lines: number; padding: string }) {
   return (
     <div style={{ display: 'flex', alignItems: square ? 'flex-start' : 'center', gap: 12, padding, border: '1px solid var(--border)' }}>
@@ -36,10 +39,6 @@ export default function CreateAgentLoading() {
         <div style={{ marginBottom: 24 }}>
           <div style={{ fontSize: 10, marginBottom: 8 }}><Skeleton as="span" inline width={130} height={8} /></div>
           <Card square lines={2} padding="16px" />
-        </div>
-        <div style={{ fontSize: 10, marginBottom: 8 }}><Skeleton as="span" inline width={140} height={8} /></div>
-        <div style={{ display: 'grid', gap: 8 }}>
-          {[0, 1, 2].map((i) => <Card key={i} square={false} lines={1} padding="14px 16px" />)}
         </div>
         <div style={{ marginTop: 24, display: 'flex', justifyContent: 'space-between' }}>
           <Skeleton width={70} height={28} />

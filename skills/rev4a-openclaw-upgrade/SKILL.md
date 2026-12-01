@@ -522,8 +522,8 @@ days later. Record the result under "Older agents" in the report.
 
 ## 9. Fresh create, memory, startup
 
-1. **Fresh create.** `$FRESH`: `oc-eval-<card>-fresh`, created directly on TO with the `atlas` template
-   (it ships `HEARTBEAT.md` and `TOOLS.md`), timed. Stop the candidate first if memory is short.
+1. **Fresh create.** Time the creation of `$FRESH` (`oc-eval-<card>-fresh`) directly on TO with the
+   `custom` template, which ships `AGENTS.md`, `MEMORY.md`, and `BOOTSTRAP.md`. Stop the candidate first if memory is short.
 2. **Startup.** From the first `docker logs -t` line with `[entrypoint] Starting gateway` to the first
    successful `/startupz`: TO on `$FRESH`, against FROM's from step 3.5, on the same host. Create waits
    120 s native, 300 s emulated (`lib/agent-volumes.ts`), and deletes the container and its volume

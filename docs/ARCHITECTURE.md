@@ -952,7 +952,7 @@ Rev4a Dashboard UI
        ▼
 ┌──────────────────────────────────────┐
 │ 1. Template selection                │
-│    - Choose template (argus/atlas/…) │
+│    - Choose a template               │
 │    - Configure model, workspace, etc │
 └──────────────┬───────────────────────┘
                │

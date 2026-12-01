@@ -13,6 +13,8 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
 ## Unreleased
 
+- Removed the `atlas`, `argus`, and `prometheus` templates (UX-15). The template system still discovers template directories and copies their files at creation. Create API requests that pass a removed name in `template` receive the existing HTTP 400 “Template … not found” response. Existing agents created from these templates keep working with their copied workspace files.
+
 ## 1.36.0 — Agent command output kept out of errors, saves that cannot be truncated
 
 - Workspace saves and agent token writes no longer install a truncated file when a save is interrupted: the received byte count is checked before the new file replaces the old one, and a mismatch keeps the previous file (the Workspace page says the save did not complete). A token file truncated by an earlier release is repaired by running Save & Sync again on the Agents token (BUG-45).
@@ -877,13 +879,7 @@ A memory limit is **always the operator's choice**: no agent gets one by itself,
 
 ### Agent Creation Wizard (`/agents/create`)
 
-**Step 1 — Template:** Select an agent template from `agent-templates/`. Each template is a directory with AGENTS.md, SOUL.md, MEMORY.md, and optionally BOOTSTRAP.md files.
-
-Available templates:
-- **Atlas** — general-purpose development agent
-- **Argus** — security and audit agent
-- **Prometheus** — client-facing project delivery agent
-- **Custom** — blank slate. On first run, the agent runs a bootstrap ritual: introduces itself, learns who the user is, and together they define name, personality, tone, and boundaries. The agent writes SOUL.md, IDENTITY.md, and USER.md, then deletes BOOTSTRAP.md. No preset identity, fully user-defined.
+**Step 1 — Template.** Select **Custom Agent** under **Start from scratch**, then click **Next**. Custom is the bundled template. On first run, the agent introduces itself and works with the user to define its name, personality, tone, and boundaries. It writes SOUL.md, IDENTITY.md, and USER.md, then deletes BOOTSTRAP.md. Additional template directories appear under **Pre-built templates** when available.
 
 **Step 2 — Config.** Enter an agent name, an optional port and an optional **Memory limit**. The memory picker uses the Configuration page's default and sends the chosen size in MB as `memoryLimitMb`. The first offered model is pre-selected. If the catalogue is empty, you can deploy and set up the model afterwards.
 
@@ -1078,9 +1074,11 @@ See also [agent-templates/README.md](../agent-templates/README.md).
 - Everything else (controlUi, model refs, providers) is handled by the create route and the Gateway sync module
 
 ### Template directories
-Located in `agent-templates/`. Each subdirectory (e.g. `atlas/`, `custom/`) contains:
-- `AGENTS.md`, `SOUL.md`, `IDENTITY.md`, `MEMORY.md`, `TOOLS.md`, `HEARTBEAT.md`
-- `BOOTSTRAP.md` (optional) — first-run ritual, deleted by the agent when complete
+The bundled `agent-templates/custom/` directory contains `AGENTS.md`, `MEMORY.md`,
+and `BOOTSTRAP.md`. Add another template by placing its files in a new subdirectory
+of `agent-templates/`. Templates can also include `SOUL.md`, `IDENTITY.md`,
+`TOOLS.md`, and `HEARTBEAT.md`. OpenClaw uses `BOOTSTRAP.md` on first run and the
+agent deletes it when setup is complete.
 
 At container creation these files are **copied** into `/root/.openclaw/workspace/`
 via `docker cp` (not bind-mounted), so agent edits never spill back to the Rev4a

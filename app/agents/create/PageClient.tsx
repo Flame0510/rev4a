@@ -262,13 +262,12 @@ export default function CreatePageClient({ templates, models, usedNames, usedPor
   // Template description helper
   const templateDescription = (id: string): string => {
     const descs: Record<string, string> = {
-      atlas: 'General-purpose agent. Trello discipline, code review, git workflow.',
-      argus: 'Security & audit agent. Strict protocol, delegation, lineage tracking.',
-      prometheus: 'Client-facing agent. Project delivery, repo discipline, documentation.',
       custom: 'Blank slate. No preset identity — the agent will introduce itself and you define everything together.',
     };
-    return descs[id] || 'Custom agent template';
+    return Object.hasOwn(descs, id) ? descs[id] : 'Custom agent template';
   };
+
+  const prebuiltTemplates = templates.filter(t => t.id !== 'custom');
 
   return (
     <div style={{ minHeight: '100dvh', overflowY: 'auto', WebkitOverflowScrolling: 'touch', paddingBottom: 72, boxSizing: 'border-box' }}>
@@ -338,24 +337,28 @@ export default function CreatePageClient({ templates, models, usedNames, usedPor
           </div>
 
           {/* ── Pre-built templates ── */}
-          <div style={{
-            fontSize: 10, color: '#888', textTransform: 'uppercase',
-            letterSpacing: '0.08em', marginBottom: 8,
-          }}>
-            Pre-built templates
-          </div>
-          <div style={{ display: 'grid', gap: 8 }}>
-            {templates.filter(t => t.id !== 'custom').map((t) => (
-              <TemplateOption
-                key={t.id}
-                id={t.id}
-                selected={selectedTemplate === t.id}
-                description={templateDescription(t.id)}
-                onClick={() => handleSelectTemplate(t.id)}
-                badge={undefined}
-              />
-            ))}
-          </div>
+          {prebuiltTemplates.length > 0 && (
+            <>
+              <div style={{
+                fontSize: 10, color: '#888', textTransform: 'uppercase',
+                letterSpacing: '0.08em', marginBottom: 8,
+              }}>
+                Pre-built templates
+              </div>
+              <div style={{ display: 'grid', gap: 8 }}>
+                {prebuiltTemplates.map((t) => (
+                  <TemplateOption
+                    key={t.id}
+                    id={t.id}
+                    selected={selectedTemplate === t.id}
+                    description={templateDescription(t.id)}
+                    onClick={() => handleSelectTemplate(t.id)}
+                    badge={undefined}
+                  />
+                ))}
+              </div>
+            </>
+          )}
 
           <div style={{ marginTop: 24, display: 'flex', justifyContent: 'space-between' }}>
             <Button variant="ghost" size="md" onClick={() => router.push('/agents')}>

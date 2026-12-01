@@ -232,7 +232,7 @@ function AgentsStep({ onNext, onSkip }: { onNext: () => void; onSkip: () => void
         Mark this step as done when you&apos;re ready to move on.
       </p>
       <div className="wizard-feature-box" style={{ borderColor: 'rgba(96,165,250,0.15)', background: 'rgba(96,165,250,0.06)' }}>
-        <Feature icon={<TemplateIcon />} title="Pick a template" desc="Each template gives your agent a different role and skill set (Prometheus, Argus, Atlas…)" />
+        <Feature icon={<TemplateIcon />} title="Start from a template" desc="The custom template lets your agent introduce itself and define its identity with you." />
         <Feature icon={<LinkIcon />} title="Get a URL" desc="Your agent gets its own port — access its Control UI from the dashboard." />
         <Feature icon={<ConfigIcon />} title="Automatic config" desc="Provider keys, gateway sync, and model selection are handled for you." />
       </div>
