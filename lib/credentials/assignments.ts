@@ -1,3 +1,4 @@
+import { storedErrorText } from '../command-error';
 import { openCredentialsDb } from './db';
 import { ASSIGNMENT_MODES, type AssignmentMode } from './native';
 
@@ -102,7 +103,7 @@ export function recordAssignment(
       e: state.enabled ? 1 : 0,
       m: state.mode ?? 'env',
       s: state.ok ? Date.now() : null,
-      err: state.ok ? null : (state.error ?? 'failed').slice(0, 500),
+      err: state.ok ? null : storedErrorText(state.error ?? 'failed'),
       pend: state.pendingRemoval ? 1 : 0,
     });
   } finally {
@@ -127,7 +128,7 @@ export function setAssignmentError(profileId: string, agentId: string, error: st
   const db = openCredentialsDb(false);
   try {
     db.prepare('UPDATE credential_assignments SET last_error = ? WHERE profile_id = ? AND agent_id = ?')
-      .run(error.slice(0, 500), profileId, agentId);
+      .run(storedErrorText(error), profileId, agentId);
   } finally {
     db.close();
   }

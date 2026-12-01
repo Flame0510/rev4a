@@ -1,7 +1,10 @@
 #!/usr/bin/env node
 /** Execute the real startup hook with offline boundaries and a suspended credential repair. */
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { register as registerLoader } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const modules = {
@@ -35,10 +38,18 @@ const modules = {
   './lib/agent-jobs-maintenance': 'export function pruneLifecycleRows() { return []; }',
 };
 registerLoader('data:text/javascript,' + encodeURIComponent(`
+  import { existsSync } from 'node:fs';
   const modules = ${JSON.stringify(modules)};
   export async function resolve(specifier, context, next) {
     if (context.parentURL?.endsWith('/instrumentation.ts') && modules[specifier]) {
       return { url: 'data:text/javascript,' + encodeURIComponent(modules[specifier]), shortCircuit: true };
+    }
+    if (specifier === '@/lib/db' && context.parentURL?.endsWith('/credentials/db.ts')) {
+      return { url: 'data:text/javascript,export const DB_PATH = "offline";', shortCircuit: true };
+    }
+    if (specifier.startsWith('.') && context.parentURL?.includes('/lib/credentials/')) {
+      const tsFile = new URL(specifier + '.ts', context.parentURL);
+      if (existsSync(tsFile)) return next(tsFile.href, context);
     }
     return next(specifier, context);
   }
@@ -87,3 +98,4 @@ try {
   else process.env.NEXT_RUNTIME = previousRuntime;
   delete globalThis.__credentialStartupTest;
 }
+

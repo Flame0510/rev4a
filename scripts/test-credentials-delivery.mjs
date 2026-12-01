@@ -205,6 +205,50 @@ try {
     assert.equal(state.assignment.enabled, true, 'intent survives for a later consistency pass');
     assert.ok(!state.calls.some((c) => c.input?.includes('"method"')));
   });
+  await test('CLI stderr cannot carry another provider credential into delivery errors or logs', async () => {
+    const otherKey = 'sk-other-fixture';
+    for (const [hasInput, tokenMismatch] of [[false, false], [true, false], [true, true]]) {
+      reset();
+      const ordinary = state.onExec;
+      let fail = true;
+      state.onExec = (call) => {
+        if (hasInput ? call.argv.includes('patch') : call.argv.includes('reload')) {
+          if (!fail) return '';
+          const detail = tokenMismatch ? 'Gateway TOKEN mismatch; ' : '';
+          const stderr = `${detail}openclaw.json; provider key: ${otherKey}\nmore config`;
+          throw new Error(hasInput ? stderr : `docker exec agent-test: exit 1 — ${stderr}`);
+        }
+        if (!hasInput && call.argv.includes('patch')) return '';
+        return ordinary(call);
+      };
+      const { log, warn, error } = console;
+      const lines = [];
+      console.log = console.warn = console.error = (...args) => lines.push(args.join(' '));
+      try {
+        const result = await d.enableAssignment('profile', 'agent-test');
+        assert.equal(result.status, 'error');
+        const stored = state.assignment.lastError;
+        await d.reapplyAssignments('agent-test');
+        assert.deepEqual([
+          result.error.includes(otherKey),
+          stored.includes(otherKey),
+          state.assignment.lastError.includes(otherKey),
+          lines.some((line) => line.includes(otherKey)),
+        ], [false, false, false, false], 'foreign key reached the response, stored error, re-apply error, or log');
+        const expected = tokenMismatch ? 'gateway token mismatch' : 'command output hidden';
+        assert.ok(result.error.endsWith(` — ${expected}`));
+        assert.ok(state.assignment.lastError.endsWith(` — ${expected}`));
+        assert.ok(lines.some((line) => line.includes(expected)), 're-apply failure was logged');
+        if (tokenMismatch) {
+          fail = false;
+          await d.repairCredentialTimeoutsAtStartup();
+          assert.equal(state.assignment.lastError, null);
+          assert.equal(state.assignment.enabled, true);
+          assert.ok(lines.includes(repairedMismatch));
+        }
+      } finally { Object.assign(console, { log, warn, error }); }
+    }
+  });
   await test('consistency pass repairs a failed enabled assignment using the same recovery', async () => {
     reset();
     state.assignment = { profileId: 'profile', enabled: true, mode: 'env', ok: false, error: 'old timeout' };

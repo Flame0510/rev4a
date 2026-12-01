@@ -683,7 +683,7 @@ CREATE TABLE IF NOT EXISTS credential_assignments (
   enabled INTEGER NOT NULL DEFAULT 0,
   mode TEXT NOT NULL DEFAULT 'env', -- 'env' implemented, 'protected' reserved
   synced_at INTEGER,               -- last successful delivery (ms), NULL after a failure
-  last_error TEXT,                 -- redacted message of the last failure
+  last_error TEXT,                 -- last failure with command stderr hidden
   pending_removal INTEGER NOT NULL DEFAULT 0, -- the last switch-off failed; retried at re-apply
   PRIMARY KEY (profile_id, agent_id)
 );
@@ -693,6 +693,18 @@ Added with per-agent credential delivery (additive, created with `IF NOT EXISTS`
 for re-applying delivery after a recreate. Older releases ignore the table. `pending_removal`
 is added to a table created without it by a guarded `ALTER TABLE` at startup. Rows are deleted
 with their credential, and with their agent when the agent is deleted.
+`last_error` never holds agent CLI output (SEC-37): delivery errors hide it
+before they are stored, and an error longer than 500 characters is cut so that
+the `gateway token mismatch` and `timed out or was killed` markers the startup
+repair selects on survive. Schema version 1 (`PRAGMA user_version`): the first
+open of a database written by an earlier release replaces every non-null
+`last_error` once with a fixed text that keeps only those markers, in one
+transaction with the version bump, and logs the count. A failure leaves the
+database at version 0 and the next start tries again. Earlier releases ignore
+`user_version`, so a rollback reads the replaced rows as ordinary text. An error an
+earlier release stores after a rollback is not replaced again on the next upgrade
+(the database is already at version 1); it is overwritten by the next attempt of
+that credential on that agent.
 
 ### `credential_audit_log` — append-only audit trail
 

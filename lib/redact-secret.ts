@@ -34,6 +34,7 @@ export function configErrorSummary(e: unknown): string {
     const kind = typeof name === 'string' && /^(?:[A-Z][A-Za-z0-9]{0,40})?Error$/.test(name) ? name : 'Error';
     const exit = Number.isSafeInteger(status) ? status : Number.isSafeInteger(code) ? code : undefined;
     if (exit !== undefined) return `${kind} (exit ${exit})`;
+    if (code === 'ETIMEDOUT') return `${kind} (timed out)`;
     const cause = dockerExecCause(err?.message);
     return cause ? `${kind} (${cause})` : kind;
   } catch {

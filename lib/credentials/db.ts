@@ -3,6 +3,7 @@ import path from 'path';
 import fs from 'fs';
 import { DB_PATH } from '@/lib/db';
 import { secureDbFiles } from './file-mode';
+import { legacyStoredErrorText } from '../command-error';
 
 // credentials.db lives alongside events.db in the same data directory
 export const CREDENTIALS_DB_PATH =
@@ -66,10 +67,36 @@ function bootstrap(): void {
   if (!cols.some((c) => c.name === 'pending_removal')) {
     db.exec("ALTER TABLE credential_assignments ADD COLUMN pending_removal INTEGER NOT NULL DEFAULT 0");
   }
+  hideLegacyCommandOutput(db);
   db.close();
   // Again after SQLite's first open: a database path that is a symlink to a missing file is
   // created by SQLite itself, under the umask, so it is tightened only now.
   secureDbFiles(CREDENTIALS_DB_PATH);
+}
+
+/**
+ * Schema version 1 (SEC-37): a `last_error` written by an earlier release may quote the agent
+ * CLI's output, which can echo openclaw.json and other providers' keys. Every such row is
+ * replaced once by a fixed text that keeps only the markers the startup repair selects on.
+ * Runs before any read of the process (bootstrap), in one transaction with the version bump, so
+ * a failure changes nothing and the next start tries again. Only `last_error` is written.
+ */
+function hideLegacyCommandOutput(db: Database.Database): void {
+  try {
+    const count = db.transaction(() => {
+      // Read under the write lock: two processes starting together run it once.
+      if ((db.pragma('user_version', { simple: true }) as number) >= 1) return 0;
+      const rows = db.prepare('SELECT profile_id, agent_id, last_error FROM credential_assignments WHERE last_error IS NOT NULL')
+        .all() as { profile_id: string; agent_id: string; last_error: string }[];
+      const write = db.prepare('UPDATE credential_assignments SET last_error = ? WHERE profile_id = ? AND agent_id = ?');
+      for (const row of rows) write.run(legacyStoredErrorText(row.last_error), row.profile_id, row.agent_id);
+      db.pragma('user_version = 1');
+      return rows.length;
+    }).immediate();
+    if (count) console.log(`[credentials] hid command output in ${count} stored errors`);
+  } catch {
+    console.warn('[credentials] stored errors could not be cleaned; retried at the next start');
+  }
 }
 
 // Track whether the full bootstrap (including migrations) has run

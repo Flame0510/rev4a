@@ -5,6 +5,8 @@ import path from 'node:path';
 import { test } from 'node:test';
 import vm from 'node:vm';
 import ts from 'typescript';
+import { ContainerConfigError } from '../lib/container-file-write.ts';
+import { configErrorSummary } from '../lib/redact-secret.ts';
 
 const require = createRequire(import.meta.url);
 
@@ -41,7 +43,8 @@ const syncDefaults = {
   '@/lib/gateway-cli': {},
   '@/lib/model-catalogue': { bundledCatalogueStatus: () => 'available', loadOfferedModels: () => [] },
   '@/lib/container-file': load('lib/container-file.ts', {}),
-  '@/lib/container-file-write': { writeContainerFileAtomic: () => assert.fail('Unexpected atomic write') },
+  '@/lib/container-file-write': { ContainerConfigError, writeContainerFileAtomic: () => assert.fail('Unexpected atomic write') },
+  '@/lib/redact-secret': { configErrorSummary },
   '@/lib/docker-utils': { detectProviderGatewayUrl: () => 'http://fixture.test/api/provider/v1' },
   '@/lib/agent-versions': versions,
   '@/lib/agent-update-state': { activeUpdateAgentIds: () => [] },
@@ -59,6 +62,39 @@ const cases = [
   ['older unsupported version', 'openclaw-agent-base:2026.8.1', '2026.8.1', false],
   ['unknown version', 'locally-built:latest', '', false],
 ];
+
+for (const failure of ['stderr property', 'atomic script message']) {
+  test(`running sync hides foreign keys in a failed write's ${failure}`, async () => {
+    const otherKey = 'sk-other-fixture';
+    const { syncAllAgents } = load('app/api/gateway/sync.ts', {
+      ...syncDefaults,
+      child_process: {
+        execSync: (command) => command.startsWith('docker ps -a') ? `${container}\trunning\tatlas` : '',
+        execFileSync: (_command, args) => {
+          if (args[0] === 'inspect') return supportedImage;
+          if (args[2] === 'cat') return Buffer.from(JSON.stringify(config));
+          assert.equal(args[2], 'rm');
+          return '';
+        },
+      },
+      '@/lib/container-file-write': {
+        ContainerConfigError,
+        writeContainerFileAtomic() {
+          const detail = `openclaw.json contains ${otherKey}\nfollow-up output`;
+          const err = Object.assign(new Error(detail), { status: 1 });
+          if (failure === 'stderr property') err.stderr = Buffer.from(detail);
+          throw err;
+        },
+      },
+    });
+    const outcome = await syncAllAgents();
+    assert.equal(outcome.ok, false);
+    assert.equal(outcome.failed.length, 1);
+    assert.equal(outcome.failed[0].error.includes(otherKey), false);
+    assert.equal(outcome.summary.includes(otherKey), false);
+    assert.equal(outcome.failed[0].error, 'Error (exit 1)');
+  });
+}
 
 for (const [name, image, lastVersion, shouldClean] of cases) {
   test(`sync ${shouldClean ? 'removes' : 'preserves'} legacy files for ${name}`, async () => {
@@ -84,6 +120,7 @@ for (const [name, image, lastVersion, shouldClean] of cases) {
         },
       },
       '@/lib/container-file-write': {
+        ContainerConfigError,
         writeContainerFileAtomic(name, path, input, options) {
           assert.equal(name, container);
           assert.equal(path, configPath);
