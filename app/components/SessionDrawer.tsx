@@ -53,7 +53,7 @@ export default function SessionDrawer({ sessionId, onClose }: SessionDrawerProps
   const [detail, setDetail] = useState<SessionDetail | null>(null);
   const isMobile = useResponsive('md');
 
-  // ── Drag-to-close per bottom sheet mobile ─────────────────────────────
+  // ── Drag-to-close for the mobile bottom sheet ────────────────────────
   const dragStartY = useRef<number | null>(null);
   const sheetRef = useRef<HTMLElement>(null);
 
@@ -79,6 +79,13 @@ export default function SessionDrawer({ sessionId, onClose }: SessionDrawerProps
       sheetRef.current.style.transform = 'translateY(0)';
     }
     dragStartY.current = null;
+  };
+
+  const onDragCancel = () => {
+    dragStartY.current = null;
+    if (!sheetRef.current) return;
+    sheetRef.current.style.transition = 'transform 0.25s ease';
+    sheetRef.current.style.transform = 'translateY(0)';
   };
 
   useEffect(() => {
@@ -143,7 +150,6 @@ export default function SessionDrawer({ sessionId, onClose }: SessionDrawerProps
         color: 'var(--text)',
         padding: '20px 14px 28px',
         transition: 'transform 0.25s ease',
-        touchAction: 'none',
       } : {
         position: 'fixed',
         right: 0,
@@ -161,9 +167,11 @@ export default function SessionDrawer({ sessionId, onClose }: SessionDrawerProps
     >
       {isMobile && (
         <div
+          className="session-drawer__drag-handle"
           onTouchStart={onDragStart}
           onTouchMove={onDragMove}
           onTouchEnd={onDragEnd}
+          onTouchCancel={onDragCancel}
           style={{ display: 'flex', justifyContent: 'center', marginBottom: 12, marginTop: -8, padding: '8px 0', cursor: 'grab' }}>
           <div style={{ width: 36, height: 4, borderRadius: 2, background: 'var(--border)' }} />
         </div>
