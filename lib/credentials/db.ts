@@ -81,6 +81,16 @@ function bootstrap(): void {
  * Runs before any read of the process (bootstrap), in one transaction with the version bump, so
  * a failure changes nothing and the next start tries again. Only `last_error` is written.
  */
+let legacyErrorsHidden = false;
+
+/**
+ * False until the cleanup below has run (or was already recorded) in this process. While it is
+ * false, readers show every stored error in its hidden form (`legacyStoredErrorText`).
+ */
+export function storedErrorsClean(): boolean {
+  return legacyErrorsHidden;
+}
+
 function hideLegacyCommandOutput(db: Database.Database): void {
   try {
     const count = db.transaction(() => {
@@ -93,9 +103,10 @@ function hideLegacyCommandOutput(db: Database.Database): void {
       db.pragma('user_version = 1');
       return rows.length;
     }).immediate();
+    legacyErrorsHidden = true;
     if (count) console.log(`[credentials] hid command output in ${count} stored errors`);
   } catch {
-    console.warn('[credentials] stored errors could not be cleaned; retried at the next start');
+    console.warn('[credentials] stored errors could not be cleaned; they are shown hidden and the cleanup is retried at the next start');
   }
 }
 

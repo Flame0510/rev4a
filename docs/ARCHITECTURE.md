@@ -504,8 +504,10 @@ the rules for anything you touch, not as a description of the whole tree:
 - **A rejection carries `stderr`, never the command.** Node's own message is
   `Command failed: <argv…>`, which reproduces whatever was interpolated into the
   script. `dockerExec` replaces it with `docker exec <container>: <cause> —
-  <stderr>`, because these messages travel: `syncProfileToAgents` puts one into
-  `SyncResult.error` and the sync route returns it to the browser.
+  <stderr>`. Callers whose messages travel hide that stderr before they store or
+  return it: credential delivery (`execFor` in `lib/credentials/delivery.ts`) and the
+  Gateway sync go through `lib/command-error.ts` (SEC-37), so `SyncResult.error` and
+  `last_error` keep only the cause and a fixed classification.
 
 `dockerExecWithInput` uses `spawn` rather than `execFile` because
 `promisify(exec)` silently ignores an `input` option: the process starts, stdin
