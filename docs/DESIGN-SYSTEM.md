@@ -2,7 +2,7 @@
 
 Source of truth: `app/design-system.ts` + CSS tokens in `app/globals.css`.
 
-> **Last updated:** 2026-11-17
+> **Last updated:** 2026-12-01
 
 ---
 
@@ -28,7 +28,26 @@ Centralized in `app/design-system.ts` as `Breakpoint` object and exposed via the
 --bp-xxl: 1400px;
 ```
 
-Use the CSS custom property in `@media` queries, not raw pixel values.
+Use the corresponding literal values in CSS media conditions. Custom properties resolve in declarations.
+
+## Shell layout tokens
+
+The shell sets these properties in `app/globals.css`. The mobile dashboard range ends below 768 px.
+
+| Token | Value |
+|---|---|
+| `--shell-top` | 48 px for the mobile dashboard top bar row, otherwise 0 |
+| `--shell-bottom-nav` | 54 px for the mobile dashboard navigation box, otherwise 0. The box includes its safe-area padding. |
+| `--shell-safe-top`, `--shell-safe-bottom` | Mobile device safe insets from `env()`, 0 on desktop |
+| `--shell-top-space`, `--shell-bottom-space` | Chrome size plus the corresponding safe inset |
+| `--float-size` | 44 px trigger height |
+| `--float-gap` | 16 px above the nav box on the mobile dashboard, 24 px elsewhere. If the safe inset exceeds the nav box, the launchers sit above the inset. |
+| `--floating-band` | Gap plus trigger height, 60 px on the mobile dashboard and 68 px elsewhere |
+| `--floating-clearance` | One floating band when PULSE is enabled or mobile Wizard is visible, otherwise 0 |
+
+With zero safe insets the mobile launchers sit 70 px from the bottom and their top is 114 px from the bottom. Flow uses the clearance as end padding. Surface reserves it below the page.
+
+UX-19 tracks the mobile navigation's reduced inner height with large bottom insets and the legacy content's flat 48 px top reservation when the top bar grows by the top inset. These cases are pending adoption of `viewport-fit=cover`.
 
 ## Visual language
 

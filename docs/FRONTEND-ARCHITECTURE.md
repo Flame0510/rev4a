@@ -1,6 +1,6 @@
 # Rev4a Frontend Architecture
 
-> **Last updated:** 2026-11-27
+> **Last updated:** 2026-12-01
 
 ## Layering
 
@@ -178,7 +178,7 @@ Rev4a uses Bootstrap v5 breakpoint categories as project-wide tokens, declared i
 
 Rules:
 
-1. Prefer breakpoint tokens over raw pixel values.
+1. Use breakpoint tokens in JavaScript and their corresponding literal values in CSS media conditions.
 2. New responsive behavior should map to Bootstrap categories (`sm`, `md`, `lg`, ...), not ad-hoc thresholds.
 3. When an exception is needed, express it relative to a token and document why.
 
@@ -399,9 +399,17 @@ For every new/changed page:
 4. Business logic stays in `lib`/API routes; UI consumes typed payloads.
 5. If a pattern is introduced, name it and keep it in `lib/patterns` or `app/components/ui`.
 
-## Scrolling on a phone (Agents page)
+## Shell layout and scrolling
 
-`.app-shell__content` is a bounded flex column (100svh minus the top bar and the bottom navigation). A page inside it must give its root `flex: 1; min-height: 0; overflow: hidden` and have **one** scrolling region (`flex: 1; min-height: 0; overflow-y: auto`); a root without `min-height: 0` grows with its content and the inner scroller never gets a bounded height, so nothing scrolls. Never use `100dvh` inside the shell: it ignores the top bar and the navigation. On /agents (phone) the header and filter row stay fixed; banners, the Gateway Token form and the list scroll together, in that order (the form scrolls away and the list gets the screen). The detail keeps its BACK header fixed and scrolls banners and panel together. `node scripts/ui-check-agents-mobile.mjs` checks this in a browser against a running instance (see its header for the environment variables).
+`lib/shell-policy.js` defines each route's layout, dashboard chrome, client guard, and Wizard and PULSE launchers. Add an explicit policy when adding a page. The policy test compares the entries with App Router pages. Unrecognized paths use guarded dashboard flow with both launchers enabled. The server proxy continues to handle server-side authentication.
+
+- **Flow** is the default for ordinary routes. Shell `main` scrolls vertically and contains overscroll. Its inner wrapper fills the available height and adds real end space for the visible launchers. The scroller uses the same clearance for scroll padding. Page roots and loading states use normal content sizing. Containers is the first flow route.
+- **Surface** is for routes with independently scrolling panes. Declare it in the policy and use a bounded flex root with `flex: 1; min-height: 0`. Use `min-height: 0; overflow-y: auto` for the panes that scroll. The shell's `main` clips overflow and reserves launcher clearance outside the page's area. The browser check exercises a two-pane fixture.
+- **Legacy** is the migration state for existing routes. Dashboard pages retain their own scrolling and receive the corrected mobile navigation reservation. Agents keeps its list and detail scrollers with fixed local headers. Skills bounds its list pane whenever its `lg` responsive hook selects the column layout. Login, Setup and Wizard keep their full-page rendering.
+
+The document and shell share the same height, `100svh` below 768 px and `100dvh` at desktop widths. The shell sets the top bar, bottom navigation, safe insets and launcher spacing using [layout tokens](DESIGN-SYSTEM.md#shell-layout-tokens). Dashboard banners sit below the fixed mobile top bar. A page root never sets a viewport height or adds its own bottom navigation padding.
+
+`node scripts/ui-check-shell-scroll.mjs` checks the scroll end, the lowest rendered focusable control per scroll owner, and the Version Banner at phone and desktop sizes on a running instance. A flow page with scrolling confined to a nested pane fails. Legacy geometry is reported for migration. `node scripts/ui-check-agents-mobile.mjs` checks the Agents list and detail paths against the measured navigation and launcher positions.
 
 ### Version-aware resources and restore status
 `MemoryLimitPicker` accepts an optional actual `openclawVersion` and

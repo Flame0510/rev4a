@@ -289,13 +289,12 @@ export default function SkillsPage() {
 
         <div style={{ display: 'flex', flexDirection: isMobile ? 'column' : 'row', flex: 1, overflow: 'hidden' }}>
           {/* Side panel */}
-          <ListContainer style={{
+          <ListContainer className={isMobile ? 'skills-list-pane--column' : undefined} style={{
             width: isMobile ? '100%' : 320,
             borderRight: isMobile ? 'none' : '1px solid var(--border)',
             borderBottom: isMobile ? '1px solid var(--border)' : 'none',
             display: isMobile && mobileStep !== 1 ? 'none' : 'flex',
             flexDirection: 'column',
-            flexShrink: 0,
           }}>
             <div className="ui-filter-bar" style={{ borderBottom: '1px solid var(--border)', padding: '8px 12px' }}>
               {filters.map(f => (
@@ -331,7 +330,7 @@ export default function SkillsPage() {
               />
             </div>
 
-            <div style={{ flex: 1, overflowY: 'auto' }}>
+            <div className="skills-list-pane__items">
               {loading && <LoadingState />}
               {!loading && error && <ErrorState message={error} />}
               {!loading && !error && filtered.length === 0 && (

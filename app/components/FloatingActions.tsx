@@ -1,8 +1,8 @@
 'use client';
 
-import { usePathname } from 'next/navigation';
 import PulseChat from './PulseChat';
 import WizardButton from './WizardButton';
+import { getShellPolicy } from '@/lib/shell-policy.js';
 
 /**
  * FloatingActions
@@ -11,23 +11,17 @@ import WizardButton from './WizardButton';
  * - WizardButton (left)
  * - PulseChat (right)
  *
- * Hidden on login, setup, and /wizard full-page.
+ * The shell policy controls which launchers are available on each route.
  */
-export default function FloatingActions() {
-  const pathname = usePathname();
+export default function FloatingActions({ pathname }: { pathname: string }) {
+  const { wizard, pulse } = getShellPolicy(pathname);
 
-  if (pathname === '/login' || pathname === '/setup' || pathname === '/wizard') {
-    return null;
-  }
+  if (!wizard && !pulse) return null;
 
   return (
     <div className="floating-actions">
-      <div className="floating-actions__left">
-        <WizardButton />
-      </div>
-      <div className="floating-actions__right">
-        <PulseChat />
-      </div>
+      {wizard && <div className="floating-actions__left"><WizardButton /></div>}
+      {pulse && <div className="floating-actions__right"><PulseChat /></div>}
     </div>
   );
 }

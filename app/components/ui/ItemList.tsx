@@ -16,19 +16,13 @@ interface ListItemSeparatorProps {
 
 interface ListContainerProps {
   children: ReactNode;
+  className?: string;
   style?: React.CSSProperties;
 }
 
-export function ListContainer({ children, style }: ListContainerProps) {
+export function ListContainer({ children, className = '', style }: ListContainerProps) {
   return (
-    <div
-      style={{
-        borderRight: '1px solid var(--border)',
-        overflow: 'auto',
-        flexShrink: 0,
-        ...style,
-      }}
-    >
+    <div className={`ui-list-container ${className}`} style={style}>
       {children}
     </div>
   );

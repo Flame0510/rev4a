@@ -27,8 +27,6 @@ const BASE = (process.env.REV4A_BASE_URL || 'http://localhost:3750').replace(/\/
 const COOKIE = process.env.REV4A_COOKIE || '';
 const SHOTS = path.resolve(process.env.REV4A_SHOTS || './ui-check-shots');
 const CHANNEL = process.env.PW_CHANNEL || 'chrome';
-const BOTTOM_NAV = 72; // .app-shell__content padding-bottom on a phone (without the safe area)
-
 if (!COOKIE) { console.error('REV4A_COOKIE is required (the rev4a_token cookie value).'); process.exit(2); }
 fs.mkdirSync(SHOTS, { recursive: true });
 
@@ -85,30 +83,40 @@ async function scrollToEnd(page) {
   await page.waitForTimeout(150);
 }
 
-/** Last child of the scroller must end inside the scroller once scrolled to the end. */
-async function lastChildInView(page, label) {
-  const r = await page.evaluate(() => {
-    const el = document.querySelector('[data-ui-check-scroller]');
-    const box = el.getBoundingClientRect();
-    const last = [...el.children].filter((c) => c.getBoundingClientRect().height > 0).pop();
-    const lb = last.getBoundingClientRect();
-    return { lastBottom: lb.bottom, boxBottom: box.bottom };
+async function checkBottomNavigation(page, label) {
+  const { bottom, navTop, fits } = await page.evaluate(() => {
+    const bottom = document.querySelector('[data-ui-check-scroller]').getBoundingClientRect().bottom;
+    const nav = document.querySelector('.mobile-bottom-nav');
+    const navTop = nav?.checkVisibility() ? nav.getBoundingClientRect().top : null;
+    return { bottom, navTop, fits: navTop !== null && bottom <= navTop + 1 };
   });
-  check(r.lastBottom <= r.boxBottom + 1, `${label}: last element ends inside the scroll region (${Math.round(r.lastBottom)} <= ${Math.round(r.boxBottom)})`);
-  // Nothing may be covered by the floating Wizard / Pulse buttons at the end of the scroll.
-  const cover = await page.evaluate(() => {
+  check(fits, `${label} region ends above the bottom navigation (${Math.round(bottom)} <= ${navTop === null ? 'nav missing' : Math.round(navTop)})`);
+}
+
+/** Last child must fit inside the scroll region and clear the floating buttons. */
+async function lastChildInView(page, label) {
+  const { lastBottom, boxBottom, launchers, hits } = await page.evaluate(() => {
     const el = document.querySelector('[data-ui-check-scroller]');
     const last = [...el.children].filter((c) => c.getBoundingClientRect().height > 0).pop();
     const b = last.getBoundingClientRect();
+    const launchers = [...document.querySelectorAll('.floating-actions .ochat__trigger')]
+      .filter((button) => {
+        if (!button.checkVisibility({ visibilityProperty: true })) return false;
+        const rect = button.getBoundingClientRect();
+        return Math.min(b.right, rect.right) - Math.max(b.left, rect.left) > 1
+          && Math.min(b.bottom, rect.bottom) - Math.max(b.top, rect.top) > 1;
+      }).map((button) => button.getAttribute('aria-label') || button.textContent.trim());
     const hits = [];
     for (const [fx, fy] of [[0.1, 0.5], [0.5, 0.5], [0.9, 0.5], [0.1, 0.9], [0.9, 0.9]]) {
       const x = b.left + b.width * fx, y = b.top + b.height * fy;
       const top = document.elementFromPoint(x, y);
       if (top && !(top === last || last.contains(top))) hits.push({ x: Math.round(x), y: Math.round(y), by: (top.className && String(top.className)) || top.tagName });
     }
-    return hits;
+    return { lastBottom: b.bottom, boxBottom: el.getBoundingClientRect().bottom, launchers, hits };
   });
-  check(cover.length === 0, `${label}: last element is not covered by floating buttons${cover.length ? ' ' + JSON.stringify(cover) : ''}`);
+  check(lastBottom <= boxBottom + 1, `${label}: last element ends inside the scroll region (${Math.round(lastBottom)} <= ${Math.round(boxBottom)})`);
+  const covers = [...launchers, ...hits];
+  check(covers.length === 0, `${label}: last element is clear of floating buttons${covers.length ? ' ' + JSON.stringify(covers) : ''}`);
 }
 
 async function run(page, vp) {
@@ -151,7 +159,7 @@ async function run(page, vp) {
 
     check(await useScroller(page, 'agents-list-scroll'), 'the list sits in the agents-list-scroll region');
     const before = await metrics(page);
-    check(before.bottom <= vp.height - BOTTOM_NAV + 2, `list region ends above the bottom navigation (${Math.round(before.bottom)} <= ${vp.height - BOTTOM_NAV})`);
+    await checkBottomNavigation(page, 'list');
     if (before.scrollHeight > before.clientHeight + 1) {
       await wheelScroll(page);
       const after = await metrics(page);
@@ -190,7 +198,7 @@ async function run(page, vp) {
     await page.screenshot({ path: path.join(SHOTS, `${vp.name}-detail-top.png`) });
     check(detailOk, 'detail scroll region found');
     const d0 = await metrics(page);
-    check(d0.bottom <= vp.height - BOTTOM_NAV + 2, `detail region ends above the bottom navigation (${Math.round(d0.bottom)} <= ${vp.height - BOTTOM_NAV})`);
+    await checkBottomNavigation(page, 'detail');
     if (d0.scrollHeight > d0.clientHeight + 1) {
       await wheelScroll(page);
       const d1 = await metrics(page);

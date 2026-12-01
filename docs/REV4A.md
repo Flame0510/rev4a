@@ -16,6 +16,7 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 - Removed the `atlas`, `argus`, and `prometheus` templates (UX-15). The template system still discovers template directories and copies their files at creation. Create API requests that pass a removed name in `template` receive the existing HTTP 400 “Template … not found” response. Existing agents created from these templates keep working with their copied workspace files.
 - Create Agent can skip the Gateway model so you can connect a ChatGPT or Claude subscription after deployment (UX-14).
 - Create waits up to 300 s for the Gateway on every host, detects exits and active restarts early, keeps a Gateway that has recovered, saves the Gateway's last output to a private file in `create-failures/` before cleanup (never to the server log), and reports host CPU saturation on Linux (BUG-47).
+- Containers scrolls in the dashboard shell, with space to reach its last row above the floating buttons. On phones the update banner is tappable below the top bar, and session details can be panned while the handle still swipes the drawer closed. The Skills list scrolls through its last row across the column layout. The mobile bottom reservation follows the navigation height plus the safe inset, and desktop PULSE sits at its standard height on narrow windows (UX-16).
 
 ## 1.36.0 — Agent command output kept out of errors, saves that cannot be truncated
 

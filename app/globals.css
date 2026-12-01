@@ -95,13 +95,34 @@ html, body { height: 100%; height: 100dvh; background: var(--bg); color: var(--t
 
 /* ── APP SHELL ─────────────────────────────────────────────────── */
 .app-shell {
+  --shell-top: 0px;
+  --shell-bottom-nav: 0px;
+  --shell-safe-top: 0px;
+  --shell-safe-bottom: 0px;
+  --shell-top-space: calc(var(--shell-top) + var(--shell-safe-top));
+  --shell-bottom-space: calc(var(--shell-bottom-nav) + var(--shell-safe-bottom));
+  --float-size: 44px;
+  --float-gap: 24px;
+  --floating-band: calc(var(--float-gap) + var(--float-size));
+  --floating-clearance: 0px;
   display: flex;
   flex-direction: column;
-  height: 100vh;
-  height: 100dvh;
-  max-height: 100dvh;
+  height: 100%;
+  padding-top: var(--shell-top-space);
+  padding-bottom: var(--shell-bottom-space);
   overflow: hidden;
 }
+
+.app-shell[data-pulse="true"] { --floating-clearance: var(--floating-band); }
+
+/* Keep legacy page sizing. A present banner takes the top reservation above the body. */
+.app-shell[data-layout="legacy"] { padding: 0; }
+.app-shell[data-layout="legacy"] .app-shell__content {
+  padding-top: var(--shell-top);
+  padding-bottom: var(--shell-bottom-space);
+}
+.app-shell[data-layout="legacy"] > .update-banner { margin-top: var(--shell-top-space); }
+.app-shell[data-layout="legacy"] > .update-banner + .app-shell__body .app-shell__content { padding-top: 0; }
 
 .app-shell__body {
   flex: 1;
@@ -115,6 +136,22 @@ html, body { height: 100%; height: 100dvh; background: var(--bg); color: var(--t
   overflow: hidden;
   display: flex;
   flex-direction: column;
+}
+
+.app-shell[data-layout="flow"] .app-shell__content {
+  display: block;
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+  scroll-padding-bottom: var(--floating-clearance);
+}
+.app-shell__flow {
+  display: flex;
+  flex-direction: column;
+  min-height: 100%;
+  padding-bottom: var(--floating-clearance);
+}
+.app-shell[data-layout="surface"] .app-shell__content {
+  padding-bottom: var(--floating-clearance);
 }
 
 /* ── SIDEBAR ────────────────────────────────────────────────────── */
@@ -249,26 +286,34 @@ html, body { height: 100%; height: 100dvh; background: var(--bg); color: var(--t
   right: 0;
   z-index: 190;
   background: var(--color-bg-900);
-  border-bottom: 1px solid var(--color-border-700);
   flex-direction: column;
-  padding-top: env(safe-area-inset-top, 0px);
+  padding-top: var(--shell-safe-top);
 }
 
 .mobile-topbar--open {
-  max-height: calc(100dvh - 54px - env(safe-area-inset-bottom, 0px));
+  max-height: calc(100dvh - var(--shell-bottom-space));
   overflow-y: auto;
   box-shadow: 0 12px 32px rgba(0,0,0,0.4);
   border-bottom: 1px solid var(--color-border-700);
 }
 
 .mobile-topbar__row {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  height: 48px;
+  height: var(--shell-top);
   padding-left: 0;
   padding-right: 0;
   flex-shrink: 0;
+}
+
+.mobile-topbar__row::after {
+  content: '';
+  position: absolute;
+  inset: auto 0 0;
+  border-bottom: 1px solid var(--color-border-700);
+  pointer-events: none;
 }
 
 .mobile-topbar__brand {
@@ -328,26 +373,31 @@ html, body { height: 100%; height: 100dvh; background: var(--bg); color: var(--t
 .mobile-drawer__backdrop {
   position: fixed;
   inset: 0;
-  top: calc(48px + env(safe-area-inset-top, 0px));
+  top: var(--shell-top-space);
   background: rgba(0,0,0,0.55);
   z-index: 189;
 }
 
 /* ── RESPONSIVE ─────────────────────────────────────────────────── */
-@media (max-width: 767px) {
+@media (width < 768px) {
   html, body { height: 100svh; }
-  .app-shell { height: 100svh; max-height: 100svh; }
+  .app-shell {
+    --shell-safe-top: env(safe-area-inset-top, 0px);
+    --shell-safe-bottom: env(safe-area-inset-bottom, 0px);
+  }
+  .app-shell[data-chrome="dashboard"] {
+    --shell-top: 48px;
+    --shell-bottom-nav: 54px;
+    --float-gap: 16px;
+  }
+  .app-shell[data-wizard="true"] { --floating-clearance: var(--floating-band); }
   .sidebar--desktop { display: none !important; }
   .mobile-topbar { display: flex; }
   .app-shell__body {
     width: 100%;
     flex-direction: column;
   }
-  .app-shell__content {
-    width: 100%;
-    padding-top: 48px;
-    padding-bottom: calc(72px + env(safe-area-inset-bottom, 0px));
-  }
+  .app-shell__content { width: 100%; }
 }
 
 /* ── DASHBOARD CLIENT CLASSES ──────────────────────────────────── */
@@ -628,6 +678,18 @@ html, body { height: 100%; height: 100dvh; background: var(--bg); color: var(--t
 
 /* Rev4a UI system primitives */
 .ui-page { min-height: 100%; background: var(--bg); color: var(--text); padding: 24px 20px 40px; overflow: auto; }
+.app-shell__flow > .ui-page { min-height: 0; overflow: visible; }
+.containers-page { margin: 0 auto; max-width: 1080px; padding: 16px; }
+.containers-page[aria-busy="true"] { width: 100%; }
+.ui-list-container { border-right: 1px solid var(--border); overflow: auto; flex-shrink: 0; }
+.skills-list-pane__items { flex: 1; overflow-y: auto; }
+.skills-list-pane--column { flex: 1; min-height: 0; overflow: hidden; }
+.skills-list-pane--column .skills-list-pane__items {
+  min-height: 0;
+  padding-bottom: var(--floating-clearance);
+  scroll-padding-bottom: var(--floating-clearance);
+}
+.session-drawer__drag-handle { touch-action: none; }
 .ui-page__inner { margin: 0 auto; display: flex; flex-direction: column; gap: 18px; }
 .ui-page-header { display: flex; justify-content: space-between; gap: 12px; align-items: flex-start; flex-wrap: wrap; }
 .ui-eyebrow, .ui-kicker { font-size: 10px; letter-spacing: 0.12em; text-transform: uppercase; color: var(--text-dim); }
@@ -801,7 +863,8 @@ html, body { height: 100%; height: 100dvh; background: var(--bg); color: var(--t
 /* ── Floating actions container (Wizard + Pulse) ──────────────── */
 .floating-actions {
   position: fixed;
-  bottom: 24px;
+  /* The nav box already includes its safe inset. Keep the launcher aligned with the panel. */
+  bottom: calc(max(var(--shell-bottom-nav), var(--shell-safe-bottom)) + var(--float-gap));
   left: 24px;
   right: 24px;
   z-index: 9000;
@@ -826,12 +889,13 @@ html, body { height: 100%; height: 100dvh; background: var(--bg); color: var(--t
 }
 
 .floating-actions__right {
+  margin-left: auto;
   pointer-events: auto;
   display: flex;
 }
 
 /* Wizard visible only on mobile (sidebar handles it on desktop) */
-@media (min-width: 768px) {
+@media (width >= 768px) {
   .floating-actions__left { display: none; }
 }
 
@@ -891,23 +955,16 @@ html, body { height: 100%; height: 100dvh; background: var(--bg); color: var(--t
 
 @media (max-width: 640px) {
   .floating-actions {
-    bottom: 16px;
     left: 16px;
     right: 16px;
-  }
-}
-
-@media (max-width: 900px) {
-  .floating-actions {
-    bottom: 70px !important;
   }
 }
 
 /* ── PulseChat widget ──────────────────────────────────────────── */
 .ochat__trigger {
   position: static;
-  width: 44px;
-  height: 44px;
+  width: var(--float-size);
+  height: var(--float-size);
   background: var(--bg2);
   color: var(--violet);
   cursor: pointer;
@@ -1490,15 +1547,15 @@ html, body { height: 100%; height: 100dvh; background: var(--bg); color: var(--t
   display: none;
 }
 
-@media (max-width: 767px) {
+@media (width < 768px) {
   .mobile-bottom-nav {
     display: flex;
     position: fixed;
     bottom: 0;
     left: 0;
     right: 0;
-    height: 54px;
-    padding-bottom: env(safe-area-inset-bottom, 0px);
+    height: var(--shell-bottom-nav);
+    padding-bottom: var(--shell-safe-bottom);
     background: var(--color-bg-900, #0d0d0d);
     border-top: 1px solid var(--color-border-700, #2a2a2a);
     z-index: 250;
@@ -1563,13 +1620,9 @@ html, body { height: 100%; height: 100dvh; background: var(--bg); color: var(--t
     letter-spacing: 0.3px;
     white-space: nowrap;
   }
+}
 
-  /* Bottom padding so content is not covered — handled by .app-shell__content */
-
-  /* Chat button raised above the bottom navbar */
-  .ochat__trigger {
-    bottom: 70px !important;
-  }
+@media (max-width: 767px) {
   .ochat__panel {
     bottom: 124px !important;
   }
@@ -1647,6 +1700,15 @@ html, body { height: 100%; height: 100dvh; background: var(--bg); color: var(--t
   gap: 8px;
   align-items: center;
   flex-shrink: 0;
+}
+@media (width < 768px) {
+  .update-banner__inner {
+    height: auto;
+    min-height: 48px;
+    flex-wrap: wrap;
+    padding-block: 8px;
+  }
+  .update-banner__text { flex: 1 1 160px; }
 }
 
 /* ── Switch ──────────────────────────────────────────────────── */
