@@ -1,6 +1,6 @@
 # Rev4a — VPS Dashboard
 
-> **Last updated:** 2026-11-27
+> **Last updated:** 2026-12-01
 
 A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
@@ -13,16 +13,27 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
 ## Unreleased
 
-- macOS is documented for personal use (CONNECT.md → Run on macOS: no sudo, Node.js from Homebrew or nvm, Docker Desktop, no service, ports kept local on a laptop). `rev4a serve` warns when it runs as root on macOS, where the data would go to root's home and Docker Desktop is usually unreachable; it still starts.
 - Errors on the Credentials and Gateway pages no longer show the agent CLI's output, which could quote other providers' keys from `openclaw.json` (SEC-37). Errors stored by earlier releases are replaced once, at the first start, by "The last attempt failed; its details were hidden by an update": switch the credential on or off again to see the current error. After a rollback to an earlier release, errors that release stores are not cleaned by the next update; the next attempt replaces them.
-- Create keeps the new agent and shows a warning with a recovery action when post-start model configuration, runtime settings, or the Gateway provider write fails (BUG-31).
+
+## 1.35.0 — Config files that survive a failed write, honest Create, macOS for personal use
+
 - A running agent's openclaw.json is no longer left half-written: model saves, Create, Telegram and Sync All write a temporary file, check its size and rename it over the old one, so a failed write keeps the previous config. On a stopped agent Sync All still copies the file, then reads it back: it restores the previous file only when the copy left it damaged, leaves a complete newer file in place (the agent was started during the sync) and reports a read-back or restore it could not complete. Container skill files are written the same way; a new one is created with mode 0600, and a skill whose SKILL.md is a symlink or not a regular file is refused instead of written through (BUG-44).
+- Create keeps the new agent and shows a warning with a recovery action when post-start model configuration, runtime settings, or the Gateway provider write fails (BUG-31).
+- macOS is documented for personal use (CONNECT.md → Run on macOS: no sudo, Node.js from Homebrew or nvm, Docker Desktop, no service, ports kept local on a laptop). `rev4a serve` warns when it runs as root on macOS, where the data would go to root's home and Docker Desktop is usually unreachable; it still starts.
+
+## 1.34.0 — Safer key store, honest sign-outs, memory refusals you can act on
 
 - Gateway never rewrites an unreadable provider-keys.json: its keys are ignored, saving answers 409 and the setup wizard shows the error on the providers step; key saves are atomic (BUG-40).
 - Claude disconnect succeeds only on a proven sign-out; an unreadable sign-in state fails the job and keeps Disconnect offered (BUG-41).
 - Setup logs and model-save errors never quote openclaw.json; the Agents model panel reports a save whose read-back does not match (SEC-36, BUG-42).
 - The create page checks Docker memory before Create, and a refused Create or Update explains the numbers and what to do (UX-12).
+
+## 1.33.1 — Pulse explains what it needs
+
 - When the Gateway offers no models, PULSE explains its API key requirement and links to Gateway. Chat becomes available as soon as the catalogue offers a model.
+
+## 1.33.0 — Use your ChatGPT or Claude subscription without any API key
+
 - Connecting ChatGPT or Claude on Subscriptions automatically sets the first model for an agent with no primary or fallbacks. Closing the Claude dialog before it reports the connection skips this step (the agent stays in "No model"; Use Claude from its card finishes it); when the agent cannot be read right after the sign-in, the row says so with a link to the Model section.
 
 ## 1.32.1 — Public repository, token-free publishing
