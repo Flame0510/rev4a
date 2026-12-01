@@ -20,7 +20,7 @@ const PAGE_CONTEXT: Record<string, PageContext> = {
   '/': {
     title: 'Dashboard',
     description: 'Main overview with live session list, cost summary by model, health cards for Rev4a\'s own runtime, cron and lineage, and a real-time event feed. The Machine card shows the server\'s CPU, RAM and fullest disk right now, coloured past a threshold, with a link to the System page.',
-    actions: ['Click any session row to open the Session Drawer for full details and recent actions', 'See what the agents spent today, by model (the Costs page has 7 and 30 days)', 'See live events as they happen', 'Take a screenshot of the dashboard (mobile)'],
+    actions: ['Click any session row to open the Session Drawer for full details and recent actions', 'See what the agents spent today, by model (the Costs page has 7 and 30 days)', 'See live events as they happen', 'Take a screenshot of the dashboard'],
     hints: 'The Session Drawer shows the recent actions of any session — just click a row.',
   },
   '/agents': {
@@ -32,7 +32,7 @@ const PAGE_CONTEXT: Record<string, PageContext> = {
   '/agents/create': {
     title: 'Create Agent',
     description: 'Wizard to create a new agent from a template. You can deploy even if you have no Gateway API keys or offered models.',
-    actions: ['Browse available agent templates', 'Name your agent and select a model if one is available', 'Set an optional port range (auto-assigned by default)', 'Pick an optional memory limit (No limit, 1.5 to 16 GB, or a custom size in GB)', 'Review the Memory check and use Check again if needed', 'Create the agent and start it immediately', 'For an agent without a model, click Set up the model and connect ChatGPT or Claude (Experimental), or add an API key in the Gateway', 'When Create shows Agent created with warnings, the agent was kept: use Check the model for a config warning, Open the agent then Recreate for a runtime warning, Open Gateway then Sync All Agents for a provider warning'],
+    actions: ['Browse available agent templates', 'Name your agent and select a model if one is available, or turn on No model — I will use a subscription to set it up after deployment', 'Set an optional port range (auto-assigned by default)', 'Pick an optional memory limit (No limit, 1.5 to 16 GB, or a custom size in GB)', 'Review the Memory check and use Check again if needed', 'Create the agent and start it immediately', 'For an agent without a model, click Set up the model and connect ChatGPT or Claude (Experimental), or add an API key in the Gateway', 'When Create shows Agent created with warnings, the agent was kept: use Check the model for a config warning, Open the agent then Recreate for a runtime warning, Open Gateway then Sync All Agents for a provider warning'],
     hints: 'Templates provide pre-built agent configurations. A memory refusal shows a breakdown of the new agent, other reservations, and Docker headroom. Use Check again after a refusal or when the check is unavailable. The server checks admission again on Create. OpenClaw 2026.10.10 refuses a limit below 4 GB on Create. On OpenClaw 2026.9.x the picker warns below 2 GB. The memory limit is optional and can be changed in the RESOURCES section of the agent panel. The wizard preselects the first offered model when the catalogue has one. The Model section in the agent panel lets you choose a primary and fallbacks. After saving any key in Gateway from the setup flow, click Back to the agent\'s model to select one.',
   },
   '/gateway': {

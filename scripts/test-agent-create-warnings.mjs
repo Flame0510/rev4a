@@ -66,10 +66,13 @@ function loadAgentSetup({ calls, logs, failedPatches = [] }) {
   }, logs);
 }
 
+const fixtureDirs = [];
+process.on('exit', () => { for (const d of fixtureDirs) fs.rmSync(d, { recursive: true, force: true }); });
+
 function createRoute({
   failConfig, failedPatches, throwRuntime, failProvider, hasKey = true,
   outcome = 'ready', restartCount = 0, emulated = false, volumeExisted = false,
-  containerMissing = false, authorized = true,
+  containerMissing = false, removeFails = false, authorized = true,
 } = {}) {
   const calls = [];
   const dockerCalls = [];
@@ -77,6 +80,7 @@ function createRoute({
   const setup = loadAgentSetup({ calls, logs, failedPatches });
   if (throwRuntime) setup.applyRuntimeConfig = async () => { throw failure; };
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bug47-route-'));
+  fixtureDirs.push(dataDir);
   const diagnostics = load('lib/agent-create-wait.ts', {
     'node:child_process': { execFile: Object.assign(() => {}, {
       async [promisify.custom](bin, args) {
@@ -113,7 +117,8 @@ function createRoute({
       },
       execFileSync(bin, args) {
         dockerCalls.push([bin, ...args].join(' '));
-        if (containerMissing && args[0] === 'rm') throw new Error('No such container');
+        if (containerMissing && args[0] === 'rm') throw Object.assign(new Error('Command failed'), { stderr: Buffer.from(`Error response from daemon: No such container: ${agentId}\n`) });
+        if (removeFails && args[0] === 'rm') throw Object.assign(new Error('Command failed'), { stderr: Buffer.from('Error response from daemon: cannot remove container: device busy\n') });
       },
     },
     crypto: { randomBytes: () => Buffer.from('00000001', 'hex') },
@@ -267,15 +272,25 @@ await test('ready after a restart returns 200, logs exactly one warning and keep
   t.diagnostic(`HTTP ${status}, ${warnings[0]}`);
 });
 
-await test('rollback preserves a known existing volume and handles an already missing container', async () => {
-  for (const options of [{ volumeExisted: true }, { containerMissing: true }]) {
-    const { route, dockerCalls, logs } = createRoute({ outcome: 'crashed', ...options });
-    const { body, status } = await route.POST(request);
-    assert.equal(status, 500);
-    assert.deepEqual(rollbacks(dockerCalls), [`docker rm -f ${agentId}`]);
-    assert.match(body.error, options.volumeExisted ? /The container was removed\./ : /Containers page/);
-    assert.match(logs.at(-1), options.volumeExisted ? /existed before this request and was kept/ : /left in place/);
-  }
+await test('rollback keeps an existing volume, cleans up after an already missing container, keeps data when rm fails', async () => {
+  // Existing volume: container removed, volume kept.
+  let r = createRoute({ outcome: 'crashed', volumeExisted: true });
+  let res = await r.route.POST(request);
+  assert.equal(res.status, 500);
+  assert.deepEqual(rollbacks(r.dockerCalls), [`docker rm -f ${agentId}`]);
+  assert.match(res.body.error, /The container was removed\./);
+  assert.match(r.logs.at(-1), /existed before this request and was kept/);
+  // Already missing container ("No such container"): nothing left to remove, the new volume is removed too.
+  r = createRoute({ outcome: 'crashed', containerMissing: true });
+  res = await r.route.POST(request);
+  assert.deepEqual(rollbacks(r.dockerCalls), [`docker rm -f ${agentId}`, `docker volume rm ${volume}`]);
+  assert.match(res.body.error, /The agent and its data were removed\./);
+  // Any other rm failure: the data is left in place and the user is told where to remove it.
+  r = createRoute({ outcome: 'crashed', removeFails: true });
+  res = await r.route.POST(request);
+  assert.deepEqual(rollbacks(r.dockerCalls), [`docker rm -f ${agentId}`]);
+  assert.match(res.body.error, /Containers page/);
+  assert.match(r.logs.at(-1), /left in place/);
 });
 
 await test('unauthorized Create returns 401 without Docker calls', async () => {

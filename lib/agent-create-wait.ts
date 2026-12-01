@@ -152,11 +152,19 @@ function saveFailureLog(container: string, lines: string[], dataDir: string): st
   fs.chmodSync(dir, 0o700);
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
   const name = `${container.replace(/[^A-Za-z0-9_.-]/g, '_')}-${stamp}.log`;
-  fs.writeFileSync(path.join(dir, name), lines.join('\n') + '\n', { mode: 0o600, flag: 'wx' });
+  const file = path.join(dir, name);
+  try {
+    fs.writeFileSync(file, lines.join('\n') + '\n', { mode: 0o600, flag: 'wx' });
+  } catch (e) {
+    // A write cut short (disk full) leaves no partial file behind; an existing file (EEXIST) is not ours to remove.
+    if ((e as { code?: unknown }).code !== 'EEXIST') { try { fs.rmSync(file, { force: true }); } catch { /* best effort */ } }
+    throw e;
+  }
   try {
     // Only the files this code writes (<container>-<ISO time>.log), oldest first by the time in their
     // name; the file just written is never removed.
-    const ours = /^[A-Za-z0-9_.-]+-(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z)\.log$/;
+    // Exactly the names this code writes: Create's container names are agent_<8 hex> (route.ts generateContainerName).
+    const ours = /^agent_[0-9a-f]{8}-(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z)\.log$/;
     const files = fs.readdirSync(dir).flatMap((f) => {
       const m = ours.exec(f);
       return m && f !== name ? [{ f, at: m[1] }] : [];
@@ -310,6 +318,7 @@ export async function measureCreateCpu(
   const context = currentContext();
   if (context !== null && context !== 'default') return null;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  const startedAt = Date.now();
   const deadline = new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), CPU_TIMEOUT_MS); });
   const work = async (): Promise<CreateCpuSample | null> => {
     const stats = runStats().catch(() => null);
@@ -323,7 +332,7 @@ export async function measureCreateCpu(
     // Ranking is best effort, with its own shorter budget: a late or failed `docker stats` leaves the
     // host reading intact (the whole measurement still ends before CPU_TIMEOUT_MS).
     let rankTimer: ReturnType<typeof setTimeout> | undefined;
-    const rankBudget = new Promise<null>((resolve) => { rankTimer = setTimeout(() => resolve(null), CPU_TIMEOUT_MS - CPU_SAMPLE_MS - 1_000); });
+    const rankBudget = new Promise<null>((resolve) => { rankTimer = setTimeout(() => resolve(null), Math.max(0, CPU_TIMEOUT_MS - 500 - (Date.now() - startedAt))); });
     const rank = async (): Promise<string[] | null> => {
       const out = await stats;
       const ranked = out === null ? null : rankStats(out, container);
