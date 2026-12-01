@@ -83,6 +83,11 @@ jobs:
           node-version: 22
           registry-url: https://registry.npmjs.org
 
+      # CONTRIBUTING.md → Release process. Before npm ci, so it fails fast; a dry run only warns.
+      - name: Check the release notes
+        continue-on-error: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        run: node scripts/check-release-notes.mjs "${{ steps.resolve.outputs.version }}"
+
       # npm ci before the bump: the published dependency tree stays committed.
       - name: Install
         run: npm ci

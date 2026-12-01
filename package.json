@@ -67,6 +67,7 @@
     "postinstall": "node bin/postinstall.js",
     "test:login-throttle": "node scripts/test-login-throttle.mjs",
     "check:language": "node scripts/check-language.mjs",
+    "check:release-notes": "node scripts/check-release-notes.mjs",
     "test:agent-packages": "node scripts/test-agent-packages.mjs",
     "test:memory-limit": "node scripts/test-agent-memory-limit.mjs",
     "test:docker-exec": "node scripts/test-docker-exec.mjs",
