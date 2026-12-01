@@ -210,7 +210,9 @@ export default function CreatePageClient({ templates, models, usedNames, usedPor
       if (noModel || models.length === 0) {
         body.noModel = true;
       } else {
-        if (selectedModel) body.model = selectedModel;
+        // Always one of the models on screen: a stale selection never reaches the server.
+        const model = models.some((m) => m.id === selectedModel) ? selectedModel : models[0]?.id;
+        if (model) body.model = model;
         if (fallbacks.length > 0) body.fallbacks = fallbacks;
       }
       if (memoryLimitMb !== null) body.memoryLimitMb = memoryLimitMb;
@@ -253,7 +255,9 @@ export default function CreatePageClient({ templates, models, usedNames, usedPor
         setToast({ message: `Agent "${agentName}" deployed successfully`, type: 'success' });
       }
     } catch (e: unknown) {
-      setErrorMsg((e as Error).message || 'Network error');
+      // The request may still be running on the server (a proxy can drop a long create): say so, so a
+      // retry is not made blindly and does not deploy a second agent.
+      setErrorMsg(`${(e as Error).message || 'Network error'}. The connection was lost before Rev4a answered: the agent may still be created. Check the Agents page before trying again.`);
       setStep('error');
       setSubmitting(false);
     }

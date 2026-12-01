@@ -393,7 +393,7 @@ Rev4a's Gateway CLI calls use `gatewayCliArgv` or `gatewayShellScript` (`lib/gat
 | 30 s | `lib/agent-images.ts:175` | `openclaw --version` for unlabelled images |
 | 5 min | `lib/agent-images.ts:150` | Unknown-version cache |
 | 120 s default, 2 s poll, 5 s attempt | `lib/agent-readiness.ts:36,39,126` | `waitForGatewayReady` |
-| 120 s native / 300 s emulated | `lib/agent-volumes.ts:12,15` | Create readiness (failure deletes the container) |
+| 300 s native and emulated | `lib/agent-volumes.ts:12,15` | Create readiness via `waitForCreatedGateway` (`lib/agent-readiness.ts`; a crash ends it at once; failure deletes the container) |
 | 480 s maxDuration | `app/api/agents/create/route.ts:32` | Create request |
 | 8 s / 15 s | `app/api/agents/create/route.ts:373,425` | Read/write openclaw.json at create |
 | 5 min | `lib/agent-recreate.ts:31` | Recreate readiness |

@@ -526,8 +526,8 @@ days later. Record the result under "Older agents" in the report.
    `custom` template, which ships `AGENTS.md`, `MEMORY.md`, and `BOOTSTRAP.md`. Stop the candidate first if memory is short.
 2. **Startup.** From the first `docker logs -t` line with `[entrypoint] Starting gateway` to the first
    successful `/startupz`: TO on `$FRESH`, against FROM's from step 3.5, on the same host. Create waits
-   120 s native, 300 s emulated (`lib/agent-volumes.ts`), and deletes the container and its volume
-   when the wait fails.
+   300 s native and emulated (`lib/agent-volumes.ts`, since 1.37.0; 120 s native before), fails at once when the
+   container exits or restarts, and deletes the container and its volume when the wait fails.
    Also measure a matched pair of warm starts with the other test agent idle and normal Rev4a
    reads active, when the memory budget permits. Record the exact load; these are not fresh creates.
    Keep this pair as `startupUnderLoadMs` below so a fast empty create cannot hide a slow busy-host boot.
@@ -551,7 +551,7 @@ days later. Record the result under "Older agents" in the report.
    cat > "$WORK/manual.json" <<'EOF'
    { "startupMs": { "from": <FROM startup ms>, "to": <TO startup ms> },
      "startupUnderLoadMs": { "from": <FROM busy startup ms>, "to": <TO busy startup ms> },
-     "createWaitMs": 120000,
+     "createWaitMs": 300000,
      "dmesgOom": <true when dmesg showed any killed process or oom line during the run, else false> }
    EOF
    node $S/triage.mjs --work "$WORK"
@@ -654,7 +654,7 @@ on hosts with real data. Each item needs the owner's ok; none is skipped silentl
    ghcr.io/flame0510/rev4a/openclaw-agent-base:$TO-<sha>` lists `linux/amd64` and `linux/arm64`, with
    the revision and version labels. Run the pinned tag natively on both architectures (amd64 is the
    server class; emulation is not representative for timings): `openclaw --version`, `node --version`,
-   a fresh create inside the window (startup under 60 % of the 120 s window on the smallest host class
+   a fresh create inside the window (startup under 60 % of the 300 s window on the smallest host class
    supported), one update FROM → TO and one rollback.
 4. **Pin and offer.** The `lib/agent-versions.json` entry for TO with `imageRevision` = that sha and
    its `modelInput`; FROM and older versions stay listed while agents run them. Release notes per

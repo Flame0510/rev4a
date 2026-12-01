@@ -33,7 +33,9 @@ import { CREATE_WARNING_MESSAGES, type CreateWarning } from '@/lib/agent-create-
 // both offer the same ranges and the same error messages (lib/agent-ports.ts).
 
 export const dynamic = 'force-dynamic';
-export const maxDuration = 480; // docker run (60s), startup (300s), then seeding (60s) or diagnostics (up to 10s) and rollback.
+// docker run (60 s) + startup (300 s) + seeding and runtime patches (up to ~170 s) or diagnostics (10 s) and rollback.
+// Only enforced on platforms that apply it; a self-hosted `rev4a serve` does not cut requests.
+export const maxDuration = 600;
 
 const TEMPLATES_DIR = templatesDir(process.cwd());
 const AGENTS_TOKEN_PATH = AGENTS_TOKEN_FILE;
@@ -519,7 +521,15 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
  */
 function rollbackCreate(t: { container: string; volume: string; volumeExisted: boolean }): string {
   let containerGone = false;
-  try { execFileSync('docker', ['rm', '-f', t.container], { stdio: 'ignore', timeout: 30000 }); containerGone = true; } catch { /* best-effort */ }
+  try {
+    execFileSync('docker', ['rm', '-f', t.container], { stdio: ['ignore', 'ignore', 'pipe'], timeout: 30000 });
+    containerGone = true;
+  } catch (e) {
+    // The container is already gone (it exited and was removed, or never stayed): nothing left to remove,
+    // so the volume this request created is still cleaned up below.
+    const stderr = String((e as { stderr?: unknown }).stderr ?? '');
+    if (/no such container/i.test(stderr)) containerGone = true;
+  }
   // Whatever happens next, the cached volume list (5 minutes) is out of date: the System page must see a kept volume at its next poll.
   invalidateVolumesCache();
   if (!containerGone) {

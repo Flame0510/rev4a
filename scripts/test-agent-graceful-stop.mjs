@@ -146,7 +146,7 @@ await test('other lifecycle entrypoints do not use the graceful helper or expand
   for (const path of ['app/api/agents/[id]/route.ts', 'app/api/agents/create/route.ts', 'lib/cold-backup.ts', 'lib/agent-update.ts', 'lib/agent-restore.ts']) {
     assert.doesNotMatch(fs.readFileSync(path, 'utf8'), /agent-stop|onWarning|gracefulStop/, path);
   }
-  assert.match(fs.readFileSync('app/api/agents/create/route.ts', 'utf8'), /maxDuration = 480/);
+  assert.match(fs.readFileSync('app/api/agents/create/route.ts', 'utf8'), /maxDuration = 600/);
 });
 for (const stopFails of [false, true]) await test(`cold backup retains its 30 s stop and ${stopFails ? 'kill fallback' : 'normal archive'}`, async () => {
   const events = [];

@@ -467,7 +467,7 @@ test('future-dated files never make pruning delete the file just written', async
   const dataDir = tmpData(t);
   const dir = path.join(dataDir, 'create-failures');
   fs.mkdirSync(dir, { recursive: true });
-  for (let i = 0; i < 5; i++) fs.writeFileSync(path.join(dir, `agent_old-2099-01-0${i + 1}T00-00-00-000Z.log`), 'x');
+  for (let i = 0; i < 5; i++) fs.writeFileSync(path.join(dir, `agent_0000000${i}-2099-01-0${i + 1}T00-00-00-000Z.log`), 'x');
   const log = diagnostics({ logs: [], runLogs: async () => ({ stdout: record(0, 'new'), stderr: '' }) }).logCreateGatewayFailure;
   const name = await log(container, [], () => '', dataDir);
   assert.ok(fs.existsSync(path.join(dir, name)));

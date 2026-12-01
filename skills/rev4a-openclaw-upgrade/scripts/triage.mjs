@@ -15,7 +15,7 @@
 // manual.json (optional, written by hand; a missing key leaves its trigger unverified once live):
 //   { "startupMs": { "from": 41000, "to": 52000 },  // `[entrypoint] Starting gateway` → ready, same host
 //     "startupUnderLoadMs": { "from": 139144, "to": 175712 }, // optional paired busy-host sample
-//     "createWaitMs": 120000,                        // Rev4a's create wait: 120000 native, 300000 emulated
+//     "createWaitMs": 300000,                        // Rev4a's create wait: 300000 native and emulated (1.37.0+)
 //     "dmesgOom": false }                            // any "killed process" / oom line in the kernel log
 //
 // Every input must belong to this FROM → TO: an image tag in schema-diff.json or rev4a-deps.json
@@ -218,7 +218,7 @@ await main(USAGE, SPEC, async (args) => {
     else row('T14', `Idle memory on TO > 115 % of FROM, > 70 % of ${comfortable} MB, or an OOM`, 'ok', `${a.usedMb} → ${b.usedMb} MB, no OOM`);
   });
   openOr('T15', 'Startup on TO > 120 % of FROM, or > 50 % of the create wait', () => {
-    const wait = manual.createWaitMs ?? 120_000;
+    const wait = manual.createWaitMs ?? 300_000;
     const pairs = [['idle', manual.startupMs]];
     if (Object.hasOwn(manual, 'startupUnderLoadMs')) pairs.push(['under load', manual.startupUnderLoadMs]);
     let bad = false; let missing = false; const proof = [];
