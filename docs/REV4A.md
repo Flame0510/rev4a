@@ -15,6 +15,7 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
 - Removed the `atlas`, `argus`, and `prometheus` templates (UX-15). The template system still discovers template directories and copies their files at creation. Create API requests that pass a removed name in `template` receive the existing HTTP 400 “Template … not found” response. Existing agents created from these templates keep working with their copied workspace files.
 - Create Agent can skip the Gateway model so you can connect a ChatGPT or Claude subscription after deployment (UX-14).
+- Create waits up to 300 s for the Gateway on every host, detects exits and active restarts early, keeps a Gateway that has recovered, saves the Gateway's last output to a private file in `create-failures/` before cleanup (never to the server log), and reports host CPU saturation on Linux (BUG-47).
 
 ## 1.36.0 — Agent command output kept out of errors, saves that cannot be truncated
 
@@ -875,7 +876,7 @@ A memory limit is **always the operator's choice**: no agent gets one by itself,
 - **Upgrade and rollback note.** Going back to an older Rev4a is safe for the data, but an agent that has a limit and is rebuilt by the older version (update, recreate or edit) **loses its limit**, because the older rebuild does not carry it. Set it again after upgrading.
 - When the kernel kills a process for lack of memory (with or without a limit), the daemon records a `container_oom` alert (Recent alerts on the System page, in red; at most one per container per 10 minutes, with the number of kills in between) and RESOURCES shows "Out of memory <time>: a process was killed" for 24 hours.
 - While a cold backup runs, the System page lists its helper container as "Backup of <agent> (manual | before update | before recreate)" with a *backup* pill; when the job ends the row disappears instead of staying as a stopped container.
-- The System page lists **Orphan agent volumes** (`agent-*-data` volumes no container uses, with size and created time) only when there are any, each with a Delete button behind a confirmation. A volume whose agent is being recreated, updated, restored, edited or backed up is left out (its container is briefly missing), and one whose agent's last recreate, update or edit did not finish is listed as kept, without Delete, because a failed recreate leaves the data only there; the delete route checks the same thing again right before removing. Any unused `agent-*-data` volume is listed, also one Rev4a did not make (for example from another tool), which is why Delete asks for confirmation. Nothing is removed automatically. A create that fails after `docker run` now removes its own container and volume; the list is for volumes left by older releases or by an agent removed outside Rev4a. A create waits 300 s instead of 120 s for the Gateway when the image runs under emulation.
+- The System page lists **Orphan agent volumes** (`agent-*-data` volumes no container uses, with size and created time) only when there are any, each with a Delete button behind a confirmation. A volume whose agent is being recreated, updated, restored, edited or backed up is left out (its container is briefly missing), and one whose agent's last recreate, update or edit did not finish is listed as kept, without Delete, because a failed recreate leaves the data only there; the delete route checks the same thing again right before removing. Any unused `agent-*-data` volume is listed, also one Rev4a did not make (for example from another tool), which is why Delete asks for confirmation. Nothing is removed automatically. A create that fails after `docker run` now removes its own container and volume; the list is for volumes left by older releases or by an agent removed outside Rev4a.
 - The System page shows a warning only when the running containers' memory is at 85 % or more of Docker's total memory **and** at least one running agent has no limit or its limit could not be read, with links to those agents. The picker keeps the preset of the agent's current value visible even when it is above Docker's total.
 
 ### Agent Creation Wizard (`/agents/create`)
@@ -899,9 +900,15 @@ latest breakdown. Update refusals also show the numbers and suggested actions.
 **Post-creation pipeline:**
 1. The container boots with the newest supported OpenClaw version downloaded here, `openclaw-agent-base:<version>`; the create answers `409` when none is — see [Agent Templates](#agent-templates) below.
 2. OpenClaw gateway starts automatically with `--allow-unconfigured`, generating its own default config.
-3. The route waits for the gateway to finish starting with `waitForGatewayReady()`, up
-   to 120 s (300 s when the image runs emulated, i.e. its architecture differs from Docker's): `/startupz` has to report `started`. A 503 (starting or draining), a
-   non-JSON 200 or no answer all mean "not yet".
+3. Create waits up to 300 s on both native and emulated images for `/startupz` to report
+   `started`. It stops early if the container has exited, is restarting, or the
+   Docker CLI says it no longer exists. A running Gateway that is ready after an earlier restart is kept
+   and the server logs its restart count. Before cleanup, Create saves the
+   last 50 container log lines to `<REV4A_DATA>/create-failures/` (0600 files, 5 kept,
+   known secrets and credential shapes masked); the server log only names the file.
+   On timeout on a Linux host with a local Docker engine, the error says the host CPU
+   was saturated when at least 80% of its CPU time was busy over a 1 s sample, and
+   names up to three of the busiest other agents from one `docker stats` pass.
 4. Once ready, the route writes:
    - `gateway.controlUi` with the browser-origin policy (`withControlUiPolicy()` in `lib/agent-setup.ts`): the Host-header fallback on, so the Control UI is accepted from the host the browser connected to — a public IP is refused without it — while pages from other origins are refused; an `allowedOrigins: ["*"]` list and the retired `dangerouslyDisableDeviceAuth` are dropped, any other allowlist is kept. Recreate re-applies the policy. Each new browser still needs a one-time device approval
    - `agents.defaults.model` with the selected primary and fallbacks, when a model was requested.

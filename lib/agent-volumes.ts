@@ -8,11 +8,11 @@
  * and leave the volume (~570 MB each) behind.
  */
 
-/** Readiness window of a create on a native image. */
-export const NATIVE_READY_TIMEOUT_MS = 120_000;
+/** Readiness window of a create on a native image, including a slow first boot on a busy host. */
+export const NATIVE_READY_TIMEOUT_MS = 300_000;
 
-/** Readiness window when the image runs under emulation: a first boot is several times slower. */
-export const EMULATED_READY_TIMEOUT_MS = 300_000;
+/** Emulated images get the same readiness window. */
+export const EMULATED_READY_TIMEOUT_MS = NATIVE_READY_TIMEOUT_MS;
 
 /** The only volume names the orphan list shows and the delete route accepts. */
 const AGENT_VOLUME_RE = /^agent-[a-zA-Z0-9][a-zA-Z0-9._-]*-data$/;
@@ -44,7 +44,7 @@ export function isEmulated(imageArch: unknown, hostArch: unknown): boolean {
   return i !== null && h !== null && i !== h;
 }
 
-/** How long a create waits for the Gateway: 300 s under emulation, 120 s otherwise (or when unknown). */
+/** How long a create waits for the Gateway: 300 s regardless of architecture. */
 export function readyTimeoutMs(imageArch: unknown, hostArch: unknown): number {
   return isEmulated(imageArch, hostArch) ? EMULATED_READY_TIMEOUT_MS : NATIVE_READY_TIMEOUT_MS;
 }

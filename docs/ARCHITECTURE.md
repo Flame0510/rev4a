@@ -1,7 +1,7 @@
 # Rev4a Architecture — Design & Vision
 
 > **Status:** Active — `main` branch
-> **Last updated:** 2026-11-28
+> **Last updated:** 2026-12-01
 > **Goal:** Transform Rev4a from a monitoring dashboard into a central orchestrator for a distributed multi-container agency.
 
 ---
@@ -136,15 +136,21 @@ The central container, running the Next.js dashboard + orchestration API.
 - Injected into every session via the `bootstrap-extra-files` hook (glob `.rev4a/*.md`)
 - Immutable by agents — enforced by the `:ro` mount
 - See `lib/agent-setup.ts` for the centralized volume + config guarantee logic
-- **Waiting for a new container** is `waitForGatewayReady()` in
-  `lib/agent-readiness.ts`, used by create, recreate and the agent route. It waits for
+- **Waiting for a new container** uses `lib/agent-readiness.ts`. Create uses
+  `waitForCreatedGateway()` with a 300 s window on every host and checks the
+  container state separately through the Docker CLI (same engine as `docker run`) for
+  exits, active restarts, and a missing container. It accepts a
+  running Gateway that has recovered and logs its restart count. On failure it
+  saves the Gateway's last output to a private file (`lib/agent-create-wait.ts`) before
+  cleanup and, on timeout on Linux, reads the host CPU counters over 1 s; container
+  snapshots only rank the busiest. The wait looks for
   `/startupz` to report `started` (503 while starting or draining, a non-JSON 200 or no
   answer mean "not yet"). A Gateway that refused readiness — one that found a legacy
   session store and wants `doctor --fix` — answers 200 on `/health` while draining, so
   `/health` is never accepted as "ready": it would let callers configure an agent that
   is still migrating. Do not reimplement the wait in
-  a route. The single attempt is `probeGateway()` (`ready` = 200 + `started`; `starting` = 503; `no_answer` = no HTTP code at all: refused, timeout, truncated; `unexpected` = any other HTTP answer, such as a 200 without `started` or a 404; `error` = the `docker exec` itself failed; the wait treats everything but `ready` as "not yet"), the one
-  place the `/startupz` rule lives; `waitForGatewayReady()` polls it, `GET /api/agents/gateway`
+  a route. The single attempt is `probeGateway()` (`ready` = 200 + `started`; `starting` = 503; `no_answer` = no HTTP code at all: refused, timeout, truncated; `unexpected` = any other HTTP answer, such as a 200 without `started` or a 404; `error` = the `docker exec` itself failed), the one
+  place the `/startupz` rule lives. Recreate and other callers poll it through `waitForGatewayReady()`. `GET /api/agents/gateway`
   (`lib/gateway-status.ts`) calls it once per running container for the Agents page (async, at most 4 probes at a time), and
   `open-control-ui` calls it once before redirecting and refuses only on a real 503 inside the budget (`blocksOpen()`), never for a container with `RestartCount > 0`. `lib/gateway-status.ts` keeps a
   module-level cache keyed by container id and `StartedAt`: `ready` for 60 s, `starting` or no

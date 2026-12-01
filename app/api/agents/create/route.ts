@@ -17,14 +17,13 @@ import { isModelOffered } from '@/lib/model-catalogue';
 import { findAvailablePortBlock, portMappingArgs, validatePortInput, DEFAULT_BLOCK_SIZE } from '@/lib/agent-ports';
 import { agentPortsHostIp, getUsedHostPorts } from '@/lib/agent-ports-server';
 import { requireAuthJWT } from '@/lib/rev4a-auth';
-import { waitForGatewayReady } from '@/lib/agent-readiness';
+import { waitForCreatedGateway } from '@/lib/agent-readiness';
 import { configErrorSummary, redactSecret, redactedMessage } from '@/lib/redact-secret';
 import { acquireTokenLock } from '@/lib/agent-token-lock';
 import { buildCreateRunArgs } from '@/lib/agent-create-args';
 import { parseLimitMb, mbToBytes } from '@/lib/agent-memory-limit';
-import { agentVolumeName, isEmulated, readyTimeoutMs } from '@/lib/agent-volumes';
+import { agentVolumeName, isEmulated, NATIVE_READY_TIMEOUT_MS } from '@/lib/agent-volumes';
 import { volumeExists, removeVolume, invalidateVolumesCache } from '@/lib/agent-volumes-server';
-import { dockerGet } from '@/lib/agent-volumes-server';
 import { acquireAgentResourcePreflight, AgentResourceRefusedError } from '@/lib/agent-resource-preflight';
 import { CREATE_WARNING_MESSAGES, type CreateWarning } from '@/lib/agent-create-warnings';
 
@@ -34,7 +33,7 @@ import { CREATE_WARNING_MESSAGES, type CreateWarning } from '@/lib/agent-create-
 // both offer the same ranges and the same error messages (lib/agent-ports.ts).
 
 export const dynamic = 'force-dynamic';
-export const maxDuration = 480; // docker run (60s) + startup wait (120s, 300s under emulation) + seeding (60s)
+export const maxDuration = 480; // docker run (60s), startup (300s), then seeding (60s) or diagnostics (up to 10s) and rollback.
 
 const TEMPLATES_DIR = templatesDir(process.cwd());
 const AGENTS_TOKEN_PATH = AGENTS_TOKEN_FILE;
@@ -318,28 +317,37 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       // DB logging is optional, ignore failures
     }
 
-    // Wait for startup to complete (/startupz, up to 120s). Not /health, which
-    // answers as soon as the HTTP server listens. If it does not come up, remove
-    // the container: a zombie agent with no config is worse than an explicit failure.
-    // Under emulation (image and Docker host architectures differ) a first boot takes several times
-    // longer, so the window is 300 s instead of 120 s.
-    const { imageArch, hostArch } = await readArchitectures(image);
-    const emulated = isEmulated(imageArch, hostArch);
-    const readyMs = readyTimeoutMs(imageArch, hostArch);
-    if (emulated) {
-      console.log(`[agent:create] ${containerName}: image is ${imageArch}, Docker host is ${hostArch} (emulated); waiting up to ${readyMs / 1000}s for the gateway`);
-    }
-    const ready = await waitForGatewayReady(containerName, readyMs);
-    if (!ready) {
+    // Allow a slow first boot up to 300 s on either architecture. A container that
+    // exits or restarts fails early, with its logs captured before cleanup.
+    const readyMs = NATIVE_READY_TIMEOUT_MS;
+    const emulation = readArchitectures(image).then(({ imageArch, hostArch }) => {
+      const emulated = isEmulated(imageArch, hostArch);
+      if (emulated) {
+        console.log(`[agent:create] ${containerName}: image is ${imageArch}, Docker host is ${hostArch} (emulated); gateway startup budget is ${readyMs / 1000}s`);
+      }
+      return emulated;
+    });
+    const { outcome, restartCount } = await waitForCreatedGateway(containerName, readyMs);
+    if (outcome !== 'ready') {
+      const { createGatewayFailureMessage, logCreateGatewayFailure, measureCreateCpu } = await import('@/lib/agent-create-wait');
+      const tokens = [createToken, laterToken, readAgentsToken()];
+      const [logFile, cpu, emulated] = await Promise.all([
+        logCreateGatewayFailure(containerName, tokens, readAgentsToken),
+        outcome === 'timeout' ? measureCreateCpu(containerName, containerId) : null,
+        emulation,
+      ]);
       const removed = rollbackCreate(rollbackTarget);
       rollbackTarget = null;
       return NextResponse.json(
         {
           success: false,
-          error: `Container started but its gateway did not finish starting within ${readyMs / 1000}s${emulated ? ' (the image runs under emulation on this host, so it is slower)' : ''}. ${removed} Try again.`,
+          error: createGatewayFailureMessage(outcome, readyMs, emulated, removed, cpu, logFile),
         },
         { status: 500 },
       );
+    }
+    if (restartCount > 0) {
+      console.warn(`[agent:create] ${containerName}: gateway ready after ${restartCount} container restart(s)`);
     }
 
     // ── Container is up, now seed the workspace and config ──
@@ -532,9 +540,12 @@ function rollbackCreate(t: { container: string; volume: string; volumeExisted: b
 
 /** Architecture of the image and of the Docker host, from the Docker API; null when unknown. */
 async function readArchitectures(image: string): Promise<{ imageArch: string | null; hostArch: string | null }> {
+  const { dockerRequestJson } = await import('@/lib/docker-socket-path');
+  // The emulation hint is best effort and should not hold up rollback.
+  const signal = AbortSignal.timeout(2_000);
   const [img, info] = await Promise.all([
-    dockerGet<{ Architecture?: string }>(`/images/${encodeURIComponent(image)}/json`).catch(() => null),
-    dockerGet<{ Architecture?: string }>('/info').catch(() => null),
+    dockerRequestJson<{ Architecture?: string }>('GET', `/images/${encodeURIComponent(image)}/json`, 0, signal).catch(() => null),
+    dockerRequestJson<{ Architecture?: string }>('GET', '/info', 0, signal).catch(() => null),
   ]);
   return { imageArch: img?.Architecture ?? null, hostArch: info?.Architecture ?? null };
 }
