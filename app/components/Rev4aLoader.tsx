@@ -1,16 +1,15 @@
 type Rev4aLoaderProps = {
   label?: string;
-  fullHeight?: boolean;
   compact?: boolean;
 };
 
-export default function Rev4aLoader({ label = 'LOADING', fullHeight = false, compact = false }: Rev4aLoaderProps) {
+export default function Rev4aLoader({ label = 'LOADING', compact = false }: Rev4aLoaderProps) {
   const logoSize = compact ? 42 : 64;
   return (
     <div
       style={{
         flex: 1,
-        minHeight: fullHeight ? '100dvh' : compact ? 120 : 220,
+        minHeight: compact ? 120 : 220,
         display: 'flex',
         alignItems: 'center',
         justifyContent: 'center',

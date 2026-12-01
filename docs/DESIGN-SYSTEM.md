@@ -47,6 +47,8 @@ The shell sets these properties in `app/globals.css`. The mobile dashboard range
 
 With zero safe insets the mobile launchers sit 70 px from the bottom and their top is 114 px from the bottom. Flow uses the clearance as end padding. Surface reserves it below the page.
 
+Inside `.app-shell__flow`, `.ui-page` and `.route-loading-shell` size to their content. The Create Agent form and its loading skeleton share `.create-agent-page` for their width and padding.
+
 UX-19 tracks the mobile navigation's reduced inner height with large bottom insets and the legacy content's flat 48 px top reservation when the top bar grows by the top inset. These cases are pending adoption of `viewport-fit=cover`.
 
 ## Visual language

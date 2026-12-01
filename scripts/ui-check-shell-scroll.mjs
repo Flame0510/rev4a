@@ -25,6 +25,52 @@ const viewports = [
 ];
 const rows = [];
 
+// Route fallbacks often have the same title as the page. Use content that identifies
+// the rendered route, and wait for initial data when it changes the controls being checked.
+const readySelectors = {
+  '/': '.cockpit[aria-busy="false"]',
+  '/agents': 'button:text-is("+ NEW"), button:text-is("RETRY")',
+  '/agents/create': '.create-agent-page h1, .ui-page-title:text-is("Create agent")',
+  '/config': '.ui-page button:text-is("Save & Restart")',
+  '/containers': '.containers-page:not(:has(p:text-is("Loading..."))) h1',
+  '/containers/terminal/[id]': '.terminal-page__actions',
+  '/costs': '.costs-cards:not([aria-busy="true"])',
+  '/credentials': '.ui-page button:text-is("Configure"), .ui-page button:text-is("+ Add another")',
+  '/crons': '.crons-page :text-matches("^SCHEDULED JOBS [(][0-9]+[)]$")',
+  '/gateway': '.ui-page :text-is("Active models"), .ui-page-description:text-is("Error")',
+  '/lineage': '.graph-panel:not(:has(.empty-state-msg:text-is("Loading lineage…")))',
+  '/login': 'form input[type="password"]',
+  '/memory': '.cx-body:not(:empty, :has(.ui-spinner))',
+  '/plugins': '.pl-body:not(:empty, :has(.ui-spinner))',
+  '/remote-access': '.ui-page[aria-busy="false"] #access-presets',
+  '/setup': '.setup-body h2',
+  '/skills': 'input[placeholder="Search skills…"]',
+  '/subscriptions': '.ui-page button.ui-accordion__header[aria-expanded]',
+  '/system': '.ui-page:has(.system-cards:not([aria-busy="true"])):not(:has([aria-label="Loading containers"])) .system-section-heading',
+  '/wizard': '.wizard-title',
+  '/workspace': 'select[aria-label="Agent workspace"], :text-is("Could not load the agent list"), :text-is("Docker is not running"), :text-is("No agents yet")',
+};
+
+assert.deepEqual(Object.keys(readySelectors).sort(), Object.keys(shellPolicies).sort(), 'Each shell route needs a readiness selector');
+
+export async function waitForRouteReady(page, pattern) {
+  await page.locator(readySelectors[pattern]).first().waitFor({ state: 'visible' });
+  // Data that arrives after the ready marker (lists, editors) still changes the height: wait until the
+  // content height has been stable for three samples 250 ms apart (at most 6 s) before measuring.
+  await page.evaluate(async () => {
+    const root = document.querySelector('.app-shell__content') ?? document.body;
+    const height = () => [root, ...root.querySelectorAll('*')].reduce((sum, el) => sum + el.scrollHeight, 0);
+    let last = -1;
+    let stable = 0;
+    for (let i = 0; i < 24 && stable < 3; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      const now = height();
+      stable = now === last ? stable + 1 : 0;
+      last = now;
+    }
+  });
+}
+
 export async function measure(page, layout) {
   return page.evaluate(async (layout) => {
     // The legacy terminal deliberately covers the dashboard with a fixed screen.
@@ -38,10 +84,13 @@ export async function measure(page, layout) {
 
     const documentScroller = document.scrollingElement;
     const documentBefore = [documentScroller.scrollTop, documentScroller.scrollLeft];
-    for (const owner of scrollers) {
-      owner.scrollTo({ top: owner.scrollHeight, behavior: 'instant' });
+    // Scroll every owner to its end until their heights stop changing (late content can grow them).
+    for (let pass = 0; pass < 5; pass++) {
+      const before = [...scrollers].map((owner) => owner.scrollHeight);
+      for (const owner of scrollers) owner.scrollTo({ top: owner.scrollHeight, behavior: 'instant' });
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      if ([...scrollers].every((owner, i) => owner.scrollHeight === before[i])) break;
     }
-    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
 
     const tolerance = 1;
     const issues = [];
@@ -58,8 +107,8 @@ export async function measure(page, layout) {
     if (layout === 'flow' && (root !== main || overflow !== 'auto' || getComputedStyle(root).overscrollBehaviorY !== 'contain')) {
       issues.push('main does not own flow scrolling');
     }
-    if (layout === 'flow' && !scrollers.has(root) && scrollers.size > 0) {
-      issues.push('flow scrolls in a nested pane while main has no scroll range');
+    if (layout === 'flow' && [...scrollers].some((el) => el !== root && !el.hasAttribute('data-flow-scroll-region'))) {
+      issues.push('flow has an unexpected nested scroll region');
     }
     if (layout === 'surface' && (overflow !== 'hidden' || root.scrollHeight > root.clientHeight + tolerance)) {
       issues.push('surface main is not bounded');
@@ -72,7 +121,7 @@ export async function measure(page, layout) {
         || !el.checkVisibility({ opacityProperty: true, visibilityProperty: true })) continue;
       const ancestors = [];
       for (let parent = el; parent && parent !== root; parent = parent.parentElement) ancestors.push(parent);
-      if (ancestors.some((ancestor) => getComputedStyle(ancestor).position === 'fixed')) continue;
+      if (ancestors.some((ancestor) => ['fixed', 'sticky'].includes(getComputedStyle(ancestor).position))) continue;
       const owner = ancestors.find((ancestor) => scrollers.has(ancestor)) ?? root;
       const rect = el.getBoundingClientRect();
       const lowest = lowestByOwner.get(owner);
@@ -80,11 +129,25 @@ export async function measure(page, layout) {
     }
 
     const controls = [];
-    for (const [owner, { el: last, rect }] of lowestByOwner) {
+    const scrollTop = root.scrollTop;
+    const rootTop = root.getBoundingClientRect().top + root.clientTop;
+    const flowTop = rootTop + (parseFloat(getComputedStyle(root).scrollPaddingTop) || 0);
+    for (const [owner, { el: last, rect: endRect }] of lowestByOwner) {
       const label = (last.getAttribute('aria-label') || last.textContent || last.getAttribute('placeholder') || last.tagName)
         .trim().replace(/\s+/g, ' ').slice(0, 40);
+      let rect = endRect;
+      // Trailing passive content can put the last control above the viewport at page end.
+      // A capped list is also tested where it sits on the page, with its own scroll still at the end.
+      if (layout === 'flow' && scrollers.has(root) && (
+        rect.top < flowTop - tolerance || (owner !== root && rect.bottom > clearanceLine + tolerance)
+      )) {
+        const target = (flowTop + clearanceLine - (rect.bottom - rect.top)) / 2;
+        root.scrollTo({ top: scrollTop + rect.top - target, behavior: 'instant' });
+        rect = last.getBoundingClientRect();
+      }
       controls.push(`${label} @ ${Math.round(rect.bottom)}`);
-      if (scrollers.has(owner) && owner.scrollTop + owner.clientHeight < owner.scrollHeight - tolerance) {
+      const ownerScrollTop = owner === root ? scrollTop : owner.scrollTop;
+      if (scrollers.has(owner) && ownerScrollTop + owner.clientHeight < owner.scrollHeight - tolerance) {
         issues.push(`${label}: scroll owner did not reach its end`);
       }
       if (rect.bottom > clearanceLine + tolerance) {
@@ -92,6 +155,9 @@ export async function measure(page, layout) {
       }
       if (rect.top < -tolerance || rect.left < -tolerance || rect.right > innerWidth + tolerance) {
         issues.push(`${label}: outside the viewport`);
+      }
+      if (layout === 'flow' && flowTop > rootTop && rect.top < flowTop - tolerance) {
+        issues.push(`${label}: above the flow scroll padding`);
       }
       const clipBoundary = terminalScreen ?? documentScroller;
       for (let parent = last.parentElement; parent && parent !== clipBoundary; parent = parent.parentElement) {
@@ -103,10 +169,12 @@ export async function measure(page, layout) {
           break;
         }
       }
+      if (root.scrollTop !== scrollTop) root.scrollTo({ top: scrollTop, behavior: 'instant' });
     }
+    if (layout !== 'legacy' && controls.length === 0) issues.push('nothing measured');
     return {
       owners: scrollers.size,
-      scrollTop: root.scrollTop,
+      scrollTop,
       controls,
       clearanceLine: Math.round(clearanceLine),
       issues,
@@ -129,7 +197,7 @@ async function checkBanner(page, checkActions = false) {
   }
 }
 
-async function checkRoute(page, pathname, policy, mobile) {
+async function checkRoute(page, pathname, policy, mobile, pattern = pathname) {
   const response = await page.goto(new URL(pathname, base).href, { waitUntil: 'domcontentloaded', timeout: 20000 });
   assert.ok(response?.ok(), `Page returned HTTP ${response?.status()}`);
   const shell = page.locator('.app-shell');
@@ -141,12 +209,7 @@ async function checkRoute(page, pathname, policy, mobile) {
       if (key !== 'guarded') assert.equal(await shell.getAttribute(`data-${key}`), String(value));
     }
   }
-  if (pathname === '/containers') {
-    await page.getByRole('heading', { name: /^containers$/i }).waitFor();
-    await page.getByText('Loading...', { exact: true }).waitFor({ state: 'hidden' });
-  }
-  // Give client pages a chance to populate their initial lists after the shell mounts.
-  await page.waitForLoadState('networkidle', { timeout: 2500 }).catch(() => {});
+  await waitForRouteReady(page, pattern);
   assert.equal(new URL(page.url()).pathname, pathname, 'Unexpected route redirect');
   assert.equal(await shell.count(), Number(shellExpected), 'Incorrect shell presence');
   assert.equal(await page.locator('.mobile-topbar').isVisible(), mobile && dashboard);
@@ -240,7 +303,7 @@ async function run() {
           const unconfigured = (route) => route.fulfill({ json: { configured: false } });
           if (pathname === '/setup') await page.route(setupStatus, unconfigured);
           try {
-            await checkRoute(page, pathname, policy, mobile);
+            await checkRoute(page, pathname, policy, mobile, pattern);
             await checkBanner(page);
             record(viewport, pathname, policy.layout, await measure(page, policy.layout));
           } catch (error) {

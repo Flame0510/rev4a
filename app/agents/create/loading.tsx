@@ -30,20 +30,18 @@ function Card({ square, lines, padding }: { square: boolean; lines: number; padd
 
 export default function CreateAgentLoading() {
   return (
-    <div aria-busy="true" className="create-agent-scroll">
-      <div style={{ width: '100%', maxWidth: 760, margin: '0 auto', padding: '24px 16px', boxSizing: 'border-box' }}>
-        <div style={{ fontSize: 20, fontWeight: 500, marginBottom: 24 }}>
-          <Skeleton as="span" inline width={150} height={20} accent />
-        </div>
-        <div style={{ fontSize: 12, marginBottom: 16 }}><Skeleton as="span" inline width={230} height={10} /></div>
-        <div style={{ marginBottom: 24 }}>
-          <div style={{ fontSize: 10, marginBottom: 8 }}><Skeleton as="span" inline width={130} height={8} /></div>
-          <Card square lines={2} padding="16px" />
-        </div>
-        <div style={{ marginTop: 24, display: 'flex', justifyContent: 'space-between' }}>
-          <Skeleton width={70} height={28} />
-          <Skeleton width={62} height={28} accent />
-        </div>
+    <div aria-busy="true" className="create-agent-page">
+      <div style={{ fontSize: 20, fontWeight: 500, marginBottom: 24 }}>
+        <Skeleton as="span" inline width={150} height={20} accent />
+      </div>
+      <div style={{ fontSize: 12, marginBottom: 16 }}><Skeleton as="span" inline width={230} height={10} /></div>
+      <div style={{ marginBottom: 24 }}>
+        <div style={{ fontSize: 10, marginBottom: 8 }}><Skeleton as="span" inline width={130} height={8} /></div>
+        <Card square lines={2} padding="16px" />
+      </div>
+      <div style={{ marginTop: 24, display: 'flex', justifyContent: 'space-between' }}>
+        <Skeleton width={70} height={28} />
+        <Skeleton width={62} height={28} accent />
       </div>
     </div>
   );

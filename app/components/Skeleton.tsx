@@ -338,7 +338,8 @@ export function AgentSyncRowsSkeleton({ rows = 3 }: { rows?: number }) {
 }
 
 /**
- * The frame of a route's `loading.tsx`: full width up to `maxWidth`, centred, scrollable.
+ * The frame of a route's `loading.tsx`: full width up to `maxWidth` and centred.
+ * The app shell supplies scrolling on flow routes.
  *
  * `width: 100%` is the point. The app shell's content area is a column flexbox, and a
  * child with `margin: 0 auto` but no width is not stretched by it — it shrinks to its
@@ -353,14 +354,13 @@ export function RouteLoadingShell({ children, maxWidth = 1080, padding = '24px 2
   return (
     <div
       aria-busy="true"
+      className="route-loading-shell"
       style={{
         width: '100%',
         maxWidth,
         margin: '0 auto',
         padding,
         boxSizing: 'border-box',
-        height: '100%',
-        overflowY: 'auto',
       }}
     >
       {children}
