@@ -1,7 +1,7 @@
 import type { ReactNode } from 'react';
 
-export function Page({ children, maxWidth = 1280 }: { children: ReactNode; maxWidth?: number }) {
-  return <div className="ui-page"><div className="ui-page__inner" style={{ maxWidth }}>{children}</div></div>;
+export function Page({ children, maxWidth = 1280, busy }: { children: ReactNode; maxWidth?: number; busy?: boolean }) {
+  return <div className="ui-page" aria-busy={busy}><div className="ui-page__inner" style={{ maxWidth }}>{children}</div></div>;
 }
 
 export function PageHeader({ eyebrow, title, description, action }: { eyebrow?: string; title: string; description?: ReactNode; action?: ReactNode }) {

@@ -502,11 +502,6 @@ html, body { height: 100%; height: 100dvh; background: var(--bg); color: var(--t
   overflow: hidden;
 }
 
-.layout--cockpit {
-  display: block;
-  overflow: hidden;
-}
-
 .panel {
   display: flex;
   flex-direction: column;
@@ -679,6 +674,14 @@ html, body { height: 100%; height: 100dvh; background: var(--bg); color: var(--t
 /* Rev4a UI system primitives */
 .ui-page { min-height: 100%; background: var(--bg); color: var(--text); padding: 24px 20px 40px; overflow: auto; }
 .app-shell__flow > .ui-page { min-height: 0; overflow: visible; }
+.route-loading-shell { height: 100%; overflow-y: auto; }
+.app-shell__flow > .route-loading-shell { height: auto; overflow: visible; }
+.section-loader {
+  display: flex;
+  flex: 1;
+  background: radial-gradient(circle at center, rgba(146,91,252,0.10), transparent 34%), var(--bg);
+}
+body > .section-loader { min-height: 100%; }
 .containers-page { margin: 0 auto; max-width: 1080px; padding: 16px; }
 .containers-page[aria-busy="true"] { width: 100%; }
 .ui-list-container { border-right: 1px solid var(--border); overflow: auto; flex-shrink: 0; }
@@ -817,18 +820,46 @@ html, body { height: 100%; height: 100dvh; background: var(--bg); color: var(--t
   .costs-cards, .costs-lists { grid-template-columns: minmax(0, 1fr); }
 }
 
-.cockpit { overflow: auto; height: 100%; padding: 20px; }
-.cockpit__metrics { display: grid; grid-template-columns: minmax(260px, 1.2fr) repeat(3, minmax(160px, 1fr)); gap: 12px; margin-bottom: 16px; }
+.dashboard-page { background: var(--bg); font-family: var(--font-mono-stack); }
+.dashboard-page__header { background: var(--bg2); }
+.dashboard-page__header .header { gap: 8px; }
+.dashboard-page__header .meta { gap: clamp(8px, 2vw, 24px); }
+@media (width >= 768px) {
+  .app-shell__content:has(> .app-shell__flow > .dashboard-page) { scroll-padding-top: 48px; }
+  .dashboard-page__header { position: sticky; top: 0; z-index: 1; }
+  .dashboard-page__header .screenshot-btn-desktop { display: revert; }
+  .dashboard-page__header .dashboard-page__screenshot { display: none; }
+}
+@media (width < 480px) {
+  .dashboard-page__header .header {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+    height: auto;
+    padding: 8px 12px;
+  }
+  .dashboard-page__header .meta { flex-wrap: wrap; gap: 4px 12px; }
+}
+.dashboard-page__screenshot {
+  display: flex;
+  justify-content: flex-end;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+}
+.dashboard-page__screenshot .ui-btn { padding: 6px 10px; border-color: var(--border); }
+.cockpit { container: cockpit / inline-size; padding: 20px; overflow-wrap: anywhere; }
+.cockpit__metrics { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; margin-bottom: 16px; }
 .cockpit__machine-item { white-space: nowrap; color: var(--text); }
 .cockpit__machine-item--warning { color: var(--yellow); }
 .cockpit__machine-item--critical { color: var(--red); }
-.cockpit__health-row { margin-top: 12px; display: flex; align-items: baseline; gap: 12px; }
+.cockpit__health-row { margin-top: 12px; display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; }
 .cockpit__health { font-size: 34px; text-transform: uppercase; font-weight: 800; }
 .cockpit__health--ok { color: var(--green); }
 .cockpit__health--warning { color: #f59e0b; }
 .cockpit__health--error { color: var(--red); }
-.cockpit__main { display: grid; grid-template-columns: 1.15fr 0.85fr; gap: 16px; }
-.cockpit__checks { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.cockpit__main { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }
+.cockpit__checks { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+.cockpit__checks .ui-key-value > :first-child { overflow-wrap: normal; }
 .cockpit__recommendations { display: flex; flex-direction: column; gap: 10px; list-style: none; }
 .cockpit__recommendation { padding-left: 10px; color: var(--text); font-size: 12px; line-height: 1.5; border-left: 2px solid var(--border); }
 .cockpit__recommendation--warning { border-left-color: #f59e0b; }
@@ -838,26 +869,23 @@ html, body { height: 100%; height: 100dvh; background: var(--bg); color: var(--t
 .cockpit__recommendation-head span { color: var(--text-dim); font-size: 10px; text-transform: uppercase; }
 .cockpit__quick-links { margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--border); display: flex; gap: 8px; flex-wrap: wrap; }
 
-.cockpit__feed-section { margin-top: 16px; display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
-@media (max-width: 900px) { .cockpit__feed-section { grid-template-columns: 1fr; } }
+.cockpit__feed-section { margin-top: 16px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+@container cockpit (width >= 660px) {
+  .cockpit__feed-section { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@container cockpit (width >= 752px) {
+  .cockpit__metrics { grid-template-columns: minmax(0, 1.2fr) repeat(3, minmax(0, 1fr)); }
+  .cockpit__main { grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr); }
+  .cockpit__checks { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
 .ui-link { color: var(--violet); text-decoration: none; }
 .ui-link:hover { text-decoration: underline; }
-@media (max-width: 991px) {
-  .cockpit__metrics, .cockpit__main, .cockpit__checks { grid-template-columns: 1fr; }
-}
 
-/* Create Agent (page and its loading skeleton): its own scroll area that fills the shell's content
-   box (flex: 1) instead of a full-screen 100dvh box, which overflowed the mobile top bar and bottom nav
-   so the end of the form could not be scrolled into view. The bottom padding clears the floating
-   Wizard and Pulse buttons. */
-.create-agent-scroll {
-  flex: 1;
-  min-height: 0;
+.create-agent-page {
   width: 100%;
-  overflow-y: auto;
-  -webkit-overflow-scrolling: touch;
-  box-sizing: border-box;
-  padding-bottom: calc(96px + env(safe-area-inset-bottom, 0px));
+  max-width: 760px;
+  margin: 0 auto;
+  padding: 24px 16px;
 }
 
 /* ── Floating actions container (Wizard + Pulse) ──────────────── */

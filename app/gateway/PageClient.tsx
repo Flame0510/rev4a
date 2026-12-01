@@ -675,7 +675,7 @@ export default function GatewayPageClient() {
                         </div>
                       )}
 
-                      <div style={{ display: 'grid', gap: 4, maxHeight: 360, overflowY: 'auto' }}>
+                      <div data-flow-scroll-region style={{ display: 'grid', gap: 4, maxHeight: 360, overflowY: 'auto' }}>
                         {visibleModels.length === 0 && (
                           <div style={{ fontSize: 12, color: 'var(--text-dim)', padding: '8px 4px' }}>
                             No model matches “{query}”.

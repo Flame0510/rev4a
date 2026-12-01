@@ -19,7 +19,21 @@ const flow = { layout: 'flow', chrome: 'dashboard', guarded: true, wizard: true,
 const legacy = { ...flow, layout: 'legacy' };
 const bare = { layout: 'legacy', chrome: 'none', guarded: false, wizard: false, pulse: false };
 
-const migrated = { '/containers': flow, '/login': bare, '/setup': bare, '/wizard': bare };
+const migrated = {
+  '/': flow,
+  '/agents/create': flow,
+  '/config': flow,
+  '/containers': flow,
+  '/costs': flow,
+  '/credentials': flow,
+  '/gateway': flow,
+  '/login': bare,
+  '/remote-access': flow,
+  '/setup': bare,
+  '/subscriptions': flow,
+  '/system': flow,
+  '/wizard': bare,
+};
 for (const pathname of pages) {
   assert.deepEqual(getShellPolicy(pathname), migrated[pathname] ?? legacy, `Shell policy for ${pathname}`);
 }

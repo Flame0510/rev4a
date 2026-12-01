@@ -171,7 +171,7 @@ export default function SystemCockpit({
     : LEVEL_TONE[machineIssues.some((i) => i.level === 'critical') ? 'critical' : machineIssues.length ? 'warning' : 'ok'];
 
   return (
-    <section className="cockpit">
+    <section className="cockpit" aria-busy={systemLoading}>
       <div className="cockpit__metrics">
         <Surface as="article" tone={toneFromHealth(health)}>
           <div className="ui-kicker">Rev4a System Health</div>

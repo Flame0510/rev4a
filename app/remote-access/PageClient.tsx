@@ -12,7 +12,8 @@ export default function RemoteAccessPageClient() {
   const data = useRemoteAccess();
   const domain = useDomainAccess();
   const managedDomain = domain.status?.enabled === true && domain.status.caddy.managedFile === 'ok';
-  return <Page maxWidth={900}>
+  const busy = !(data.state || data.readError) || !(domain.status || domain.error) || domain.busy === 'check';
+  return <Page maxWidth={900} busy={busy}>
     <PageHeader title="Remote access" description="Choose how you reach Rev4a and its agents." />
     {data.error && <Surface tone="danger" compact><p role="alert" className="ui-text-small">{data.error}</p></Surface>}
     {data.message && <Surface compact><p role="status" className="ui-text-small">{data.message}</p></Surface>}

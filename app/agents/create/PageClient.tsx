@@ -270,8 +270,7 @@ export default function CreatePageClient({ templates, models, usedNames, usedPor
   const prebuiltTemplates = templates.filter(t => t.id !== 'custom');
 
   return (
-    <div className="create-agent-scroll">
-    <div style={{ maxWidth: 760, margin: '0 auto', padding: '24px 16px' }}>
+    <div className="create-agent-page">
       {toast && <Toast message={toast.message} type={toast.type} onClose={() => setToast(null)} />}
 
       <h1 style={{ fontSize: 20, fontWeight: 500, marginBottom: 24, color: 'var(--violet)' }}>
@@ -623,7 +622,6 @@ export default function CreatePageClient({ templates, models, usedNames, usedPor
           </Button>
         </div>
       )}
-    </div>
     </div>
   );
 }
