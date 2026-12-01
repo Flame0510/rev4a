@@ -13,6 +13,7 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
 ## Unreleased
 
+- Workspace saves and agent token writes no longer install a truncated file when a save is interrupted: the received byte count is checked before the new file replaces the old one, and a mismatch keeps the previous file (the Workspace page says the save did not complete). A token file truncated by an earlier release is repaired by running Save & Sync again on the Agents token (BUG-45).
 - Errors on the Credentials and Gateway pages no longer show the agent CLI's output, which could quote other providers' keys from `openclaw.json` (SEC-37). Errors stored by earlier releases are replaced once, at the first start, by "The last attempt failed; its details were hidden by an update": switch the credential on or off again to see the current error. After a rollback to an earlier release, errors that release stores are not cleaned by the next update; the next attempt replaces them.
 
 ## 1.35.0 — Config files that survive a failed write, honest Create, macOS for personal use

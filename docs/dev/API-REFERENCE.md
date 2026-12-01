@@ -2364,6 +2364,7 @@ being swallowed.
 - Saves and agent creates are serialized by one process-wide lock (`lib/agent-token-lock.ts`): two saves end with the file and every container on the last token, and a save during a create waits for the new container to exist
 - If Docker cannot be reached the file is still written and the answer is `502 { success: false, error: "Docker is not reachable: …" }`; when some containers failed, `success` is `false` and `error` summarizes them (the page shows it)
 - Writes the token file (`/root/.agent-token`, mode 0600, replaced atomically) into every running container with `AGENT_ID` label. The token is sent on stdin to a constant script, so the write never puts it in host or container argv (the gateway process itself receives it in `OPENCLAW_GATEWAY_TOKEN` from the image entrypoint, `agent-templates/base-image/entrypoint.sh`, not as `--token`; images built before SEC-13 and agents whose `openclaw.json` sets `gateway.auth` still use `--token`); every `error` returned (per container and the outer one) has the token replaced with `***`
+- Checks the running agent's temporary token file against the expected UTF-8 byte count, including the final newline. A mismatch leaves the previous token file in place and reports the agent as failed.
 - Restarts each container so the entrypoint reads the new token from `/root/.agent-token`, falling back to the container's `OPENCLAW_GATEWAY_TOKEN` when the file is absent. If the file write succeeds but the restart fails, the Agents page lists the agent as failed and Gateway CLI calls fail until it restarts because the Gateway still has the old token in memory while the file holds the new one.
 - Stopped (exited, created) containers: writes `/root/.agent-token` (0600) with `docker cp` from a private host temp dir that is removed afterwards; the token never appears in argv. A directory or symlink at that path is reported as failed and never written through. An agent that started between the listing and the write is then updated like a running one (write + restart). `success` stays true when agents were only skipped; the page lists restarted, stopped, skipped and failed agents, says that agents not updated still accept the old token, and keeps that warning until the next save. At startup (since 1.30.1) Rev4a gives the saved token to every stopped agent still on another one (volume file, else environment), under the same token lock; idempotent, logged
 
@@ -3007,7 +3008,7 @@ Write content to a workspace file. Exactly `content` is written (no newline adde
 **Response:** `{ "ok": true, "mtimeMs": 1750000000000 }`
 
 **Errors:** as above, plus `409` (`expectedMtimeMs` given and the file changed, or was deleted: then `deleted: true`; nothing is written), `423` when the target is in a read-only mount (the Rev4a rules at `/root/.openclaw/workspace/.rev4a`)
-and `400` when the body is not valid JSON, `workspace`, `path` or `content` is not a string, or the path is a directory.
+and `400` when the body is not valid JSON, `workspace`, `path` or `content` is not a string, or the path is a directory. If the temporary file's byte count differs from the expected UTF-8 size, the API returns `500` with `{"error":"The save did not complete. The file on the agent is unchanged. Try again."}`.
 
 ---
 
