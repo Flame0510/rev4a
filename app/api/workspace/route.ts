@@ -17,6 +17,7 @@ import {
   RAW_MAX_BUFFER,
   WORKSPACE_ROOT,
   WRITE_EXIT_CONFLICT,
+  WRITE_EXIT_INCOMPLETE,
   WRITE_EXIT_IS_DIR,
   WRITE_EXIT_NOT_FILE,
   checkPath,
@@ -448,9 +449,15 @@ export async function PUT(request: NextRequest): Promise<NextResponse> {
 
     let written: string;
     try {
-      written = await dockerExecWithInput(ws.containerName, writeArgv(real, expectedSeconds), content, { timeoutMs: 15_000 });
+      const argv = writeArgv(real, Buffer.byteLength(content, 'utf8'), expectedSeconds);
+      written = await dockerExecWithInput(ws.containerName, argv, content, { timeoutMs: 15_000 });
     } catch (e) {
       const msg = e instanceof Error ? e.message : '';
+      // dockerExecWithInput reports stderr in place of the exit code when stderr is present.
+      const trimmed = msg.trim();
+      if (trimmed === `docker exec exited with code ${WRITE_EXIT_INCOMPLETE}` || /^incomplete write: got \d+ of \d+ bytes$/.test(trimmed)) {
+        return fail(500, 'The save did not complete. The file on the agent is unchanged. Try again.');
+      }
       if (msg.includes(`exited with code ${WRITE_EXIT_IS_DIR}`)) {
         return fail(400, 'That path is a directory');
       }

@@ -143,13 +143,15 @@ export const WRITE_EXIT_IS_DIR = 21;
 export const WRITE_EXIT_NOT_FILE = 22;
 /** Exit code of WRITE_SCRIPT when an expected mtime was given and the target's mtime is different. Nothing is written. */
 export const WRITE_EXIT_CONFLICT = 23;
+/** Exit code of WRITE_SCRIPT when stdin produced a different byte count than expected. */
+export const WRITE_EXIT_INCOMPLETE = 24;
 
 /**
  * The save script: constant text, the target is "$1", the content comes on stdin. It writes a
  * temporary file next to the target, gives it the target's mode and owner when the target exists
  * (cp -p, which POSIX and GNU both have), and renames it over the target, so a reader never sees a
- * half-written file. The content is copied as is: no newline is added.
- * An optional "$2" is the mtime (whole seconds) the caller saw when it opened the file: when the target
+ * half-written file. The content is copied as is. Its byte count must match "$2" before the rename.
+ * An optional "$3" is the mtime (whole seconds) the caller saw when it opened the file: when the target
  * exists with a different `stat -c %Y`, or is gone, the script exits WRITE_EXIT_CONFLICT and writes nothing.
  * The check runs first, before `mkdir -p` (a refused save creates nothing), and again as the last step before
  * the rename, so the window left is the same second. After the rename it prints the target's new mtime
@@ -159,7 +161,7 @@ export const WRITE_EXIT_CONFLICT = 23;
 export const WRITE_SCRIPT = [
   'set -e',
   'target=$1',
-  'expected=${2-}',
+  'expected=${3-}',
   'if [ -d "$target" ]; then exit ' + WRITE_EXIT_IS_DIR + '; fi',
   // A fifo or a device would block cp and cat: only a regular file (or a new one) is written.
   'if [ -e "$target" ] && [ ! -f "$target" ]; then exit ' + WRITE_EXIT_NOT_FILE + '; fi',
@@ -180,6 +182,12 @@ export const WRITE_SCRIPT = [
   // A new file gets the usual 0644 (mktemp creates 0600); an existing one keeps its mode and owner.
   'if [ -e "$target" ]; then cp -p -- "$target" "$tmp"; else chmod 644 "$tmp"; fi',
   'cat > "$tmp"',
+  // A killed Docker CLI can send EOF to cat before all of stdin arrives.
+  'bytes=$(wc -c < "$tmp")',
+  'if ! [ "$bytes" -eq "$2" ]; then',
+  "  printf 'incomplete write: got %d of %s bytes\\n' \"$bytes\" \"$2\" >&2",
+  '  exit ' + WRITE_EXIT_INCOMPLETE,
+  'fi',
   'check',
   'mv -f -- "$tmp" "$target"',
   'trap - EXIT HUP INT TERM',
@@ -188,11 +196,11 @@ export const WRITE_SCRIPT = [
 ].join('\n');
 
 /**
- * The argv that saves stdin to `p`. Run with `dockerExecWithInput`. `expectedMtimeSeconds`, when given,
- * turns on the conflict check (see WRITE_SCRIPT); it travels as a positional argument, never in the script.
+ * The argv that saves stdin to `p`. Run with `dockerExecWithInput`. The expected UTF-8 byte count
+ * and optional mtime for conflict detection travel as positional arguments.
  */
-export function writeArgv(p: string, expectedMtimeSeconds?: number): string[] {
-  const argv = ['sh', '-c', WRITE_SCRIPT, 'sh', p];
+export function writeArgv(p: string, expectedBytes: number, expectedMtimeSeconds?: number): string[] {
+  const argv = ['sh', '-c', WRITE_SCRIPT, 'sh', p, String(expectedBytes)];
   if (expectedMtimeSeconds !== undefined) argv.push(String(expectedMtimeSeconds));
   return argv;
 }

@@ -1,11 +1,14 @@
 #!/usr/bin/env node
 /**
- * The gateway token never reaches argv or error text (SEC-10).
+ * The gateway token stays out of argv and error text (SEC-10) and the write checks its size (BUG-45).
  *
  *   node scripts/test-agent-token-redaction.mjs
  */
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
 import { register } from 'node:module';
+import os from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import path from 'node:path';
 
@@ -57,13 +60,61 @@ test('redactedMessage handles Error and non-Error values', () => {
 
 {
   const calls = [];
-  await tok.writeTokenToContainer('agent_1', TOKEN, async (c, argv, input) => { calls.push({ c, argv, input }); return ''; });
+  const token = TOKEN + '\u00e9\u{1f600}';
+  await tok.writeTokenToContainer('agent_1', token, async (c, argv, input) => { calls.push({ c, argv, input }); return ''; });
   assert.equal(calls.length, 1);
-  assert.ok(!JSON.stringify(calls[0].argv).includes(TOKEN));
-  assert.equal(calls[0].input, `${TOKEN}\n`);
+  assert.ok(!JSON.stringify(calls[0].argv).includes(token));
+  assert.equal(calls[0].input, `${token}\n`);
   assert.equal(calls[0].c, 'agent_1');
+  const [sh, option, script, ...args] = calls[0].argv;
+  assert.deepEqual([sh, option, ...args], ['sh', '-c', 'sh', String(Buffer.byteLength(token, 'utf8') + 1)]);
+  assert.equal(script, tok.tokenWriteArgv(1)[2], 'the script text is constant');
   passed++; console.log('ok   token write: argv has no token, the token goes on stdin');
 }
+
+test('the token script installs exact UTF-8 bytes with mode 0600 and refuses size mismatches', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rev4a-token-write-'));
+  try {
+    const target = path.join(dir, '.agent-token');
+    const run = (input, expectedBytes = Buffer.byteLength(input, 'utf8')) => {
+      const argv = tok.tokenWriteArgv(expectedBytes);
+      // Run the production script in a test directory in place of /root.
+      argv[2] = argv[2].replaceAll('/root/', './');
+      return spawnSync('/bin/sh', argv.slice(1), { cwd: dir, input, encoding: 'utf8' });
+    };
+
+    fs.writeFileSync(path.join(dir, '.agent-token.tmp'), 'legacy temp');
+    for (const input of ['exact-token\n', 'token-\u00e9\u{1f600}\n']) {
+      const result = run(input);
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(result.stdout, '');
+      assert.equal(fs.readFileSync(target, 'utf8'), input);
+      assert.equal(fs.statSync(target).mode & 0o777, 0o600);
+      assert.deepEqual(fs.readdirSync(dir), ['.agent-token']);
+    }
+
+    const original = fs.readFileSync(target, 'utf8');
+    for (const [input, bytes] of [['short\n', 6], ['longer input\n', 13]]) {
+      const result = run(input, 10);
+      assert.equal(result.status, 1, result.stderr);
+      assert.equal(result.stderr, `incomplete write: got ${bytes} of 10 bytes\n`);
+      assert.equal(result.stdout, '');
+      assert.equal(fs.readFileSync(target, 'utf8'), original);
+      assert.deepEqual(fs.readdirSync(dir), ['.agent-token']);
+    }
+
+    fs.unlinkSync(target);
+    assert.equal(run('short\n', 10).status, 1);
+    assert.deepEqual(fs.readdirSync(dir), []);
+
+    fs.mkdirSync(target);
+    const refused = run('exact-token\n');
+    assert.equal(refused.status, 1, refused.stderr);
+    assert.match(refused.stderr, /\.agent-token is a directory/);
+    assert.deepEqual(fs.readdirSync(dir), ['.agent-token']);
+    assert.deepEqual(fs.readdirSync(target), []);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
 
 test('restart argv is a plain docker argv', () => {
   assert.deepEqual(tok.restartArgv('agent_1'), ['restart', 'agent_1']);

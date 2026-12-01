@@ -2,7 +2,7 @@
 /**
  * Tests for the Workspace API additions in lib/workspace-fs.ts: tail and range reads (UTF-8 boundaries),
  * file info (magic numbers), download headers, and the save script's conflict check, run with the local
- * `sh` against a temp dir. No Docker, no network.
+ * `sh` against a temp dir. Also exercises PUT error handling with Docker mocked.
  *
  *   node scripts/test-workspace-info.mjs
  */
@@ -11,6 +11,9 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
+import vm from 'node:vm';
+import ts from 'typescript';
 
 const m = await import('../lib/workspace-fs.ts');
 
@@ -213,7 +216,8 @@ await test('the save script with an expected mtime: same writes, different refus
       fs.writeFileSync(path.join(shim, 'stat'), '#!/bin/sh\n[ "$1" = -c ] && [ "$2" = %Y ] && [ "$3" = -- ] && exec /usr/bin/stat -f %m "$4"\nexit 1\n', { mode: 0o755 });
       env = { ...process.env, PATH: `${shim}:${process.env.PATH}` };
     }
-    const save = (expected, content) => spawnSync('sh', m.writeArgv(file, expected).slice(1), { input: content, env });
+    const save = (expected, content) =>
+      spawnSync('/bin/sh', m.writeArgv(file, Buffer.byteLength(content, 'utf8'), expected).slice(1), { input: content, env });
 
     // Different mtime: exit 23, the file is untouched, no temp file is left.
     let r = save(seconds - 5, 'my version');
@@ -233,21 +237,74 @@ await test('the save script with an expected mtime: same writes, different refus
 
     // The agent deleted the file after it was opened: with an expected mtime that is a conflict, nothing is created.
     const gone = path.join(tmp, 'deleted.md');
-    r = spawnSync('sh', m.writeArgv(gone, 123).slice(1), { input: 'created', env });
+    r = spawnSync('/bin/sh', m.writeArgv(gone, 7, 123).slice(1), { input: 'created', env });
     assert.equal(r.status, m.WRITE_EXIT_CONFLICT);
     assert.equal(fs.existsSync(gone), false);
     assert.deepEqual(fs.readdirSync(tmp).filter((n) => n.startsWith('.rev4a-save')), [], 'no temp file left');
     // Without an expected mtime a new file is created, as before.
-    r = spawnSync('sh', m.writeArgv(gone).slice(1), { input: 'created', env });
+    r = spawnSync('/bin/sh', m.writeArgv(gone, 7).slice(1), { input: 'created', env });
     assert.equal(r.status, 0, String(r.stderr));
     assert.equal(fs.readFileSync(gone, 'utf8'), 'created');
 
-    // The expected value is an argument, not script text.
-    assert.equal(m.writeArgv(file, 5)[2], m.WRITE_SCRIPT);
-    assert.deepEqual(m.writeArgv(file, 5).slice(3), ['sh', file, '5']);
-    assert.deepEqual(m.writeArgv(file).slice(3), ['sh', file]);
+    // Both expected values travel as arguments.
+    assert.deepEqual(m.writeArgv(file, 10, 5), ['sh', '-c', m.WRITE_SCRIPT, 'sh', file, '10', '5']);
+    assert.deepEqual(m.writeArgv(file, 10), ['sh', '-c', m.WRITE_SCRIPT, 'sh', file, '10']);
     // The mtime the stat script compares is the one statArgv reports.
     const st = spawnSync('stat', ['-c', '%Y', '--', file], { encoding: 'utf8' });
     if (st.status === 0) assert.equal(Number(st.stdout.trim()), Math.floor(fs.statSync(file).mtimeMs / 1000));
   } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+});
+
+const routeSource = fs.readFileSync(new URL('../app/api/workspace/route.ts', import.meta.url), 'utf8');
+const routeScript = new vm.Script(ts.transpileModule(routeSource, {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+}).outputText, { filename: 'app/api/workspace/route.ts' });
+
+async function putWithWriteError(message) {
+  const mocks = {
+    child_process: {
+      execFile(bin, args, _options, callback) {
+        assert.equal(bin, 'docker');
+        if (args[0] === 'ps') return callback(null, { stdout: 'agent_fixture|fixture|running\n' });
+        assert.equal(args[0], 'inspect');
+        return callback(null, { stdout: '[]' });
+      },
+    },
+    'node:path': { posix: path.posix },
+    util: { promisify },
+    'next/server': { NextResponse: { json: (body, init) => Response.json(body, init) } },
+    '@/lib/agent-names': { getAgentDisplayNames: async () => new Map() },
+    '@/lib/docker-exec': {
+      dockerExec: async () => `${ROOT}/note.md\n`,
+      dockerExecWithInput: async () => { throw new Error(message); },
+    },
+    '@/lib/docker-socket': { resolveDockerSocket: () => '/fixture/docker.sock' },
+    '@/lib/rev4a-auth': { requireAuthJWT: async () => null },
+    '@/lib/workspace-fs': m,
+  };
+  const exports = {};
+  routeScript.runInNewContext({
+    exports, Error, Buffer, process: { env: {} },
+    require(id) {
+      assert.ok(Object.hasOwn(mocks, id), `Unexpected dependency: ${id}`);
+      return mocks[id];
+    },
+  });
+  return exports.PUT({ json: async () => ({ workspace: 'container-agent_fixture', path: 'note.md', content: 'abc' }) });
+}
+
+await test('workspace PUT maps standalone exit 24 and byte-count stderr to the fixed incomplete-save response', async () => {
+  for (const message of [' docker exec exited with code 24\n', '\nincomplete write: got 2 of 3 bytes\r\n']) {
+    const response = await putWithWriteError(message);
+    assert.equal(response.status, 500);
+    assert.deepEqual(await response.json(), {
+      error: 'The save did not complete. The file on the agent is unchanged. Try again.',
+    });
+  }
+});
+
+await test('workspace PUT returns 423 when incomplete-write stderr also reports a read-only filesystem', async () => {
+  const response = await putWithWriteError('incomplete write: got 2 of 3 bytes\nRead-only file system');
+  assert.equal(response.status, 423);
+  assert.deepEqual(await response.json(), { error: 'This location is read-only' });
 });

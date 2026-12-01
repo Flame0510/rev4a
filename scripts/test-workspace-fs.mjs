@@ -78,15 +78,14 @@ await test('odd characters survive confinement as plain text', () => {
 
 await test('argv builders keep a nasty path as one element and never hold the content', () => {
   const nasty = `${ROOT}/a $(touch /tmp/pwn) 'q' "d"\nx;rm -rf.md`;
-  for (const argv of [m.realpathArgv(nasty), m.statArgv(nasty), m.readArgv(nasty), m.treeArgv(nasty), m.dirListArgv(nasty), m.listArgv(nasty), m.writeArgv(nasty)]) {
+  for (const argv of [m.realpathArgv(nasty), m.statArgv(nasty), m.readArgv(nasty), m.treeArgv(nasty), m.dirListArgv(nasty), m.listArgv(nasty), m.writeArgv(nasty, 42)]) {
     assert.ok(Array.isArray(argv));
     assert.equal(argv.filter((a) => a === nasty).length, 1, JSON.stringify(argv));
     for (const a of argv) if (a !== nasty) assert.ok(!a.includes('pwn'), a);
   }
   // The script text is constant: it does not depend on the path.
-  assert.equal(m.writeArgv(nasty)[2], m.writeArgv('/x')[2]);
-  assert.equal(m.writeArgv('/x')[2], m.WRITE_SCRIPT);
-  assert.equal(m.writeArgv(nasty)[3], 'sh');
+  assert.equal(m.writeArgv(nasty, 42)[2], m.writeArgv('/x', 1)[2]);
+  assert.deepEqual(m.writeArgv(nasty, 42), ['sh', '-c', m.WRITE_SCRIPT, 'sh', nasty, '42']);
   assert.deepEqual(m.readArgv('-rf'), ['base64', '-w0', '--', '-rf']);
   assert.equal(m.decodeReadOutput(Buffer.from('h\u00e9llo\r\nno newline').toString('base64')), 'h\u00e9llo\r\nno newline');
   assert.equal(m.decodeReadOutput(Buffer.from('\ufeffbom').toString('base64')), '\ufeffbom');
@@ -113,10 +112,10 @@ await test('the save script refuses a fifo, and a new file gets 0644', () => {
   try {
     const fifo = path.join(tmp, 'pipe');
     spawnSync('mkfifo', [fifo]);
-    const r = spawnSync('sh', m.writeArgv(fifo).slice(1), { input: 'x', timeout: 5000 });
+    const r = spawnSync('/bin/sh', m.writeArgv(fifo, 1).slice(1), { input: 'x', timeout: 5000 });
     assert.equal(r.status, m.WRITE_EXIT_NOT_FILE);
     const fresh = path.join(tmp, 'sub', 'new.md');
-    const w = spawnSync('sh', m.writeArgv(fresh).slice(1), { input: 'hello' });
+    const w = spawnSync('/bin/sh', m.writeArgv(fresh, 5).slice(1), { input: 'hello' });
     assert.equal(w.status, 0, String(w.stderr));
     assert.equal(fs.statSync(fresh).mode & 0o777, 0o644);
     assert.deepEqual(fs.readdirSync(path.join(tmp, 'sub')), ['new.md'], 'no temp file left');
@@ -134,7 +133,8 @@ await test('the save script: prints the new mtime, and a refused save creates no
       fs.writeFileSync(path.join(bin, 'stat'), '#!/bin/sh\nshift 3\nexec /usr/bin/stat -f %m "$1"\n', { mode: 0o755 });
       env.PATH = bin + path.delimiter + process.env.PATH;
     }
-    const run = (target, content, expected) => spawnSync('sh', m.writeArgv(target, expected).slice(1), { input: content, env });
+    const run = (target, content, expected) =>
+      spawnSync('/bin/sh', m.writeArgv(target, Buffer.byteLength(content, 'utf8'), expected).slice(1), { input: content, env });
     const file = path.join(tmp, 'a.md');
     fs.writeFileSync(file, 'old');
     const seconds = Math.floor(fs.statSync(file).mtimeMs / 1000);
@@ -161,7 +161,10 @@ await test('the save script: prints the new mtime, and a refused save creates no
 await test('the save script writes the bytes exactly, runs nothing, keeps the mode', () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ws-fs-'));
   try {
-    const run = (target, content) => spawnSync('sh', m.writeArgv(target).slice(1), { input: Buffer.from(content, 'utf8') });
+    const run = (target, content) => {
+      const input = Buffer.from(content, 'utf8');
+      return spawnSync('/bin/sh', m.writeArgv(target, input.length).slice(1), { input });
+    };
     const marker = path.join(tmp, 'PWNED');
     const cases = {
       heredoc: 'before\nEOFINNER\nafter\nEOFINNER',
@@ -170,7 +173,7 @@ await test('the save script writes the bytes exactly, runs nothing, keeps the mo
       crlf: 'a\r\nb\r\n',
       empty: '',
       quotes: `it's "q"\n'`,
-      unicode: 'caffè ☕ 日本語\n',
+      unicode: 'h\u00e9llo \u{1f600}\n',
       trailingBlank: 'x\n\n\n',
     };
     for (const [name, content] of Object.entries(cases)) {
@@ -199,16 +202,28 @@ await test('the save script writes the bytes exactly, runs nothing, keeps the mo
     assert.equal(d.status, m.WRITE_EXIT_IS_DIR);
     assert.ok(fs.statSync(dir).isDirectory());
     assert.deepEqual(fs.readdirSync(dir), []);
-
-    // A failed write leaves the old file whole.
-    const keep = path.join(tmp, 'keep.md');
-    fs.writeFileSync(keep, 'old');
-    const failing = spawnSync('sh', ['-c', 'cat >/dev/null; exit 1', 'sh'], { input: 'x' });
-    assert.equal(failing.status, 1);
-    assert.equal(fs.readFileSync(keep, 'utf8'), 'old');
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+await test('the save script refuses short and long input, leaving no temp file', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ws-fs-'));
+  try {
+    const existing = path.join(tmp, 'note.md');
+    const missing = path.join(tmp, 'missing.md');
+    fs.writeFileSync(existing, 'original');
+    for (const [input, bytes] of [['short', 5], ['longer input', 12]]) {
+      for (const target of [existing, missing]) {
+        const r = spawnSync('/bin/sh', m.writeArgv(target, 10).slice(1), { input, encoding: 'utf8' });
+        assert.equal(r.status, m.WRITE_EXIT_INCOMPLETE, r.stderr);
+        assert.equal(r.stderr, `incomplete write: got ${bytes} of 10 bytes\n`);
+        assert.equal(r.stdout, '');
+        assert.equal(fs.readFileSync(existing, 'utf8'), 'original');
+        assert.deepEqual(fs.readdirSync(tmp), ['note.md']);
+      }
+    }
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 });
 
 await test('parseStat', () => {
