@@ -17,8 +17,7 @@ import * as path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { loadProviderKeys } from '@/app/api/gateway/provider/keys';
-import { dockerRequestJson } from '@/lib/docker-socket-path';
-import { cleanName, primaryName } from '@/lib/docker-stats';
+import { cleanName } from '@/lib/docker-stats';
 import { configErrorSummary } from '@/lib/redact-secret';
 import { REV4A_DATA } from '@/lib/rev4a-paths';
 
@@ -33,8 +32,6 @@ const SECRET_NAME = /token|secret|password|passwd|api[_-]?key|apikey|authorizati
 const execFileAsync = promisify(execFile);
 const CPU_TIMEOUT_MS = 6_000;
 const CPU_SAMPLE_MS = 1_000;
-/** Above this many other running containers no ranking is attempted (one request each, all at once). */
-const CPU_MAX_CONTAINERS = 32;
 
 /** Directory of the failure files, under Rev4a's data directory. */
 export function createFailuresDir(dataDir: string = REV4A_DATA): string {
@@ -71,8 +68,24 @@ function maskKnown(text: string, secrets: readonly string[]): string {
   return text;
 }
 
-/** A raw line is cut to this before any processing (a secret is far shorter; bounds the work on hostile output). */
-const RAW_LINE_LIMIT = 64 * 1024;
+/**
+ * Lines kept from the end of each stream before any other work. `docker logs --tail 50 --timestamps`
+ * returns at most 50 lines per stream, each with a timestamp; the bound only protects against output
+ * that does not follow that shape, without splitting megabytes of text into an array.
+ */
+const STREAM_TAIL_LINES = 200;
+
+/** The last `count` lines of `text`, found by scanning back for line breaks. */
+function lastLines(text: string, count: number): string {
+  const end = text.endsWith('\n') ? text.length - 1 : text.length;
+  let at = end;
+  for (let n = 0; n < count && at > 0; n++) {
+    const prev = text.lastIndexOf('\n', at - 1);
+    if (prev < 0) { at = 0; break; }
+    at = prev;
+  }
+  return text.slice(at === 0 ? 0 : at + 1, end);
+}
 
 /**
  * Common credential shapes, on one line already capped at LOG_LINE_LENGTH (the patterns never see
@@ -97,11 +110,12 @@ function logRecords(streams: string[], secrets: readonly string[]) {
   const records: Array<{ time: string; index: number; lines: string[] }> = [];
   for (const stream of streams) {
     let record: (typeof records)[number] | undefined;
-    const raw = stream.split('\n');
-    if (raw.at(-1) === '') raw.pop();
-    if (!raw.length) continue;
+    const tail = lastLines(stream, STREAM_TAIL_LINES);
+    if (!tail) continue;
+    const raw = tail.split('\n');
     const stamps = raw.map((line) => LOG_TIMESTAMP.exec(line.slice(0, 64))?.[1] ?? null);
-    const bare = raw.map((line, i) => line.slice(stamps[i] ? stamps[i]!.length + 1 : 0, RAW_LINE_LIMIT));
+    // Whole lines, uncut: a known secret is masked before any length cut can split it.
+    const bare = raw.map((line, i) => line.slice(stamps[i] ? stamps[i]!.length + 1 : 0));
     const masked = maskKnown(bare.join('\n'), secrets).split('\n');
     masked.forEach((line, i) => {
       if (stamps[i] || !record) {
@@ -122,7 +136,7 @@ export function gatewayLogTail(stdout: string, stderr: string, tokens: readonly 
   return logRecords([stdout, stderr], secrets).flatMap(({ lines }) => lines)
     .slice(-LOG_LINES)
     .map((line) => line.slice(0, LOG_LINE_LENGTH).replace(/[\p{Cc}]/gu, ' '))
-    .map((line) => maskKnown(maskPatterns(line), secrets));
+    .map((line) => maskKnown(maskPatterns(line), secrets).slice(0, LOG_LINE_LENGTH));
 }
 
 /** Write the tail to a new private file and prune old ones. Returns the file name, or null. */
@@ -161,8 +175,11 @@ export async function logCreateGatewayFailure(
       killSignal: 'SIGKILL',
       maxBuffer: LOG_MAX_BUFFER,
     }).catch((error: unknown) => {
-      const captured = error as { stdout?: string; stderr?: string } | null;
-      if (!captured?.stdout && !captured?.stderr) throw error;
+      // Keep what was captured when the read was cut short (time or size limit). A docker CLI that
+      // failed with no output of the container (e.g. "No such container") is a failed read.
+      const captured = error as { stdout?: string; stderr?: string; code?: unknown } | null;
+      const cutShort = captured?.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' || (captured as { killed?: boolean })?.killed === true;
+      if (!cutShort || (!captured?.stdout && !captured?.stderr)) throw error;
       return { stdout: captured.stdout ?? '', stderr: captured.stderr ?? '' };
     });
     const lines = gatewayLogTail(stdout, stderr, [...tokens, readLatestToken()]);
@@ -173,24 +190,6 @@ export async function logCreateGatewayFailure(
     console.error(`[agent:create] ${container}: gateway output could not be saved: ${configErrorSummary(e)}`);
     return null;
   }
-}
-
-interface CpuCounters {
-  cpu_usage?: { total_usage?: number; percpu_usage?: number[] };
-  system_cpu_usage?: number;
-  online_cpus?: number;
-}
-
-function containerPercent(previous: CpuCounters | undefined, current: CpuCounters | undefined): number | null {
-  if (!previous || !current) return null;
-  const cpuBefore = previous.cpu_usage?.total_usage ?? NaN;
-  const cpu = (current.cpu_usage?.total_usage ?? NaN) - cpuBefore;
-  const systemBefore = previous.system_cpu_usage ?? 0;
-  const system = (current.system_cpu_usage ?? 0) - systemBefore;
-  const online = current.online_cpus || current.cpu_usage?.percpu_usage?.length || 0;
-  const percent = cpu / system * online * 100;
-  return cpuBefore >= 0 && systemBefore > 0 && system > 0 && Number.isFinite(system)
-    && online > 0 && percent >= 0 && Number.isFinite(percent) ? percent : null;
 }
 
 type HostTimes = Array<{ times: { user: number; nice: number; sys: number; idle: number; irq: number } }>;
@@ -216,7 +215,7 @@ export interface CreateCpuSample {
   hostCores: number;
   /** Busy share of the whole host over one interval, 0..1. */
   busyShare: number;
-  /** Up to three busiest other containers, or null when any of them could not be measured. */
+  /** Up to three busiest other containers, or null when Docker could not rank them. */
   busiest: string[] | null;
 }
 
@@ -225,76 +224,102 @@ export function isCpuSaturated(busyShare: number): boolean {
   return Number.isFinite(busyShare) && busyShare >= 0.8 - 1e-9;
 }
 
-interface ListedContainer { Id: string; Names?: string[]; Labels?: Record<string, string> }
-
 interface CpuDeps {
-  request?: typeof dockerRequestJson;
   cpus?: () => HostTimes;
   platform?: string;
+  env?: Record<string, string | undefined>;
+  /** The Docker CLI context in use, from ~/.docker/config.json; null when the file does not say. */
+  currentContext?: () => string | null;
+  /** `docker stats --no-stream` output, "name\tcpu%" per line. */
+  runStats?: () => Promise<string>;
+  /** `AGENT_NAME` of the given containers, by container name. */
+  agentNames?: (names: string[]) => Promise<Map<string, string>>;
+}
+
+function dockerCliContext(): string | null {
+  try {
+    const config = JSON.parse(fs.readFileSync(path.join(os.homedir(), '.docker', 'config.json'), 'utf8')) as { currentContext?: unknown };
+    return typeof config.currentContext === 'string' && config.currentContext ? config.currentContext : null;
+  } catch {
+    return null;
+  }
+}
+
+async function dockerStatsNoStream(): Promise<string> {
+  const { stdout } = await execFileAsync('docker', ['stats', '--no-stream', '--format', '{{.Name}}\t{{.CPUPerc}}'], {
+    encoding: 'utf8', timeout: CPU_TIMEOUT_MS, killSignal: 'SIGKILL', maxBuffer: 256 * 1024,
+  });
+  return stdout;
+}
+
+async function dockerAgentNames(names: string[]): Promise<Map<string, string>> {
+  const { stdout } = await execFileAsync('docker', ['inspect', '--type', 'container', '--format',
+    '{{.Name}}\t{{range .Config.Env}}{{if eq (index (split . "=") 0) "AGENT_NAME"}}{{.}}{{end}}{{end}}', ...names], {
+    encoding: 'utf8', timeout: 3_000, killSignal: 'SIGKILL', maxBuffer: 64 * 1024,
+  });
+  const out = new Map<string, string>();
+  for (const line of stdout.split('\n')) {
+    const [name, env] = line.split('\t');
+    const agentName = cleanName(env?.slice('AGENT_NAME='.length), null);
+    if (name && agentName) out.set(name.replace(/^\//, ''), agentName);
+  }
+  return out;
+}
+
+/** Rows of `docker stats --no-stream`, busiest first, without the new container. */
+export function rankStats(stdout: string, exclude: string): Array<{ name: string; percent: number }> {
+  return stdout.split('\n').flatMap((line) => {
+    const [name, cpu] = line.trim().split('\t');
+    const percent = Number.parseFloat(String(cpu).replace('%', ''));
+    return name && name !== exclude && Number.isFinite(percent) && percent > 0 ? [{ name, percent }] : [];
+  }).sort((a, b) => b.percent - a.percent);
 }
 
 /**
- * One host CPU reading over CPU_SAMPLE_MS, taken only after a create timed out. The busy share
- * comes from the host's own counters (os.cpus()), which on Linux are the Docker host's: every
- * container is measured over the same interval by construction. Not measured when Node does not
- * run on the Docker host (Docker Desktop, or any non-Linux platform). The container snapshots
- * only rank the busiest others. Never throws; null when unknown. Bounded by CPU_TIMEOUT_MS.
+ * One host CPU reading over CPU_SAMPLE_MS, taken only after a create timed out. The busy share comes
+ * from the host's own counters (os.cpus()). It is taken only where they are the Docker host's: Linux,
+ * with the CLI on its default local engine (no DOCKER_HOST, no DOCKER_CONTEXT, no other current
+ * context). The host reading never waits for Docker. A single `docker stats --no-stream`, on the same
+ * engine as `docker run`, ranks the busiest other containers (every container in one daemon pass).
+ * Never throws; null when unknown. Bounded by CPU_TIMEOUT_MS.
  */
 export async function measureCreateCpu(
   container: string,
-  containerId: string,
-  { request = dockerRequestJson, cpus = os.cpus, platform = process.platform }: CpuDeps = {},
+  _containerId: string,
+  {
+    cpus = os.cpus, platform = process.platform, env = process.env, currentContext = dockerCliContext,
+    runStats = dockerStatsNoStream, agentNames = dockerAgentNames,
+  }: CpuDeps = {},
 ): Promise<CreateCpuSample | null> {
-  if (platform !== 'linux') return null;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), CPU_TIMEOUT_MS);
-  const get = <T>(apiPath: string) => request<T>('GET', apiPath, 0, controller.signal);
-  try {
-    const [info, list] = await Promise.all([
-      get<{ OperatingSystem?: string }>('/info'),
-      get<ListedContainer[]>('/containers/json').catch(() => null),
-    ]);
-    if (info?.OperatingSystem === 'Docker Desktop') return null;
-    const others = Array.isArray(list)
-      ? list.filter((e) => e?.Id && e.Id !== containerId && primaryName(e.Names) !== container)
-      : null;
-    const rank = others !== null && others.length <= CPU_MAX_CONTAINERS;
-    const snapshot = () => Promise.all((rank ? others! : []).map((e) =>
-      get<{ cpu_stats?: CpuCounters }>(`/containers/${encodeURIComponent(e.Id)}/stats?stream=false&one-shot=true`)
-        .then((s) => s?.cpu_stats, () => undefined)));
-
-    // The host interval does not wait for any container request: a stalled stat only costs the ranking.
-    const hostBefore = cpus();
-    const before = snapshot();
-    await delay(CPU_SAMPLE_MS, undefined, { signal: controller.signal });
-    const hostAfter = cpus();
-    const busyShare = hostBusyShare(hostBefore, hostAfter);
+  if (platform !== 'linux' || env.DOCKER_HOST || env.DOCKER_CONTEXT) return null;
+  const context = currentContext();
+  if (context !== null && context !== 'default') return null;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), CPU_TIMEOUT_MS); });
+  const work = async (): Promise<CreateCpuSample | null> => {
+    const stats = runStats().catch(() => null);
+    const before = cpus();
+    await delay(CPU_SAMPLE_MS);
+    const after = cpus();
+    const busyShare = hostBusyShare(before, after);
     if (busyShare === null) return null;
-    let busiest: string[] | null = null;
-    if (rank && isCpuSaturated(busyShare)) {
-      const [beforeStats, after] = await Promise.all([before, snapshot()]);
-      const samples = others!.map((entry, i) => ({ entry, percent: containerPercent(beforeStats[i], after[i]) }));
-      if (samples.every((s) => s.percent !== null)) {
-        busiest = await Promise.all(samples.filter((s) => (s.percent ?? 0) > 0)
-          .sort((a, b) => (b.percent ?? 0) - (a.percent ?? 0)).slice(0, 3).map(async ({ entry }) => {
-            const fallback = primaryName(entry.Names) || entry.Id.slice(0, 12);
-            if (!entry.Labels?.AGENT_ID || controller.signal.aborted) return fallback;
-            try {
-              const inspect = await get<{ Config?: { Env?: string[] } }>(`/containers/${encodeURIComponent(entry.Id)}/json`);
-              const env = inspect?.Config?.Env?.find((value) => value.startsWith('AGENT_NAME='));
-              return cleanName(env?.slice('AGENT_NAME='.length), fallback) ?? fallback;
-            } catch {
-              return fallback;
-            }
-          }));
-      }
-    }
-    return { hostCores: hostAfter.length, busyShare, busiest };
-  } catch {
-    return null;
+    const sample: CreateCpuSample = { hostCores: after.length, busyShare, busiest: null };
+    if (!isCpuSaturated(busyShare)) return sample;
+    // Ranking is best effort, with its own shorter budget: a late or failed `docker stats` leaves the
+    // host reading intact (the whole measurement still ends before CPU_TIMEOUT_MS).
+    let rankTimer: ReturnType<typeof setTimeout> | undefined;
+    const rankBudget = new Promise<null>((resolve) => { rankTimer = setTimeout(() => resolve(null), CPU_TIMEOUT_MS - CPU_SAMPLE_MS - 1_000); });
+    const out = await Promise.race([stats, rankBudget]).finally(() => { if (rankTimer) clearTimeout(rankTimer); });
+    if (out === null) return sample;
+    const top = rankStats(out, container).slice(0, 3).map((r) => r.name);
+    const names = await agentNames(top).catch(() => new Map<string, string>());
+    sample.busiest = top.map((n) => names.get(n) ?? n);
+    return sample;
+  };
+  try {
+    return await Promise.race([work().catch(() => null), deadline]);
   } finally {
-    clearTimeout(timer);
-    controller.abort();
+    if (timer) clearTimeout(timer);
   }
 }
 

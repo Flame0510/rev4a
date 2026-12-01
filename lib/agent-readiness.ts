@@ -145,13 +145,12 @@ type CreatedContainer = { State?: { Running?: boolean; Restarting?: boolean }; R
 type CreateOutcome = 'ready' | 'crashed' | 'timeout';
 
 /**
- * A 404 from the Docker API counts as "gone" only when the CLI agrees (the last probe was an exec
- * failure): the API socket and the CLI can point at different engines (DOCKER_HOST vs DOCKER_CONTEXT),
- * and a 404 from the wrong one must never roll back a healthy agent.
+ * The state comes from the Docker CLI, the same client (and so the same engine: DOCKER_HOST,
+ * DOCKER_CONTEXT) that ran `docker run` and runs the probes. "No such object" there means the
+ * container is really gone; the API socket is never consulted, because it can point at another engine.
  */
-function containerCrashed(state: CreatedContainer | 'missing' | null, lastProbe: GatewayProbe): boolean {
-  if (state === 'missing') return lastProbe === 'error';
-  return state?.State?.Running === false || state?.State?.Restarting === true;
+function containerCrashed(state: CreatedContainer | 'missing' | null): boolean {
+  return state === 'missing' || state?.State?.Running === false || state?.State?.Restarting === true;
 }
 
 interface CreateWaitDeps {
@@ -161,10 +160,26 @@ interface CreateWaitDeps {
   now?: () => number;
 }
 
+/** Thrown when the CLI says the container does not exist. */
+const MISSING = 'Docker error 404: no such container';
+
 async function readCreatedContainer(container: string): Promise<CreatedContainer> {
-  const { dockerRequestJson } = await import('@/lib/docker-socket-path');
-  // Use the Docker socket client behind dockerGet with a shorter absolute deadline for polling.
-  return dockerRequestJson('GET', `/containers/${encodeURIComponent(container)}/json`, 0, AbortSignal.timeout(POLL_INTERVAL_MS));
+  const { execFile } = await import('node:child_process');
+  return new Promise((resolve, reject) => {
+    execFile('docker', ['inspect', '--type', 'container', '--format', '{{json .State}}\t{{.RestartCount}}', container],
+      { timeout: ATTEMPT_TIMEOUT_MS, killSignal: 'SIGKILL', maxBuffer: 64 * 1024 }, (error, stdout, stderr) => {
+        if (error) {
+          reject(new Error(/no such (object|container)/i.test(String(stderr)) ? MISSING : 'Docker inspect failed'));
+          return;
+        }
+        try {
+          const [state, restarts] = String(stdout).trim().split('\t');
+          resolve({ State: JSON.parse(state), RestartCount: Number(restarts) || 0 });
+        } catch {
+          reject(new Error('Docker inspect output unreadable'));
+        }
+      });
+  });
 }
 
 /** Create checks Docker independently so a slow exec cannot delay detecting a crash. */
@@ -195,8 +210,8 @@ export async function waitForCreatedGateway(
     try {
       return await readState(container);
     } catch (e) {
-      // Docker's explicit 404 confirms removal. A failed Docker read is unknown.
-      return e instanceof Error && /^Docker error 404:/.test(e.message) ? 'missing' as const : null;
+      // The CLI's "no such object" confirms removal. Any other failed read is unknown.
+      return e instanceof Error && e.message === MISSING ? 'missing' as const : null;
     }
   })().finally(() => { inspecting = undefined; });
 
@@ -213,7 +228,7 @@ export async function waitForCreatedGateway(
       lastProbe = result;
       if (result === 'ready' || result === 'error') {
         const state = await checkContainer();
-        if (containerCrashed(state, lastProbe)) return 'crashed';
+        if (containerCrashed(state)) return 'crashed';
         if (result === 'ready') {
           if (state && state !== 'missing') restartCount = state.RestartCount ?? 0;
           return 'ready';
@@ -227,7 +242,7 @@ export async function waitForCreatedGateway(
   const watchContainer = async (): Promise<CreateOutcome> => {
     while (active()) {
       const polledAt = now();
-      if (containerCrashed(await checkContainer(), lastProbe)) return 'crashed';
+      if (containerCrashed(await checkContainer())) return 'crashed';
       if (active()) await pauseUntilNextPoll(polledAt);
     }
     return deadlineOutcome();

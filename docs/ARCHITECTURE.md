@@ -137,8 +137,9 @@ The central container, running the Next.js dashboard + orchestration API.
 - Immutable by agents — enforced by the `:ro` mount
 - See `lib/agent-setup.ts` for the centralized volume + config guarantee logic
 - **Waiting for a new container** uses `lib/agent-readiness.ts`. Create uses
-  `waitForCreatedGateway()` with a 300 s window on every host and checks Docker
-  separately for exits, active restarts, and a missing container. It accepts a
+  `waitForCreatedGateway()` with a 300 s window on every host and checks the
+  container state separately through the Docker CLI (same engine as `docker run`) for
+  exits, active restarts, and a missing container. It accepts a
   running Gateway that has recovered and logs its restart count. On failure it
   saves the Gateway's last output to a private file (`lib/agent-create-wait.ts`) before
   cleanup and, on timeout on Linux, reads the host CPU counters over 1 s; container

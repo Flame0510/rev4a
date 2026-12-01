@@ -906,9 +906,9 @@ latest breakdown. Update refusals also show the numbers and suggested actions.
    and the server logs its restart count. Before cleanup, Create saves the
    last 50 container log lines to `<REV4A_DATA>/create-failures/` (0600 files, 5 kept,
    known secrets and credential shapes masked); the server log only names the file.
-   On timeout on a Linux host, the error says the host CPU was saturated when at
-   least 80% of its CPU time was busy over a 1 s sample, and names up to three of
-   the busiest other containers when all of them could be measured.
+   On timeout on a Linux host with a local Docker engine, the error says the host CPU
+   was saturated when at least 80% of its CPU time was busy over a 1 s sample, and
+   names up to three of the busiest other agents from one `docker stats` pass.
 4. Once ready, the route writes:
    - `gateway.controlUi` with the browser-origin policy (`withControlUiPolicy()` in `lib/agent-setup.ts`): the Host-header fallback on, so the Control UI is accepted from the host the browser connected to — a public IP is refused without it — while pages from other origins are refused; an `allowedOrigins: ["*"]` list and the retired `dangerouslyDisableDeviceAuth` are dropped, any other allowlist is kept. Recreate re-applies the policy. Each new browser still needs a one-time device approval
    - `agents.defaults.model` with the selected primary and fallbacks, when a model was requested.

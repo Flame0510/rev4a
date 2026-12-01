@@ -41,10 +41,11 @@ async function runWait(t, { probe = async () => 'starting', readState, timeoutMs
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 0 });
   const { waitForCreatedGateway } = load('agent-readiness', {
     '@/lib/docker-exec': {},
-    '@/lib/docker-socket-path': { dockerRequestJson: (_method, path, _timeout, signal) => {
-      assert.equal(path, `/containers/${container}/json`);
-      assert.ok(signal instanceof AbortSignal);
-      throw new Error('Docker error 404: No such container');
+    // Default state read: the Docker CLI, which says the container does not exist.
+    'node:child_process': { execFile: (bin, args, _opts, cb) => {
+      assert.equal(bin, 'docker');
+      assert.deepEqual(Array.from(args).slice(0, 3), ['inspect', '--type', 'container']);
+      cb(Object.assign(new Error('exit 1'), { code: 1 }), '', `Error: No such object: ${container}\n`);
     } },
   });
   let answer;
@@ -161,7 +162,6 @@ function diagnostics({ runLogs, request, logs, delay, providerKeys = {} } = {}) 
       assert.equal(migrateMissing, false);
       return { keys: providerKeys };
     } },
-    '@/lib/docker-socket-path': { dockerRequestJson: request ?? (() => assert.fail('Unexpected Docker call')) },
     '@/lib/docker-stats': dockerStats,
     '@/lib/redact-secret': redactor,
     '@/lib/rev4a-paths': { REV4A_DATA: '/nonexistent-rev4a-data' },
@@ -293,12 +293,10 @@ test('an 8 MiB overflow still saves the captured tail; a failed read logs one sa
   assert.equal(logs.at(-1), `[agent:create] ${container}: gateway output could not be saved: Error`);
 });
 
-function counters(total, system, cores = 8) {
-  return { cpu_stats: { cpu_usage: { total_usage: total }, system_cpu_usage: system, online_cpus: cores } };
-}
 const host = (cores, busy, idle) => Array.from({ length: cores }, () => ({ times: { user: busy, nice: 0, sys: 0, idle, irq: 0 } }));
+const linux = { platform: 'linux', env: {}, currentContext: () => null };
 
-test('host busy share comes from one os.cpus() interval; containers only rank', async () => {
+test('host busy share comes from one os.cpus() interval', async () => {
   const { hostBusyShare } = diagnostics();
   assert.equal(hostBusyShare(host(8, 0, 0), host(8, 80, 20)), 0.8);
   assert.equal(hostBusyShare(host(8, 0, 0), host(8, 0, 0)), null);
@@ -306,82 +304,63 @@ test('host busy share comes from one os.cpus() interval; containers only rank', 
   assert.equal(hostBusyShare(host(8, 0, 0), host(4, 1, 1)), null, 'core count changed');
 });
 
-for (const [label, busy, incomplete, expectSaturated, expectBusiest] of [
-  ['saturated host with complete samples names the busiest agents', 90, false, true, ['Giroso', 'build']],
-  ['79.9% busy host is not saturated', 79.9, false, false, null],
-  ['exactly 80% is saturated', 80, false, true, ['Giroso', 'build']],
-  ['an unmeasured container drops the ranking but not the saturation', 90, true, true, null],
-]) {
-  test(label, async () => {
-    let phase = 0;
-    let cpuCalls = 0;
-    const entries = [
-      { Id: 'subject', Names: [`/${container}`] },
-      { Id: 'giroso', Names: ['/agent_11ebdf0b'], Labels: { AGENT_ID: 'agent_11ebdf0b' } },
-      { Id: 'build', Names: ['/build'] },
-    ];
-    const { measureCreateCpu, createGatewayFailureMessage } = diagnostics({
-      delay: async (ms) => { assert.equal(ms, 1000); phase++; },
-      request: async (_m, p) => {
-        if (p === '/info') return { OperatingSystem: 'Ubuntu 24.04' };
-        if (p === '/containers/json') return entries;
-        if (p === '/containers/giroso/json') return { Config: { Env: ['AGENT_NAME=Giroso'] } };
-        const id = /^\/containers\/([^/]+)\/stats\?stream=false&one-shot=true$/.exec(p)?.[1];
-        assert.ok(id && id !== 'subject', `unexpected ${p}`);
-        if (incomplete && phase && id === 'build') throw new Error('gone');
-        return counters(100 + phase * (id === 'giroso' ? 600 : 100), 1000 + phase * 800);
-      },
+for (const [label, busy, expectSaturated] of [['90% busy', 90, true], ['exactly 80%', 80, true], ['79.9%', 79.9, false]]) {
+  test(`host ${label}: saturation ${expectSaturated}, busiest from one docker stats pass, AGENT_NAME shown`, async () => {
+    let reads = 0;
+    const { measureCreateCpu, createGatewayFailureMessage } = diagnostics({ delay: async (ms) => { assert.equal(ms, 1000); } });
+    const cpu = await measureCreateCpu(container, 'id', {
+      ...linux,
+      cpus: () => (reads++ ? host(8, busy, 100 - busy) : host(8, 0, 0)),
+      runStats: async () => `${container}\t95.0%\nagent_11ebdf0b\t612.4%\nbuild\t80.1%\nidle\t0.00%\n`,
+      agentNames: async (names) => { assert.deepEqual(Array.from(names), ['agent_11ebdf0b', 'build']); return new Map([['agent_11ebdf0b', 'Giroso']]); },
     });
-    const cpu = await measureCreateCpu(container, 'subject', {
-      platform: 'linux',
-      cpus: () => (cpuCalls++ === 0 ? host(8, 0, 0) : host(8, busy, 100 - busy)),
-    });
-    assert.equal(cpu.hostCores, 8);
+    assert.equal(reads, 2);
     assert.ok(Math.abs(cpu.busyShare - busy / 100) < 1e-9);
-    assert.deepEqual(structuredClone(cpu.busiest), expectBusiest);
-    const text = createGatewayFailureMessage('timeout', 300_000, false, 'Removed.', cpu);
-    assert.equal(text.includes('host CPU was saturated'), expectSaturated);
+    assert.deepEqual(structuredClone(cpu.busiest), expectSaturated ? ['Giroso', 'build'] : null);
+    assert.equal(createGatewayFailureMessage('timeout', 300_000, false, 'Removed.', cpu).includes('host CPU was saturated'), expectSaturated);
   });
 }
 
-test('no CPU reading off Linux or on Docker Desktop', async () => {
-  const { measureCreateCpu } = diagnostics({ request: async (_m, p) => (p === '/info' ? { OperatingSystem: 'Docker Desktop' } : []) });
-  assert.equal(await measureCreateCpu(container, '', { platform: 'darwin', cpus: () => assert.fail('no read') }), null);
-  assert.equal(await measureCreateCpu(container, '', { platform: 'linux', cpus: () => host(8, 0, 0) }), null);
+test('no CPU reading off Linux, with DOCKER_HOST or DOCKER_CONTEXT, or on a non-default CLI context', async () => {
+  const { measureCreateCpu } = diagnostics();
+  const cpus = () => assert.fail('the host must not be read');
+  assert.equal(await measureCreateCpu(container, '', { ...linux, platform: 'darwin', cpus }), null);
+  assert.equal(await measureCreateCpu(container, '', { ...linux, env: { DOCKER_HOST: 'tcp://remote:2376' }, cpus }), null);
+  assert.equal(await measureCreateCpu(container, '', { ...linux, env: { DOCKER_CONTEXT: 'remote' }, cpus }), null);
+  assert.equal(await measureCreateCpu(container, '', { ...linux, currentContext: () => 'desktop-linux', cpus }), null);
 });
 
-test('CPU lookup cancels pending requests at one shared six-second deadline', async (t) => {
-  t.mock.timers.enable({ apis: ['setTimeout'] });
-  let signal;
-  const { measureCreateCpu } = diagnostics({ request: async (_method, p, _timeout, abortSignal) => {
-    signal = abortSignal;
-    return new Promise((_resolve, reject) => abortSignal.addEventListener('abort', () => reject(abortSignal.reason)));
-  } });
-  const result = measureCreateCpu(container, '', { platform: 'linux', cpus: () => host(8, 0, 0) });
-  await flush();
-  t.mock.timers.tick(5999);
-  assert.equal(signal.aborted, false);
-  t.mock.timers.tick(1);
-  assert.equal(await result, null);
-  assert.equal(signal.aborted, true);
+test('a stalled or failing docker stats costs only the ranking, never the host reading', async () => {
+  for (const runStats of [() => new Promise(() => {}), async () => { throw new Error('daemon down'); }]) {
+    let reads = 0;
+    const { measureCreateCpu } = diagnostics({ delay: async () => {} });
+    const started = Date.now();
+    const cpu = await measureCreateCpu(container, '', { ...linux, cpus: () => (reads++ ? host(8, 90, 10) : host(8, 0, 0)), runStats, agentNames: async () => new Map() });
+    assert.equal(reads, 2);
+    assert.ok(Math.abs(cpu.busyShare - 0.9) < 1e-9);
+    assert.equal(cpu.busiest, null);
+    assert.ok(Date.now() - started < 7000);
+  }
+});
+
+test('docker stats rows are ranked without the new container and without idle rows', () => {
+  const { rankStats } = diagnostics();
+  assert.deepEqual(structuredClone(rankStats(`a\t1.5%\n${container}\t300%\nb\t--\nc\t250.00%\nd\t0.00%\n`, container)),
+    [{ name: 'c', percent: 250 }, { name: 'a', percent: 1.5 }]);
 });
 
 // ── Checker round 3 (2026-12-01) ──────────────────────────────────────────────────────────────
 
-test('a Docker API 404 while the CLI still reaches the container is not a crash (two engines)', async (t) => {
-  const result = await runWait(t, {
-    probe: async () => Date.now() >= 10_000 ? 'ready' : 'starting',
-    readState: async () => { throw new Error('Docker error 404: No such container'); },
-    until: 10_000,
-  });
-  assert.equal(result.outcome, 'ready');
+test('a Docker CLI "no such object" ends the wait at once (same engine as docker run)', async (t) => {
+  const result = await runWait(t, { probe: async () => 'starting', until: 0 });
+  assert.equal(result.outcome, 'crashed');
 });
 
-test('a 404 with a ready probe keeps the agent', async (t) => {
+test('any other failed state read is unknown: the wait goes on and a ready Gateway is kept', async (t) => {
   const result = await runWait(t, {
-    probe: async () => 'ready',
-    readState: async () => { throw new Error('Docker error 404: No such container'); },
-    until: 0,
+    probe: async () => Date.now() >= 10_000 ? 'ready' : 'error',
+    readState: async () => { throw new Error('Docker inspect failed'); },
+    until: 10_000,
   });
   assert.equal(result.outcome, 'ready');
 });
@@ -415,20 +394,39 @@ test('an unreadable entry does not stop pruning', async (t) => {
   assert.equal(fs.readdirSync(dir).length, 5);
 });
 
-test('a stalled container stat costs only the ranking, not the host reading', async () => {
-  let phase = 0;
-  let reads = 0;
-  const { measureCreateCpu } = diagnostics({
-    delay: async () => { phase++; },
-    request: async (_m, p, _t, signal) => {
-      if (p === '/info') return { OperatingSystem: 'Ubuntu' };
-      if (p === '/containers/json') return [{ Id: 'slow', Names: ['/slow'] }];
-      if (phase === 0) return new Promise((_r, reject) => signal.addEventListener('abort', () => reject(signal.reason)));
-      return counters(100, 1000);
-    },
-  });
-  const cpu = await measureCreateCpu(container, '', { platform: 'linux', cpus: () => (reads++ ? host(8, 90, 10) : host(8, 0, 0)) });
-  assert.equal(reads, 2);
-  assert.ok(Math.abs(cpu.busyShare - 0.9) < 1e-9);
-  assert.equal(cpu.busiest, null);
+// ── Final checker (2026-12-01) ────────────────────────────────────────────────────────────────
+
+test('a known secret whose first part sits beyond 64 KiB on a long line is still masked', () => {
+  const { gatewayLogTail } = diagnostics();
+  const secret = 'long-line-secret-part-one\nlong-line-secret-part-two';
+  const lines = gatewayLogTail([record(0, 'x'.repeat(70 * 1024) + 'long-line-secret-part-one'), record(1, 'long-line-secret-part-two end')].join('\n'), '', [secret]);
+  assert.ok(!lines.join('\n').includes('part-two'));
+  assert.ok(!lines.join('\n').includes('part-one'));
+});
+
+test('8 MiB of short continuation lines stays bounded in time', () => {
+  const { gatewayLogTail } = diagnostics();
+  const big = record(0, 'start') + '\n' + 'ab\n'.repeat(2.8 * 1024 * 1024);
+  const started = performance.now();
+  const lines = gatewayLogTail(big, '', ['some-secret-value']);
+  const ms = performance.now() - started;
+  assert.equal(lines.length, 50);
+  assert.ok(ms < 300, `took ${ms} ms`);
+});
+
+test('a line lengthened by the pattern masks is cut back to 500 characters', () => {
+  const { gatewayLogTail } = diagnostics();
+  const lines = gatewayLogTail(record(0, 'token=a '.repeat(80)), '', []);
+  assert.ok(lines[0].length <= 500, String(lines[0].length));
+});
+
+test('a docker logs failure with only its own error is not saved as gateway output', async (t) => {
+  const dataDir = tmpData(t);
+  const logs = [];
+  const log = diagnostics({ logs, runLogs: async () => {
+    throw Object.assign(new Error('Command failed'), { code: 1, stdout: '', stderr: 'Error response from daemon: No such container: x\n' });
+  } }).logCreateGatewayFailure;
+  assert.equal(await log(container, [], () => '', dataDir), null);
+  assert.ok(!fs.existsSync(path.join(dataDir, 'create-failures')));
+  assert.match(logs.at(-1), /gateway output could not be saved/);
 });
