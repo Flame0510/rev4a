@@ -376,11 +376,17 @@ function containerAgentIdSync(name: string): string {
  * gateway.reload defaulting to hybrid.
  */
 export async function patchRev4aProvider(container: string): Promise<void> {
-  if (bundledCatalogueStatus() === 'unavailable') {
-    throw new Error('models.config.json could not be read; models.providers.rev4a left unchanged');
-  }
+  // Read the catalogue, then check: the status reports the LAST read, and in a module instance
+  // that has not read it yet it still says 'ok' (BUG-46). Read before the Docker lookups below,
+  // so an unreadable catalogue is refused at once instead of after their timeouts.
+  loadOfferedModels();
+  const unreadable = () => new Error('models.config.json could not be read; models.providers.rev4a left unchanged');
+  if (bundledCatalogueStatus() === 'unavailable') throw unreadable();
   // The agent's own version: an older release rejects `input` values it does not know.
-  const input = JSON.stringify({ models: { providers: { rev4a: buildRev4aProviderConfig(containerVersionSync(container), containerAgentIdSync(container)) } } });
+  const rev4a = buildRev4aProviderConfig(containerVersionSync(container), containerAgentIdSync(container));
+  // The build reads the catalogue again; check that read too.
+  if (bundledCatalogueStatus() === 'unavailable') throw unreadable();
+  const input = JSON.stringify({ models: { providers: { rev4a } } });
   // Through dockerExecWithInput: the patch goes in on stdin, and the in-container timeout
   // wrapper kills `config patch` at its deadline, so a slow patch cannot keep writing after
   // the lock has moved on to the next writer.
