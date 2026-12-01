@@ -183,6 +183,11 @@ The existing `npm run test:*` scripts still run a single test.
 Publishing to npm is driven entirely by the GitHub release tag — never by
 pushing to `package.json`.
 
+Before the tag, move the release notes: in `docs/REV4A.md` rename `## Unreleased` to
+`## X.Y.Z — <title>`, open a new empty `## Unreleased` above it, commit on `main`, and run
+`npm run check:release-notes -- X.Y.Z`: it fails when the section is missing or Unreleased
+still has lines (pre-releases are not checked).
+
 ```bash
 gh release create v1.2.0 --target main --title "v1.2.0" --notes "..."
 ```
@@ -190,7 +195,8 @@ gh release create v1.2.0 --target main --title "v1.2.0" --notes "..."
 This triggers `.github/workflows/release-publish.yml`, which:
 
 1. Checks out the tag and derives the version from it (validated as semver — a
-   malformed tag like `v1.2` fails before publishing anything)
+   malformed tag like `v1.2` fails before publishing anything), then runs the release-notes
+   check above (a dispatch dry run only warns)
 2. Installs, bumps `package.json` and `npm-shrinkwrap.json` to that version, checks the
    packed package under `node_modules`, and builds — a broken package or build cannot
    be published
