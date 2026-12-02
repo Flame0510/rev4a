@@ -1,6 +1,6 @@
 # Rev4a — VPS Dashboard
 
-> **Last updated:** 2026-12-02
+> **Last updated:** 2026-12-03
 
 A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
@@ -12,6 +12,8 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 ---
 
 ## Unreleased
+
+- If a Rev4a restart interrupts Rollback, startup starts a stopped agent only when its container already runs the rollback target version. Otherwise the agent stays stopped instead of starting the newer OpenClaw on the restored data; its update shows as interrupted with **Roll back**: press it again (BUG-51).
 
 ## 1.38.2 — Rollback and Update retry the right OpenClaw version
 
@@ -967,6 +969,11 @@ a re-created agent keeps the workspace the user edited.
 | **Recreate** | auto-backup first (aborts if it fails) → rebuild on the agent's own OpenClaw version (`openclaw-agent-base:<version>`, tagged or pulled when missing) keeping the volume. The cold backup's 30 s stop is the graceful stop; exit 137 or kill fallback keeps a lease warning in the job message, including after failure/interruption and reload. An image with no version label and no version tag keeps its current image id (the version read inside the container is display-only), and the current image is kept when Docker cannot be read. Never changes version |
 | **Restart** | `docker restart` with the current bindings. For a stopped agent whose ports differ from the Remote access setting, the API returns `409 ports_differ` without a port choice and the panel asks what to do. `ports: "as_is"` restarts the existing container and `ports: "move"` returns `202` and starts a Recreate job |
 | **Delete** | **destructive**: removes container **+ volume + all backups**. Cannot be undone |
+
+If Rev4a restarts during **Rollback**, the OPENCLAW VERSION section shows the job as
+interrupted. Startup resumes a stopped container only if it already runs the previous
+OpenClaw version. A stopped container on a different or unreadable version stays stopped
+to protect the restored backup from migration. The panel shows the update as interrupted ("Rev4a restarted while this step was running: rolling_back") with **Roll back**: press it again.
 
 If Docker fails to start the rebuilt container, Rev4a retries once on the build that was
 requested (its image id when Docker reported it, otherwise the same reference), only from

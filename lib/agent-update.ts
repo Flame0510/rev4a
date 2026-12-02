@@ -38,7 +38,7 @@ import { inspectAgentContainer, recreateAgentContainer, startAndVerifyContainer,
 import { applyRuntimeConfig } from '@/lib/agent-setup';
 import { probeGateway, waitForGatewayReady } from '@/lib/agent-readiness';
 import { patchRev4aProvider } from '@/app/api/gateway/sync';
-import { ACTIVE_STATUSES as ACTIVE_STATUSES_FOR_VIEW, activeUpdateAgentIds, claimRollbackUpdate, insertUpdate, latestUpdate, markInterruptedUpdates, markUpdateResolved, recordCronRepairAudit, unresolvedFailedUpdates, updateHistory, updateRow, type AgentUpdateRow } from '@/lib/agent-update-state';
+import { ACTIVE_STATUSES as ACTIVE_STATUSES_FOR_VIEW, activeUpdateRows, claimRollbackUpdate, insertUpdate, latestUpdate, markInterruptedUpdates, markUpdateResolved, recordCronRepairAudit, unresolvedFailedUpdates, updateHistory, updateRow, type AgentUpdateRow } from '@/lib/agent-update-state';
 import { baselineWithCronEvidence, cronNames, isCronRepairCandidate, parseCronListForUpdate, readCronRepairAudit, readUpdateBaseline, verifyUpdateBaseline, type CronJobIdentity, type CronRepairAudit, type CronTransition, type PreUpdateCronEvidenceReader, type UpdateBaseline, type UpdateVerification } from '@/lib/agent-update-cron';
 import { agentBusyReason } from '@/lib/agent-busy';
 import { latestRecreate } from '@/lib/agent-recreate-state';
@@ -361,18 +361,35 @@ function shortError(e: unknown): string {
 /**
  * At startup no update can still be running: rows still active were cut off by the
  * restart. They become `interrupted` and an agent the pre-update backup left stopped is
- * started again, so a Rev4a restart during the backup window never leaves it down. The
- * row stays `interrupted`, so the operator can still roll back.
+ * started again. During rollback the archive may already be restored, so recovery
+ * only starts a stopped container if it runs the version that matches the archive.
+ * The row stays `interrupted`, so the operator can still roll back.
  */
 export async function recoverInterruptedUpdates(): Promise<number> {
-  const ids = activeUpdateAgentIds();
+  const rows = activeUpdateRows();
   // Always clear stale repair reservations, even without an interrupted update.
   // A repair never owns container power state and must not add restart candidates.
   const interrupted = markInterruptedUpdates();
-  for (const agentId of ids) {
+  for (const { id, agentId, status, fromVersion } of rows) {
     const container = await inspectAgentContainer(agentId).catch(() => null);
     const name = container?.Name?.replace(/^\//, '');
-    if (!name || container?.State?.Running) continue;
+    if (!container || !name || container.State?.Running) continue;
+    if (status === 'rolling_back') {
+      // Bounded as a whole (the image listing and any per-image inspection): startup must
+      // never hang here. Unknown counts as "not the previous version": the agent stays stopped.
+      const lookup = listLocalAgentImages({ timeoutMs: 5_000 })
+        .then((images) => containerOpenClawVersion({ id: container.Id, name, imageId: container.Image ?? '', running: false }, images));
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const version = await Promise.race([
+        lookup,
+        new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), 10_000); }),
+      ]).catch(() => null).finally(() => clearTimeout(timer));
+      if (!version || version !== fromVersion) {
+        // The row keeps the standard interrupted-rollback text the panel recognises (Roll back is offered).
+        console.warn(`[agent:update] ${agentId}: a rollback (row ${id}) was interrupted by a Rev4a restart; the agent stays stopped. Press Roll back again.`);
+        continue;
+      }
+    }
     const started = await startAndVerifyContainer(agentId, name);
     if (!started.ok) console.warn(`[agent:update] ${agentId} did not come back after an interrupted update: ${started.error}`);
   }

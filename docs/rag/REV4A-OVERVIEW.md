@@ -1,6 +1,6 @@
 # What is Rev4a?
 
-> **Last updated:** 2026-11-27
+> **Last updated:** 2026-12-03
 
 Rev4a is the control panel for your AI agent infrastructure. It shows you everything your agents are doing, how much they cost, and whether the system is healthy — all in one dashboard.
 
@@ -93,6 +93,11 @@ red with Roll back. Rev4a re-applies its config before it marks an update resolv
 history** lists the last 20 updates (date, versions, status, error, resolution, backup file), read-only: the
 backup is the agent's data from before that update, and going back to the previous version is the Roll back
 of the latest update (a Restore from the Backup section keeps the OpenClaw version).
+
+If Rev4a restarts during **Rollback**, the panel shows it as interrupted. Startup starts
+a stopped container only when it already runs the previous OpenClaw version. If the
+stopped container runs a different version or its version cannot be read, it stays
+stopped to protect the restored data. Press **Roll back** again in **OPENCLAW VERSION**.
 
 The agent base image banner above (not this update — an agent's own **Update to
 <version>** recreates it on an image already downloaded) is the one running the
