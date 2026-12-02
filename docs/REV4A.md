@@ -13,6 +13,8 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
 ## Unreleased
 
+## 1.38.0 — Agents that start in seconds, smaller agent volumes
+
 - Loading spinners stay round: in a narrow window or modal (for example "Installing Claude Code…" in Connect Claude) the spinner next to a long label no longer squeezes into an oval. Buttons, switches, the workspace tree and Create Agent use the same spinner.
 - New agents on the rebuilt OpenClaw 2026.10.10 image reach readiness faster and start with volumes about 580 MB smaller. Existing agents keep their data and settings (IMG-4).
 
