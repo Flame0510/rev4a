@@ -5,7 +5,8 @@
  * Images are addressed by version tag, `openclaw-agent-base:<version>`, never by
  * `:latest`. An agent's OpenClaw version decides its data schema, and a moving shared
  * tag would move every new or recreated agent with it. Create uses the newest
- * supported version downloaded; recreate keeps the agent's own version.
+ * supported version downloaded; recreate keeps the agent's own version (its newest local
+ * build); edit keeps the exact build the container runs.
  */
 import { spawn } from 'child_process';
 import { dockerFetch } from '@/lib/docker-socket';
@@ -555,4 +556,58 @@ export async function resolveRecreateImage(container: {
   if (imageId && presence !== 'missing') return imageId;
   if (presence === 'missing' && container.Config?.Image) return container.Config.Image;
   throw new Error('Cannot safely determine this agent\'s image: no current image id or confirmed missing-image fallback');
+}
+
+/**
+ * The image an Edit (rename, ports, memory limit) rebuilds on: the exact build the container
+ * runs now, never a newer build of the same version downloaded meanwhile. A new build reaches
+ * an agent only through Recreate or Update, which take a cold backup first (an image's first
+ * boot may run OpenClaw's doctor). The reference never moves: never the plain version tag,
+ * which a download running meanwhile can point at a newer build. It is a revision tag of this
+ * build (it keeps the version readable in the container's Config.Image); a build of known
+ * version without one gets its identity revision tag, as repairUntaggedAgentImages does, but
+ * only while Docker answers normally (the listing succeeded); otherwise the image id, with no
+ * write. An image the listing does not show is looked up by id: an existing image is kept;
+ * only a confirmed missing image falls back to resolveRecreateImage (the build is gone, so it
+ * cannot be kept); when Docker cannot tell, the Edit is refused before anything is removed,
+ * never moved to another build.
+ */
+export async function resolveEditImage(container: Parameters<typeof resolveRecreateImage>[0]): Promise<string> {
+  const imageId = container.Image ?? '';
+  let images: LocalAgentImage[] | null = null;
+  try {
+    images = await listLocalAgentImages();
+  } catch {
+    images = null;
+  }
+  const canTag = images !== null;
+  // The exact build's own, immovable reference (see above).
+  const buildRef = async (img: { id: string; tags: string[]; version: string | null }): Promise<string> => {
+    const version = img.version ?? versionFromTags(img.tags);
+    if (!version) return img.id;
+    const versionRef = localImageRef(version);
+    const revisionRef = img.tags.find(
+      (tag) => tag.startsWith(`${versionRef}-rev.`) && isRevisionTag(tag.slice(tagPrefix.length)),
+    );
+    if (revisionRef) return revisionRef;
+    if (!canTag) return img.id;
+    const identityRef = localRevisionRef(version, identityRevision(img.id));
+    await runDocker(['tag', img.id, identityRef], { timeoutMs: 30_000 });
+    return identityRef;
+  };
+  const image = images && imageId ? images.find((img) => img.id === imageId) : undefined;
+  if (image) return buildRef(image);
+  if (!imageId) return resolveRecreateImage(container);
+  const presence = await imagePresence(imageId);
+  if (presence === 'exists') {
+    const inspected = await inspectImageById(imageId);
+    return inspected && inspected.id === imageId ? buildRef(inspected) : imageId;
+  }
+  if (presence === 'missing') return resolveRecreateImage(container);
+  // 'unknown' also covers an image Docker returns with unreadable tags: it still exists, keep it.
+  try {
+    const info = await dockerFetch<{ Id?: unknown }>('GET', `/images/${encodeURIComponent(imageId)}/json`);
+    if (info?.Id === imageId) return imageId;
+  } catch { /* Docker did not answer: refuse below */ }
+  throw new Error('Docker did not confirm this agent\'s current image, so the edit was not applied. Try again in a moment.');
 }

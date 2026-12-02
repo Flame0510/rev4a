@@ -1371,10 +1371,12 @@ reserved until sync succeeds.
 
 ### `PATCH /api/agents/[id]`
 Edit an agent's display name, its port range, or both. The job runs in the background
-(`lib/agent-edit.ts`); this answers `202` once it has started. The container is rebuilt
-on the current build of its OpenClaw version (a newer build if one was downloaded; an image with no version label and no version tag keeps its current image id, the version read inside the container being display-only, and the current image is kept when Docker cannot be read) — **without a backup**: the persistent volume is never
-touched (`recreateAgentContainer()` in `lib/agent-recreate.ts`), then the gateway is
-waited for (up to 5 minutes) and the runtime config re-applied.
+(`lib/agent-edit.ts`) and returns `202` once it has started. Edit keeps the agent's
+exact current image build (never a newer downloaded build of the same version). When Docker
+confirms that image is gone it uses the Recreate image resolver; when Docker cannot tell, the
+edit fails before anything is removed. The rebuild keeps the persistent
+volume and skips the cold backup. Rev4a then waits up to 5 minutes for the gateway
+and re-applies the runtime config.
 
 Only Edit (including removal of a memory limit) and Recreate opt into graceful removal
 in the shared rebuild. The original inspected container ID is verified against its
@@ -3711,7 +3713,7 @@ Rev4a does not accept terms for the user or drive the interactive notice, becaus
 Consumer Terms §3.7 forbid automated access and Claude Code requires account flows to complete through Anthropic's own flow.
 
 ### `POST /api/subscriptions/openai/login`
-**Body:** `{ "agentId": "atlas" }`. Starts the device-code login (waits for the agent's Gateway to be ready, then runs `openclaw models auth login --provider openai --device-code` inside the container). **Response:** `{ login }` with `state` `starting`. 409 when the agent is stopped, busy, already connected, or not on a supported OpenClaw version ("This agent is not on a supported OpenClaw version (2026.9.x). Update it first."); 503 when its subscription status cannot be read ("Could not read this agent's subscription status: <reason>"). Every login answer carries `Cache-Control: no-store` (the body holds the device code). When a login is already running for the agent, the same `{ login }` is returned with 200 (a second tab or a reopened dialog resumes it), also for a login that has just connected and whose CLI is still finishing. `expiresAt` in the login is epoch milliseconds. A busy login lasts at most 60 s readiness + 900 s + 60 s tail; after 1020 s the job counts as expired.
+**Body:** `{ "agentId": "atlas" }`. Starts the device-code login (waits for the agent's Gateway to be ready, then runs `openclaw models auth login --provider openai --device-code` inside the container). **Response:** `{ login }` with `state` `starting`. 409 when the agent is stopped, busy, already connected, or not on a supported OpenClaw version ("This agent is not on a supported OpenClaw version (2026.10.x or 2026.9.x). Update it first."); 503 when its subscription status cannot be read ("Could not read this agent's subscription status: <reason>"). Every login answer carries `Cache-Control: no-store` (the body holds the device code). When a login is already running for the agent, the same `{ login }` is returned with 200 (a second tab or a reopened dialog resumes it), also for a login that has just connected and whose CLI is still finishing. `expiresAt` in the login is epoch milliseconds. A busy login lasts at most 60 s readiness + 900 s + 60 s tail; after 1020 s the job counts as expired.
 
 ### `GET /api/subscriptions/openai/login?agentId=<id>`
 **Response:** `{ login }`, or `{ login: null }` when there is none: `{ agentId, state, url, code, expiresAt, email, error }`, `state` one of `starting`, `waiting`, `connected`, `failed`, `expired`, `cancelled`. The job is in memory; a dashboard restart loses it.
@@ -3744,7 +3746,7 @@ one JSON line with only `loggedIn`, `authMethod`, `email`, `orgName`, the plan (
 `planTier`, capitalised) and `loginExpiresAt` — plus the installed version and the model runtime ids.
 `claude auth status --json` holds no token; only those keys are copied out regardless. An agent whose
 image is not on a supported OpenClaw line gets a row with `error` set to the same message as ChatGPT,
-"This agent is not on a supported OpenClaw version (2026.9.x). Update it first." (**200**, not an HTTP
+"This agent is not on a supported OpenClaw version (2026.10.x or 2026.9.x). Update it first." (**200**, not an HTTP
 error: the read is `GET /api/subscriptions?agentId=<id>&provider=anthropic`); a failed read puts "Could not read this agent's
 subscription status: <reason>" in the row's `error` (same fixed reasons as ChatGPT). When
 `claude auth status` itself fails (a timeout, a non-JSON answer), the row's `error` is

@@ -123,7 +123,7 @@ async function editPorts(hostIp, controlBindings, range = '3710-3719', extraBind
       assert.equal(excludeContainerId, inspected.Id);
       return new Set();
     }, agentPortsHostIp: () => hostIp },
-    '@/lib/agent-images': { resolveRecreateImage: async () => 'image' },
+    '@/lib/agent-images': { resolveRecreateImage: async () => 'image', resolveEditImage: async () => 'image' },
     '@/lib/agent-recreate': { inspectAgentContainer: async () => inspected, recreateAgentContainer: h.recreateAgentContainer },
     '@/lib/agent-busy': { agentBusyReason: async () => null },
     '@/lib/agent-readiness': { waitForGatewayReady: async () => true },
