@@ -287,7 +287,11 @@ The central container, running the Next.js dashboard + orchestration API.
   still active becomes `interrupted` and the agent is started again — after its backup
   helper has finished, never while the archive is written. On success the older
   `prerecreate` archives are pruned to the newest two. The same `recreateAgentContainer()`
-  serves the edit route (`PATCH` → 202, no backup) and the Update action.
+  serves the edit route (`PATCH` → 202, no backup), Update and Rollback.
+  A failed start is retried once on the exact build requested: the image id recorded before
+  the first run (no tag is trusted or written, since a download or retention can move or
+  remove one), never the outgoing container's image; when that image is confirmed gone,
+  nothing is started and the operation fails.
   Rebuilt port publications retain each specific `HostIp` from the inspect:
   IPv4 addresses stay explicit, IPv6 addresses use Docker's bracket syntax
   (`[::1]:3701:3001`), and UDP suffixes are preserved. Empty, `0.0.0.0` and `::`

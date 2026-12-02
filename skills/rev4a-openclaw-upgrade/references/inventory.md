@@ -398,7 +398,7 @@ Rev4a's Gateway CLI calls use `gatewayCliArgv` or `gatewayShellScript` (`lib/gat
 | 480 s maxDuration | `app/api/agents/create/route.ts:32` | Create request |
 | 8 s / 15 s | `app/api/agents/create/route.ts:373,425` | Read/write openclaw.json at create |
 | 5 min | `lib/agent-recreate.ts:31` | Recreate readiness |
-| 120 s | `lib/agent-recreate.ts:173,184` | `docker run` |
+| 120 s per attempt | `lib/agent-recreate.ts` (`recreateAgentContainer`) | A failed `docker run` is retried once on the image id recorded for the requested image before the first run (no tag read or written), never the outgoing container's image; a confirmed missing id fails before anything starts. Covered by `test-recreate-retry-image.mjs`. |
 | 5 min | `lib/agent-edit.ts:21` | Edit readiness |
 | 10 min | `lib/credentials/delivery.ts:633` | Credential re-apply readiness |
 | 30 s default / 150 s reload | `lib/credentials/native.ts:110-112,301-320`; `lib/credentials/delivery.ts:314-319` | Native/managed steps default to 30 s; config patch and secrets reload request 150 s (enable, disable, MongoDB rollback, consistency pass) |

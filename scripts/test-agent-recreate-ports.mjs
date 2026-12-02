@@ -36,7 +36,7 @@ function recreateHarness(hostIp, getHostPortHolders = async () => new Map()) {
   const calls = [];
   const dependencies = {
     '@/lib/docker-socket': {},
-    '@/lib/agent-images': { runDocker: async (args) => calls.push(args) },
+    '@/lib/agent-images': { inspectImageId: async () => 'sha256:fixture', runDocker: async (args) => calls.push(args) },
     '@/lib/agent-ports': ports,
     '@/lib/agent-ports-server': { getHostPortHolders, describeHolder: () => '', agentPortsHostIp: () => hostIp, assertPortArgsHostIps: portsServer.assertPortArgsHostIps },
     '@/lib/agent-setup': { getMountFlags: () => [] },

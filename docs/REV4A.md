@@ -13,6 +13,8 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
 ## Unreleased
 
+- If an agent fails to start during Update, Rollback, Edit or Recreate, Rev4a retries with the requested build and reports an error if that build is unavailable (BUG-48).
+
 ## 1.38.1 — ChatGPT Connect on new agents, OpenClaw checks on first boot again
 
 - ChatGPT Connect on agents created with Rev4a 1.38.0 now finds the account after sign-in, so existing agents need no action to clear the "holds no account" error (BUG-49).
@@ -963,6 +965,10 @@ a re-created agent keeps the workspace the user edited.
 | **Recreate** | auto-backup first (aborts if it fails) → rebuild on the agent's own OpenClaw version (`openclaw-agent-base:<version>`, tagged or pulled when missing) keeping the volume. The cold backup's 30 s stop is the graceful stop; exit 137 or kill fallback keeps a lease warning in the job message, including after failure/interruption and reload. An image with no version label and no version tag keeps its current image id (the version read inside the container is display-only), and the current image is kept when Docker cannot be read. Never changes version |
 | **Restart** | `docker restart` with the current bindings. For a stopped agent whose ports differ from the Remote access setting, the API returns `409 ports_differ` without a port choice and the panel asks what to do. `ports: "as_is"` restarts the existing container and `ports: "move"` returns `202` and starts a Recreate job |
 | **Delete** | **destructive**: removes container **+ volume + all backups**. Cannot be undone |
+
+If the rebuilt container fails to start, Rev4a retries once on the exact build that was
+requested (its image id), never on the agent's previous image, and fails without starting
+anything if that build is no longer available.
 
 **Release note (2026-11-07).** Edit, removal of a memory limit and Recreate allow a
 running Gateway up to 60 seconds to shut down before removing its original container
