@@ -11,7 +11,7 @@
  * its own environment (`-e KEY`), so the gateway token never sits in the process table.
  */
 import { dockerFetch } from '@/lib/docker-socket';
-import { runDocker, resolveRecreateImage } from '@/lib/agent-images';
+import { inspectImageId, runDocker, resolveRecreateImage } from '@/lib/agent-images';
 import { hostPortsFromArgs, portArgsFromBindings } from '@/lib/agent-ports';
 import { getHostPortHolders, describeHolder, agentPortsHostIp, assertPortArgsHostIps } from '@/lib/agent-ports-server';
 import { getMountFlags, applyRuntimeConfig } from '@/lib/agent-setup';
@@ -87,6 +87,22 @@ function shortDockerError(e: unknown): string {
 }
 
 /**
+ * The image the retry runs: the exact build the caller asked for. With its id recorded before
+ * the first run, that id itself: a tag can be moved by a download (or removed by retention)
+ * at any moment, and re-creating a missing tag could overwrite a newer build published
+ * meanwhile, so the retry neither trusts nor writes tags. Without a recorded id (the first
+ * lookup was inconclusive) the caller's reference, unchanged. Never the outgoing container's
+ * image. When the recorded id is gone, nothing is started.
+ */
+async function imageForRecreateRetry(image: string, requestedId: string | null): Promise<string> {
+  if (!requestedId) return image;
+  // Inconclusive (undefined): try the id anyway; a missing id makes `docker run` fail, it never boots another build.
+  const availableId = await inspectImageId(requestedId).catch(() => undefined);
+  if (availableId !== null) return requestedId;
+  throw new Error(`Cannot retry the agent start: the requested image ${image} (${requestedId}) is no longer available locally`);
+}
+
+/**
  * Remove the container and run a new one on `image` with the same parameters. The new
  * container is named after the agent id, as the create route names it. `opts.env`
  * overrides single environment values (the edit route renames the agent this way),
@@ -149,6 +165,13 @@ export async function recreateAgentContainer(
 
   const memoryArgs = rebuildLimitArgs(container.HostConfig, opts.memoryLimitMb);
 
+  let requestedImageId: string | null = null;
+  try {
+    requestedImageId = await inspectImageId(image);
+  } catch {
+    // An inconclusive read leaves the caller's reference as the retry choice.
+  }
+
   const oldName = (container.Name ?? '').replace(/^\//, '') || agentId;
   // Update and Rollback retain their previous removal policy. Only the claimed
   // Edit (including memory-limit removal) and Recreate jobs opt into this stop.
@@ -178,11 +201,12 @@ export async function recreateAgentContainer(
     // A failed `docker run` here would leave the agent down (the old container is
     // already gone), so try once more. The usual cause is the image tag disappearing
     // between the caller resolving it and this run (retention untags in the
-    // background) or a transient daemon error: re-resolving from the inspected
-    // container re-tags the image id when the tag is gone. A second failure propagates.
+    // background) or a transient daemon error. The retry runs the exact build requested
+    // (imageForRecreateRetry): never the outgoing container's image, never a tag that may
+    // have moved. A second failure propagates.
     console.warn(`[agent:recreate] docker run failed for ${agentId}, retrying:`, (first as Error).message);
     await runDocker(['rm', '-f', agentId], { timeoutMs: 60_000 }).catch(() => {});
-    const retryImage = await resolveRecreateImage(container).catch(() => image);
+    const retryImage = await imageForRecreateRetry(image, requestedImageId);
     try {
       await runDocker(runArgs(retryImage), { timeoutMs: 120_000, env });
     } catch (second) {

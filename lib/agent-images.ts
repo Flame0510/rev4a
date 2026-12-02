@@ -144,6 +144,29 @@ async function imagePresence(reference: string): Promise<'exists' | 'missing' | 
   }
 }
 
+/**
+ * The image id a tag or id resolves to, read with the docker CLI: the same engine and context
+ * the following `docker run` uses (the API socket can point at another engine). Null when
+ * Docker says the image does not exist; any other failure, or an answer that is not a full
+ * `sha256:<64 hex>` id, rejects.
+ */
+export async function inspectImageId(reference: string): Promise<string | null> {
+  const lines: string[] = [];
+  try {
+    await runDocker(['image', 'inspect', '--format', '{{.Id}}', reference], {
+      timeoutMs: 15_000,
+      // stdout only: a warning Docker prints on stderr must not hide (or pose as) the id.
+      onStdout: (line) => { lines.push(line.trim()); },
+    });
+  } catch (error) {
+    const message = (error as Error | null)?.message ?? '';
+    if (/No such image/i.test(message)) return null;
+    throw error;
+  }
+  if (lines.length === 1 && /^sha256:[0-9a-f]{64}$/.test(lines[0])) return lines[0];
+  throw new Error(`Docker did not return an image id for ${reference}`);
+}
+
 /** An image inspected by id: its tags and labelled version. Null when missing or unreadable. */
 async function inspectImageById(id: string): Promise<{ id: string; tags: string[]; version: string | null } | null> {
   try {
@@ -316,7 +339,7 @@ export async function remoteSupportedVersions(): Promise<string[] | null> {
  */
 export function runDocker(
   args: string[],
-  opts: { onLine?: (line: string) => void; signal?: AbortSignal; timeoutMs: number; env?: Record<string, string> },
+  opts: { onLine?: (line: string) => void; onStdout?: (line: string) => void; signal?: AbortSignal; timeoutMs: number; env?: Record<string, string> },
 ): Promise<void> {
   return new Promise((resolve, reject) => {
     if (opts.signal?.aborted) {
@@ -340,6 +363,7 @@ export function runDocker(
         lastError = line.trim();
       }
       opts.onLine?.(line);
+      if (!isErr) opts.onStdout?.(line);
     };
     // The unfinished tail of the last chunk, per stream, completed by the next one.
     const pending = { out: '', err: '' };

@@ -38,7 +38,7 @@ function harness({ stopFails = false, exitCode = 0, failedRuns = 0, conflict = f
     } },
   });
   const recreate = load('lib/agent-recreate.ts', {
-    '@/lib/agent-images': { runDocker, resolveRecreateImage: async () => 'retry-image' },
+    '@/lib/agent-images': { runDocker, inspectImageId: async () => 'sha256:fixture' },
     '@/lib/agent-stop': stop,
     '@/lib/agent-setup': { getMountFlags: () => [] },
     '@/lib/agent-memory-limit': { rebuildLimitArgs: () => [] },
@@ -114,6 +114,8 @@ await test('Update/Rollback callers keep immediate removal; failed-run cleanup k
   const h = harness({ failedRuns: 2 });
   await assert.rejects(h.recreate.recreateAgentContainer('agent_fixture', container, 'image'), /partial run failure/);
   assert.deepEqual(h.events.map(e => e[0]), ['rm', 'run', 'rm', 'run', 'rm']);
+  // The retry runs the exact build recorded before the first run (BUG-48), not the tag.
+  assert.deepEqual(h.events.filter(e => e[0] === 'run').map(e => e.at(-1)), ['image', 'sha256:fixture']);
   assert.deepEqual(h.events[0], ['rm', '-f', 'fixture']);
   assert.equal(h.inspections.length, 0);
   const claimed = harness({ failedRuns: 2 }); await assert.rejects(replace(claimed), /partial run failure/);
@@ -197,7 +199,7 @@ for (const outcome of ['clean', 'exit137', 'kill', 'unconfirmed']) {
       const transport = { dockerRequestJson: async () => inspect() };
       const stop = load('lib/agent-stop.ts', { '@/lib/agent-images': { runDocker }, '@/lib/docker-socket-path': transport });
       const rebuild = load('lib/agent-recreate.ts', {
-        '@/lib/agent-images': { runDocker }, '@/lib/agent-stop': stop,
+        '@/lib/agent-images': { runDocker, inspectImageId: async () => 'sha256:fixture' }, '@/lib/agent-stop': stop,
         '@/lib/agent-setup': { getMountFlags: () => [] }, '@/lib/agent-memory-limit': { rebuildLimitArgs: () => [] },
         '@/lib/agent-ports': { hostPortsFromArgs: () => [], portArgsFromBindings: () => [] },
         '@/lib/agent-ports-server': { agentPortsHostIp: () => null, assertPortArgsHostIps: () => {} },
