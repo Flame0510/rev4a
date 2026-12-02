@@ -571,10 +571,12 @@ The wizard uses this authenticated endpoint at Finish; Setup restart retains its
    (`POST /api/agents/create`) writes Control UI, model and provider settings
    after the gateway is ready.
    Before the gateway starts, the entrypoint runs `openclaw doctor --fix --non-interactive`
-   on a missing or different `/root/.openclaw/.last-version` and fills in missing image
-   defaults. New volumes on the rebuilt image inherit both the version marker and
-   defaults and skip those steps. See
-   [REV4A.md](../REV4A.md#agent-templates).
+   when `/root/.openclaw/.rev4a-doctor-version` is missing or differs from the running
+   version. New volumes inherit the defaults and run doctor on first boot to initialize
+   per-agent state. Volumes from Rev4a 1.38.0 or earlier also run it once on their first
+   boot with the new image. A successful run records the version in the new marker and
+   in `.last-version` for older images. The entrypoint then fills in any missing image
+   defaults. See [REV4A.md](../REV4A.md#agent-templates).
 
 6. **Model setup after gateway readiness** — Create waits for the gateway to finish
    starting (`waitForGatewayReady`) and writes the Control UI origin policy

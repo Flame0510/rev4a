@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 /**
- * Check the image seed and run the entrypoint's migration and defaults steps
+ * Check the image seed and run the entrypoint through gateway launch
  * against temporary volumes with a stubbed OpenClaw CLI. No Docker or network.
  */
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -14,6 +14,7 @@ const image = new URL('../agent-templates/base-image/', import.meta.url);
 const dockerfile = readFileSync(new URL('Dockerfile', image), 'utf8');
 const entrypoint = readFileSync(new URL('entrypoint.sh', image), 'utf8');
 const version = 'OpenClaw 2026.10.10 (7dc3350)';
+const olderVersion = 'OpenClaw 2026.9.9 (abcdef0)';
 const pluginDir = '/opt/openclaw-plugins/node_modules/@openclaw/duckduckgo-plugin';
 const provider = { tools: { web: { search: { provider: 'duckduckgo' } } } };
 const heartbeat = { every: '0m' };
@@ -21,7 +22,9 @@ const compaction = { maxActiveTranscriptBytes: '20mb' };
 const contextPruning = { mode: 'cache-ttl', ttl: '1h' };
 const agentDefaults = (defaults) => ({ agents: { defaults } });
 const merged = { ...provider, ...agentDefaults({ heartbeat, compaction, contextPruning }) };
+const imageDefaults = { ...merged, agents: { entries: { main: {} }, ...merged.agents } };
 const pluginPaths = (...paths) => ({ plugins: { load: { paths } } });
+const seededConfig = (plugin) => ({ ...imageDefaults, ...pluginPaths(plugin) });
 
 test('npm cache is removed after each npm install within its RUN layer', () => {
   const installs = dockerfile.replace(/\\\n\s*/g, ' ').split('\n')
@@ -31,39 +34,39 @@ test('npm cache is removed after each npm install within its RUN layer', () => {
   assert.match(installs[1], /npm install .*@openclaw\/duckduckgo-plugin.* && rm -rf \/root\/\.npm$/);
 });
 
-test('the image patches all five defaults after installing the plugin, then records the full version', () => {
+test('the image seeds all five defaults and the agent roster after installing the plugin', () => {
   const install = dockerfile.indexOf('npm install --no-save --ignore-scripts "@openclaw/duckduckgo-plugin@');
   assert.ok(install >= 0);
   const afterInstall = dockerfile.slice(install).replace(/\\\n\s*/g, ' ');
   const patches = [...afterInstall.matchAll(/echo '([^']+)' +\| openclaw config patch --stdin/g)];
-  // The image also persists the explicit agent roster that doctor --fix used to write on a new volume.
-  const imageDefaults = { ...merged, agents: { entries: { main: {} }, ...merged.agents } };
   assert.deepEqual(patches.map(([, json]) => JSON.parse(json)), [pluginPaths(pluginDir), imageDefaults]);
-  const marker = /OPENCLAW_BUILD_VERSION="\$\(openclaw --version\)" +&& test -n "\$OPENCLAW_BUILD_VERSION" +&& printf '%s' "\$OPENCLAW_BUILD_VERSION" > \/root\/\.openclaw\/\.last-version$/m.exec(afterInstall);
-  assert.ok(marker && marker.index > afterInstall.lastIndexOf('openclaw config patch --stdin'));
-  // An empty version string must fail the build instead of recording an empty marker.
-  assert.match(afterInstall, /OPENCLAW_BUILD_VERSION="\$\(openclaw --version\)" +&& test -n "\$OPENCLAW_BUILD_VERSION" +&& printf/);
-  // Nothing after the marker may touch the seeded state or run the OpenClaw CLI.
-  const laterRuns = afterInstall.slice(marker.index + marker[0].length).split('\n').filter((line) => /^RUN\b/.test(line));
+  // Later build steps leave the seeded state alone.
+  const laterRuns = afterInstall.slice(afterInstall.lastIndexOf('openclaw config patch --stdin'))
+    .split('\n').filter((line) => /^RUN\b/.test(line));
   for (const run of laterRuns) assert.doesNotMatch(run, /\/root\/\.openclaw|openclaw (config|doctor|plugins|onboard|setup)|\brm\b[^&]*\/root/, run);
 });
 
-const start = entrypoint.indexOf('CUR_VER=');
-const end = entrypoint.indexOf('# Reinstall what the agent installed');
-assert.ok(start >= 0 && end > start);
-const boot = 'set -e\n' + entrypoint.slice(start, end)
-  .replaceAll('/root/.openclaw/.last-version', '"$TEST_STATE_DIR/.last-version"')
-  .replace('mkdir -p /root/.openclaw', 'mkdir -p "$TEST_STATE_DIR"')
+test('the image leaves doctor and both version markers to the entrypoint', () => {
+  const buildSteps = dockerfile.split('\n').filter((line) => !line.startsWith('#')).join('\n');
+  assert.doesNotMatch(buildSteps, /\.(?:last-version|rev4a-doctor-version)\b/);
+  assert.doesNotMatch(buildSteps.replace(/\\\n\s*/g, ' '), /\bopenclaw\s+doctor\b/);
+});
+
+// Keep all container paths and helper calls inside the temporary test volume.
+const boot = entrypoint
   .replace('"/root/.openclaw/openclaw.json"', 'process.env.TEST_STATE_DIR + "/openclaw.json"')
+  .replaceAll('/root/', '"$TEST_ROOT"/')
+  .replaceAll('/usr/local/sbin/rev4a-', '"$TEST_ROOT"/rev4a-')
   .replace(`DDG_PLUGIN_DIR=${pluginDir}`, 'DDG_PLUGIN_DIR="$TEST_PLUGIN_DIR"');
 
-function runBoot(context, {
-  config = {}, previous = version, refuseCombined = false, refuseProvider = false, doctorFails = false,
+function prepareVolume(context, {
+  config = {}, previous = version, previousDoctor = version, blockedMarker,
 } = {}) {
   const tmp = mkdtempSync(path.join(tmpdir(), 'rev4a-first-boot-'));
   context.after(() => rmSync(tmp, { recursive: true, force: true }));
   const stateDir = path.join(tmp, '.openclaw');
   const lastVersion = path.join(stateDir, '.last-version');
+  const doctorVersion = path.join(stateDir, '.rev4a-doctor-version');
   const plugin = path.join(tmp, 'duckduckgo-plugin');
   const trace = path.join(tmp, 'calls.jsonl');
   mkdirSync(stateDir);
@@ -71,105 +74,164 @@ function runBoot(context, {
   const volumeConfig = typeof config === 'function' ? config(plugin) : config;
   writeFileSync(path.join(stateDir, 'openclaw.json'), JSON.stringify(volumeConfig));
   if (previous !== null) writeFileSync(lastVersion, previous);
+  if (previousDoctor !== null) writeFileSync(doctorVersion, previousDoctor);
+  if (blockedMarker) mkdirSync(path.join(stateDir, blockedMarker));
   writeFileSync(path.join(plugin, 'openclaw.plugin.json'), '{}');
-  writeFileSync(trace, '');
+  writeFileSync(path.join(tmp, 'rev4a-gateway-auth'), '#!/bin/sh\nprintf "env\\n"\n', { mode: 0o755 });
   writeFileSync(path.join(tmp, 'openclaw'), `#!/usr/bin/env node
 const fs = require('node:fs');
 const args = process.argv.slice(2);
 const patch = args.join(' ') === 'config patch --stdin'
   ? JSON.parse(fs.readFileSync(0, 'utf8')) : undefined;
 fs.appendFileSync(process.env.TEST_TRACE, JSON.stringify({ args, patch }) + '\\n');
-if (args[0] === '--version') console.log(process.env.TEST_VERSION);
+if (args[0] === '--version') {
+  if (process.env.TEST_VERSION) console.log(process.env.TEST_VERSION);
+  else process.exitCode = 1;
+}
 else if (args.join(' ') === 'doctor --fix --non-interactive') process.exitCode = Number(process.env.TEST_DOCTOR_FAILS);
 else if (patch) {
   if (patch.tools && patch.agents && process.env.TEST_REFUSE_COMBINED === '1') process.exitCode = 1;
   if (patch.tools && !patch.agents && process.env.TEST_REFUSE_PROVIDER === '1') process.exitCode = 1;
-} else process.exitCode = 2;
+} else if (args[0] !== 'gateway') process.exitCode = 2;
 `, { mode: 0o755 });
 
-  const output = execFileSync('bash', ['-c', boot], {
-    encoding: 'utf8',
-    env: {
-      PATH: [tmp, path.dirname(process.execPath), process.env.PATH].join(path.delimiter),
-      TEST_STATE_DIR: stateDir,
-      TEST_PLUGIN_DIR: plugin,
-      TEST_TRACE: trace,
-      TEST_VERSION: version,
-      TEST_REFUSE_COMBINED: Number(refuseCombined).toString(),
-      TEST_REFUSE_PROVIDER: Number(refuseProvider).toString(),
-      TEST_DOCTOR_FAILS: Number(doctorFails).toString(),
-    },
-  });
-  return {
-    plugin, output,
-    calls: readFileSync(trace, 'utf8').trim().split('\n').map((line) => JSON.parse(line)),
-    recorded: existsSync(lastVersion) ? readFileSync(lastVersion, 'utf8') : null,
+  const readMarker = (file) => statSync(file, { throwIfNoEntry: false })?.isFile()
+    ? readFileSync(file, 'utf8') : null;
+
+  return ({ current = version, refuseCombined = false, refuseProvider = false, doctorFails = false } = {}) => {
+    writeFileSync(trace, '');
+    const result = spawnSync('bash', ['-c', boot], {
+      encoding: 'utf8',
+      env: {
+        PATH: [tmp, path.dirname(process.execPath), process.env.PATH].join(path.delimiter),
+        OPENCLAW_GATEWAY_TOKEN: 'test-token',
+        TEST_ROOT: tmp,
+        TEST_STATE_DIR: stateDir,
+        TEST_PLUGIN_DIR: plugin,
+        TEST_TRACE: trace,
+        TEST_VERSION: current,
+        TEST_REFUSE_COMBINED: Number(refuseCombined).toString(),
+        TEST_REFUSE_PROVIDER: Number(refuseProvider).toString(),
+        TEST_DOCTOR_FAILS: Number(doctorFails).toString(),
+      },
+    });
+    if (result.error) throw result.error;
+    assert.equal(result.status, 0, result.stderr);
+    return {
+      plugin, output: result.stdout,
+      calls: readFileSync(trace, 'utf8').trim().split('\n').map((line) => JSON.parse(line)),
+      markers: { last: readMarker(lastVersion), doctor: readMarker(doctorVersion) },
+    };
   };
 }
 
 const versionCall = { args: ['--version'] };
 const doctorCall = { args: ['doctor', '--fix', '--non-interactive'] };
+const gatewayCall = { args: ['gateway', '--bind', 'lan', '--port', '3000', '--auth', 'token', '--allow-unconfigured'] };
+const gatewayLog = '[entrypoint] Starting gateway with auth token (from the environment)\n';
 const patchCall = (patch) => ({ args: ['config', 'patch', '--stdin'], patch });
 const applied = (name) => `[entrypoint] image default applied: ${name}\n`;
 
 test('all missing defaults make two patch calls, with the plugin path first', (context) => {
-  const { calls, output, plugin } = runBoot(context, { config: pluginPaths('/custom/plugin') });
-  assert.deepEqual(calls, [versionCall, patchCall(pluginPaths('/custom/plugin', plugin)), patchCall(merged)]);
-  assert.equal(output, ['paths', 'provider', 'heartbeat', 'compaction', 'contextPruning'].map(applied).join(''));
+  const bootVolume = prepareVolume(context, { config: pluginPaths('/custom/plugin') });
+  const { calls, output, plugin } = bootVolume();
+  assert.deepEqual(calls, [versionCall, patchCall(pluginPaths('/custom/plugin', plugin)), patchCall(merged), gatewayCall]);
+  assert.equal(output, ['paths', 'provider', 'heartbeat', 'compaction', 'contextPruning'].map(applied).join('') + gatewayLog);
 });
 
 test('a refused batch falls back to one patch per default and keeps individual outcomes', (context) => {
-  const { calls, output, plugin } = runBoot(context, { refuseCombined: true, refuseProvider: true });
+  const bootVolume = prepareVolume(context);
+  const { calls, output, plugin } = bootVolume({ refuseCombined: true, refuseProvider: true });
   assert.deepEqual(calls, [
     versionCall, patchCall(pluginPaths(plugin)), patchCall(merged), patchCall(provider),
     patchCall(agentDefaults({ heartbeat })), patchCall(agentDefaults({ compaction })),
-    patchCall(agentDefaults({ contextPruning })),
+    patchCall(agentDefaults({ contextPruning })), gatewayCall,
   ]);
   assert.equal(output, applied('paths')
     + '[entrypoint] image default not applied: provider (config patch refused it)\n'
-    + ['heartbeat', 'compaction', 'contextPruning'].map(applied).join(''));
+    + ['heartbeat', 'compaction', 'contextPruning'].map(applied).join('') + gatewayLog);
 });
 
-test('a seeded volume skips doctor and config patches', (context) => {
-  const { calls, output, recorded } = runBoot(context, {
-    config: (plugin) => ({ ...merged, ...pluginPaths(plugin) }),
-  });
-  assert.deepEqual(calls, [versionCall]);
-  assert.equal(output, '');
-  assert.equal(recorded, version);
+test('a seeded volume with both markers current skips doctor and config patches', (context) => {
+  const bootVolume = prepareVolume(context, { config: seededConfig });
+  const { calls, output, markers } = bootVolume();
+  assert.deepEqual(calls, [versionCall, gatewayCall]);
+  assert.equal(output, gatewayLog);
+  assert.deepEqual(markers, { last: version, doctor: version });
 });
 
 test('a missing plugin path on its own makes one patch call', (context) => {
-  const { calls, output, plugin } = runBoot(context, { config: merged });
-  assert.deepEqual(calls, [versionCall, patchCall(pluginPaths(plugin))]);
-  assert.equal(output, applied('paths'));
+  const bootVolume = prepareVolume(context, { config: merged });
+  const { calls, output, plugin } = bootVolume();
+  assert.deepEqual(calls, [versionCall, patchCall(pluginPaths(plugin)), gatewayCall]);
+  assert.equal(output, applied('paths') + gatewayLog);
 });
 
 test('a single missing default is patched once with explicit choices preserved', (context) => {
-  const { calls, output } = runBoot(context, {
+  const bootVolume = prepareVolume(context, {
     config: (plugin) => ({
       ...pluginPaths(plugin),
       tools: { web: { search: { provider: 'brave' } } },
       ...agentDefaults({ heartbeat: { every: '15m' }, contextPruning: { mode: 'off' } }),
     }),
   });
-  assert.deepEqual(calls, [versionCall, patchCall(agentDefaults({ compaction }))]);
-  assert.equal(output, applied('compaction'));
+  const { calls, output } = bootVolume();
+  assert.deepEqual(calls, [versionCall, patchCall(agentDefaults({ compaction })), gatewayCall]);
+  assert.equal(output, applied('compaction') + gatewayLog);
 });
 
-for (const previous of ['OpenClaw 2026.9.9 (abcdef0)', null]) {
-  test(`a ${previous ? 'different' : 'missing'} version runs doctor once and records the new version`, (context) => {
-    const { calls, recorded } = runBoot(context, { previous });
-    assert.deepEqual(calls.slice(0, 2), [versionCall, doctorCall]);
-    assert.equal(calls.filter(({ args }) => args[0] === 'doctor').length, 1);
-    assert.equal(recorded, version);
+for (const [label, previous, previousDoctor] of [
+  ['a brand-new volume without markers', null, null],
+  ['a 1.38.0 volume with a matching build-stamped .last-version', version, null],
+  ['a pre-IMG-4 volume with a matching .last-version from doctor', version, null],
+  ['a volume after an OpenClaw version change', olderVersion, olderVersion],
+]) {
+  test(`${label} runs doctor once and records both markers`, (context) => {
+    const bootVolume = prepareVolume(context, { config: seededConfig, previous, previousDoctor });
+    const first = bootVolume();
+    assert.deepEqual(first.calls, [versionCall, doctorCall, gatewayCall]);
+    assert.deepEqual(first.markers, { last: version, doctor: version });
+
+    const second = bootVolume();
+    assert.deepEqual(second.calls, [versionCall, gatewayCall]);
+    assert.deepEqual(second.markers, first.markers);
   });
 }
 
-test('a failed doctor leaves the old marker and continues to apply defaults', (context) => {
-  const previous = 'OpenClaw 2026.9.9 (abcdef0)';
-  const { calls, output, plugin, recorded } = runBoot(context, { previous, doctorFails: true });
-  assert.deepEqual(calls, [versionCall, doctorCall, patchCall(pluginPaths(plugin)), patchCall(merged)]);
+test('a failed doctor creates no marker, starts the gateway, and retries on the next boot', (context) => {
+  const bootVolume = prepareVolume(context, { config: seededConfig, previous: null, previousDoctor: null });
+  const { calls, output, markers } = bootVolume({ doctorFails: true });
+  assert.deepEqual(calls, [versionCall, doctorCall, gatewayCall]);
   assert.match(output, /doctor --fix failed; migrations will be retried on the next boot/);
-  assert.equal(recorded, previous);
+  assert.deepEqual(markers, { last: null, doctor: null });
+
+  const retry = bootVolume();
+  assert.deepEqual(retry.calls, [versionCall, doctorCall, gatewayCall]);
+  assert.deepEqual(retry.markers, { last: version, doctor: version });
+});
+
+test('a failed doctor preserves both existing markers and still applies missing defaults', (context) => {
+  const bootVolume = prepareVolume(context, { previous: olderVersion, previousDoctor: olderVersion });
+  const { calls, plugin, markers } = bootVolume({ doctorFails: true });
+  assert.deepEqual(calls, [versionCall, doctorCall, patchCall(pluginPaths(plugin)), patchCall(merged), gatewayCall]);
+  assert.deepEqual(markers, { last: olderVersion, doctor: olderVersion });
+});
+
+for (const blockedMarker of ['.last-version', '.rev4a-doctor-version']) {
+  test(`an unwritable ${blockedMarker} logs the failure and lets the gateway start`, (context) => {
+    // A directory at the marker path prevents writing even when tests run as root.
+    const bootVolume = prepareVolume(context, { config: seededConfig, previous: null, previousDoctor: null, blockedMarker });
+    const { calls, output, markers } = bootVolume();
+    assert.deepEqual(calls, [versionCall, doctorCall, gatewayCall]);
+    assert.match(output, /Could not record the doctor version/);
+    assert.deepEqual(markers, { last: blockedMarker === '.last-version' ? null : version, doctor: null });
+    assert.deepEqual(bootVolume().calls, [versionCall, doctorCall, gatewayCall]);
+  });
+}
+
+test('an empty CLI version skips doctor and starts the gateway', (context) => {
+  const bootVolume = prepareVolume(context, { config: seededConfig, previous: null, previousDoctor: null });
+  const { calls, markers } = bootVolume({ current: '' });
+  assert.deepEqual(calls, [versionCall, gatewayCall]);
+  assert.deepEqual(markers, { last: null, doctor: null });
 });

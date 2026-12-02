@@ -24,13 +24,21 @@ at create and recreate.
 
 The image clears `/root/.npm` in each npm install layer. After installing DuckDuckGo,
 the build adds its plugin path, then patches the web search provider, heartbeat,
-compaction and context pruning defaults. The last config step records the exact
-`openclaw --version` text without a trailing newline in `/root/.openclaw/.last-version`.
-New volumes inherit the defaults and version marker and skip doctor and config patches
-on first boot. Existing volumes keep their data and version marker. The entrypoint
-runs doctor when the marker is missing or differs and only records the running version
-after doctor succeeds. It patches a missing plugin path first, then batches any other
-missing defaults and retries them individually if the batch is refused.
+compaction and context pruning defaults. New volumes inherit those defaults.
+
+On first boot, the entrypoint runs `openclaw doctor --fix --non-interactive` before
+starting the Gateway. Doctor initializes per-agent state, including the shared
+auth-store setting, and disables bundled skills with missing dependencies. Volumes
+created with Rev4a 1.38.0 or earlier run doctor once on their first boot with
+the new image, even if `.last-version` already matches.
+
+The entrypoint runs doctor when `/root/.openclaw/.rev4a-doctor-version` is missing
+or differs from the running version. After doctor succeeds it writes the full
+`openclaw --version` text without a trailing newline to `.last-version` for older
+images and to `.rev4a-doctor-version` for subsequent boots. Doctor and marker-write
+failures are logged and retried on the next boot. The Gateway still starts.
+The entrypoint patches a missing plugin path first, then batches any other missing
+defaults and retries them individually if the batch is refused.
 See [Entrypoint behavior](../docs/REV4A.md#agent-templates).
 
 ### Durable apt installs
