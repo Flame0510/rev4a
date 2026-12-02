@@ -122,7 +122,7 @@ await test('Update/Rollback callers keep immediate removal; failed-run cleanup k
 for (const failed of [false, true]) await test(`edit job opts in and retains warning on ${failed ? 'failure' : 'success'}`, async () => {
   const rows = [];
   const { runEdit } = load('lib/agent-edit.ts', {
-    resolveRecreateImage: async () => 'image', recreateAgentContainer: async (_id, _container, _image, opts) => { assert.equal(opts.gracefulStop, true); opts.onWarning('Graceful stop timed out; owner lease may remain'); },
+    resolveRecreateImage: async () => 'image', resolveEditImage: async () => 'image', recreateAgentContainer: async (_id, _container, _image, opts) => { assert.equal(opts.gracefulStop, true); opts.onWarning('Graceful stop timed out; owner lease may remain'); },
     updateEditRow: (_id, fields) => rows.push(plain(fields)), waitForGatewayReady: async () => !failed,
     applyRuntimeConfig: async () => {}, patchRev4aProvider: async () => {}, EDIT_READY_TIMEOUT_MS: 300000,
   }, ['runEdit']);

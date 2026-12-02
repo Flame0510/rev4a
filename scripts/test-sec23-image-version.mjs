@@ -305,7 +305,8 @@ await test('transient second image-id read keeps the id through real edit and re
     assert.equal(row.status, 'done', row.error);
     assert.deepEqual(replacements.map(r => r.image), [legacyId]);
     assert.deepEqual(recreation.events, [['remove', 'id-victim'], ['run', legacyId]]);
-    assert.equal(h.imageReads.get(legacyId), 2);
+    // Edit identifies the running build from the listing, so the flaky id read is never needed.
+    assert.equal(h.imageReads.get(legacyId) ?? 0, 0);
     assert.deepEqual(h.execCalls, []);
     console.log(`REAL_EDIT_RECREATE ${failure} => ${JSON.stringify({
       status: row.status, events: recreation.events, execs: h.execCalls.length,
@@ -459,9 +460,11 @@ await test('labelled and version-tagged images retain display, recreate and edit
     for (const running of [true, false]) {
       assert.equal(await h.containerOpenClawVersion(container('victim', legacyId, running), images), oldVersion);
       assert.equal(await h.resolveRecreateImage(inspection('victim', legacyId, running)), ref(oldVersion));
-      assert.equal(await editWith(h, inspection('victim', legacyId, running)), ref(oldVersion));
+      // Edit never runs the movable version tag: it names the exact build with its identity revision tag.
+      assert.equal(await editWith(h, inspection('victim', legacyId, running)), `${ref(oldVersion)}-rev.legacy`);
     }
-    assert.deepEqual(h.execCalls, []); assert.deepEqual(h.commands, []);
+    assert.deepEqual(h.execCalls, []);
+    assert.deepEqual(h.commands, [['tag', legacyId, `${ref(oldVersion)}-rev.legacy`], ['tag', legacyId, `${ref(oldVersion)}-rev.legacy`]]);
   }
 });
 
@@ -472,8 +475,9 @@ await test('an unlisted image\'s inspected label remains shared metadata and sel
   }
   assert.equal(h.requests.length, 1, 'A successful metadata lookup can be cached by image id');
   assert.equal(await h.resolveRecreateImage(inspection('victim', legacyId, false)), ref(oldVersion));
-  assert.equal(await editWith(h, inspection('victim')), ref(oldVersion));
-  assert.deepEqual(h.execCalls, []); assert.deepEqual(h.commands, []);
+  assert.equal(await editWith(h, inspection('victim')), `${ref(oldVersion)}-rev.legacy`);
+  assert.deepEqual(h.execCalls, []);
+  assert.deepEqual(h.commands, [['tag', legacyId, `${ref(oldVersion)}-rev.legacy`]]);
 });
 
 await test('a labelled image missing its version tag is still tagged from metadata', async () => {
@@ -501,9 +505,11 @@ await test('unknown version-tag reads never overwrite a newer build through real
       const before = h.imageAt(tag);
       const { row, replacements, recreation } = await editProbe(h, inspected, { realRecreate: true });
       assert.equal(row.status, 'done', row.error);
-      assert.deepEqual(replacements.map(r => r.image), [legacyId]);
-      assert.deepEqual(recreation.events, [['remove', 'id-victim'], ['run', legacyId]]);
-      assert.deepEqual(h.commands, []); assert.deepEqual(h.execCalls, []);
+      // Edit names the running build by its identity revision tag; the version tag (the newer build) is untouched.
+      const identity = `${tag}-rev.legacy`;
+      assert.deepEqual(replacements.map(r => r.image), [identity]);
+      assert.deepEqual(recreation.events, [['remove', 'id-victim'], ['run', identity]]);
+      assert.deepEqual(h.commands, [['tag', legacyId, identity]]); assert.deepEqual(h.execCalls, []);
       assert.equal(h.imageAt(tag), before);
       assert.equal(h.imageReads.get(legacyId) ?? 0, 0, 'Unknown tag lookup retains id without another image read');
       console.log(`TAG_LOOKUP_FAILURE => ${JSON.stringify({ version, failure, before,

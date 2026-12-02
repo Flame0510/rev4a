@@ -1,18 +1,17 @@
 /**
  * Editing an agent's display name and/or port range.
  *
- * The container is rebuilt on the current build of its image's OpenClaw version
- * (a newer build if one was downloaded), or its exact image id when the image has no
- * version label or tag, with the new environment value (`AGENT_NAME`) and/or port
- * bindings — no cold backup, because the persistent volume is
- * never touched. The job is recorded in `agent_edits` and runs in the background, so a
+ * The container is rebuilt on its current image build when the local listing
+ * identifies it, with the new environment value (`AGENT_NAME`), port bindings
+ * and/or without its memory limit. The rebuild keeps the persistent volume.
+ * The job is recorded in `agent_edits` and runs in the background, so a
  * page reload or a Rev4a restart never loses track of it and a second edit (or a backup)
  * cannot start on top of the first (lib/agent-busy.ts answers 409 while one runs).
  */
 import { isValidAgentId } from '@/lib/container';
 import { portArgsFromBindings, validatePortInput } from '@/lib/agent-ports';
 import { agentPortsHostIp, getUsedHostPorts } from '@/lib/agent-ports-server';
-import { resolveRecreateImage } from '@/lib/agent-images';
+import { resolveEditImage } from '@/lib/agent-images';
 import { inspectAgentContainer, recreateAgentContainer, startAndVerifyContainer } from '@/lib/agent-recreate';
 import { agentBusyReason } from '@/lib/agent-busy';
 import { waitForGatewayReady } from '@/lib/agent-readiness';
@@ -101,7 +100,7 @@ async function runEdit(id: number, agentId: string, container: Awaited<ReturnTyp
   let warning: string | null = null;
   try {
     if (!container) throw new Error(`No container found with AGENT_ID '${agentId}'`);
-    const image = await resolveRecreateImage(container);
+    const image = await resolveEditImage(container);
 
     await recreateAgentContainer(agentId, container, image, {
       env: displayName ? { AGENT_NAME: displayName } : undefined,
