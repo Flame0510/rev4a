@@ -13,6 +13,8 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
 ## Unreleased
 
+- ChatGPT Connect on agents created with Rev4a 1.38.0 now finds the account after sign-in, so existing agents need no action to clear the "holds no account" error (BUG-49).
+
 ## 1.38.0 — Agents that start in seconds, smaller agent volumes
 
 - Loading spinners stay round: in a narrow window or modal (for example "Installing Claude Code…" in Connect Claude) the spinner next to a long label no longer squeezes into an oval. Buttons, switches, the workspace tree and Create Agent use the same spinner.

@@ -50,7 +50,7 @@ export interface StatusProfile {
 }
 
 export interface StatusRead {
-  /** The agent does not keep its state where 2026.9.x does (no node:sqlite, no state database, no profile table). */
+  /** The agent lacks node:sqlite, the state database or its config_machine_state table. */
   unsupported: boolean;
   profiles: StatusProfile[];
   model: ModelPair | null;

@@ -2,10 +2,13 @@
  * Subscriptions: which agents are signed in to a ChatGPT (Codex) account, and which of
  * them use a subscription model as their primary.
  *
- * The OAuth profile lives in the agent's own volume (`~/.openclaw/state/openclaw.sqlite`).
- * Status is read with ONE `docker exec node -e` inside the agent (STATUS_SCRIPT, about
- * 0.5 s): it prints the profile ids, emails, plan and expiry and the agent's model, never a
- * token. An `openclaw` CLI call boots every plugin (about 7 s), so the CLI is only the way to
+ * OpenClaw's `auth.sharedStore` marker selects the OAuth profile store on the agent's volume.
+ * `state-db` uses `~/.openclaw/state/openclaw.sqlite`. `legacy-main` or a missing marker uses
+ * `openclaw-agent.sqlite` in the main agent directory.
+ *
+ * Status is read with ONE `docker exec node -e` inside the agent (STATUS_SCRIPT, about 0.5 s).
+ * It prints the profile ids, emails, plan and expiry and the agent's model, never a token.
+ * An `openclaw` CLI call boots every plugin (about 7 s), so the CLI is only the way to
  * list models, disconnect and write the model:
  *
  *   models list --provider openai --json     the models the account offers (cached 10 min)
@@ -205,9 +208,9 @@ export const statusReadFailedMessage = (reason: string): string => `Could not re
  * `access`, `refresh` and `accountId` are never copied: the tokens do not leave the container.
  * It takes about 0.5 s; an `openclaw` CLI call boots every plugin and takes about 7 s.
  *
- * `{"unsupported":true}` means this agent does not keep its state where 2026.9.x does (no
- * node:sqlite, no state database, no profile table). Any other failure exits non-zero. A missing
- * profile row is simply no profiles. A config that cannot be read gives `model: null` and `error`.
+ * `{"unsupported":true}` means node:sqlite, the state database or its `config_machine_state`
+ * table is missing. Other failures exit non-zero. An absent profile store gives no profiles.
+ * A config that cannot be read gives `model: null` and `error`.
  */
 export const STATUS_SCRIPT = STATUS_SCRIPT_SRC;
 
@@ -278,7 +281,7 @@ async function readStatusOnce(container: string): Promise<FastRead> {
   const s = parseStatusJson(out);
   if (!s) return { status: 'failed', reason: 'the agent answered in an unexpected format' };
   if (s.unsupported) {
-    // The status script can only see that the state database is not where 2026.9.x keeps it.
+    // The status script can only see that SQLite or the required state database is missing.
     // A supported agent shows the same thing before its Gateway has created that database
     // (just created or recreated): the image's version tells the two apart.
     // A version that cannot be told is also "still starting" (retryable), never "unsupported".

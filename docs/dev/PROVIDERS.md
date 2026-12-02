@@ -344,6 +344,22 @@ skill's `neutralize-backup.mjs` already removes the provider `apiKey` and identi
 
 ---
 
+## Subscriptions
+
+ChatGPT sign-in stays in the agent's volume. Rev4a reads OpenClaw's
+`auth.sharedStore` entry in `config_machine_state` in
+`/root/.openclaw/state/openclaw.sqlite`. A `state-db` marker selects the
+`authProfiles.store` row in that table. A `legacy-main` marker or an absent
+marker selects the `primary` row in `auth_profile_store` in
+`/root/.openclaw/agents/main/agent/openclaw-agent.sqlite`. A nonempty
+`OPENCLAW_AGENT_DIR` overrides the main agent directory after trimming and
+home-directory expansion.
+
+Rev4a reads only the selected store. A missing legacy database, table or
+`primary` row means there are no profiles. An invalid marker fails with
+`auth store location unreadable`. The read opens the databases read-only in a
+single exec and returns profile metadata. OAuth tokens stay inside the agent.
+
 ## Security Notes
 
 - The `GET /api/gateway/provider` endpoint calls `requireAuthJWT` directly
