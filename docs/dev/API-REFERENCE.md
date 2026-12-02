@@ -1269,7 +1269,7 @@ three steps below reported a failure. If one fails after readiness, the response
 | `provider` | Write of the Rev4a provider block | Run **Sync All Agents** on the Gateway page |
 
 **Post-creation pipeline:**
-1. OpenClaw gateway starts with `--allow-unconfigured`, generating its own default config
+1. OpenClaw gateway starts with `--allow-unconfigured` and uses the default config seeded by the image.
 2. The route waits up to 300 s for the gateway on both native and emulated hosts. Docker
    ends the wait early if the container has exited, is restarting, or has disappeared.
    If the Gateway is ready after an earlier restart and the container is running, Create

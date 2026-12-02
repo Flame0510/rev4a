@@ -1,6 +1,6 @@
 # Rev4a — VPS Dashboard
 
-> **Last updated:** 2026-12-01
+> **Last updated:** 2026-12-02
 
 A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
@@ -14,6 +14,7 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 ## Unreleased
 
 - Loading spinners stay round: in a narrow window or modal (for example "Installing Claude Code…" in Connect Claude) the spinner next to a long label no longer squeezes into an oval. Buttons, switches, the workspace tree and Create Agent use the same spinner.
+- New agents on the rebuilt OpenClaw 2026.10.10 image reach readiness faster and start with volumes about 580 MB smaller. Existing agents keep their data and settings (IMG-4).
 
 ## 1.37.0 — Create that waits for busy hosts, subscriptions without a Gateway model, mobile pages that scroll to the end
 
@@ -905,7 +906,7 @@ latest breakdown. Update refusals also show the numbers and suggested actions.
 
 **Post-creation pipeline:**
 1. The container boots with the newest supported OpenClaw version downloaded here, `openclaw-agent-base:<version>`; the create answers `409` when none is — see [Agent Templates](#agent-templates) below.
-2. OpenClaw gateway starts automatically with `--allow-unconfigured`, generating its own default config.
+2. OpenClaw gateway starts automatically with `--allow-unconfigured` and uses the default config seeded by the image.
 3. Create waits up to 300 s on both native and emulated images for `/startupz` to report
    `started`. It stops early if the container has exited, is restarting, or the
    Docker CLI says it no longer exists. A running Gateway that is ready after an earlier restart is kept
@@ -1034,19 +1035,23 @@ Built from `node:24-bookworm-slim`, includes:
 
 See also [agent-templates/README.md](../agent-templates/README.md).
 
+Docker copies the image's `/root` into an empty agent volume.
+The rebuilt 2026.10.10 image removes the npm cache in the install layers, seeds
+`openclaw.json` with the defaults below, and records the full `openclaw --version`
+output in `.last-version` after the final patch. That first boot skips doctor and
+the default patches. A non-empty volume keeps its own config, version marker and files.
+
 **Entrypoint behavior:**
 - Resolves the auth token (file > env > local random)
-- Does NOT generate `openclaw.json` — OpenClaw creates its own default config on first boot
-- **Version-gated migration:** if the OpenClaw version differs from the one recorded in
-  `/root/.openclaw/.last-version` (a newer image, or a new volume), runs
+- **Version-gated migration:** if `/root/.openclaw/.last-version` is missing or its
+  full version string differs from the running OpenClaw, runs
   `openclaw doctor --fix --non-interactive` **before** starting the gateway. `--fix` is
   required from OpenClaw 9.x: the agent database schema is migrated only with the gateway
   stopped, and the gateway refuses the old schema rather than migrating it. The version is
   recorded only after a successful run, so a failed migration is retried on the next boot.
   A failure does not block boot.
-- **Image defaults**, before the gateway starts, at every start, written only where missing
-  (so existing agents get them when they are recreated onto the image, and a
-  long transcript is compacted for the first time then):
+- **Image defaults** are seeded at build time and filled in where missing before
+  the gateway starts:
   - the image's plugin directories in `plugins.load.paths`
   - `tools.web.search.provider: "duckduckgo"` when no provider is set
   - `agents.defaults.heartbeat.every: "0m"` when unset: every heartbeat tick is a
@@ -1060,9 +1065,11 @@ See also [agent-templates/README.md](../agent-templates/README.md).
     patch` merges objects), so a `ttl` set without a `mode` is replaced by `1h`
 
   Any other explicit value, such as a heartbeat turned on for one agent, is never overwritten.
-  The config is read with one node process and written through `openclaw config patch`,
-  which validates; if `openclaw.json` cannot be read as JSON, the defaults are skipped and
-  the log says so.
+  One Node process checks the config. The entrypoint first patches a missing plugin path
+  so OpenClaw can validate the provider. It sends the other missing defaults in one
+  `openclaw config patch` call and retries each one separately if OpenClaw refuses the
+  combined patch. It logs the outcome per default. If `openclaw.json` cannot be read as
+  JSON, the entrypoint skips the defaults and logs why.
 - **Durable apt installs**, in the background just before the gateway (it never waits for
   apt): `rev4a-packages-restore` puts back the apt sources and keyrings saved under
   `/root/.rev4a/apt/`, finds the packages of `/root/.rev4a/packages.txt` that dpkg no longer

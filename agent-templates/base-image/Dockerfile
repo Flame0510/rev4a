@@ -73,7 +73,8 @@ RUN npm install -g "openclaw@${OPENCLAW_VERSION}" vercel --allow-scripts=opencla
     && chmod +x /usr/local/bin/supabase \
     && rm /tmp/supabase.tar.gz \
     && echo '{"gateway":{"mode":"local","controlUi":{"dangerouslyAllowHostHeaderOriginFallback":true}}}' \
-       | openclaw config patch --stdin
+       | openclaw config patch --stdin \
+    && rm -rf /root/.npm
 
 # Default config directory + shared-skills extraDirs pre-wired.
 # Also pre-wires the bootstrap-extra-files hook to inject Rev4a system rules
@@ -91,14 +92,26 @@ RUN mkdir -p /data/.openclaw \
 # hide them, so they reach existing agents too. Each is pinned to the OpenClaw
 # release: a newer plugin can require a newer plugin API, and OpenClaw then skips it
 # at load. Install scripts stay disabled, as `openclaw plugins install` does.
-# The entrypoint adds these directories to plugins.load.paths.
+# The entrypoint adds missing directories to plugins.load.paths on existing volumes.
 #
-# duckduckgo: key-free web_search provider. OpenClaw never auto-selects it, so the
-# entrypoint sets it as the provider when none is configured.
+# duckduckgo: key-free web_search provider. OpenClaw never auto-selects it.
 RUN mkdir -p /opt/openclaw-plugins \
     && cd /opt/openclaw-plugins \
     && npm install --no-save --ignore-scripts "@openclaw/duckduckgo-plugin@${OPENCLAW_VERSION}" \
-    && test -f node_modules/@openclaw/duckduckgo-plugin/openclaw.plugin.json
+    && test -f node_modules/@openclaw/duckduckgo-plugin/openclaw.plugin.json \
+    && rm -rf /root/.npm
+
+# Seed the entrypoint defaults for new volumes. Validation requires the plugin
+# path before the provider. agents.entries.main is the explicit agent roster that
+# `doctor --fix` persisted on a new volume before first boots skipped it. Record the version after the final config write so
+# the first boot can skip migrations on the state this version created.
+RUN echo '{"plugins":{"load":{"paths":["/opt/openclaw-plugins/node_modules/@openclaw/duckduckgo-plugin"]}}}' \
+       | openclaw config patch --stdin \
+    && echo '{"tools":{"web":{"search":{"provider":"duckduckgo"}}},"agents":{"entries":{"main":{}},"defaults":{"heartbeat":{"every":"0m"},"compaction":{"maxActiveTranscriptBytes":"20mb"},"contextPruning":{"mode":"cache-ttl","ttl":"1h"}}}}' \
+       | openclaw config patch --stdin \
+    && OPENCLAW_BUILD_VERSION="$(openclaw --version)" \
+    && test -n "$OPENCLAW_BUILD_VERSION" \
+    && printf '%s' "$OPENCLAW_BUILD_VERSION" > /root/.openclaw/.last-version
 
 # Durable apt installs. Only /root (the agent volume) survives a recreate, an OpenClaw
 # update or a restore; what an agent installs with apt lives in the container layer and
