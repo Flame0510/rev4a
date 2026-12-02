@@ -2,9 +2,7 @@
 # Agent Container Entrypoint
 #
 # Resolves the gateway auth token, applies OpenClaw's migrations after a version
-# change, and starts the OpenClaw gateway. The gateway settings baked in at build
-# time (gateway.mode, controlUi Host-header origin fallback) live in openclaw.json;
-# this script does not edit that file.
+# change, fills missing image defaults, and starts the OpenClaw gateway.
 
 set -e
 
@@ -20,8 +18,8 @@ if [ -z "$AGENT_TOKEN" ]; then
   AGENT_TOKEN=$(openssl rand -hex 16 2>/dev/null || echo "agent-$(date +%s)-$$-${RANDOM}")
 fi
 
-# Apply OpenClaw's migrations when the version changed since the last boot: after
-# the image moved to a newer OpenClaw, or on a new volume. Runs before the gateway
+# Apply OpenClaw's migrations when the recorded version differs or is missing.
+# New volumes inherit the build's version. Migrations run before the gateway
 # starts, while state is at rest.
 #
 # `--fix` is required. From 2026.9.x the agent database schema is migrated only by
@@ -43,9 +41,8 @@ if [ -n "$CUR_VER" ] && [ "$CUR_VER" != "$PREV_VER" ]; then
   fi
 fi
 
-# Image defaults, applied before the gateway starts so none of them needs a restart.
-# Each is written only when missing, so an explicit choice survives every boot and
-# recreate:
+# The image seeds these defaults on new volumes. The entrypoint fills missing
+# defaults before the gateway starts, preserving explicit choices:
 #   - plugins.load.paths includes the plugins shipped under /opt/openclaw-plugins
 #   - tools.web.search.provider is "duckduckgo" when no provider is set
 #   - agents.defaults.heartbeat.every is "0m" when unset: every heartbeat tick is a
@@ -83,16 +80,55 @@ DEFAULTS=$(DDG_PLUGIN_DIR="$DDG_PLUGIN_DIR" node -e '
   for (const [name, patch] of Object.entries(out)) console.log(name + " " + JSON.stringify(patch));
 ' 2>/dev/null || echo "unreadable")
 
+apply_image_default() {
+  if printf '%s' "$2" | openclaw config patch --stdin >/dev/null 2>&1; then
+    echo "[entrypoint] image default applied: $1"
+  else
+    echo "[entrypoint] image default not applied: $1 (config patch refused it)"
+  fi
+}
+
 if [ "$DEFAULTS" = "unreadable" ]; then
   echo "[entrypoint] openclaw.json could not be read as JSON; image defaults not applied"
 elif [ -n "$DEFAULTS" ]; then
+  remaining=
+  count=0
   while read -r name patch; do
-    if printf '%s' "$patch" | openclaw config patch --stdin >/dev/null 2>&1; then
-      echo "[entrypoint] image default applied: $name"
+    if [ "$name" = "paths" ]; then
+      apply_image_default "$name" "$patch"
     else
-      echo "[entrypoint] image default not applied: $name (config patch refused it)"
+      remaining="$remaining$name $patch
+"
+      count=$((count + 1))
     fi
   done <<< "$DEFAULTS"
+
+  batch_applied=false
+  if [ "$count" -gt 1 ] && combined_patch=$(node -e '
+    function merge(target, patch) {
+      for (const [key, value] of Object.entries(patch)) {
+        target[key] = value && typeof value === "object" && !Array.isArray(value)
+          ? merge(target[key] ?? {}, value)
+          : value;
+      }
+      return target;
+    }
+    const combined = {};
+    for (const line of process.argv[1].trimEnd().split("\n")) {
+      merge(combined, JSON.parse(line.slice(line.indexOf(" ") + 1)));
+    }
+    process.stdout.write(JSON.stringify(combined));
+  ' "$remaining") && printf '%s' "$combined_patch" | openclaw config patch --stdin >/dev/null 2>&1; then
+    batch_applied=true
+  fi
+
+  while read -r name patch && [ -n "$name" ]; do
+    if [ "$batch_applied" = true ]; then
+      echo "[entrypoint] image default applied: $name"
+    else
+      apply_image_default "$name" "$patch"
+    fi
+  done <<< "$remaining"
 fi
 
 # Reinstall what the agent installed with apt before its container was recreated

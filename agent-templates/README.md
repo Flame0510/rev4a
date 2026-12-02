@@ -1,6 +1,6 @@
 # Agent Templates
 
-> **Last updated:** 2026-11-18
+> **Last updated:** 2026-12-02
 
 ## Base image: `openclaw-agent-base`
 
@@ -18,10 +18,20 @@ docker image inspect openclaw-agent-base:<tag> \
 ```
 
 The agent's persistent volume is mounted at `/root`. Anything the image puts under
-`/root` reaches only agents created on an empty volume. That is why plugins live
-under `/opt`, why the entrypoint applies the image defaults on every boot, and why
-Rev4a re-applies its own settings at create and recreate. Entrypoint behaviour:
-[docs/REV4A.md](../docs/REV4A.md#agent-templates).
+`/root` reaches only agents created on an empty volume. Plugins live under `/opt` so
+agents with existing volumes can load them too. Rev4a re-applies its own settings
+at create and recreate.
+
+The image clears `/root/.npm` in each npm install layer. After installing DuckDuckGo,
+the build adds its plugin path, then patches the web search provider, heartbeat,
+compaction and context pruning defaults. The last config step records the exact
+`openclaw --version` text without a trailing newline in `/root/.openclaw/.last-version`.
+New volumes inherit the defaults and version marker and skip doctor and config patches
+on first boot. Existing volumes keep their data and version marker. The entrypoint
+runs doctor when the marker is missing or differs and only records the running version
+after doctor succeeds. It patches a missing plugin path first, then batches any other
+missing defaults and retries them individually if the batch is refused.
+See [Entrypoint behavior](../docs/REV4A.md#agent-templates).
 
 ### Durable apt installs
 

@@ -566,15 +566,14 @@ The wizard uses this authenticated endpoint at Finish; Setup restart retains its
    (`model catalog load issue`). That is why a version stays in the table while agents
    still run it.
 
-5. **Entrypoint does not generate openclaw.json** — The entrypoint resolves the
-   auth token and starts the gateway with `--allow-unconfigured`; OpenClaw
-   generates its own default config on first boot. All post-creation config
-   (controlUi, model refs, providers) is written by the create route
-   (`POST /api/agents/create`) after the gateway is fully ready.
+5. **The image seeds openclaw.json** — The entrypoint resolves the auth token and
+   starts the gateway with `--allow-unconfigured`. The create route
+   (`POST /api/agents/create`) writes Control UI, model and provider settings
+   after the gateway is ready.
    Before the gateway starts, the entrypoint runs `openclaw doctor --fix --non-interactive`
-   when the OpenClaw version changed since the last successful run (tracked in
-   `/root/.openclaw/.last-version`), and fills in the image defaults that are missing:
-   plugin load path, web search provider, heartbeat off. See
+   on a missing or different `/root/.openclaw/.last-version` and fills in missing image
+   defaults. New volumes on the rebuilt image inherit both the version marker and
+   defaults and skip those steps. See
    [REV4A.md](../REV4A.md#agent-templates).
 
 6. **Model setup after gateway readiness** — Create waits for the gateway to finish
