@@ -13,6 +13,8 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
 ## Unreleased
 
+- Loading spinners stay round: in a narrow window or modal (for example "Installing Claude Code…" in Connect Claude) the spinner next to a long label no longer squeezes into an oval. Buttons, switches, the workspace tree and Create Agent use the same spinner.
+
 ## 1.37.0 — Create that waits for busy hosts, subscriptions without a Gateway model, mobile pages that scroll to the end
 
 - Dashboard, Create Agent, Configuration, Costs, Credentials, Gateway, Remote Access, Subscriptions and System now scroll in the dashboard shell, with room to reach the final controls above the navigation and Wizard/PULSE launchers (UX-17).

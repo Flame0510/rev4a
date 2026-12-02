@@ -1389,13 +1389,23 @@ body > .section-loader { min-height: 100%; }
 }
 
 /* ── Spinner ──────────────────────────────────────────────────── */
+/* Every spinner (page, button, switch thumb, tree row) keeps its square box: as a flex item
+   next to a long label in a narrow container it would otherwise shrink in width and turn
+   into an oval. `flex: none` stops the shrink, `aspect-ratio` keeps it round if only one
+   side is ever set. */
+.ui-spinner,
+.ui-btn__spinner,
+.ui-switch__spinner {
+  flex: none;
+  aspect-ratio: 1;
+  border-radius: 50%;
+  animation: ui-spin 0.7s linear infinite;
+}
 .ui-spinner {
   width: 20px;
   height: 20px;
   border: 2px solid rgba(146,91,252,0.2);
   border-top-color: var(--violet);
-  border-radius: 50%;
-  animation: ui-spin 0.7s linear infinite;
 }
 .ui-spinner--lg {
   width: 36px;
@@ -1404,6 +1414,14 @@ body > .section-loader { min-height: 100%; }
 }
 @keyframes ui-spin {
   to { transform: rotate(360deg); }
+}
+/* Button loading state: the spinner takes the text colour. */
+.ui-btn__spinner {
+  width: 16px;
+  height: 16px;
+  border: 2px solid currentColor;
+  border-top-color: transparent;
+  margin-right: 8px;
 }
 
 /* ── Filter Bar ──────────────────────────────────────────────── */
@@ -1792,8 +1810,6 @@ body > .section-loader { min-height: 100%; }
   height: 8px;
   border: 1.5px solid var(--bg);
   border-top-color: transparent;
-  border-radius: 50%;
-  animation: ui-spin 0.7s linear infinite;
 }
 .ui-switch--sm .ui-switch__spinner { width: 6px; height: 6px; border-width: 1px; }
 .ui-switch:focus-visible .ui-switch__track { outline: 1px solid var(--violet-dim); outline-offset: 2px; }

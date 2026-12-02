@@ -10,7 +10,7 @@ export function LoadingSpinner({ label, compact }: LoadingSpinnerProps) {
     return (
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 10, padding: '40px 20px' }}>
         <div className="ui-spinner" />
-        {label && <span style={{ fontSize: 11, color: 'var(--text-dim)', letterSpacing: '0.06em' }}>{label}</span>}
+        {label && <span style={{ minWidth: 0, fontSize: 11, color: 'var(--text-dim)', letterSpacing: '0.06em' }}>{label}</span>}
       </div>
     );
   }
