@@ -90,6 +90,23 @@ export function activeUpdateAgentIds(): Set<string> {
   return state.activeAgentIds();
 }
 
+type ActiveUpdateRow = { id: number; agentId: string; status: UpdateStatus; fromVersion: string | null };
+
+/** The newest active row for each affected agent, before startup marks it interrupted. */
+export function activeUpdateRows(): ActiveUpdateRow[] {
+  const db = openDb(true);
+  try {
+    return db.prepare(
+      `SELECT id, agent_id AS agentId, status, from_version AS fromVersion
+         FROM agent_upgrades
+        WHERE id IN (SELECT MAX(id) FROM agent_upgrades
+                      WHERE status IN (${ACTIVE_STATUSES.map(() => '?').join(', ')}) GROUP BY agent_id)`,
+    ).all(...ACTIVE_STATUSES) as ActiveUpdateRow[];
+  } finally {
+    db.close();
+  }
+}
+
 /**
  * At startup, no update job can be running: any row still active was cut off by the
  * restart. It becomes `interrupted`, keeping the step it was in, so the operator decides

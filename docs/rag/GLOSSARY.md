@@ -1,6 +1,6 @@
 # Rev4a Glossary
 
-> **Last updated:** 2026-11-18
+> **Last updated:** 2026-12-03
 
 Terms you'll encounter while using the Rev4a dashboard.
 
@@ -90,6 +90,10 @@ Replace an agent's persistent volume with a previously created backup. The conta
 
 ## Rollback (Agent)
 Undo an agent's latest OpenClaw update: the backup taken just before the update is put back and the agent starts again on its previous version. Anything the agent did after that backup is lost, including a recreate or restore done after a failed update; the confirmation names the backup date. Offered in the agent's OPENCLAW VERSION section while that backup exists, also after a rollback that failed. If Docker cannot start the agent on its previous version, Rev4a retries that same version once and otherwise reports an error: it never starts another version instead.
+
+If Rev4a restarts during a rollback, it starts a stopped container only when it can confirm
+the previous OpenClaw version. For a stopped container with a different or unreadable
+version, the panel shows the update as interrupted with **Roll back**: press it again.
 
 ## Session
 One instance of an agent doing work. Tracks: start/end time, tokens used, model, status, and task description; what a session cost is on the Costs page (most expensive sessions). A session starts when an agent receives a task and ends when it completes or fails.

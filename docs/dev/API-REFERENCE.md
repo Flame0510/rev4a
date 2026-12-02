@@ -1,6 +1,6 @@
 # Rev4a API Reference
 
-> **Last updated:** 2026-12-01
+> **Last updated:** 2026-12-03
 
 All routes are under `/api/`. Authentication is required on every endpoint
 unless otherwise noted.
@@ -1737,7 +1737,11 @@ The agent's OpenClaw version, the update it could take, and its latest update
 - `candidate` is `null` when no newer supported version is downloaded.
 - `update.status`: `pending` → `backing_up` → `migrating` → `verifying` → `done` |
   `failed`; `interrupted` after a Rev4a restart cut it off; `rolling_back` →
-  `rolled_back` | `rollback_failed` for a rollback.
+  `rolled_back` | `rollback_failed` for a rollback. When startup interrupts `rolling_back`,
+  it starts a stopped container only if its OpenClaw version matches `fromVersion`.
+  A stopped container with a different or unreadable version (lookup bounded to 10 s) stays
+  stopped; `update.error` keeps the standard `Rev4a restarted while this step was running:
+  rolling_back`, so the panel offers **Roll back** again, and the server log says why.
 - `update.laterJob`: for a `failed` or `interrupted` update, the agent's latest recreate or latest restore when it
   finished `done` strictly after the update ended (`finished_at`, else `updated_at`), the more recent of the
   two: `{ "kind": "recreate" | "restore", "atMs": … }`; `null` otherwise. A rollback restores the
