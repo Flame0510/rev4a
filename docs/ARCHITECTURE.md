@@ -707,6 +707,14 @@ Docker image for every agent container.
 The image installs `openclaw`, `vercel`, `gh`, `jq`, `supabase`,
 copies the entrypoint script, and applies baseline gateway config patches.
 
+New volumes inherit the image's config defaults. The entrypoint runs
+`openclaw doctor --fix --non-interactive` before starting the Gateway to initialize
+per-agent state, including the shared auth-store setting, and apply migrations.
+It runs when `/root/.openclaw/.rev4a-doctor-version` is missing or differs from the
+running version. That includes the first boot with the new image for volumes that
+only have the older `.last-version` marker. On success the entrypoint writes
+`.last-version` for older images, then the new marker. Doctor and marker-write
+failures are logged and retried on the next boot. The Gateway still starts.
 
 **Volume mounts (per agent):**
 ```

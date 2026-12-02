@@ -1,8 +1,8 @@
 #!/bin/bash
 # Agent Container Entrypoint
 #
-# Resolves the gateway auth token, applies OpenClaw's migrations after a version
-# change, fills missing image defaults, and starts the OpenClaw gateway.
+# Resolves the gateway auth token, runs OpenClaw doctor on first boot and after
+# version changes, fills missing image defaults, and starts the OpenClaw gateway.
 
 set -e
 
@@ -18,24 +18,34 @@ if [ -z "$AGENT_TOKEN" ]; then
   AGENT_TOKEN=$(openssl rand -hex 16 2>/dev/null || echo "agent-$(date +%s)-$$-${RANDOM}")
 fi
 
-# Apply OpenClaw's migrations when the recorded version differs or is missing.
-# New volumes inherit the build's version. Migrations run before the gateway
-# starts, while state is at rest.
+# Run doctor before the gateway starts, while state is at rest. New volumes
+# start without markers. Volumes from 1.38.0 have a build-stamped .last-version,
+# and earlier volumes may have one from a successful doctor run. Both run
+# doctor on their first boot with this image to establish the new marker.
 #
 # `--fix` is required. From 2026.9.x the agent database schema is migrated only by
 # `doctor --fix` with the gateway stopped; the gateway refuses the old schema rather
 # than migrating it. `--non-interactive` applies the supported migrations and skips
 # restart and service actions, so it never restarts the gateway from under us.
 #
-# The version is recorded only after a successful run, so a failed migration is
-# retried on the next boot instead of being skipped for good. A failure does not
-# block boot: the gateway starts and reports the problem itself.
+# A matching doctor marker skips this step. An empty CLI version skips it too.
+# Write both markers after success, with .last-version first for older images
+# and the doctor marker last so a failed write leaves the run eligible for retry.
+# A failed doctor run writes neither marker and the gateway still starts.
 CUR_VER=$(openclaw --version 2>/dev/null || true)
-PREV_VER=$(cat /root/.openclaw/.last-version 2>/dev/null || true)
+# Only a regular file is read: anything else (a FIFO, a directory) counts as no marker.
+PREV_VER=""
+if [ -f /root/.openclaw/.rev4a-doctor-version ]; then
+  PREV_VER=$(cat /root/.openclaw/.rev4a-doctor-version 2>/dev/null || true)
+fi
 if [ -n "$CUR_VER" ] && [ "$CUR_VER" != "$PREV_VER" ]; then
-  echo "[entrypoint] OpenClaw version changed ('${PREV_VER}' -> '${CUR_VER}') — running migrations"
+  echo "[entrypoint] Running OpenClaw doctor for '${CUR_VER}' (previous doctor version '${PREV_VER}')"
   if openclaw doctor --fix --non-interactive; then
-    mkdir -p /root/.openclaw && printf '%s' "$CUR_VER" > /root/.openclaw/.last-version
+    if ! mkdir -p /root/.openclaw ||
+       ! printf '%s' "$CUR_VER" > /root/.openclaw/.last-version ||
+       ! printf '%s' "$CUR_VER" > /root/.openclaw/.rev4a-doctor-version; then
+      echo "[entrypoint] Could not record the doctor version. Doctor will retry on the next boot"
+    fi
   else
     echo "[entrypoint] doctor --fix failed; migrations will be retried on the next boot"
   fi

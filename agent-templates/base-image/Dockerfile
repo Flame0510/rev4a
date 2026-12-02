@@ -102,16 +102,12 @@ RUN mkdir -p /opt/openclaw-plugins \
     && rm -rf /root/.npm
 
 # Seed the entrypoint defaults for new volumes. Validation requires the plugin
-# path before the provider. agents.entries.main is the explicit agent roster that
-# `doctor --fix` persisted on a new volume before first boots skipped it. Record the version after the final config write so
-# the first boot can skip migrations on the state this version created.
+# path before the provider. Keep agents.entries.main as the explicit agent roster.
+# Doctor runs on the first boot of each volume to initialize per-agent state.
 RUN echo '{"plugins":{"load":{"paths":["/opt/openclaw-plugins/node_modules/@openclaw/duckduckgo-plugin"]}}}' \
        | openclaw config patch --stdin \
     && echo '{"tools":{"web":{"search":{"provider":"duckduckgo"}}},"agents":{"entries":{"main":{}},"defaults":{"heartbeat":{"every":"0m"},"compaction":{"maxActiveTranscriptBytes":"20mb"},"contextPruning":{"mode":"cache-ttl","ttl":"1h"}}}}' \
-       | openclaw config patch --stdin \
-    && OPENCLAW_BUILD_VERSION="$(openclaw --version)" \
-    && test -n "$OPENCLAW_BUILD_VERSION" \
-    && printf '%s' "$OPENCLAW_BUILD_VERSION" > /root/.openclaw/.last-version
+       | openclaw config patch --stdin
 
 # Durable apt installs. Only /root (the agent volume) survives a recreate, an OpenClaw
 # update or a restore; what an agent installs with apt lives in the container layer and

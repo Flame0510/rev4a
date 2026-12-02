@@ -14,6 +14,7 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 ## Unreleased
 
 - ChatGPT Connect on agents created with Rev4a 1.38.0 now finds the account after sign-in, so existing agents need no action to clear the "holds no account" error (BUG-49).
+- New agents run OpenClaw's own checks on first boot again, so their first start takes a little longer, and existing agents run those checks once when an update or recreate first moves them onto the new image (IMG-6).
 
 ## 1.38.0 — Agents that start in seconds, smaller agent volumes
 
@@ -1040,20 +1041,23 @@ Built from `node:24-bookworm-slim`, includes:
 See also [agent-templates/README.md](../agent-templates/README.md).
 
 Docker copies the image's `/root` into an empty agent volume.
-The rebuilt 2026.10.10 image removes the npm cache in the install layers, seeds
-`openclaw.json` with the defaults below, and records the full `openclaw --version`
-output in `.last-version` after the final patch. That first boot skips doctor and
-the default patches. A non-empty volume keeps its own config, version marker and files.
+The image removes the npm cache in the install layers and seeds `openclaw.json`
+with the defaults below. Doctor runs on the first boot of each new volume to
+initialize per-agent state, including the shared auth-store setting, and disable
+bundled skills with missing dependencies. Volumes created with Rev4a 1.38.0
+or earlier also run doctor once when they first boot on the new image, even if
+their existing `.last-version` matches.
 
 **Entrypoint behavior:**
 - Resolves the auth token (file > env > local random)
-- **Version-gated migration:** if `/root/.openclaw/.last-version` is missing or its
+- **First-boot checks and migrations:** if `/root/.openclaw/.rev4a-doctor-version` is missing or its
   full version string differs from the running OpenClaw, runs
   `openclaw doctor --fix --non-interactive` **before** starting the gateway. `--fix` is
-  required from OpenClaw 9.x: the agent database schema is migrated only with the gateway
-  stopped, and the gateway refuses the old schema rather than migrating it. The version is
-  recorded only after a successful run, so a failed migration is retried on the next boot.
-  A failure does not block boot.
+  required for the OpenClaw 9.x and later database migrations, which run with the
+  gateway stopped. After doctor succeeds, the entrypoint records the full version in
+  `.last-version` for older images and in `.rev4a-doctor-version` for subsequent
+  boots. Doctor and marker-write failures are logged and retried on the next boot.
+  The gateway still starts.
 - **Image defaults** are seeded at build time and filled in where missing before
   the gateway starts:
   - the image's plugin directories in `plugins.load.paths`
