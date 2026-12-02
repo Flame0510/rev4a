@@ -11,7 +11,7 @@ const {
   parseStatusJson, parseUsageStatus, formatPlan, mapStoreProfile, STATUS_SCRIPT_SRC,
   statusFailureReason, readWithRetry, loginDeadlineAt, LOGIN_DEADLINE_S, usageCacheAction, subscriptionChip, revertSubscriptionModel, keepStoredRef, STOP_CODEX_SCRIPT, majorMinor, isSupportedLine,
 } = require('../lib/subscriptions-parse.js');
-const { execFileSync } = require('node:child_process');
+const { execFileSync, spawnSync } = require('node:child_process');
 const fsx = require('node:fs');
 const os = require('node:os');
 const pathx = require('node:path');
@@ -240,61 +240,271 @@ test('store profile: text fields only when they are strings', () => {
 });
 
 // ---- STATUS_SCRIPT_SRC, executed for real against fixtures ------------------------------
-test('status script: runs as written and never prints the tokens', () => {
+
+const STATE_DB_MARKER = '{"location":"state-db"}';
+const LEGACY_MAIN_MARKER = '{"location":"legacy-main"}';
+const profileStore = (email) => JSON.stringify({ version: 1, profiles: {
+  ['openai:' + email]: { type: 'oauth', provider: 'openai', access: 'SECRET_ACCESS', refresh: 'SECRET_REFRESH', accountId: 'SECRET_ID', expires: 1791000000000, email, chatgptPlanType: 'plus' },
+} });
+
+function withStatusFixture(check) {
   const dir = fsx.mkdtempSync(pathx.join(os.tmpdir(), 'rev4a-sub-'));
   try {
-    const db = pathx.join(dir, 'openclaw.sqlite');
+    const stateDb = pathx.join(dir, 'openclaw.sqlite');
+    const agentDb = pathx.join(dir, 'openclaw-agent.sqlite');
     const cfg = pathx.join(dir, 'openclaw.json');
     const { DatabaseSync } = require('node:sqlite');
-    const d = new DatabaseSync(db);
-    d.exec('CREATE TABLE config_machine_state (state_key TEXT PRIMARY KEY, value_json TEXT, updated_at_ms INTEGER)');
-    const store = { version: 1, profiles: {
-      'openai:a@b.c': { type: 'oauth', provider: 'openai', access: 'SECRET_ACCESS', refresh: 'SECRET_REFRESH', accountId: 'SECRET_ID', expires: 1791000000000, email: 'a@b.c', chatgptPlanType: 'plus' },
-    } };
-    d.prepare('INSERT INTO config_machine_state VALUES (?, ?, 0)').run('authProfiles.store', JSON.stringify(store));
-    d.close();
     fsx.writeFileSync(cfg, JSON.stringify({ agents: { defaults: { model: { primary: 'openai/gpt-5.6-sol', fallbacks: ['rev4a/deepseek/deepseek-flash'] } } } }));
     const script = STATUS_SCRIPT_SRC
-      .split('/root/.openclaw/state/openclaw.sqlite').join(db)
-      .split('/root/.openclaw/openclaw.json').join(cfg);
-    assert.notEqual(script, STATUS_SCRIPT_SRC, 'the fixed paths are in the script');
-    const out = execFileSync(process.execPath, ['--no-warnings', '-e', script], { encoding: 'utf8' });
-    assert.equal(/SECRET_/.test(out), false);
-    const st = parseStatusJson(out);
-    assert.equal(st.unsupported, false);
-    assert.equal(st.profiles[0].email, 'a@b.c');
-    assert.equal(st.profiles[0].plan, 'Plus');
-    assert.equal(st.model.primary, 'openai/gpt-5.6-sol');
-    const missing = execFileSync(process.execPath, ['--no-warnings', '-e', STATUS_SCRIPT_SRC.split('/root/.openclaw/state/openclaw.sqlite').join(pathx.join(dir, 'none.sqlite'))], { encoding: 'utf8' });
-    assert.equal(parseStatusJson(missing).unsupported, true);
-    // A state database without the profile table is the same refusal, not a read failure.
-    const noTable = pathx.join(dir, 'empty.sqlite');
-    const e = new DatabaseSync(noTable);
-    e.exec('CREATE TABLE other (x TEXT)');
-    e.close();
-    const unsupported = execFileSync(process.execPath, ['--no-warnings', '-e', STATUS_SCRIPT_SRC.split('/root/.openclaw/state/openclaw.sqlite').join(noTable)], { encoding: 'utf8' });
-    assert.equal(parseStatusJson(unsupported).unsupported, true);
-    // A file that is not a database is a failed read: the script exits non-zero, nothing is printed.
-    const junk = pathx.join(dir, 'junk.sqlite');
-    fsx.writeFileSync(junk, 'this is not a database, '.repeat(200));
-    const junkScript = STATUS_SCRIPT_SRC.split('/root/.openclaw/state/openclaw.sqlite').join(junk);
-    let stderr = '';
-    assert.throws(() => execFileSync(process.execPath, ['--no-warnings', '-e', junkScript], { encoding: 'utf8', stdio: 'pipe' }), (e) => { stderr = String(e.stderr); return e.status === 1; });
-    // Only a fixed category reaches stderr, never the exception text.
-    assert.equal(stderr.trim(), 'state database unreadable');
-    // A profile row that is not JSON: its text must not be echoed either.
-    const badRow = pathx.join(dir, 'badrow.sqlite');
-    const br = new DatabaseSync(badRow);
-    br.exec('CREATE TABLE config_machine_state (state_key TEXT PRIMARY KEY, value_json TEXT, updated_at_ms INTEGER)');
-    br.prepare('INSERT INTO config_machine_state VALUES (?, ?, 0)').run('authProfiles.store', '{"profiles": SECRET-TEXT}');
-    br.close();
-    const badScript = STATUS_SCRIPT_SRC.split('/root/.openclaw/state/openclaw.sqlite').join(badRow);
-    assert.throws(() => execFileSync(process.execPath, ['--no-warnings', '-e', badScript], { encoding: 'utf8', stdio: 'pipe' }), (e) => {
-      return e.status === 1 && String(e.stderr).trim() === 'profile store unreadable' && !String(e.stderr).includes('SECRET');
+      .replace("'/root/.openclaw/state/openclaw.sqlite'", () => JSON.stringify(stateDb))
+      .replace("'/root/.openclaw/agents/main/agent/openclaw-agent.sqlite'", () => JSON.stringify(agentDb))
+      .replace("'/root/.openclaw/openclaw.json'", () => JSON.stringify(cfg));
+    assert.ok(!script.includes('/root/.openclaw/'), 'all default paths are substituted');
+
+    check({
+      dir, stateDb, agentDb, DatabaseSync,
+      writeState(marker, storeJson) {
+        const db = new DatabaseSync(stateDb);
+        try {
+          db.exec('PRAGMA journal_mode=WAL'); // as OpenClaw's state database: readers never block its writer
+          db.exec('CREATE TABLE config_machine_state (state_key TEXT PRIMARY KEY, value_json TEXT, updated_at_ms INTEGER)');
+          const insert = db.prepare('INSERT INTO config_machine_state VALUES (?, ?, 0)');
+          if (marker !== undefined) insert.run('auth.sharedStore', marker);
+          if (storeJson !== undefined) insert.run('authProfiles.store', storeJson);
+        } finally {
+          db.close();
+        }
+      },
+      writeAgent(storeJson, { file = agentDb, key = 'primary' } = {}) {
+        const db = new DatabaseSync(file);
+        try {
+          db.exec('CREATE TABLE auth_profile_store (store_key TEXT PRIMARY KEY, store_json TEXT, updated_at INTEGER)');
+          db.prepare('INSERT INTO auth_profile_store VALUES (?, ?, 0)').run(key, storeJson);
+        } finally {
+          db.close();
+        }
+      },
+      run({ env, error, transform } = {}) {
+        const source = transform ? transform(script) : script;
+        if (transform) assert.notEqual(source, script, 'the test hook was inserted');
+        const result = spawnSync(process.execPath, ['--no-warnings', '-e', source], {
+          encoding: 'utf8',
+          env: { ...process.env, OPENCLAW_AGENT_DIR: '', ...env },
+        });
+        if (result.error) throw result.error;
+        assert.ok(!/SECRET/.test(result.stdout + result.stderr), 'tokens and stored values stay inside the agent');
+        if (error) {
+          assert.equal(result.status, 1);
+          assert.equal(result.stdout, '');
+          assert.equal(result.stderr, error + '\n');
+          return;
+        }
+        assert.equal(result.status, 0);
+        assert.equal(result.stderr, '');
+        assert.match(result.stdout, /^[^\n]+\n$/);
+        return JSON.parse(result.stdout);
+      },
     });
   } finally {
     fsx.rmSync(dir, { recursive: true, force: true });
   }
+}
+
+test('status script: state-db marker lists the 9.9-shaped profile and ignores the agent DB', () => {
+  withStatusFixture(({ writeState, writeAgent, run }) => {
+    writeState(STATE_DB_MARKER, profileStore('a@b.c'));
+    writeAgent(profileStore('decoy@b.c'));
+    const status = parseStatusJson(run());
+    assert.equal(status.unsupported, false);
+    assert.deepEqual(status.profiles, [{
+      id: 'openai:a@b.c', type: 'oauth', provider: 'openai', email: 'a@b.c',
+      expiresAt: new Date(1791000000000).toISOString(), plan: 'Plus',
+    }]);
+    assert.equal(status.model.primary, 'openai/gpt-5.6-sol');
+  });
+});
+
+// Doctor relocating the store while the status read runs: the hook replaces the legacy read with
+// one that, after reading, commits a change from a second (writable) connection.
+const LEGACY_READ = 'storeJson = readLegacyStore(DatabaseSync);';
+const hookAfterLegacyRead = (stateDb, writes) => (script) => script.replace(LEGACY_READ, () => [
+  'storeJson = readLegacyStore(DatabaseSync);',
+  'globalThis.__hookCalls = (globalThis.__hookCalls || 0) + 1;',
+  '{ const w = new DatabaseSync(' + JSON.stringify(stateDb) + ');',
+  '  const writes = ' + JSON.stringify(writes) + ';',
+  '  for (const [key, value] of writes[Math.min(globalThis.__hookCalls, writes.length) - 1]) {',
+  "    if (value === null) w.prepare('DELETE FROM config_machine_state WHERE state_key=?').run(key);",
+  "    else w.prepare('INSERT OR REPLACE INTO config_machine_state VALUES (?, ?, 0)').run(key, value);",
+  '  }',
+  '  w.close(); }',
+].join('\n'));
+
+test('status script: ownership moved to state-db during a legacy read is re-read from the new store', () => {
+  withStatusFixture(({ stateDb, writeState, writeAgent, run }) => {
+    writeState(undefined);
+    writeAgent(profileStore('old@b.c'));
+    const transform = hookAfterLegacyRead(stateDb, [
+      [['authProfiles.store', profileStore('moved@b.c')], ['auth.sharedStore', STATE_DB_MARKER]],
+    ]);
+    assert.deepEqual(run({ transform }).profiles.map((p) => p.id), ['openai:moved@b.c']);
+  });
+});
+
+test('status script: ownership that keeps changing during the read is reported as locked (retried by the caller)', () => {
+  withStatusFixture(({ stateDb, writeState, writeAgent, run }) => {
+    writeState(undefined);
+    writeAgent(profileStore('old@b.c'));
+    const transform = hookAfterLegacyRead(stateDb, [
+      [['auth.sharedStore', LEGACY_MAIN_MARKER]],
+      [['auth.sharedStore', null]],
+    ]);
+    run({ transform, error: 'state database locked' });
+  });
+});
+
+test('status script: a relative OPENCLAW_AGENT_DIR starting with file: is a path, never an SQLite URI', () => {
+  withStatusFixture(({ dir, writeState, writeAgent }) => {
+    writeState(undefined);
+    const rel = 'file:agentdir';
+    fsx.mkdirSync(pathx.join(dir, rel), { recursive: true });
+    writeAgent(profileStore('path@b.c'), { file: pathx.join(dir, rel, 'openclaw-agent.sqlite') });
+    const result = spawnSync(process.execPath, ['--no-warnings', '-e', STATUS_SCRIPT_SRC
+      .replace("'/root/.openclaw/state/openclaw.sqlite'", () => JSON.stringify(pathx.join(dir, 'openclaw.sqlite')))
+      .replace("'/root/.openclaw/openclaw.json'", () => JSON.stringify(pathx.join(dir, 'none.json')))],
+    { encoding: 'utf8', cwd: dir, env: { ...process.env, OPENCLAW_AGENT_DIR: rel } });
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(JSON.parse(result.stdout).profiles.map((p) => p.id), ['openai:path@b.c']);
+    assert.ok(!/SECRET/.test(result.stdout + result.stderr));
+  });
+});
+
+test('status script: state-db marker with no profile row ignores the agent DB', () => {
+  withStatusFixture(({ writeState, writeAgent, run }) => {
+    writeState(STATE_DB_MARKER);
+    writeAgent(profileStore('decoy@b.c'));
+    assert.deepEqual(run().profiles, []);
+  });
+});
+
+for (const [label, marker] of [['no marker', undefined], ['legacy-main marker', LEGACY_MAIN_MARKER]]) {
+  test(`status script: ${label} lists the agent DB profile and ignores the state DB profile`, () => {
+    withStatusFixture(({ writeState, writeAgent, run }) => {
+      writeState(marker, profileStore('decoy@b.c'));
+      writeAgent(profileStore('agent@b.c'));
+      assert.deepEqual(run().profiles.map((profile) => profile.id), ['openai:agent@b.c']);
+    });
+  });
+}
+
+test('status script: no marker and no agent DB returns zero profiles even with a state DB profile', () => {
+  withStatusFixture(({ writeState, run }) => {
+    writeState(undefined, profileStore('decoy@b.c'));
+    assert.deepEqual(run().profiles, []);
+  });
+});
+
+test('status script: no marker and no auth_profile_store table returns zero profiles', () => {
+  withStatusFixture(({ writeState, agentDb, DatabaseSync, run }) => {
+    writeState();
+    const db = new DatabaseSync(agentDb);
+    try {
+      db.exec('CREATE TABLE other (x TEXT)');
+    } finally {
+      db.close();
+    }
+    assert.deepEqual(run().profiles, []);
+  });
+});
+
+test('status script: no marker and no primary row returns zero profiles', () => {
+  withStatusFixture(({ writeState, writeAgent, run }) => {
+    writeState();
+    writeAgent(profileStore('decoy@b.c'), { key: 'other' });
+    assert.deepEqual(run().profiles, []);
+  });
+});
+
+for (const [label, marker] of [
+  ['JSON string', '"x"'],
+  ['unknown location', '{"location":"other"}'],
+  ['extra key', '{"location":"state-db","x":1}'],
+  ['malformed JSON', '{"location": "busy SECRET_ACCESS"'],
+]) {
+  test(`status script: ${label} marker exits 1 with auth store location unreadable`, () => {
+    withStatusFixture(({ writeState, writeAgent, run }) => {
+      writeState(marker, profileStore('decoy@b.c'));
+      writeAgent(profileStore('decoy@b.c'));
+      run({ error: 'auth store location unreadable' });
+    });
+  });
+}
+
+test('status script: OPENCLAW_AGENT_DIR selects the legacy database and supports whitespace and home expansion', () => {
+  withStatusFixture(({ dir, writeState, writeAgent, run }) => {
+    writeState();
+    writeAgent(profileStore('decoy@b.c'));
+    const override = pathx.join(dir, 'override');
+    fsx.mkdirSync(override);
+    writeAgent(profileStore('custom@b.c'), { file: pathx.join(override, 'openclaw-agent.sqlite') });
+    for (const agentDir of [override, '~/override']) {
+      const status = run({ env: { OPENCLAW_AGENT_DIR: `  ${agentDir}  `, HOME: dir, USERPROFILE: dir } });
+      assert.deepEqual(status.profiles.map((profile) => profile.id), ['openai:custom@b.c']);
+    }
+  });
+});
+
+test('status script: missing state DB or config_machine_state table is unsupported', () => {
+  withStatusFixture(({ stateDb, DatabaseSync, run }) => {
+    assert.deepEqual(run(), { unsupported: true });
+    const db = new DatabaseSync(stateDb);
+    try {
+      db.exec('CREATE TABLE other (x TEXT)');
+    } finally {
+      db.close();
+    }
+    assert.deepEqual(run(), { unsupported: true });
+  });
+});
+
+test('status script: corrupt state or agent DB exits 1 with state database unreadable', () => {
+  withStatusFixture(({ stateDb, run }) => {
+    fsx.writeFileSync(stateDb, 'SECRET_ACCESS '.repeat(200));
+    run({ error: 'state database unreadable' });
+  });
+  withStatusFixture(({ agentDb, writeState, run }) => {
+    writeState();
+    fsx.writeFileSync(agentDb, 'SECRET_REFRESH '.repeat(200));
+    run({ error: 'state database unreadable' });
+  });
+});
+
+test('status script: malformed state or agent profile JSON exits 1 with profile store unreadable', () => {
+  const badStore = '{"profiles": "busy SECRET_ACCESS"';
+  withStatusFixture(({ writeState, run }) => {
+    writeState(STATE_DB_MARKER, badStore);
+    run({ error: 'profile store unreadable' });
+  });
+  for (const value of [badStore, '']) {
+    withStatusFixture(({ writeState, writeAgent, run }) => {
+      writeState();
+      writeAgent(value);
+      run({ error: 'profile store unreadable' });
+    });
+  }
+});
+
+test('status script: locked agent DB exits 1 with state database locked', () => {
+  withStatusFixture(({ agentDb, DatabaseSync, writeState, writeAgent, run }) => {
+    writeState();
+    writeAgent(profileStore('agent@b.c'));
+    const db = new DatabaseSync(agentDb);
+    try {
+      db.exec('BEGIN EXCLUSIVE');
+      run({ error: 'state database locked' });
+    } finally {
+      db.close();
+    }
+  });
 });
 
 // ---- parseUsageStatus ----------------------------------------------------------------
@@ -394,6 +604,7 @@ test('stop codex script: valid sh, kills only the Codex runtime, never its own s
 
 test('failure reason: fixed categories only, never the raw text', () => {
   assert.equal(statusFailureReason('docker exec c: exit 1 — state database locked'), 'state database locked');
+  assert.equal(statusFailureReason('docker exec c: exit 1 — auth store location unreadable'), 'auth store location unreadable');
   assert.equal(statusFailureReason('docker exec c: exit 1 — profile store unreadable'), 'profile store unreadable');
   assert.equal(statusFailureReason('docker exec c: exit 1 — state database unreadable'), 'state database unreadable');
   assert.equal(statusFailureReason('docker exec c: timed out'), 'timed out');
