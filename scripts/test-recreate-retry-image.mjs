@@ -40,6 +40,8 @@ const oldRemoval = ['rm', '-f', 'original', 60_000];
 const cleanup = ['rm', '-f', agentId, 60_000];
 const inspect = ref => ['inspect', ref];
 const run = ref => ['run', ref, 120_000];
+// The retry never pulls: it starts only a local image.
+const runRetry = ref => ['run', ref, 120_000, '--pull=never'];
 const tag = ref => ['tag', requestedId, ref, 30_000];
 
 function harness({ lookups, firstRunFails = true, retryError }) {
@@ -50,9 +52,9 @@ function harness({ lookups, firstRunFails = true, retryError }) {
   const images = loadImages({
     child_process: { spawn: (command, argv) => {
       assert.equal(command, 'docker');
-      assert.deepEqual(Array.from(argv.slice(0, 4)), ['image', 'inspect', '--format', '{{.Id}}']);
-      events.push(['inspect', argv[4]]);
-      assert.ok(responses.length, `Unexpected image inspection: ${argv[4]}`);
+      assert.deepEqual(Array.from(argv.slice(0, 5)), ['image', 'inspect', '--format', '{{.Id}}', '--']);
+      events.push(['inspect', argv[5]]);
+      assert.ok(responses.length, `Unexpected image inspection: ${argv[5]}`);
       const response = responses.shift();
       const child = new EventEmitter();
       child.stdout = new EventEmitter();
@@ -79,7 +81,7 @@ function harness({ lookups, firstRunFails = true, retryError }) {
       },
       runDocker: async (args, { timeoutMs }) => {
         if (args[0] === 'run') {
-          events.push(['run', args.at(-1), timeoutMs]);
+          events.push(args.includes('--pull=never') ? ['run', args.at(-1), timeoutMs, '--pull=never'] : ['run', args.at(-1), timeoutMs]);
           if (++runs === 1 && firstRunFails) throw new Error('transient start failure');
           if (runs === 2 && retryError) throw retryError;
         } else {
@@ -115,56 +117,66 @@ const cases = [
   {
     name: 'retry runs the recorded id of the requested tag, never the tag itself (a download can move it)',
     lookups: [requestedId, requestedId],
-    retry: [inspect(requestedId), run(requestedId)],
+    retry: [inspect(requestedId), runRetry(requestedId)],
   },
   {
     name: 'a vanished revision tag is not re-created: the retry runs the recorded id',
     image: revisionTag,
     lookups: [requestedId, requestedId],
-    retry: [inspect(requestedId), run(requestedId)],
+    retry: [inspect(requestedId), runRetry(requestedId)],
   },
   {
     name: 'failed initial lookup retries the caller reference unchanged',
     lookups: [unavailable],
-    retry: [run(requestedTag)],
+    retry: [runRetry(requestedTag)],
   },
   {
     name: 'recorded image confirmed gone: nothing starts and the error names the requested image',
     lookups: [requestedId, missing],
-    retry: [inspect(requestedId)],
+    retry: [inspect(requestedId), cleanup],
     fails: true,
   },
   {
     name: 'inconclusive check of the recorded id still runs that id (docker run fails if it is gone)',
     lookups: [requestedId, unavailable],
-    retry: [inspect(requestedId), run(requestedId)],
+    retry: [inspect(requestedId), runRetry(requestedId)],
   },
   {
     name: 'a malformed id from Docker is not trusted: the retry keeps the caller reference',
     lookups: ['openclaw-agent-base:2026.10.10'],
-    retry: [run(requestedTag)],
+    retry: [runRetry(requestedTag)],
   },
   {
     name: 'a Docker warning on stderr does not hide the id printed on stdout',
     lookups: [{ warnWithId: requestedId }, requestedId],
-    retry: [inspect(requestedId), run(requestedId)],
+    retry: [inspect(requestedId), runRetry(requestedId)],
   },
   {
     name: 'an id printed only on stderr is not trusted',
     lookups: [{ stderr: requestedId, code: 0 }],
-    retry: [run(requestedTag)],
+    retry: [runRetry(requestedTag)],
+  },
+  {
+    name: 'a daemon error whose text merely contains "No such image" is not proof the image is gone',
+    lookups: [{ stderr: 'Cannot connect to the Docker daemon at unix:///tmp/No such image.sock', code: 1 }],
+    retry: [runRetry(requestedTag)],
+  },
+  {
+    name: 'nor one whose socket path has "(No such image"',
+    lookups: [{ stderr: 'Cannot connect to the Docker daemon at unix:///tmp/(No such image.sock', code: 1 }],
+    retry: [runRetry(requestedTag)],
   },
   {
     name: 'bare image id is retried directly',
     image: requestedId,
     lookups: [requestedId, requestedId],
-    retry: [inspect(requestedId), run(requestedId)],
+    retry: [inspect(requestedId), runRetry(requestedId)],
   },
   {
     name: 'rollback retries the exact 2026.9.9 build and never starts outgoing 2026.10.10',
     container: { ...fixture, Image: outgoingId, Config: { Image: outgoingTag } },
     lookups: [requestedId, requestedId],
-    retry: [inspect(requestedId), run(requestedId)],
+    retry: [inspect(requestedId), runRetry(requestedId)],
   },
 ];
 
@@ -185,7 +197,7 @@ console.log('ok   first run succeeds with no retry reads or extra Docker writes'
 const retryError = new Error('second start failed');
 const failed = harness({ lookups: [requestedId, requestedId], retryError });
 await assert.rejects(failed.recreate(requestedTag), error => error === retryError);
-failed.verify([inspect(requestedTag), oldRemoval, run(requestedTag), cleanup, inspect(requestedId), run(requestedId), cleanup]);
+failed.verify([inspect(requestedTag), oldRemoval, run(requestedTag), cleanup, inspect(requestedId), runRetry(requestedId), cleanup]);
 console.log('ok   second failure is cleaned up and propagated');
 
 console.log(`All ${cases.length + 2} recreate retry image checks passed.`);
