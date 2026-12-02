@@ -146,6 +146,16 @@ export async function recreateAgentContainer(
   // An address the host no longer has would fail `docker run` after the old container is gone.
   assertPortArgsHostIps(portArgs);
 
+  // The exact build requested, recorded before the port check so that check stays the last
+  // step before the old container is removed (a slow lookup must not widen the window in
+  // which another job can take a port).
+  let requestedImageId: string | null = null;
+  try {
+    requestedImageId = await inspectImageId(image);
+  } catch {
+    // An inconclusive read leaves the caller's reference as the retry choice.
+  }
+
   // Refuse on a port clash before anything is removed: the old container is the
   // fallback the caller restarts, so a recreate refused here leaves the agent up. A
   // clash cannot be recovered from by retrying, so it must not reach `docker run`.
@@ -165,21 +175,16 @@ export async function recreateAgentContainer(
 
   const memoryArgs = rebuildLimitArgs(container.HostConfig, opts.memoryLimitMb);
 
-  let requestedImageId: string | null = null;
-  try {
-    requestedImageId = await inspectImageId(image);
-  } catch {
-    // An inconclusive read leaves the caller's reference as the retry choice.
-  }
-
   const oldName = (container.Name ?? '').replace(/^\//, '') || agentId;
   // Update and Rollback retain their previous removal policy. Only the claimed
   // Edit (including memory-limit removal) and Recreate jobs opt into this stop.
   if (opts.gracefulStop) await removeAgentContainer(agentId, container.Id, opts.onWarning);
   else await runDocker(['rm', '-f', oldName], { timeoutMs: 60_000 });
 
-  const runArgs = (img: string): string[] => [
+  const runArgs = (img: string, retry = false): string[] => [
     'run', '-d',
+    // The retry starts only a local image: never a pull of a missing tag from a registry.
+    ...(retry ? ['--pull=never'] : []),
     // tini as PID 1 collects orphaned processes (zombies) — see the create route. An
     // existing agent gets it here, the next time it is recreated, updated or edited.
     '--init',
@@ -206,9 +211,16 @@ export async function recreateAgentContainer(
     // have moved. A second failure propagates.
     console.warn(`[agent:recreate] docker run failed for ${agentId}, retrying:`, (first as Error).message);
     await runDocker(['rm', '-f', agentId], { timeoutMs: 60_000 }).catch(() => {});
-    const retryImage = await imageForRecreateRetry(image, requestedImageId);
+    let retryImage: string;
     try {
-      await runDocker(runArgs(retryImage), { timeoutMs: 120_000, env });
+      retryImage = await imageForRecreateRetry(image, requestedImageId);
+    } catch (choice) {
+      // The first cleanup above may have failed: never leave a half-created container.
+      await runDocker(['rm', '-f', agentId], { timeoutMs: 60_000 }).catch(() => {});
+      throw choice;
+    }
+    try {
+      await runDocker(runArgs(retryImage, true), { timeoutMs: 120_000, env });
     } catch (second) {
       // `docker run` creates the container before its network step, so a failed start
       // leaves a container behind — one that reports `running` with no network and

@@ -153,14 +153,15 @@ async function imagePresence(reference: string): Promise<'exists' | 'missing' | 
 export async function inspectImageId(reference: string): Promise<string | null> {
   const lines: string[] = [];
   try {
-    await runDocker(['image', 'inspect', '--format', '{{.Id}}', reference], {
+    await runDocker(['image', 'inspect', '--format', '{{.Id}}', '--', reference], {
       timeoutMs: 15_000,
       // stdout only: a warning Docker prints on stderr must not hide (or pose as) the id.
       onStdout: (line) => { lines.push(line.trim()); },
     });
   } catch (error) {
     const message = (error as Error | null)?.message ?? '';
-    if (/No such image/i.test(message)) return null;
+    // Only Docker's own not-found diagnostic, at the start of a line (not a socket path that contains the words).
+    if (/(^|\n| \()(Error: |Error response from daemon: )?No such image\b/.test(message)) return null;
     throw error;
   }
   if (lines.length === 1 && /^sha256:[0-9a-f]{64}$/.test(lines[0])) return lines[0];

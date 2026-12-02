@@ -288,10 +288,13 @@ The central container, running the Next.js dashboard + orchestration API.
   helper has finished, never while the archive is written. On success the older
   `prerecreate` archives are pruned to the newest two. The same `recreateAgentContainer()`
   serves the edit route (`PATCH` → 202, no backup), Update and Rollback.
-  A failed start is retried once on the exact build requested: the image id recorded before
-  the first run (no tag is trusted or written, since a download or retention can move or
-  remove one), never the outgoing container's image; when that image is confirmed gone,
-  nothing is started and the operation fails.
+  When the first `docker run` fails (a Gateway that starts but never gets ready is not
+  retried here), it is retried once, never on the outgoing container's image and never with a
+  registry pull (`--pull=never`): on the image id the requested reference resolved to, read
+  with the docker CLI before the port check (no tag is trusted or written, since a download or
+  retention can move or remove one); when that id could not be read, on the caller's reference
+  unchanged. When the recorded image is confirmed gone, the half-created container is removed,
+  nothing is started and the operation fails, naming the requested image.
   Rebuilt port publications retain each specific `HostIp` from the inspect:
   IPv4 addresses stay explicit, IPv6 addresses use Docker's bracket syntax
   (`[::1]:3701:3001`), and UDP suffixes are preserved. Empty, `0.0.0.0` and `::`

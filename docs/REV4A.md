@@ -13,7 +13,9 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
 ## Unreleased
 
-- If an agent fails to start during Update, Rollback, Edit or Recreate, Rev4a retries with the requested build and reports an error if that build is unavailable (BUG-48).
+## 1.38.2 — Rollback and Update retry the right OpenClaw version
+
+- If Docker fails to start an agent during Update, Rollback, Edit or Recreate, Rev4a retries once on the build that was requested, never on the agent's previous image, and reports an error instead of starting another version when that build is no longer available (BUG-48). Before this fix a Rollback whose first start failed could start the newer OpenClaw on the restored data and end as "rollback failed": on such an agent, press Roll back again in its OPENCLAW VERSION section while the pre-update backup is still listed.
 
 ## 1.38.1 — ChatGPT Connect on new agents, OpenClaw checks on first boot again
 
@@ -966,9 +968,10 @@ a re-created agent keeps the workspace the user edited.
 | **Restart** | `docker restart` with the current bindings. For a stopped agent whose ports differ from the Remote access setting, the API returns `409 ports_differ` without a port choice and the panel asks what to do. `ports: "as_is"` restarts the existing container and `ports: "move"` returns `202` and starts a Recreate job |
 | **Delete** | **destructive**: removes container **+ volume + all backups**. Cannot be undone |
 
-If the rebuilt container fails to start, Rev4a retries once on the exact build that was
-requested (its image id), never on the agent's previous image, and fails without starting
-anything if that build is no longer available.
+If Docker fails to start the rebuilt container, Rev4a retries once on the build that was
+requested (its image id when Docker reported it, otherwise the same reference), only from
+local images, never on the agent's previous image; it fails without starting anything if
+that build is no longer available.
 
 **Release note (2026-11-07).** Edit, removal of a memory limit and Recreate allow a
 running Gateway up to 60 seconds to shut down before removing its original container
