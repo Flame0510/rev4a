@@ -76,7 +76,7 @@ the agent, with the state `running`, `ok`, `partial`, `failed` or `nothing-to-do
 agent runs and, when a newer one is downloaded, **Update to <version>**. The update takes
 the agent offline for a few minutes: it backs the agent up while stopped, starts it on the
 new version (which converts its data), and checks that no conversation history or cron job
-went missing. Afterwards **Roll back to <version>** puts back the backup taken just before
+went missing. Afterwards **Roll back to …** (the previous version) puts back the backup taken just before
 the update, on the old version; anything the agent did after that backup is lost, including a
 recreate or restore done since (the confirmation names the backup date and any such job). The agent
 must be running to start an update. Clicking Update right after Start is fine: the update waits up to 5 minutes for the
@@ -97,7 +97,7 @@ of the latest update (a Restore from the Backup section keeps the OpenClaw versi
 If Rev4a restarts during **Rollback**, the panel shows it as interrupted. Startup starts
 a stopped container only when it already runs the previous OpenClaw version. If the
 stopped container runs a different version or its version cannot be read, it stays
-stopped to protect the restored data. Press **Roll back** again in **OPENCLAW VERSION**.
+stopped to protect the restored data. Press **Roll back to …** (the previous version) again in **OPENCLAW VERSION** (offered while the pre-update backup is still listed).
 
 The agent base image banner above (not this update — an agent's own **Update to
 <version>** recreates it on an image already downloaded) is the one running the

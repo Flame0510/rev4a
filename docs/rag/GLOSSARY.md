@@ -93,7 +93,7 @@ Undo an agent's latest OpenClaw update: the backup taken just before the update 
 
 If Rev4a restarts during a rollback, it starts a stopped container only when it can confirm
 the previous OpenClaw version. For a stopped container with a different or unreadable
-version, the panel shows the update as interrupted with **Roll back**: press it again.
+version, the panel shows the update as interrupted with **Roll back to …** (the previous version) while the pre-update backup is still listed: press it again.
 
 ## Session
 One instance of an agent doing work. Tracks: start/end time, tokens used, model, status, and task description; what a session cost is on the Costs page (most expensive sessions). A session starts when an agent receives a task and ends when it completes or fails.

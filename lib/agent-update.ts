@@ -386,7 +386,7 @@ export async function recoverInterruptedUpdates(): Promise<number> {
       ]).catch(() => null).finally(() => clearTimeout(timer));
       if (!version || version !== fromVersion) {
         // The row keeps the standard interrupted-rollback text the panel recognises (Roll back is offered).
-        console.warn(`[agent:update] ${agentId}: a rollback (row ${id}) was interrupted by a Rev4a restart; the agent stays stopped. Press Roll back again.`);
+        console.warn(`[agent:update] ${agentId}: a rollback (row ${id}) was interrupted by a Rev4a restart; the agent stays stopped instead of starting another OpenClaw version on the restored data. Use Roll back in its OPENCLAW VERSION section if it is offered (it needs the pre-update backup and its previous version).`);
         continue;
       }
     }
