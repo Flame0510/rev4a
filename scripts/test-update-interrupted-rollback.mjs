@@ -85,7 +85,7 @@ try {
       assert.equal(await recoverInterruptedUpdates(), Number(!!row) + Number(!!older));
       assert.deepEqual(inspected, row ? [agentId] : []);
       assert.deepEqual(started, expectsStart ? [[agentId, 'agent-name']] : []);
-      assert.deepEqual(warnings, expectsError ? [`[agent:update] ${agentId}: a rollback (row ${row.id}) was interrupted by a Rev4a restart; the agent stays stopped. Press Roll back again.`] : []);
+      assert.deepEqual(warnings, expectsError ? [`[agent:update] ${agentId}: a rollback (row ${row.id}) was interrupted by a Rev4a restart; the agent stays stopped instead of starting another OpenClaw version on the restored data. Use Roll back in its OPENCLAW VERSION section if it is offered (it needs the pre-update backup and its previous version).`] : []);
       const checksVersion = status === 'rolling_back' && !running && !missing;
       assert.equal(listings, checksVersion ? 1 : 0);
       assert.deepEqual(versionReads, checksVersion ? [{

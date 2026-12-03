@@ -13,7 +13,9 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
 ## Unreleased
 
-- If a Rev4a restart interrupts Rollback, startup starts a stopped agent only when its container already runs the rollback target version. Otherwise the agent stays stopped instead of starting the newer OpenClaw on the restored data; its update shows as interrupted with **Roll back**: press it again (BUG-51).
+## 1.38.3 — A Rollback cut by a restart never starts the wrong OpenClaw version
+
+- If a Rev4a restart interrupts Rollback, startup starts a stopped agent only when its container already runs the rollback target version. Otherwise the agent stays stopped instead of starting the newer OpenClaw on the restored data; its update shows as interrupted with **Roll back to …** (the previous version) while the pre-update backup is still listed: press it again (BUG-51).
 
 ## 1.38.2 — Rollback and Update retry the right OpenClaw version
 
@@ -973,7 +975,7 @@ a re-created agent keeps the workspace the user edited.
 If Rev4a restarts during **Rollback**, the OPENCLAW VERSION section shows the job as
 interrupted. Startup resumes a stopped container only if it already runs the previous
 OpenClaw version. A stopped container on a different or unreadable version stays stopped
-to protect the restored backup from migration. The panel shows the update as interrupted ("Rev4a restarted while this step was running: rolling_back") with **Roll back**: press it again.
+to protect the restored backup from migration. The panel shows the update as interrupted ("Rev4a restarted while this step was running: rolling_back") with **Roll back to …** (the previous version) while the pre-update backup is still listed: press it again.
 
 If Docker fails to start the rebuilt container, Rev4a retries once on the build that was
 requested (its image id when Docker reported it, otherwise the same reference), only from
