@@ -2,7 +2,7 @@
 
 Source of truth: `app/design-system.ts` + CSS tokens in `app/globals.css`.
 
-> **Last updated:** 2026-12-01
+> **Last updated:** 2026-12-04
 
 ---
 
@@ -107,6 +107,12 @@ then use it — a one-off copy of markup is the thing this section exists to pre
 6b. **Access presets and confirmations.** Use TemplateOption with shared SVG icons and `avatarVariant="icon"`, a Current Pill and an inline disabled reason. The default letter avatar keeps its existing circular shape, 600 weight and colors. Current choices are disabled. Use PropertyList for setup and exact edits, Surface tone="warning" for proxy targets, and Switch for the acknowledgement. Surface compact is the content-height status/callout variant; ItemList provides semantic read-only rows with action slots.
 7. **Minimal animation.** Transitions on hover/active (0.1s–0.12s), spin on loading spinner. No bounce, shake, or decorative animations.
 8. **Data display: violet for the data, status colours for levels.** A chart series is `var(--violet)` (2px line, 10% wash), grid and axis text are `var(--border)` / `var(--text-dim)`, never the series colour. A `Meter` fill is violet when fine and `var(--yellow)` / `var(--red)` at its warning / critical level, with the level also written out — status never rests on colour alone. Focus on a chart is a 1px `outline` in `var(--violet-dim)`, not a shadow. A figure that is only a share of a whole (the Costs page's agents and models) uses the same `Meter`, always at its `ok` level: it is a proportion, not a warning. See `TimeSeriesChart` and `Meter` in `docs/FRONTEND-ARCHITECTURE.md`.
+
+Subscription quota rows pair the `Meter` with a `Pill` for the pace verdict. Reserve and on-pace
+Pills use the neutral tone below 80%. Above-pace and run-out Pills use the warning tone, as does
+every Pill from 80% up to the limit. The row uses High usage when no pace verdict is available in
+that range and Limit reached at 100%. On the dashboard, the compact row uses a shorter meter track
+inside one shared `Surface`.
 
 ### React hook
 

@@ -1,6 +1,6 @@
 # Rev4a Frontend Architecture
 
-> **Last updated:** 2026-12-01
+> **Last updated:** 2026-12-04
 
 ## Layering
 
@@ -43,6 +43,7 @@ All shared UI primitives live in `app/components/ui/` and are exported from `app
 | `Metric` | `Metric.tsx` | Metric card with title, value, subtitle, tone, and a `size` (`md` default, `sm` for a grid inside a dialog: smaller value, tighter spacing). |
 | `StatusCard` | `StatusCard.tsx` | Health/status report card. |
 | `Meter` / `meterLevel` | `Meter.tsx` | Horizontal 0-100 % fill whose colour carries the level (`ok` accent, `warning` yellow, `critical` red); the level is also written out beside it, never colour alone. `meterLevel(percent, warning, critical)` picks the level. ARIA `role="meter"`. |
+| `UsageWindowRow` | `UsageWindowRow.tsx` | Subscription quota Meter with usage, reset and the server's pace verdict. Its compact view reports percent left. |
 | `TimeSeriesChart` | `TimeSeriesChart.tsx` | One series over time in plain SVG measured to its container (text never scaled): a 2px accent line for the value, a 10 % wash up to the bucket's peak, a hairline grid at 0 / 50 / 100 %, the latest value labelled at the line's end. Points further apart than 1.5 buckets are not joined (a gap means no samples). Hover or keyboard focus (← → Esc) shows a crosshair snapped to the nearest point with value and peak; a **Table** disclosure holds the same data. `stale` dims the previous render while a new range loads. `yMax` (a number, or `'auto'`: a rounded ceiling just above the highest value or peak — for a series that is a small share of its natural scale, like one agent's CPU) / `unit` scale and label a percentage by default; `formatValue` replaces the label format everywhere (axis, end label, tooltip, table) — the Costs page passes dollars. The left and right margins grow with the longest axis label and the end label, so a longer format is never cut. Used by the System and Costs pages. |
 | Remote access page | `app/remote-access/page.tsx`, `PageClient.tsx` | `/remote-access`, browser title Remote access · Rev4a, in Setup beside Config. Page/PageHeader compose CurrentSetup (PropertyList), PresetPicker (PresetOption with Monitor/Globe/Shield icons shared with AccessStep), ConfirmPresetModal (accent preset/value labels, unchanged pills, warning Surface and mandatory Domain Switch acknowledgement), and AgentsToRecreate (ItemList rows and change pills). Current presets cannot be clicked; Apply is disabled as Already applied for unchanged edits. The single useRemoteAccess hook owns reads and actions, retaining keyed Apply/Restart/Recreate buttons and the stopped count ("N stopped agents will ask before starting"). After Restart, waits for listen.startedAtMs to change before enabling recreates; the 60 s timeout releases Retry but retains the old boot identity, so a later new boot clears the timeout and pending state. Reads listen and non-secret settings in parallel, every 10 s after the previous pass completes; AbortController refs cancel superseded reads and actions. Recreate jobs poll every 2 s, tied to their returned id, with failure/interruption shown; only running mismatches can start jobs and state is rechecked before POST. The active job retains its named row through stopped or matching-port refreshes until its terminal result. Saved settings are compared with startup proxies as well as the active listener, so proxy-only restarts survive reload. |
 | Domain mode | `app/remote-access/DomainSection.tsx` | 1.30.0: validates the dashboard hostname with the same browser-safe helper as the CLI and DNS endpoint. Off mode shows expected records and copyable dry-run and setup commands with non-default service settings. On mode uses PropertyList for Caddy status, the HTTPS link and the credential, and checks DNS once on mount. Current setup and the preset picker use the same status to distinguish managed Caddy from an existing proxy. Check refreshes status and then DNS. The DataTable uses Pills for per-record states. Button loading is keyed to Check, Show or the clipboard action. The check and credential requests use abort signals. Changing the hostname aborts an outstanding check. The password is fetched only on Show and cleared on Hide, Check or page exit. |
@@ -360,8 +361,18 @@ and interrupted job messages into the error display, including any stop warning.
 | Provider registry | `lib/subscription-providers.ts` | Id, name, short name, model prefix, login/logout paths, `loginKind` and `hasUsage` per provider, with `getSubscriptionProvider` and `providerFromParam`; pure TypeScript, no Node or server imports (the page imports it), no UI text. |
 | Provider copy | `app/subscriptions/providers.ts` | Client-side UI text that names a provider, keyed by provider id (`getProviderCopy`), plus the page subtitle, the Experimental label, the Claude usage note/link, and the pure row (`claudeRowView`) and dialog-step (`linkCodeStep`) mappings. The ChatGPT strings are unchanged. |
 | `UsageBlock` | `app/subscriptions/UsageBlock.tsx` | Usage limits per connected account of one provider (rendered only when `hasUsage`), with a per-account Refresh key and an advice accordion for Claude when available. Refreshes every 60 s while visible and on tab focus. |
+| `SubscriptionsSummary` | `app/components/SubscriptionsSummary.tsx` | Compact dashboard Surface after system checks and quick links. Reads usage providers in parallel with one AbortController per refresh. Refreshes every 3 minutes while visible and on return to the tab, shows a skeleton until each provider responds, and shows one muted error line per provider with a failed read. |
 | `SubscriptionLine` | `app/agents/SubscriptionLine.tsx` | Read-only lines under the model pickers: ChatGPT ("Subscription: ChatGPT Plus, connected", the usage, or "not connected") and, when connected, "Subscription: Claude Pro, connected · Experimental". |
 | `SubscriptionsSkeleton` | `app/subscriptions/SubscriptionsSkeleton.tsx` | Page, models and body skeletons shared with `loading.tsx`. |
+
+Both account views use `UsageWindowRow` and its hook-free `usage-format.ts` helpers. Reserve and
+On pace use neutral Pills below 80%. Above pace and Runs out use warning Pills, with the time
+before reset below a run-out forecast. From 80% up to the limit, the row always uses a warning
+Pill, with High usage when the pace is early or unknown. Each full window says Limit reached,
+including per-model windows. The five-hour Claude pace Pill title explains when its window starts.
+The dashboard identifies accounts by email and explains that connected subscriptions appear while
+one of their agents is running when neither provider returns usage or an error. The summary spans
+the cockpit grid and puts the compact bar on its own line at widths of 640 px or less.
 
 ## Request orchestration rule
 

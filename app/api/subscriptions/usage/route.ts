@@ -1,12 +1,10 @@
 /**
  * GET /api/subscriptions/usage[?email=<account>][&refresh=1][&provider=<id>]
  *
- * `{ accounts: [{ email, plan, windows: [{ label, usedPercent, resetAt }], updatedAt }], errors: [{ email, message, code? }] }`:
- * the ChatGPT (Codex) usage limits (5 hours and weekly) of each connected account. The quota is
- * the account's, shared by every agent signed in with it and the owner's own Codex use, so it is
- * read once per account from one running connected agent (an OpenClaw CLI call, 11 to 50 s on a slow host)
- * and cached for 3 minutes, a failed read too. `refresh=1` bypasses the cache. One account failing is an entry in
- * `errors`, not a failed response.
+ * `{ accounts: [{ email, plan, windows: [{ label, usedPercent, resetAt, pace }], updatedAt }], errors: [{ email, message, code? }] }`:
+ * The quota belongs to the account and is shared by every agent signed in with it and the owner's
+ * own usage. Rev4a reads it from one running connected agent per account and caches successful and
+ * failed reads for 3 minutes. `refresh=1` bypasses the cache. Account failures appear in `errors`.
  * Claude errors may add `code: 'terms-required'`: the account must accept terms at claude.ai.
  *
  * The optional `provider` parameter is resolved by `providerFromParam` (lib/subscription-providers.ts):
@@ -19,6 +17,8 @@ import { SubscriptionError } from '@/lib/subscriptions';
 import { getSubscriptionUsage } from '@/lib/subscription-usage';
 import { getClaudeUsage } from '@/lib/subscription-claude-usage';
 import { providerFromParam } from '@/lib/subscription-providers';
+import { paceFor, RECENT_LOOKBACK_MS, windowLengthMs } from '@/lib/subscription-pace';
+import { recentSamples, recordSamples } from '@/lib/subscription-usage-samples';
 
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
@@ -37,7 +37,19 @@ export async function GET(request: Request): Promise<NextResponse> {
     const email = params.get('email')?.trim() || null;
     if (email && email.length > 200) return NextResponse.json({ error: 'Invalid email' }, { status: 400, headers: NO_STORE });
     const opts = { email, refresh: params.get('refresh') === '1', terms: params.get('terms') === '1' };
-    return NextResponse.json(provider.id === 'anthropic' ? await getClaudeUsage(opts) : await getSubscriptionUsage(opts), { headers: NO_STORE });
+    const usage = await (provider.id === 'anthropic' ? getClaudeUsage(opts, recordSamples) : getSubscriptionUsage(opts, recordSamples));
+    const now = Date.now();
+    const accounts = usage.accounts.map((account) => ({
+      ...account,
+      windows: account.windows.map((window) => {
+        const lengthMs = windowLengthMs(window.label);
+        const samples = account.email && lengthMs !== null && window.resetAt !== null
+          ? recentSamples(provider.id, account.email, window.label, now - RECENT_LOOKBACK_MS)
+          : [];
+        return { ...window, pace: paceFor({ ...window, lengthMs, now, samples }) };
+      }),
+    }));
+    return NextResponse.json({ ...usage, accounts }, { headers: NO_STORE });
   } catch (e) {
     if (e instanceof SubscriptionError) return NextResponse.json({ error: e.message }, { status: e.status, headers: NO_STORE });
     return NextResponse.json({ error: 'Could not read the usage' }, { status: 500, headers: NO_STORE });

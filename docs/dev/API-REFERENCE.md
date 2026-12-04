@@ -1,6 +1,6 @@
 # Rev4a API Reference
 
-> **Last updated:** 2026-12-03
+> **Last updated:** 2026-12-04
 
 All routes are under `/api/`. Authentication is required on every endpoint
 unless otherwise noted.
@@ -3713,9 +3713,16 @@ The optional `provider=<id>` defaults to `openai`. An unknown provider returns *
 with `{ "error": "Unknown subscription provider" }`. A known provider without usage limits
 returns **400** with `{ "error": "This subscription provider has no usage limits" }`.
 
-**Response.** `{ accounts: [{ email, plan, windows: [{ label, usedPercent, resetAt }], updatedAt, insights? }], errors: [{ email, message, code? }] }`.
+**Response.** `{ accounts: [{ email, plan, windows: [{ label, usedPercent, resetAt, pace }], updatedAt, insights? }], errors: [{ email, message, code? }] }`.
 `usedPercent` is 0–100. Timestamps are ISO strings, with `resetAt` null when unknown.
-Usage is read from one running connected agent per account. Both providers cache results and
+Each window's `pace` is null for an unrecognized duration, non-finite usage, a missing or invalid reset,
+an elapsed reset or a reset more than five minutes beyond the window length. Otherwise it contains
+`{ state, expectedPercent, reservePercent, runsOutAt, basis }`. States are `early`, `limit`,
+`runs-out`, `above`, `on-pace` and `reserve`. `expectedPercent` is the rounded percentage of
+time elapsed. `reservePercent` is expected minus used, so positive means a reserve. `runsOutAt`
+is an ISO timestamp when the rate projects exhaustion before reset, or null. `basis` is `linear`
+or `recent` and is computed at response time. See [Provider usage pace](PROVIDERS.md#subscription-usage-pace).
+Usage is read from one running connected agent per account with a known email. Both providers cache results and
 account errors for 3 minutes and share concurrent reads for the same account. Connect and
 disconnect leave the usage cache in place. Account failures are entries in `errors`.
 

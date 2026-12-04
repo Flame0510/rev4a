@@ -21,7 +21,7 @@ import {
   beginClaudeTermsCall, claudeTermsAnswer, recordClaudeTerms, runClaudeProbe, runClaudeUsage,
   type ClaudeProbeResult,
 } from '@/lib/claude-probe';
-import type { SubscriptionUsage, UsageError } from '@/lib/subscription-usage';
+import type { SubscriptionUsage, UsageError, UsageSampleRecorder } from '@/lib/subscription-usage';
 
 const TTL_MS = 3 * 60_000;
 /** How long a "terms accepted" answer is trusted before the next read asks a real call again. */
@@ -34,6 +34,10 @@ export const CLAUDE_USAGE_ERROR = 'Could not read the Claude usage limits.';
 export const CLAUDE_TERMS_CHECK_ERROR = 'Could not check the Anthropic terms for this account. Try again.';
 
 type Quotas = { account: UsageAccount } | { error: UsageError };
+interface QuotaRead {
+  quotas: Quotas;
+  recordFreshUsage?: () => void;
+}
 interface Entry {
   at: number;
   result: Quotas;
@@ -41,13 +45,13 @@ interface Entry {
 
 const g = globalThis as unknown as {
   __rev4aClaudeUsageCache?: Map<string, Entry>;
-  __rev4aClaudeUsageInflight?: Map<string, Promise<Quotas>>;
+  __rev4aClaudeUsageInflight?: Map<string, Promise<QuotaRead>>;
   __rev4aClaudeProbeInflight?: Map<string, Promise<ClaudeProbeResult>>;
   __rev4aClaudeProbeLast?: Map<string, { at: number; result: ClaudeProbeResult }>;
   __rev4aClaudeUsagePaths?: Map<string, string>;
 };
 const cache = (): Map<string, Entry> => (g.__rev4aClaudeUsageCache ??= new Map());
-const inflight = (): Map<string, Promise<Quotas>> => (g.__rev4aClaudeUsageInflight ??= new Map());
+const inflight = (): Map<string, Promise<QuotaRead>> => (g.__rev4aClaudeUsageInflight ??= new Map());
 const probes = (): Map<string, Promise<ClaudeProbeResult>> => (g.__rev4aClaudeProbeInflight ??= new Map());
 const lastProbe = (): Map<string, { at: number; result: ClaudeProbeResult }> => (g.__rev4aClaudeProbeLast ??= new Map());
 
@@ -101,16 +105,29 @@ async function readQuotas(container: string, email: string): Promise<Quotas> {
   return { error: { email, message: CLAUDE_USAGE_ERROR } };
 }
 
-function quotasFor(email: string, container: string, refresh: boolean): Promise<Quotas> {
+function quotasFor(email: string, container: string, refresh: boolean, recordSamples?: UsageSampleRecorder): Promise<QuotaRead> {
   const hit = cache().get(email);
-  if (hit?.result && usageCacheAction(hit, Date.now(), refresh, TTL_MS) === 'use') return Promise.resolve(hit.result);
+  if (hit?.result && usageCacheAction(hit, Date.now(), refresh, TTL_MS) === 'use') return Promise.resolve({ quotas: hit.result });
   const pending = inflight().get(email);
   if (pending) return pending;
   const gen = subscriptionGeneration();
   const p = readQuotas(container, email)
-    .then((result) => {
-      if (subscriptionGeneration() === gen) cache().set(email, { at: Date.now(), result });
-      return result;
+    .then((quotas): QuotaRead => {
+      if (subscriptionGeneration() !== gen) return { quotas };
+      const at = Date.now();
+      cache().set(email, { at, result: quotas });
+      if (!recordSamples || !('account' in quotas)) return { quotas };
+
+      // The final terms check can still reject these quotas. Record once if a caller can use them.
+      let recorded = false;
+      return {
+        quotas,
+        recordFreshUsage: () => {
+          if (recorded || subscriptionGeneration() !== gen) return;
+          recorded = true;
+          recordSamples('anthropic', quotas.account, at);
+        },
+      };
     })
     .finally(() => { inflight().delete(email); });
   inflight().set(email, p);
@@ -125,34 +142,43 @@ function termsCheckResult(email: string, probe: ClaudeProbeResult): Quotas {
 }
 
 /** `terms`: a "Check again" for Anthropic's terms notice, always answered by a new real (Haiku) call. */
-export async function getClaudeUsage(opts: { email?: string | null; refresh?: boolean; terms?: boolean } = {}): Promise<SubscriptionUsage> {
+export async function getClaudeUsage(opts: { email?: string | null; refresh?: boolean; terms?: boolean } = {}, recordSamples?: UsageSampleRecorder): Promise<SubscriptionUsage> {
   const all = await findClaudeSources();
   const only = opts.email ?? null;
   const termsCheck = !!opts.terms;
   const reads = await Promise.all([...all]
     .filter(([email]) => !!email && (!only || email === only))
-    .map(async ([email, container]) => {
+    .map(async ([email, container]): Promise<QuotaRead & { email: string; termsFailed: boolean }> => {
       try {
-        if (termsCheck) return { email, quotas: termsCheckResult(email, await probeOnce(container, email, true)), termsFailed: false };
+        if (termsCheck) {
+          const gen = subscriptionGeneration();
+          const quotas = termsCheckResult(email, await probeOnce(container, email, true));
+          const at = Date.now();
+          const recordFreshUsage = 'account' in quotas && recordSamples
+            ? () => { if (subscriptionGeneration() === gen) recordSamples('anthropic', quotas.account, at); }
+            : undefined;
+          return { email, quotas, termsFailed: false, recordFreshUsage };
+        }
         // The terms probe and the quota read run side by side; a /usage failure reuses the same probe.
         const termsProbe = needsTermsProbe(email, Date.now()) ? probeOnce(container, email) : null;
-        const [quotas] = await Promise.all([quotasFor(email, container, !!opts.refresh), termsProbe]);
-        return { email, quotas, termsFailed: false };
+        const [read] = await Promise.all([quotasFor(email, container, !!opts.refresh, recordSamples), termsProbe]);
+        return { email, ...read, termsFailed: false };
       } catch {
-        return { email, quotas: { error: { email, message: CLAUDE_USAGE_ERROR } } as Quotas, termsFailed: termsCheck };
+        return { email, quotas: { error: { email, message: CLAUDE_USAGE_ERROR } }, termsFailed: termsCheck };
       }
     }));
 
   // Assembled only now, after every account has answered: the latest terms answer wins.
   const accounts: UsageAccount[] = [];
   const errors: UsageError[] = [];
-  for (const { email, quotas, termsFailed } of reads) {
+  for (const { email, quotas, termsFailed, recordFreshUsage } of reads) {
     if (claudeTermsAnswer(email)?.required) {
       errors.push({ email, code: 'terms-required', message: CLAUDE_TERMS_MESSAGE });
     } else if (termsFailed) {
       // A "Check again" that could not reach a real answer must never look like "accepted".
       errors.push({ email, message: CLAUDE_TERMS_CHECK_ERROR });
     } else if ('account' in quotas) {
+      recordFreshUsage?.();
       accounts.push(quotas.account);
     } else {
       errors.push(quotas.error);

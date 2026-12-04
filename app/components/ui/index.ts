@@ -23,6 +23,7 @@ export * from './ItemList';
 export * from './TemplateOption';
 export { default as ModalityIcons, parseModality, type ParsedModality } from './ModalityIcons';
 export * from './Meter';
+export * from './UsageWindowRow';
 export * from './TimeSeriesChart';
 export * from './MemoryLimitPicker';
 export * from './AgentCard';

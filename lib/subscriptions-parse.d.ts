@@ -1,4 +1,5 @@
 import type { ClaudeUsageInsight } from './subscription-claude-parse';
+import type { UsagePace } from './subscription-pace';
 
 export const SUBSCRIPTION_PREFIX: string;
 
@@ -82,6 +83,8 @@ export interface UsageWindow {
   usedPercent: number;
   /** ISO time the window resets; null when unknown. */
   resetAt: string | null;
+  /** Present on the usage API response. Raw provider reads omit it. */
+  pace?: UsagePace | null;
 }
 
 export interface UsageAccount {

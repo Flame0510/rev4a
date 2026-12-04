@@ -1,6 +1,6 @@
 # What is Rev4a?
 
-> **Last updated:** 2026-12-03
+> **Last updated:** 2026-12-04
 
 Rev4a is the control panel for your AI agent infrastructure. It shows you everything your agents are doing, how much they cost, and whether the system is healthy — all in one dashboard.
 
@@ -10,6 +10,10 @@ Rev4a is the control panel for your AI agent infrastructure. It shows you everyt
 The main page. See live sessions (who's working right now), cost summary, an overall health indicator, and a real-time event feed. Click any session row to open the Session Drawer and see the session's recent actions.
 
 The health cards cover Rev4a's own runtime, cron and watchdog, and lineage. The Machine card shows the server's CPU, RAM and fullest disk right now, coloured when it reaches a threshold, and links to the System page for details. There is no wizard banner on the dashboard; an incomplete setup redirects to `/wizard` instead.
+
+The compact **Subscriptions** section shows provider, plan, account email, quota left, reset time
+and pace when usage is available from a running agent. **Open** takes you to the Subscriptions page
+for more detail.
 
 ### First-run wizard (`/wizard`)
 First-run setup wizard that guides new users through configuration. Five screens (four setup steps, then Ready), since 1.29.0:
@@ -160,6 +164,11 @@ File explorer for the OpenClaw workspace. Browse, view, and edit text files (up 
 Manage third-party service credentials: GitHub, Trello, Vercel, Supabase, Notion, MongoDB. Each credential lists agents with a Switch. Switching on puts the token into the agent's OpenClaw secret store as an environment variable (`SUPABASE_ACCESS_TOKEN`, `TRELLO_API_KEY` and `TRELLO_TOKEN`, `NOTION_API_TOKEN`) and enables the matching skill; no TOOLS.md entry is written. GitHub and Vercel are the exception: OpenClaw reserves `GH_TOKEN`/`GITHUB_TOKEN` and the Vercel CLI ignores a token-only environment, so GitHub is delivered as OpenClaw's managed GitHub identity (a handoff plus `tools.github.configure`) and Vercel through the CLI's own `auth.json` + `config.json {currentTeam}`. Delivery needs OpenClaw 2026.9.0 or newer on the agent (Trello needs 2026.9.9, whose image ships the `jq` its skill requires; MongoDB needs 2026.9.9, the only release it was verified on); older agents can still be detected and have legacy credentials switched off. MongoDB stores the connection string as `REV4A_MONGODB_URI` (never `MONGODB_URI`, which OpenClaw drops from its exec tool), installs `mongosh` 2.13.0 under `/root/.local` in the agent on the first switch-on (about 200 MB; the first switch-on can take a few minutes; it stays on a switch-off), and enables Rev4a's shared skill `rev4a-mongodb`; the agent queries through mongosh, and read-only access depends on the database user's read role, not on Rev4a. Each row's Switch shows what the agent really holds (Rev4a reads the container, so a credential changed from another Rev4a or on the agent itself shows as it is). A credential enabled in Rev4a but missing from the agent says "Not found in the agent" with Redeliver and Remove actions; an unknown read shows `?` and Rev4a's setting; stopped and busy agents show a disabled Switch with a reason. An agent that holds another credential of the same provider says which one. An agent on the ChatGPT subscription runtime gets a note: the token reaches only commands run through OpenClaw. The agent panel has a read-only CREDENTIALS section. A credential switched on for any agent, or whose switch-off failed ("Removal failed", Retry removal), cannot be deleted. Before rolling Rev4a back to an older version, switch credentials off. Every reveal is recorded in an audit table, which no route or view reads. Gateway CLI calls use the token from `/root/.agent-token` when present, so a rotated token does not break credential switches. Secrets are held unencrypted in `credentials.db`, and in the agent's secret store (or, for GitHub and Vercel, OpenClaw's managed `gh` profile and the Vercel CLI files).
 
 ### Subscriptions (`/subscriptions`)
+
+Each usage bar can show **Reserve**, **On pace**, **Above pace** or **Runs out**. A run-out warning
+gives the estimated time before reset. At 80% used and up to the limit, a warning pill shows the
+pace or **High usage** when the verdict is unavailable. At 100%, each window shows **Limit reached**.
+The dashboard home shows the same warnings.
 
 When the Haiku probe detects an Anthropic terms block, the connect dialog or the usage views
 explain that Claude cannot answer. The Subscriptions usage block and agent MODEL line show

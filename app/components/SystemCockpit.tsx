@@ -9,6 +9,7 @@ import { Metric, StatusCard, Surface, meterLevel, toneFromHealth, type MeterLeve
 import { apiFetch } from '@/lib/apiFetch';
 import LiveFeed from './LiveFeed';
 import CostBreakdown from './CostBreakdown';
+import SubscriptionsSummary from './SubscriptionsSummary';
 
 interface SystemCheck {
   id: string;
@@ -241,6 +242,7 @@ export default function SystemCockpit({
             <Link className="agent-btn" href="/lineage">Lineage</Link>
           </div>
         </Surface>
+        <SubscriptionsSummary />
       </div>
 
       <div className="cockpit__feed-section">

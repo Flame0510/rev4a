@@ -1,6 +1,6 @@
 # Rev4a Glossary
 
-> **Last updated:** 2026-12-03
+> **Last updated:** 2026-12-04
 
 Terms you'll encounter while using the Rev4a dashboard.
 
@@ -44,6 +44,9 @@ A scheduled task that runs an agent automatically at a fixed time (e.g. every ni
 
 ## Dashboard
 The main page of Rev4a (`/`). Shows live sessions, cost summary, health cards for Rev4a's runtime, cron and lineage, and a real-time event feed. Its Machine card shows the server's CPU, RAM and fullest disk right now, with a link to the System page. There is no setup banner: an incomplete wizard redirects to `/wizard`.
+
+The **Subscriptions** section shows quota left, reset and pace for connected accounts with usage
+from a running agent. Select **Open** to see the full Subscriptions page.
 
 ## Event
 A lifecycle occurrence for a session: `session_started`, `subagent_spawned`, `session_ended`, `session_failed` or `session_aborted`; the daemon also records system anomalies (high CPU or RAM, a container with too many processes or nearly all of Docker's memory) as events. Events appear in the live feed on the Dashboard and are pushed via SSE every 5 seconds.
@@ -129,6 +132,12 @@ A capability available to agents: running shell commands, reading files, searchi
 
 ## Subscription
 A ChatGPT Plus or Pro (Codex) account connected to one agent from the Subscriptions page by a device-code login, or a Claude Pro/Max plan connected through Claude Code by Anthropic's own sign-in (marked Experimental). The sign-in is kept inside the agent, not in Rev4a. Connecting an agent with no primary or fallbacks sets a subscription model automatically. In the agent panel's MODEL section, you can choose a subscription model as the primary or as a fallback. When you pick a subscription primary with an empty fallback list, the panel pre-fills the previous model for use when the account's usage limit is reached. ChatGPT calls are not counted as spend: the Costs page shows them in a separate "ChatGPT subscription" section with their API value (what the same calls would have cost at OpenAI API prices). Claude model calls consume the operator's own Claude plan, and Anthropic's limits assume ordinary individual use. The Claude accordion normally reads plan limits with the zero-token Claude Code `/usage` command and shows 5-hour, weekly and any reported per-model weekly bars. Usage is cached for 3 minutes per account. Refresh bypasses the cache.
+
+## Subscription usage pace
+Rev4a compares actual quota use with how much of a five-hour or weekly window has elapsed.
+A positive reserve means the account has used less than expected. A deficit can show as
+**Above pace** or **Runs out** when the current rate is projected to exhaust the window before
+reset. The projection uses recent observations for the same reset when available.
 
 ## Traefik
 Optional reverse proxy an operator can configure in front of the Rev4a dashboard or an agent's port. Rev4a runs on port 3740 by default. In Domain mode (1.30.0), Rev4a manages a Caddy import and Open uses the agent's HTTPS subdomain. With a direct publish, the Control UI uses its published port.
