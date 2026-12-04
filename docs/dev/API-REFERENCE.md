@@ -3705,14 +3705,47 @@ The scoped read uses the same account cache. If the account has no reported
 email, it caches by container. `pending` reflects only the requested account.
 
 ### `GET /api/subscriptions/usage`
-**Query:** `email=<account>` for one account, `refresh=1` to bypass the cache, optional `provider=<id>` (default `openai`; unknown → **400** `{ "error": "Unknown subscription provider" }`; a known provider without usage limits → **400** `{ "error": "This subscription provider has no usage limits" }`). `provider=anthropic` answers the Claude plan's usage with the same response shape (windows "5 hours" and "Week"); each read is ONE tiny Claude Code call inside a running connected agent (`claude -p "." --model haiku` with no tools, MCP or session: about 1.5 s and a few hundred tokens of the plan), of which only the `rate_limit_event` line is read; the result and a failure (`Could not read the Claude usage limits.` in `errors`) are cached 3 minutes per account, `refresh=1` bypasses it, concurrent callers share one probe, and no credential file is read. **Response:** `{ accounts: [{ email, plan, windows: [{ label, usedPercent, resetAt }], updatedAt }], errors: [{ email, message }] }` (`label` is OpenClaw's own label, seen as "5h" and "Week", `usedPercent` 0-100, `resetAt` and `updatedAt` ISO times). The ChatGPT (Codex) usage limits of each connected account. The quota is the account's, shared by every agent signed in with it and the owner's own Codex use, so it is read once per account from one running connected agent (`openclaw status --usage --json` under an in-container `timeout 120`; 11 to 50 s on a slow host) and cached 3 minutes per account, failures included, so the next refresh does not start another CLI. A connect or disconnect does not drop this cache; `refresh=1` is the only way to force a read. One account that cannot be read is an entry in `errors` ("Could not read the usage from <agent name>"), never a failed response.
+**Query parameters.** Use `email=<account>` for one account and `refresh=1` to bypass the cache.
+With `provider=anthropic`, `terms=1` is a terms check ("Check again" in the connect dialog and the usage
+block, and the check before a Claude model is set): it bypasses the cache and the zero-token read and
+always answers with a new Haiku probe.
+The optional `provider=<id>` defaults to `openai`. An unknown provider returns **400**
+with `{ "error": "Unknown subscription provider" }`. A known provider without usage limits
+returns **400** with `{ "error": "This subscription provider has no usage limits" }`.
 
-Claude usage `errors[]` adds optional `code: "terms-required"`. Its `email` is the blocked account
-and its `message` is "Anthropic asks this account to accept its updated terms before Claude can answer. Sign in at claude.ai with this account and accept them."
-The same fixed usage probe captures stderr (`2>&1; true`) and detects `[ACTION REQUIRED]` plus
-`Consumer Terms` or `review the updated terms` (case-insensitive). Terms errors share the existing
-3-minute account cache and in-flight deduplication; `?provider=anthropic&refresh=1&email=<account>`
-bypasses that cache. Other failures keep their existing message and no code; ChatGPT is unchanged.
+**Response.** `{ accounts: [{ email, plan, windows: [{ label, usedPercent, resetAt }], updatedAt, insights? }], errors: [{ email, message, code? }] }`.
+`usedPercent` is 0–100. Timestamps are ISO strings, with `resetAt` null when unknown.
+Usage is read from one running connected agent per account. Both providers cache results and
+account errors for 3 minutes and share concurrent reads for the same account. Connect and
+disconnect leave the usage cache in place. Account failures are entries in `errors`.
+
+- **ChatGPT** reads `openclaw status --usage --json` with an in-container `timeout 120`
+  (11 to 50 s on a slow host). Labels are OpenClaw's own, such as "5h" and "Week".
+- **Claude** reads `claude -p /usage --output-format json` locally with zero plan tokens.
+  Labels are "5 hours", "Week", and "Week · <Model>" when Claude Code reports a per-model
+  limit. A successful local read includes `insights`, an array of up to two periods of advice,
+  empty when Claude Code has none. Each entry has
+  `{ period, requests, sessions, items: [{ percent, text }], top: [{ label, text }] }`.
+  The counts can be null. Advice is approximate and comes from the source agent's machine.
+  ChatGPT and Haiku fallback results omit `insights`.
+
+`/usage` cannot see Anthropic's terms notice, so Claude keeps a separate in-memory terms answer per
+account, from the most recent real call (Haiku probe or connect check; a late answer never overwrites a
+newer one). The Haiku probe runs for an account with no answer since the server started, every 30
+minutes after a "not required" answer, on every read while the notice is pending, for `terms=1`, and for
+the quotas when `/usage` fails; one probe per account at a time. The response is assembled after every
+account has answered: a pending notice is a `terms-required` error whatever the quotas say, and a
+`terms=1` whose probe fails answers "Could not check the Anthropic terms for this account. Try again."
+(never a success).
+A `terms=1` read answers from a new probe alone (quotas from its `rate_limit_event`, no advice), without
+waiting for `/usage`. A probe answer is reused by any caller for 60 s, and after a probe that could not
+answer, ordinary reads wait 3 minutes before trying another.
+It reads the `rate_limit_event` and detects `[ACTION REQUIRED]` with `Consumer Terms` or
+`review the updated terms` in stderr (case-insensitive). For a terms notice, the account
+error carries `code: "terms-required"` and the message "Anthropic asks this account to accept
+its updated terms before Claude can answer. Sign in at claude.ai with this account and accept them."
+Other Claude failures return "Could not read the Claude usage limits." without a code.
+Neither command reads a credential file in Rev4a.
 Rev4a does not accept terms for the user or drive the interactive notice, because Anthropic's
 Consumer Terms §3.7 forbid automated access and Claude Code requires account flows to complete through Anthropic's own flow.
 
@@ -3794,10 +3827,11 @@ OpenClaw version; 503 when its status cannot be read. The job is in memory, one 
 restart loses it, and the in-container `timeout` bounds the orphaned process.
 
 `termsRequired` is an additive boolean, false by default. After the route, sandbox setting and
-lean tools are applied, the job runs the same usage probe once (in-container `timeout 60`, host
+lean tools are applied, the job runs the Haiku probe once (in-container `timeout 60`, host
 exec deadline with grace). A terms notice sets it to true while the state still finishes
 `connected`; every other probe failure is non-fatal. No credential file is read and the terms screen is never driven.
-The log names only the container. Existing connected accounts are detected on their next usage read.
+The log names only the container. Existing connected accounts can surface the notice if a usage
+read falls back to the Haiku probe.
 
 ### `GET /api/subscriptions/anthropic/login?agentId=<id>`
 **Response:** `{ login }`, `{ login: null }` when there is none. It carries no code and no token, only the

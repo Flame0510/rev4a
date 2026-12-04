@@ -70,7 +70,7 @@ export default function SubscriptionLine({ status, claudeStatus, loading, models
   const claudeConnected = isClaudeConnected(claudeStatus);
   const claudeEmail = claudeConnected ? (claudeStatus?.email ?? null) : null;
   const claudeRead = useAccountUsage(claudeEmail, 'anthropic');
-  const claudeUsage = claudeRead.account;
+  const claudeWindows = claudeRead.account?.windows.filter((w) => w.label === '5 hours' || w.label === 'Week') ?? [];
 
   if (loading) return <div style={{ fontSize: 11, color: '#888' }}>Subscription: checking…</div>;
 
@@ -92,8 +92,8 @@ export default function SubscriptionLine({ status, claudeStatus, loading, models
     );
   }
 
-  const reached = usage ? reachedWindow(usage) : null;
-  const claudeReached = claudeUsage ? reachedWindow(claudeUsage) : null;
+  const reached = usage ? reachedWindow(usage.windows) : null;
+  const claudeReached = reachedWindow(claudeWindows);
   const fallback = (status?.fallbacks ?? []).find((f) => !f.startsWith(PROVIDER.modelPrefix));
 
   return (
@@ -127,10 +127,10 @@ export default function SubscriptionLine({ status, claudeStatus, loading, models
               <span>Anthropic needs this account to accept its updated terms; Claude cannot answer until then.</span>{' '}
               <Button type="button" variant="primary" size="sm" onClick={() => { window.open('https://claude.ai', '_blank', 'noopener,noreferrer'); }}>Open claude.ai</Button>
             </>
-          ) : claudeUsage && !claudeReached ? (
+          ) : claudeWindows.length > 0 && !claudeReached ? (
             <>
               {CLAUDE_PROVIDER.shortName}{claudeStatus.plan ? ` ${claudeStatus.plan}` : ''}
-              {claudeUsage.windows.map((w) => ` · ${windowShort(w.label)} ${Math.max(0, 100 - Math.round(w.usedPercent))}% left`).join('')}
+              {claudeWindows.map((w) => ` · ${windowShort(w.label)} ${Math.max(0, 100 - Math.round(w.usedPercent))}% left`).join('')}
             </>
           ) : claudeReached ? (
             <>{CLAUDE_PROVIDER.shortName}: limit reached{formatReset(claudeReached.resetAt) ? ` until ${formatReset(claudeReached.resetAt)}` : ''}</>

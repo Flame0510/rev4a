@@ -360,6 +360,12 @@ Rev4a reads only the selected store. A missing legacy database, table or
 `auth store location unreadable`. The read opens the databases read-only in a
 single exec and returns profile metadata. OAuth tokens stay inside the agent.
 
+Claude subscription usage is read with the local `claude -p /usage --output-format json`
+command in one running connected agent per account. It uses zero plan tokens. Rev4a
+keeps only the parsed quota windows and usage advice from the command's result text.
+The local command cannot see Anthropic's terms notice, so Rev4a uses the token-consuming
+Haiku probe only to check Anthropic's terms notice — on the first read of each account after the dashboard starts, then at most every 30 minutes, on every read while the notice is pending, and for **Check again** — and for the quotas when the local command fails. Connect also uses the Haiku probe to check Anthropic's terms.
+
 ## Security Notes
 
 - The `GET /api/gateway/provider` endpoint calls `requireAuthJWT` directly
