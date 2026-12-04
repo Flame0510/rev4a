@@ -50,7 +50,7 @@ import {
 } from '@/lib/subscriptions';
 import { OPENCLAW_RELOAD_TIMEOUT_MS } from '@/lib/credentials/native';
 import { ensureLeanClaudeTools } from '@/lib/claude-lean-tools';
-import { runClaudeProbe } from '@/lib/claude-probe';
+import { beginClaudeTermsCall, claudeTermsAnswer, recordClaudeTerms, runClaudeProbe } from '@/lib/claude-probe';
 import { ENSURE_SANDBOX_ENV_SCRIPT, parseEnsureSandboxResult } from '@/lib/claude-sandbox-env';
 import {
   CLAUDE_STATUS_SCRIPT_SRC,
@@ -679,9 +679,16 @@ async function verifyAndConnect(j: Job): Promise<void> {
   // Reuse the usage call. An unreadable quota must never turn a successful sign-in into a failure.
   // Not cancellable (see cancelClaudeLogin): the agent is already connected, and the call is
   // bounded by its own 60 s timeout.
+  const termsSeq = beginClaudeTermsCall();
   const probe = await runClaudeProbe(j.container);
   j.termsRequired = 'termsRequired' in probe;
   if (j.termsRequired) console.warn(`[claude] ${j.container}: Anthropic asks this account to accept its updated terms`);
+  // The zero-token usage read cannot see the notice: the usage views read this answer (lib/claude-probe.ts).
+  if (j.email && !('failed' in probe)) {
+    recordClaudeTerms(j.email, j.termsRequired, termsSeq);
+    // A newer real call may have answered meanwhile: show the register's answer, not a stale one.
+    j.termsRequired = claudeTermsAnswer(j.email)?.required ?? j.termsRequired;
+  }
   dropClaudeCaches();
   finish(j, 'connected');
 }

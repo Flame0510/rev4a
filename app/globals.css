@@ -781,7 +781,8 @@ body > .section-loader { min-height: 100%; }
 .ui-accordion__header:hover { background: rgba(255, 255, 255, 0.02); }
 .ui-accordion__header:focus-visible { outline: 1px solid var(--violet-dim); outline-offset: -1px; }
 .ui-accordion__caret { font-size: 10px; color: var(--text-dim); transition: transform 0.15s; }
-.ui-accordion--open .ui-accordion__caret { transform: rotate(90deg); }
+/* Child combinators: a closed accordion nested in an open one keeps its own caret. */
+.ui-accordion--open > .ui-accordion__header > .ui-accordion__caret { transform: rotate(90deg); }
 .ui-accordion__title { min-width: 0; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 13px; }
 .ui-accordion__summary { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px 20px; font-size: 12px; font-variant-numeric: tabular-nums; }
 .ui-accordion__detail { grid-column: 2 / -1; font-size: 11px; color: var(--text-dim); font-variant-numeric: tabular-nums; }

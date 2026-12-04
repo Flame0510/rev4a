@@ -1,3 +1,5 @@
+import type { ClaudeUsageInsight } from './subscription-claude-parse';
+
 export const SUBSCRIPTION_PREFIX: string;
 
 export interface DeviceLogin {
@@ -87,6 +89,7 @@ export interface UsageAccount {
   plan: string | null;
   windows: UsageWindow[];
   updatedAt: string | null;
+  insights?: ClaudeUsageInsight[];
 }
 
 export function parseUsageStatus(text: unknown): { accounts: UsageAccount[] };

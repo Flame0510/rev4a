@@ -451,6 +451,17 @@ export interface ClaudeUsageWindow {
   resetAt: string | null;
 }
 
+export interface ClaudeUsageInsight {
+  period: string;
+  requests: number | null;
+  sessions: number | null;
+  items: { percent: number; text: string }[];
+  top: { label: string; text: string }[];
+}
+
+export const CLAUDE_USAGE_COMMAND =
+  'cd /tmp && timeout 60 /root/.local/bin/claude -p /usage --output-format json 2>&1; true';
+
 export const CLAUDE_TERMS_MESSAGE = 'Anthropic asks this account to accept its updated terms before Claude can answer. Sign in at claude.ai with this account and accept them.';
 
 /** Detect only Anthropic's terms notice; other action-required notices stay ordinary failures. */
@@ -469,6 +480,171 @@ export function claudeTermsRequired(text: unknown): boolean {
 export const CLAUDE_USAGE_PROBE =
   'cd /tmp && timeout 60 /root/.local/bin/claude -p "." --model haiku --system-prompt "Answer with one character." '
   + '--tools "" --strict-mcp-config --setting-sources "" --no-session-persistence --output-format stream-json --verbose 2>&1; true';
+
+const DAY_MS = 86_400_000;
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const IANA_SHORT_ZONES = /^(?:CET|EET|EST|GMT|HST|MET|MST|PRC|ROC|ROK|UCT|UTC|WET)$/i;
+
+/** Express a zoned clock reading as UTC so local dates and offsets can be calculated. */
+function wallTime(format: Intl.DateTimeFormat, at: number): number {
+  const parts = Object.fromEntries(format.formatToParts(at).map(({ type, value }) => [type, Number(value)]));
+  return Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour, parts.minute);
+}
+
+function claudeResetAt(when: string, now: number): string | null {
+  const match = /^(?:([A-Z][a-z]{2}) (\d{1,2}), )?(\d{1,2})(?::(\d{2}))?(am|pm) \(([A-Za-z][A-Za-z0-9_+./-]*)\)$/.exec(when);
+  if (!match || !Number.isFinite(now)) return null;
+  const [, month, day, hour, minute, meridiem, timeZone] = match;
+  // Intl also accepts ICU abbreviations such as PST and AET. Only IANA names are meaningful here.
+  if ((/^[a-z]{3}$/i.test(timeZone) && !IANA_SHORT_ZONES.test(timeZone)) || /^SystemV\//i.test(timeZone)) return null;
+  const monthIndex = MONTHS.indexOf(month);
+  const hours = Number(hour);
+  const minutes = Number(minute ?? 0);
+  if ((month && monthIndex < 0) || hours < 1 || hours > 12 || minutes > 59) return null;
+
+  try {
+    const format = new Intl.DateTimeFormat('en-US', {
+      timeZone, calendar: 'gregory', numberingSystem: 'latn', hourCycle: 'h23',
+      year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric',
+    });
+    const today = Math.floor(wallTime(format, now) / DAY_MS) * DAY_MS;
+    const timeOfDay = ((hours % 12 + (meridiem === 'pm' ? 12 : 0)) * 60 + minutes) * 60_000;
+    const deadline = now + 8 * DAY_MS;
+    // Scan local dates across month and year boundaries. An offset change can add a local date
+    // to the eight elapsed days. Checking both offsets handles repeated hours and skips DST gaps.
+    for (let offset = 0; offset <= 9; offset++) {
+      const date = new Date(today + offset * DAY_MS);
+      if (month && (date.getUTCMonth() !== monthIndex || date.getUTCDate() !== Number(day))) continue;
+      const wall = date.getTime() + timeOfDay;
+      for (const sample of [wall - DAY_MS, wall + DAY_MS]) {
+        const reset = wall - (wallTime(format, sample) - sample);
+        if (reset > now && reset <= deadline && wallTime(format, reset) === wall) {
+          return new Date(reset).toISOString();
+        }
+      }
+    }
+  } catch {
+    // Invalid time zones or dates leave the reset unknown.
+  }
+  return null;
+}
+
+function usageText(value: string, max: number): string {
+  return value.replace(/\p{Cc}/gu, '').trim().slice(0, max);
+}
+
+function usageCount(value: string): number | null {
+  const count = Number(value);
+  return Number.isSafeInteger(count) ? count : null;
+}
+
+function usageResult(value: unknown): string | null {
+  if (!isUsageRecord(value) || value.is_error === true || typeof value.result !== 'string'
+    || (value.local_command !== 'usage' && value.type !== 'result')) return null;
+  return value.result;
+}
+
+function usageResultFromStdout(stdout: string): string | null {
+  try {
+    return usageResult(JSON.parse(stdout));
+  } catch {
+    // Docker can combine diagnostics and stdout.
+  }
+  // Linear in the output size (it is parsed on the server's event loop): every single-line object,
+  // then a pretty-printed object from one of the first few lines that are exactly "{" to the last
+  // line that is exactly "}".
+  const lines = stdout.split(/\r?\n/);
+  const attempt = (text: string): string | null => {
+    try {
+      return usageResult(JSON.parse(text));
+    } catch {
+      return null; // a diagnostic line that only looks like JSON
+    }
+  };
+  for (const line of lines) {
+    const text = line.trim();
+    if (text.startsWith('{') && text.endsWith('}')) {
+      const result = attempt(text);
+      if (result !== null) return result;
+    }
+  }
+  const trimmedLines = lines.map((line) => line.trim());
+  const last = trimmedLines.lastIndexOf('}');
+  const opens: number[] = [];
+  trimmedLines.forEach((line, i) => { if (line === '{' && i < last) opens.push(i); });
+  for (const i of new Set([...opens.slice(0, 3), ...opens.slice(-3)])) {
+    const result = attempt(lines.slice(i, last + 1).join('\n'));
+    if (result !== null) return result;
+  }
+  return null;
+}
+
+/** Parse only the usage text from Claude Code's JSON result, discarding the envelope. */
+export function parseClaudeUsageText(stdout: unknown, now = Date.now()): { windows: ClaudeUsageWindow[]; insights: ClaudeUsageInsight[] } | null {
+  if (typeof stdout !== 'string') return null;
+  const full = usageResultFromStdout(stdout);
+  if (full === null) return null;
+  // Bounded work on the server's event loop: the real text is about 2 KB.
+  const result = full.slice(0, 65_536);
+
+  const windows: ClaudeUsageWindow[] = [];
+  const insights: ClaudeUsageInsight[] = [];
+  let inAdvice = false;
+  let period: ClaudeUsageInsight | null = null;
+  for (const line of result.split(/\r?\n|\u2028|\u2029/)) {
+    // Over-long lines are ignored before any pattern runs (the parse is on the server's event loop).
+    if (line.length > 2000) continue;
+    // The reset clause is optional: a full window may be printed without it.
+    const quota = /^Current (session|week \(([^)]+)\)): (-?\d+)% used(?: · resets (.+))?$/.exec(line);
+    if (quota) {
+      const model = usageText(quota[2] ?? '', 40);
+      const label = quota[1] === 'session' ? '5 hours' : model === 'all models' ? 'Week' : `Week · ${model}`;
+      if ((quota[1] === 'session' || model) && windows.length < 8) {
+        windows.push({
+          label,
+          usedPercent: Math.max(0, Math.min(100, Number(quota[3]))),
+          resetAt: quota[4] === undefined ? null : claudeResetAt(quota[4], now),
+        });
+      }
+      continue;
+    }
+    if (line.trim() === "What's contributing to your usage?") inAdvice = true;
+    if (!inAdvice) continue;
+
+    const header = /^Last (.+?) · (\d+) requests · (\d+) sessions$/.exec(line.trim());
+    if (header) {
+      if (insights.length === 2) {
+        period = null;
+        continue;
+      }
+      period = {
+        period: usageText(header[1], 200),
+        requests: usageCount(header[2]),
+        sessions: usageCount(header[3]),
+        items: [],
+        top: [],
+      };
+      insights.push(period);
+      continue;
+    }
+    if (!period) continue;
+    // No backtracking patterns on advice lines: the text is the agent's output.
+    const trimmed = line.trim();
+    const item = /^(\d{1,3})%/.exec(trimmed);
+    if (item && /^[\t ]/.test(line) && period.items.length < 12) {
+      const percent = usageCount(item[1]);
+      const value = usageText(trimmed.slice(item[0].length), 200);
+      if (percent !== null && value) period.items.push({ percent, text: value });
+    }
+    const colon = trimmed.startsWith('Top ') ? trimmed.indexOf(':') : -1;
+    if (colon > 4 && period.top.length < 8) {
+      const label = usageText(trimmed.slice(0, colon), 200);
+      const value = usageText(trimmed.slice(colon + 1), 200);
+      if (label && value) period.top.push({ label, text: value });
+    }
+  }
+  return windows.length ? { windows, insights } : null;
+}
 
 /** The windows Claude Code reports, with the labels the ChatGPT usage uses for the same windows. */
 const CLAUDE_USAGE_WINDOWS: readonly (readonly [string, string])[] = [

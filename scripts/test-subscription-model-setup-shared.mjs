@@ -111,7 +111,7 @@ test('a model saved elsewhere counts as already set', async () => {
 
 test('Claude checks fresh usage for the signed-in account and stops when terms are required', async () => {
   const setup = harness(({ url }) => {
-    assert.equal(url, '/api/subscriptions/usage?provider=anthropic&refresh=1&email=member%2Btest%40example.com');
+    assert.equal(url, '/api/subscriptions/usage?provider=anthropic&refresh=1&terms=1&email=member%2Btest%40example.com');
     return json({ errors: [{ email: EMAIL, code: 'terms-required' }] });
   }, 'anthropic');
   assert.deepEqual(await setup.result, { kind: 'terms-required' });

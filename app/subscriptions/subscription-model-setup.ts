@@ -68,7 +68,7 @@ async function claudeTermsRequired(email: string, signal: AbortSignal): Promise<
   try {
     return await withTimeout(signal, TERMS_CHECK_MS, 'The Claude terms check timed out.', async (requestSignal) => {
       const response = await fetch(
-        `/api/subscriptions/usage?provider=anthropic&refresh=1&email=${encodeURIComponent(email)}`,
+        `/api/subscriptions/usage?provider=anthropic&refresh=1&terms=1&email=${encodeURIComponent(email)}`,
         { signal: requestSignal, cache: 'no-store' },
       );
       if (!response.ok) return false;

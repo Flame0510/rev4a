@@ -93,7 +93,7 @@ export default function ClaudeConnectModal({ agentId, agentName, copy, loginPath
     setTermsError(null);
     try {
       const json = await readJson<UsageResponse>(await fetch(
-        `/api/subscriptions/usage?provider=anthropic&refresh=1&email=${encodeURIComponent(termsEmail)}`,
+        `/api/subscriptions/usage?provider=anthropic&refresh=1&terms=1&email=${encodeURIComponent(termsEmail)}`,
         { signal: controller.signal },
       ));
       if (controller.signal.aborted) return;

@@ -1,8 +1,8 @@
 /** Shared by the Subscriptions page and the agent panel: the shape and wording of the usage limits. */
 import { useEffect, useState } from 'react';
+import type { UsageAccount, UsageWindow } from '@/lib/subscriptions-parse';
 
-export interface UsageWindow { label: string; usedPercent: number; resetAt: string | null }
-export interface UsageAccount { email: string | null; plan: string | null; windows: UsageWindow[]; updatedAt: string | null }
+export type { UsageAccount, UsageWindow };
 export interface UsageError { email: string | null; message: string; code?: 'terms-required' }
 export interface UsageResponse { accounts: UsageAccount[]; errors: UsageError[] }
 
@@ -59,9 +59,9 @@ export function formatReset(iso: string | null, now = Date.now()): string | null
   return `${day}, ${time}`;
 }
 
-/** The reset of the window that is at its limit, for the "Limit reached" lines. */
-export function reachedWindow(account: UsageAccount): UsageWindow | null {
-  return account.windows.find((w) => w.usedPercent >= 100) ?? null;
+/** The full account-wide window for the "Limit reached" lines. */
+export function reachedWindow(windows: UsageWindow[]): UsageWindow | null {
+  return windows.find((w) => w.usedPercent >= 100 && !w.label.startsWith('Week · ')) ?? null;
 }
 
 export function agoText(iso: string | null, now = Date.now()): string {

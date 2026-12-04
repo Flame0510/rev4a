@@ -2,17 +2,16 @@
 
 /**
  * The usage limits of the connected accounts of one provider, at the top of the accordion body:
- * one block per account with a Meter for each window the provider reports (today the 5-hour and
- * the weekly window). The quota is the account's (shared by every agent signed in with it and by
- * the owner's own use). It loads apart from the agent rows (ChatGPT: an OpenClaw CLI call, 11 to 50 s
- * on a slow host; Claude: one tiny Claude Code call, about 1.5 s and a few hundred tokens of the plan (Haiku, no tools, no session); both cached 3 minutes
- * on the server). The provider picks the usage route's `provider` parameter.
+ * one block per account with a Meter for each window the provider reports, plus advice when
+ * Claude Code supplies it. The quota is shared by every agent signed in with the account and
+ * by the owner's own use. It loads apart from the agent rows and is cached for 3 minutes on
+ * the server. The provider picks the usage route's `provider` parameter.
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 /** How often the usage refreshes by itself while the page is visible. */
 const AUTO_REFRESH_MS = 60_000;
-import { Button, Meter } from '@/app/components/ui';
+import { Accordion, Button, Meter } from '@/app/components/ui';
 import { DEFAULT_SUBSCRIPTION_PROVIDER, type SubscriptionProvider } from '@/lib/subscription-providers';
 import { getProviderCopy } from './providers';
 import { Skeleton } from '@/app/components/Skeleton';
@@ -41,7 +40,8 @@ export default function UsageBlock({ provider, emails, fallbackName }: {
 
   // `background`: the periodic refresh — no skeleton, no spinner, and a failure keeps what is shown.
   // `refreshEmail`: the Refresh of one account — it bypasses the server cache for that account only.
-  const load = useCallback(async (refreshEmail: string | null, background = false) => {
+  // `terms`: a "Check again" for the Anthropic terms notice: the server answers it with a real call.
+  const load = useCallback(async (refreshEmail: string | null, background = false, terms = false) => {
     if (background && refreshingRef.current) return; // never abort a running Refresh
     abortRef.current?.abort();
     const controller = new AbortController();
@@ -51,7 +51,7 @@ export default function UsageBlock({ provider, emails, fallbackName }: {
       setFailed(false);
     }
     try {
-      const base = refreshEmail ? `/api/subscriptions/usage?refresh=1&email=${encodeURIComponent(refreshEmail)}` : '/api/subscriptions/usage';
+      const base = refreshEmail ? `/api/subscriptions/usage?refresh=1${terms ? '&terms=1' : ''}&email=${encodeURIComponent(refreshEmail)}` : '/api/subscriptions/usage';
       // The default provider keeps exactly the URLs it used before the provider parameter existed.
       const url = provider.id === DEFAULT_SUBSCRIPTION_PROVIDER.id
         ? base
@@ -61,7 +61,8 @@ export default function UsageBlock({ provider, emails, fallbackName }: {
       if (controller.signal.aborted) return;
       if (!res.ok) throw new Error('unavailable');
       const next: UsageResponse = { accounts: json.accounts ?? [], errors: json.errors ?? [] };
-      if (provider.id === 'anthropic' && refreshEmail && next.errors.some((e) => e.email === refreshEmail && e.code !== 'terms-required')) setFailed(true);
+      // A terms check that could not answer keeps the terms warning and its buttons; it is not a quota failure.
+      if (provider.id === 'anthropic' && refreshEmail && !terms && next.errors.some((e) => e.email === refreshEmail && e.code !== 'terms-required')) setFailed(true);
       // A one-account refresh replaces only that account's entry and error.
       setData((prev) => {
         // A failed read cannot prove that previously required terms were accepted.
@@ -88,7 +89,7 @@ export default function UsageBlock({ provider, emails, fallbackName }: {
     if (!key) { setData(null); return; }
     void load(null);
     // Every minute while the page is visible, and at once when the tab comes back. The server
-    // reads OpenClaw at most every 3 minutes per account (its cache, failures too), so this costs the agents nothing.
+    // caches both reads and failures for 3 minutes per account.
     const timer = setInterval(() => { if (document.visibilityState === 'visible') void load(null, true); }, AUTO_REFRESH_MS);
     const onVisible = () => { if (document.visibilityState === 'visible') void load(null, true); };
     document.addEventListener('visibilitychange', onVisible);
@@ -140,12 +141,12 @@ export default function UsageBlock({ provider, emails, fallbackName }: {
 /** Feature composition of shared Buttons; retries use the existing per-account refresh and its action key. */
 function TermsActions({ email, load, isBusy, checking, disabled }: {
   email: string;
-  load: (email: string) => Promise<void>;
+  load: (email: string, background?: boolean, terms?: boolean) => Promise<void>;
   isBusy: () => boolean;
   checking: boolean;
   disabled: boolean;
 }) {
-  const check = useCallback(() => load(email), [email, load]);
+  const check = useCallback(() => load(email, false, true), [email, load]);
   const openClaude = useClaudeTermsAutoCheck(email, check, isBusy);
   return (
     <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 8 }}>
@@ -167,7 +168,7 @@ function AccountUsage({ account, reachedText, fallbackName, refreshing, disabled
   disabled: boolean;
   onRefresh: () => void;
 }) {
-  const reached = reachedWindow(account);
+  const reached = reachedWindow(account.windows);
   return (
     <div style={{ border: '1px solid var(--border)', padding: '10px 12px', display: 'flex', flexDirection: 'column', gap: 10 }}>
       <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', justifyContent: 'space-between' }}>
@@ -196,6 +197,31 @@ function AccountUsage({ account, reachedText, fallbackName, refreshing, disabled
           {formatReset(reached.resetAt) ? ` until ${formatReset(reached.resetAt)}` : ''}.
         </div>
       )}
+      {!!account.insights?.length && <UsageInsights insights={account.insights} />}
     </div>
+  );
+}
+
+function UsageInsights({ insights }: { insights: NonNullable<UsageAccount['insights']> }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <Accordion title="What is using your plan" open={open} onToggle={() => setOpen((value) => !value)}>
+      <div style={{ display: 'grid', gap: 12, fontSize: 12, overflowWrap: 'anywhere' }}>
+        <div style={{ color: DIM }}>Approximate, from Claude Code on this agent's machine; shares overlap.</div>
+        {insights.map(({ period, requests, sessions, items, top }, index) => (
+          <section key={index} style={{ display: 'grid', gap: 4 }}>
+            <h3 style={{ margin: 0, fontSize: 'inherit' }}>
+              Last {period}{requests !== null && ` · ${requests} requests`}{sessions !== null && ` · ${sessions} sessions`}
+            </h3>
+            {items.length > 0 && (
+              <ul style={{ margin: 0, paddingInlineStart: 20 }}>
+                {items.map((item, index) => <li key={index}>{item.percent}% — {item.text}</li>)}
+              </ul>
+            )}
+            {top.map(({ label, text }, index) => <div key={index} style={{ color: DIM }}>{label}: {text}</div>)}
+          </section>
+        ))}
+      </div>
+    </Accordion>
   );
 }
