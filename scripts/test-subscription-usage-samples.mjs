@@ -321,7 +321,7 @@ test('the usage route looks up history at observation time and refuses cross-sit
     '@/lib/subscription-providers': { providerFromParam: (id) => ({ id, hasUsage: true }) },
     '@/lib/subscription-pace': pace,
     '@/lib/subscription-usage-samples': {
-      recordSamples: assert.fail,
+      recordSamples: assert.fail, sampleEligible: () => true,
       recentSamples: (_provider, _email, _label, since) => {
         assert.equal(since, START - 3 * HOUR);
         return [{ ts: START - 3 * HOUR, resetAt: Date.parse(RESET), usedPercent: 5 }];
@@ -357,8 +357,12 @@ test('a malformed percentage drops only its own window; a clipped label is never
       ],
     }] },
   })).accounts[0];
-  assert.equal(parsed.windows.length, 4);
-  assert.equal(parsed.windows[1].usedPercent, 43);
+  assert.equal(parsed.windows.length, 3, 'the window whose percentage throws is dropped');
+  assert.equal(parsed.windows[0].label, 'Week');
+  assert.equal(parsed.windows[0].usedPercent, 43);
+  const { sampleEligible } = samples();
+  assert.equal(sampleEligible(parsed.windows[1]), false, 'a clipped label is not used for history lookups either');
+  assert.equal(sampleEligible(parsed.windows[0]), true);
   samples().recordSamples('openai', parsed);
   assert.deepEqual(rows().map(({ label, used_percent }) => [label, used_percent]), [['Week', 43]]);
 });

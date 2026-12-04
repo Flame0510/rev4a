@@ -18,7 +18,7 @@ import { getSubscriptionUsage } from '@/lib/subscription-usage';
 import { getClaudeUsage } from '@/lib/subscription-claude-usage';
 import { providerFromParam } from '@/lib/subscription-providers';
 import { paceFor, RECENT_LOOKBACK_MS, windowLengthMs } from '@/lib/subscription-pace';
-import { recentSamples, recordSamples } from '@/lib/subscription-usage-samples';
+import { recentSamples, recordSamples, sampleEligible } from '@/lib/subscription-usage-samples';
 
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
@@ -45,12 +45,14 @@ export async function GET(request: Request): Promise<NextResponse> {
     const now = Date.now();
     const accounts = usage.accounts.map((account) => {
       const updatedAt = Date.parse(account.updatedAt ?? '');
-      const observedAt = Math.min(account.observedAt ?? (Number.isFinite(updatedAt) ? updatedAt : now), now);
+      // observedAt is already bounded by the read time where it was taken; a later clock correction
+      // must not move it again, or a cached observation could change its pace basis.
+      const observedAt = account.observedAt ?? (Number.isFinite(updatedAt) ? updatedAt : now);
       return {
         ...account,
         windows: account.windows.map((window) => {
           const lengthMs = windowLengthMs(window.label);
-          const samples = account.email && lengthMs !== null && window.resetAt !== null
+          const samples = account.email && lengthMs !== null && window.resetAt !== null && sampleEligible(window)
             ? recentSamples(provider.id, account.email, window.label, observedAt - RECENT_LOOKBACK_MS)
             : [];
           return { ...window, pace: paceFor({ ...window, lengthMs, now, observedAt, samples }) };

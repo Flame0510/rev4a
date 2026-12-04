@@ -54,11 +54,18 @@ function withSamplesDb<T>(fallback: T, operation: (db: Database.Database) => T):
   }
 }
 
+/**
+ * Whether a window takes part in the history, for writing AND reading: a verified percentage and a
+ * recognised label that was not clipped (two clipped labels could collide and share a history).
+ */
+export function sampleEligible(window: UsageAccount['windows'][number]): boolean {
+  return !window.unverifiedPercent && Number.isFinite(window.usedPercent) && window.providerLabel === undefined
+    && SAMPLE_LABEL.test(window.label);
+}
+
 export function recordSamples(provider: string, account: UsageAccount, ts = Date.now()): void {
   if (!account.email || !Number.isFinite(ts)) return;
-  // A clipped label (providerLabel set) could collide with another window's: never sampled.
-  const windows = account.windows.filter(({ unverifiedPercent, usedPercent, label, providerLabel }) =>
-    !unverifiedPercent && Number.isFinite(usedPercent) && providerLabel === undefined && SAMPLE_LABEL.test(label));
+  const windows = account.windows.filter(sampleEligible);
   if (!windows.length) return;
   const hash = accountHash(account.email);
   const now = Date.now();

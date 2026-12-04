@@ -13,6 +13,8 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
 ## Unreleased
 
+## 1.39.0 — Subscription pace and warnings, Claude usage limits read without using the plan
+
 - Subscriptions shows quota usage, resets and pace for each window. The dashboard adds a compact Subscriptions section with the same pace and an **Open** link. The states are **Reserve**, **On pace**, **Above pace**, **Runs out**, **High usage** and **Limit reached**. Both pages warn at 80% used. Verified quota samples are keyed by hashed account email and kept about 8 days (pruned on the next write) (FEAT-33).
 - Claude usage reads now use the zero-token Claude Code `/usage` command with a 3-minute quota cache. A tiny Haiku call checks Anthropic terms and supplies quotas if the local command fails. **Check again** can retry sooner than an ordinary read and restores the quota view after a successful check on older Claude Code. Subscriptions shows per-model weekly limits and **What is using your plan** advice when Claude Code reports them (FEAT-32).
 

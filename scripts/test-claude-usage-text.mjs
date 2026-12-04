@@ -469,3 +469,22 @@ test('a terms check never repairs the quota cache with a probe started before a 
   const response = await next;
   assert.notEqual(response.accounts[0]?.windows[0]?.usedPercent, 3, 'the pre-change probe must not be served from the cache');
 });
+
+test('a late probe of an older generation never overwrites the current probe cooldown', async () => {
+  const releases = [];
+  let probes = 0;
+  const h = harness({ usage: () => read(SAMPLE), probe: () => { probes++; return new Promise((resolve) => { releases.push(resolve); }); } });
+  const old = h.get({ terms: true });
+  await flushAll();
+  h.generation.current = 1;
+  const fresh = h.get({ terms: true });
+  await flushAll(); await flushAll();
+  assert.equal(probes, 2);
+  releases[1]({ windows: WINDOWS });
+  await fresh;
+  releases[0]({ windows: WINDOWS });
+  await old;
+  h.clock.now += 1;
+  await h.get({ terms: true });
+  assert.equal(probes, 2, 'the current generation still reuses its own probe inside 10 s');
+});
