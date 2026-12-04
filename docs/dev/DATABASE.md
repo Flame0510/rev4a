@@ -39,14 +39,17 @@ creates this table and its indexes if needed.
 |---|---|---|
 | `provider` | `TEXT NOT NULL` | Subscription provider ID |
 | `account` | `TEXT NOT NULL` | SHA-256 hex of the lowercased account email |
-| `label` | `TEXT NOT NULL` | Provider's window label |
+| `label` | `TEXT NOT NULL` | Recognized five-hour or weekly window label |
 | `reset_at` | `INTEGER` | Window reset in Unix milliseconds, or null |
 | `used_percent` | `REAL NOT NULL` | Percentage of the window used |
 | `ts` | `INTEGER NOT NULL` | Observation time in Unix milliseconds |
 
 The `(provider, account, label, ts)` index serves per-window lookups. A separate `ts` index serves
-retention. Each successful fresh usage read inserts at most one sample per provider, account and label
-every five minutes. The same transaction removes sample rows older than eight days. Failed provider
+retention. Fresh usage observations insert at most one sample per provider, verified account and
+label every five minutes. The provider percentage must be finite. A ChatGPT reading whose email
+was inferred from the source agent is excluded. Labels must match
+`^(5h|5 hours|week|weekly|week · [A-Za-z0-9 .()+-]{1,40})$` case-insensitively. The next write
+prunes rows older than eight days, including older labels that no longer qualify. Failed provider
 reads and cache hits write no samples. The table and its diagnostic log omit raw emails. A SQLite read
 or write error falls back to linear pace. History retries after a minute and logs the SQLite failure
 once per process. A history read that succeeds during a WAL write can still supply the recent rate.

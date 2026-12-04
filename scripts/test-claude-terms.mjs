@@ -20,6 +20,7 @@ const EMAIL = 'fixture+terms@example.invalid';
 const termsError = { email: EMAIL, code: 'terms-required', message: parse.CLAUDE_TERMS_MESSAGE };
 const account = { email: EMAIL, plan: 'Pro', windows: parse.parseClaudeUsageEvent(EVENT), updatedAt: null };
 const genericError = { email: EMAIL, message: 'Could not read the Claude usage limits.' };
+const checkError = { email: EMAIL, message: 'Could not check the Anthropic terms for this account. Try again.' };
 
 function evaluate(code, globals = {}, dependencies = {}) {
   const module = { exports: {} };
@@ -55,7 +56,7 @@ await test('terms detector: verbatim notice, stream preface and case-insensitive
 });
 await test('usage parser: interleaved stderr lines preserve the event; fixed probe redirects stderr', () => {
   assert.deepEqual(parse.parseClaudeUsageEvent(`warning on stderr\n{"type":"system"}\n${EVENT}\nother stderr\n`), parse.parseClaudeUsageEvent(EVENT));
-  assert.match(parse.CLAUDE_USAGE_PROBE, /--verbose 2>&1; true$/);
+  assert.ok(parse.CLAUDE_USAGE_PROBE.endsWith('--verbose 2>&1; printf "\\nrev4a-exit=%s\\n" "$?"'));
   assert.equal(/\$\{|\$\(|credentials/.test(parse.CLAUDE_USAGE_PROBE), false);
 });
 await test('shared probe: terms take priority, rate limits still parse, exec errors are nonfatal', async () => {
@@ -65,7 +66,17 @@ await test('shared probe: terms take priority, rate limits still parse, exec err
     '@/lib/subscription-claude-parse': parse,
     '@/lib/docker-exec': { dockerExec: async (...args) => { calls.push(args); if (output instanceof Error) throw output; return output; } },
   });
-  for (const [text, expected] of [[NOTICE, { termsRequired: true }], [`${EVENT}\n${NOTICE}`, { termsRequired: true }], [EVENT, { windows: parse.parseClaudeUsageEvent(EVENT) }], ['', { failed: true }], ['[ACTION REQUIRED] Update client', { failed: true }], [new Error('private failure'), { failed: true }]]) {
+  for (const [text, expected] of [
+    [`${NOTICE}\nrev4a-exit=1\n`, { termsRequired: true }],
+    [`${EVENT}\n${NOTICE}\nrev4a-exit=1\n`, { termsRequired: true }],
+    [`${EVENT}\nrev4a-exit=0\n`, { windows: parse.parseClaudeUsageEvent(EVENT) }],
+    [`${EVENT}\nrev4a-exit=1\n`, { windows: parse.parseClaudeUsageEvent(EVENT) }],
+    [`${EVENT}\nrev4a-exit=124\n`, { failed: true }],
+    [`${EVENT}\n${NOTICE}\nrev4a-exit=124\n`, { failed: true }],
+    ['', { failed: true }],
+    ['[ACTION REQUIRED] Update client\nrev4a-exit=1\n', { failed: true }],
+    [new Error('private failure'), { failed: true }],
+  ]) {
     output = text;
     assert.deepEqual(plain(await runner.runClaudeProbe('container-fixture')), expected);
   }
@@ -168,7 +179,9 @@ await test('modal: account-scoped refresh, recover on matching success, preserve
   });
   await mod(); assert.equal(login.termsRequired, true); assert.equal(checking, false);
   assert.equal(requests[0].url, `/api/subscriptions/usage?provider=anthropic&refresh=1&terms=1&email=${encodeURIComponent(EMAIL)}`);
-  response = { accounts: [], errors: [genericError] }; await mod(); assert.equal(login.termsRequired, true);
+  response = { accounts: [], errors: [checkError] }; await mod();
+  assert.equal(login.termsRequired, true);
+  assert.equal(error, 'Could not check the account. Try again.');
   response = { accounts: [{ ...account, email: 'other@example.invalid' }], errors: [] }; await mod(); assert.equal(login.termsRequired, true);
   response = { accounts: [account], errors: [] }; await mod(); assert.equal(login.termsRequired, false);
   assert.equal(requests[0].opts.signal.aborted, true); assert.equal(error, null);
@@ -180,16 +193,16 @@ await test('modal: account-scoped refresh, recover on matching success, preserve
 
 await test('usage block: targeted checks merge other accounts and retain known terms after transient errors', async () => {
   const other = { ...account, email: 'other@example.invalid' };
-  let data = { accounts: [other], errors: [termsError] }; let response = { accounts: [], errors: [genericError] }; let refreshing = null;
+  let data = { accounts: [other], errors: [termsError] }; let response = { accounts: [], errors: [checkError] }; let refreshing = null;
   const requests = [];
   const { exports: load } = evaluate(`module.exports = ${callback('app/subscriptions/UsageBlock.tsx', 'UsageBlock', 'load')};`, {
     refreshingRef: { current: null }, abortRef: { current: null }, provider: { id: 'anthropic' }, DEFAULT_SUBSCRIPTION_PROVIDER: { id: 'openai' },
     setRefreshingKey: (x) => { refreshing = x; }, setLoading() {}, setFailed() {}, setData: (fn) => { data = fn(data); },
     fetch: async (url, opts) => { requests.push({ url, opts }); return { ok: true, json: async () => response }; },
   });
-  await load(EMAIL); assert.deepEqual(plain(data.errors), [termsError]); assert.equal(refreshing, null);
-  assert.equal(requests[0].url, `/api/subscriptions/usage?refresh=1&email=${encodeURIComponent(EMAIL)}&provider=anthropic`);
-  response = { accounts: [account], errors: [] }; await load(EMAIL);
+  await load(EMAIL, false, true); assert.deepEqual(plain(data.errors), [termsError]); assert.equal(refreshing, null);
+  assert.equal(requests[0].url, `/api/subscriptions/usage?refresh=1&terms=1&email=${encodeURIComponent(EMAIL)}&provider=anthropic`);
+  response = { accounts: [account], errors: [] }; await load(EMAIL, false, true);
   assert.deepEqual(plain(data.errors), []); assert.equal(data.accounts.length, 2);
   assert.equal(requests[0].opts.signal.aborted, true);
 });

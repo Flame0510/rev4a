@@ -53,6 +53,7 @@ export async function runClaudeProbe(container: string): Promise<ClaudeProbeResu
   try {
     // The in-container deadline is 60 s; leave the exec itself another 10 s on the host.
     const out = await dockerExec(container, ['sh', '-c', CLAUDE_USAGE_PROBE], { timeoutMs: 70_000 });
+    if (out.trimEnd().endsWith('\nrev4a-exit=124')) return { failed: true };
     if (claudeTermsRequired(out)) return { termsRequired: true };
     const windows = parseClaudeUsageEvent(out);
     return windows ? { windows } : { failed: true };

@@ -3655,7 +3655,9 @@ valid session, has the secrets in the clear.
 ## Subscriptions
 
 ChatGPT (Codex) accounts and Claude (Pro/Max) plans per agent. Both live in the agent's own
-volume; Rev4a stores nothing. All routes need auth; mutating routes answer **409** when the agent
+volume. Rev4a does not store sign-in credentials. Quota readings for pace are recorded in
+[subscription usage history](DATABASE.md#subscription_usage_samples--subscription-quota-history).
+All routes need auth. Mutating routes answer **409** when the agent
 is busy (update, recreate, restore, edit, backup, a subscription login of either provider or a
 subscription disconnect running), stopped, or already doing a subscription change. A login that
 is starting or waiting keeps the agent busy for up to the code lifetime: stop, start, restart,
@@ -3705,10 +3707,13 @@ The scoped read uses the same account cache. If the account has no reported
 email, it caches by container. `pending` reflects only the requested account.
 
 ### `GET /api/subscriptions/usage`
-**Query parameters.** Use `email=<account>` for one account and `refresh=1` to bypass the cache.
-With `provider=anthropic`, `terms=1` is a terms check ("Check again" in the connect dialog and the usage
-block, and the check before a Claude model is set): it bypasses the cache and the zero-token read and
-always answers with a new Haiku probe.
+**Query parameters.** Use `email=<account>` for one account and `refresh=1` to bypass the
+three-minute quota cache. For `provider=anthropic`, `terms=1` selects the Haiku-only terms check
+used by **Check again** and model setup. It joins any in-flight probe for that account and reuses
+the latest result if the probe started less than 10 seconds ago. Otherwise it starts a probe,
+even during the ordinary three-minute failure cooldown. Requests with `terms=1` and
+`Sec-Fetch-Site: cross-site` receive **403** with `{ "error": "Cross-site request refused" }`.
+CLI requests may omit the header.
 The optional `provider=<id>` defaults to `openai`. An unknown provider returns **400**
 with `{ "error": "Unknown subscription provider" }`. A known provider without usage limits
 returns **400** with `{ "error": "This subscription provider has no usage limits" }`.
@@ -3719,16 +3724,20 @@ Each window's `pace` is null for an unrecognized duration, non-finite usage, a m
 an elapsed reset or a reset more than five minutes beyond the window length. Otherwise it contains
 `{ state, expectedPercent, reservePercent, runsOutAt, basis }`. States are `early`, `limit`,
 `runs-out`, `above`, `on-pace` and `reserve`. `expectedPercent` is the rounded percentage of
-time elapsed. `reservePercent` is expected minus used, so positive means a reserve. `runsOutAt`
+time elapsed, with elapsed time floored at zero during clock skew. `reservePercent` is expected
+minus used, so positive means a reserve. `runsOutAt`
 is an ISO timestamp when the rate projects exhaustion before reset, or null. `basis` is `linear`
-or `recent` and is computed at response time. See [Provider usage pace](PROVIDERS.md#subscription-usage-pace).
+or `recent`. The rate uses the observation time (`updatedAt`, or the server read time when
+unavailable), while elapsed time for `expectedPercent` and time left use the response clock.
+See [Provider usage pace](PROVIDERS.md#subscription-usage-pace).
 Usage is read from one running connected agent per account with a known email. Both providers cache results and
 account errors for 3 minutes and share concurrent reads for the same account. Connect and
 disconnect leave the usage cache in place. Account failures are entries in `errors`.
 
 - **ChatGPT** reads `openclaw status --usage --json` with an in-container `timeout 120`
   (11 to 50 s on a slow host). Labels are OpenClaw's own, such as "5h" and "Week".
-- **Claude** reads `claude -p /usage --output-format json` locally with zero plan tokens.
+- **Claude** reads `claude -p /usage` locally with zero plan tokens, using JSON output,
+  strict MCP configuration, no settings sources and no saved session.
   Labels are "5 hours", "Week", and "Week · <Model>" when Claude Code reports a per-model
   limit. A successful local read includes `insights`, an array of up to two periods of advice,
   empty when Claude Code has none. Each entry has
@@ -3738,20 +3747,24 @@ disconnect leave the usage cache in place. Account failures are entries in `erro
 
 `/usage` cannot see Anthropic's terms notice, so Claude keeps a separate in-memory terms answer per
 account, from the most recent real call (Haiku probe or connect check; a late answer never overwrites a
-newer one). The Haiku probe runs for an account with no answer since the server started, every 30
-minutes after a "not required" answer, on every read while the notice is pending, for `terms=1`, and for
-the quotas when `/usage` fails; one probe per account at a time. The response is assembled after every
-account has answered: a pending notice is a `terms-required` error whatever the quotas say, and a
-`terms=1` whose probe fails answers "Could not check the Anthropic terms for this account. Try again."
-(never a success).
-A `terms=1` read answers from a new probe alone (quotas from its `rate_limit_event`, no advice), without
-waiting for `/usage`. A probe answer is reused by any caller for 60 s, and after a probe that could not
-answer, ordinary reads wait 3 minutes before trying another.
-It reads the `rate_limit_event` and detects `[ACTION REQUIRED]` with `Consumer Terms` or
-`review the updated terms` in stderr (case-insensitive). For a terms notice, the account
-error carries `code: "terms-required"` and the message "Anthropic asks this account to accept
-its updated terms before Claude can answer. Sign in at claude.ai with this account and accept them."
-Other Claude failures return "Could not read the Claude usage limits." without a code.
+newer one). Rev4a uses Haiku on the first read after server start, every 30 minutes after a
+"not required" answer, and at most once per 60 seconds while a notice is pending. A
+`terms=1` check or a failed `/usage` read also uses Haiku. Ordinary reads share a probe in
+flight, reuse answered probes for 60 seconds, and wait three minutes after a failed probe.
+
+The probe detects `[ACTION REQUIRED]` with `Consumer Terms` or `review the updated terms` in
+stderr (case-insensitive) and parses quota windows from `rate_limit_event`. An inner timeout
+counts as a failure even if the command printed an event. After all accounts answer, a notice
+held in the register supplies `code: "terms-required"` and the message "Anthropic asks this
+account to accept its updated terms before Claude can answer. Sign in at claude.ai with this
+account and accept them." For a `terms=1` check, a failed probe, an explicitly requested email
+without a running source, or a superseded notice with no quota windows returns "Could not check
+the Anthropic terms for this account. Try again." without a code. A failed check leaves the
+previous register entry in place.
+
+When a `terms=1` check returns quota windows, the response omits advice. The windows fill an
+absent or failed quota cache entry and preserve a successful cached reading. Ordinary Claude
+quota failures return "Could not read the Claude usage limits." without a code.
 Neither command reads a credential file in Rev4a.
 Rev4a does not accept terms for the user or drive the interactive notice, because Anthropic's
 Consumer Terms §3.7 forbid automated access and Claude Code requires account flows to complete through Anthropic's own flow.
@@ -3837,8 +3850,9 @@ restart loses it, and the in-container `timeout` bounds the orphaned process.
 lean tools are applied, the job runs the Haiku probe once (in-container `timeout 60`, host
 exec deadline with grace). A terms notice sets it to true while the state still finishes
 `connected`; every other probe failure is non-fatal. No credential file is read and the terms screen is never driven.
-The log names only the container. Existing connected accounts can surface the notice if a usage
-read falls back to the Haiku probe.
+The log names only the container. The connect check writes to the same in-memory register used
+by [subscription usage](#get-apisubscriptionsusage). Existing connected accounts can surface
+the notice on a scheduled or explicit terms check, including when the local quota read succeeds.
 
 ### `GET /api/subscriptions/anthropic/login?agentId=<id>`
 **Response:** `{ login }`, `{ login: null }` when there is none. It carries no code and no token, only the

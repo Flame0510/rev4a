@@ -12,62 +12,62 @@ const plain = (value) => JSON.parse(JSON.stringify(value));
 const NOW = Date.parse('2026-12-04T15:00:00Z');
 const SAMPLE = `You are currently using your subscription to power your Claude Code usage
 
-Current session: 21% used · resets Dec 4, 6:30pm (Europe/Rome)
-Current week (all models): 86% used · resets Dec 5, 11pm (Europe/Rome)
+Current session: 32% used · resets Dec 4, 7:15pm (Europe/Rome)
+Current week (all models): 63% used · resets Dec 7, 9pm (Europe/Rome)
 
 What's contributing to your usage?
 Approximate · sessions on this machine only · shares overlap
 
-Last 24h · 320 requests · 21 sessions
-  58%  Review sessions active over many hours · whole sessions with requests in 8 or more separate hours
-  57%  Turn off openclaw when you don't need it
-  43%  Turn off skills you don't use · 16k tokens per request
-  25%  Compact before you step away · run /compact
-  24%  Run fewer sessions at once · up to 5 at once
-  Top skills: /openclaw-skills:memory-archive-audit 7%, /openclaw-skills:redazio-commit-and-pr 1%
-  Top plugins: openclaw-skills 8%
-  Top MCP servers: openclaw 57%
+Last 24h · 137 requests · 12 sessions
+  47%  Review long-running sessions · sessions active across six separate hours
+  42%  Turn off unused integrations
+  36%  Review active skills · 9k tokens per request
+  19%  Shorten retained context · run /compact
+  12%  Review parallel work · up to 3 sessions at once
+  Top skills: /example-skill-a 4%, /example-skill-b 2%
+  Top plugins: example-plugin 6%
+  Top MCP servers: example-mcp 42%
 
-Last 7d · 2639 requests · 138 sessions
-  61%  Turn off openclaw when you don't need it
-  57%  Start fresh when you switch tasks · run /clear
-  51%  Check which models your subagents use · share covers whole sessions, not only subagents
-  51%  Review sessions active over many hours · whole sessions with requests in 8 or more separate hours
-  26%  Turn off skills you don't use · 16k tokens per request
-  Top skills: /openclaw-skills:memory-archive-audit 1%, /openclaw-skills:redazio-trello 1%
-  Top subagents: general-purpose 18%
-  Top plugins: openclaw-skills 5%
-  Top MCP servers: openclaw 61%`;
+Last 7d · 924 requests · 54 sessions
+  54%  Turn off unused integrations
+  49%  Start fresh when changing tasks · run /clear
+  39%  Review subagent models · share covers the full session
+  39%  Review long-running sessions · sessions active across six separate hours
+  18%  Review active skills · 9k tokens per request
+  Top skills: /example-skill-a 4%, /example-skill-c 3%
+  Top subagents: example-subagent 11%
+  Top plugins: example-plugin 7%
+  Top MCP servers: example-mcp 54%`;
 const envelope = (result, extra = {}) => JSON.stringify({
   result, local_command: 'usage', type: 'result', subtype: 'success', is_error: false, num_turns: 0,
   total_cost_usd: 0, duration_ms: 5800, credential_expires_at: 'private-expiry', session_id: 'private-session',
   uuid: 'private-uuid', usage: { input_tokens: 0 }, modelUsage: {}, ...extra,
 });
 const read = (result, now = NOW) => parse.parseClaudeUsageText(envelope(result), now);
-const session = (when, percent = 21) => `Current session: ${percent}% used · resets ${when}`;
-const SESSION = session('Dec 4, 6:30pm (Europe/Rome)');
+const session = (when, percent = 32) => `Current session: ${percent}% used · resets ${when}`;
+const SESSION = session('Dec 4, 7:15pm (Europe/Rome)');
 const WINDOWS = [
-  { label: '5 hours', usedPercent: 21, resetAt: '2026-12-04T17:30:00.000Z' },
-  { label: 'Week', usedPercent: 86, resetAt: '2026-12-05T22:00:00.000Z' },
+  { label: '5 hours', usedPercent: 32, resetAt: '2026-12-04T18:15:00.000Z' },
+  { label: 'Week', usedPercent: 63, resetAt: '2026-12-07T20:00:00.000Z' },
 ];
 
-test('parses the verbatim usage result and exposes only quota windows and advice', () => {
+test('parses a synthetic usage result and exposes only quota windows and advice', () => {
   const parsed = parse.parseClaudeUsageText(`Startup warning {details}\n${envelope(SAMPLE)}\n`, NOW);
   assert.deepEqual(Object.keys(parsed), ['windows', 'insights']);
   assert.deepEqual(parsed.windows, WINDOWS);
   const [day, week] = parsed.insights;
-  assert.deepEqual([day.period, day.requests, day.sessions], ['24h', 320, 21]);
-  assert.deepEqual([week.period, week.requests, week.sessions], ['7d', 2639, 138]);
-  assert.deepEqual(day.items.map((item) => item.percent), [58, 57, 43, 25, 24]);
+  assert.deepEqual([day.period, day.requests, day.sessions], ['24h', 137, 12]);
+  assert.deepEqual([week.period, week.requests, week.sessions], ['7d', 924, 54]);
+  assert.deepEqual(day.items.map((item) => item.percent), [47, 42, 36, 19, 12]);
   assert.deepEqual(day.items[0], {
-    percent: 58,
-    text: 'Review sessions active over many hours · whole sessions with requests in 8 or more separate hours',
+    percent: 47,
+    text: 'Review long-running sessions · sessions active across six separate hours',
   });
-  assert.deepEqual(week.items.map((item) => item.percent), [61, 57, 51, 51, 26]);
+  assert.deepEqual(week.items.map((item) => item.percent), [54, 49, 39, 39, 18]);
   assert.deepEqual(day.top, [
-    { label: 'Top skills', text: '/openclaw-skills:memory-archive-audit 7%, /openclaw-skills:redazio-commit-and-pr 1%' },
-    { label: 'Top plugins', text: 'openclaw-skills 8%' },
-    { label: 'Top MCP servers', text: 'openclaw 57%' },
+    { label: 'Top skills', text: '/example-skill-a 4%, /example-skill-b 2%' },
+    { label: 'Top plugins', text: 'example-plugin 6%' },
+    { label: 'Top MCP servers', text: 'example-mcp 42%' },
   ]);
   assert.deepEqual(week.top.map((entry) => entry.label), ['Top skills', 'Top subagents', 'Top plugins', 'Top MCP servers']);
   assert.doesNotMatch(JSON.stringify(parsed), /private-|credential_expires_at|num_turns|modelUsage/);
@@ -90,10 +90,12 @@ test('handles single and per-model windows, clips model names and clamps quota p
   const { windows, insights } = read(`${session('6:30pm', 100)}
 Current week (  ${model}  ): 130% used · resets Dec 5, 11pm (Europe/Rome)
 ${session('6:30pm', -2)}
-Last 24h · 320 requests · 21 sessions
+Last 24h · 137 requests · 12 sessions
   58%  A line outside the advice section`);
   assert.deepEqual(windows.map(({ usedPercent }) => usedPercent), [100, 100, 0]);
   assert.equal(windows[1].label, `Week · ${model.slice(0, 40)}`);
+  assert.equal(windows[1].providerLabel, `Week · ${model}`);
+  assert.equal(Object.keys(windows[1]).includes('providerLabel'), false);
   assert.deepEqual(insights, []);
 });
 
@@ -112,22 +114,32 @@ test('requires a usable quota line in a successful usage or result envelope', ()
   }
 });
 
-test('handles time zones, missing dates, the year boundary and DST', () => {
+test('bounds session and weekly resets and handles time zones, year boundaries and DST', () => {
   const reset = (when, now = NOW) => read(session(when), now).windows[0].resetAt;
+  const week = (when, now = NOW) => read(`Current week (all models): 21% used · resets ${when}`, now).windows[0].resetAt;
   assert.equal(reset('Dec 4, 6:30pm'), null);
   assert.equal(reset('Dec 4, 6:30pm (Europe/Invalid)'), null);
   assert.equal(reset('Dec 4, 7:30pm (PST)'), null);
   assert.equal(reset('Dec 4, 7:30pm (AET)'), null);
   assert.equal(reset('Dec 4, 7:30pm (UTC)'), '2026-12-04T19:30:00.000Z');
-  assert.equal(reset('Dec 13, 6:30pm (Europe/Rome)'), null);
-  assert.equal(reset('Dec 12, 4pm (Europe/Rome)'), '2026-12-12T15:00:00.000Z');
-  assert.equal(reset('Dec 12, 4:01pm (Europe/Rome)'), null);
+  assert.equal(week('Dec 13, 6:30pm (Europe/Rome)'), null);
+  assert.equal(week('Dec 12, 4pm (Europe/Rome)'), '2026-12-12T15:00:00.000Z');
+  assert.equal(week('Dec 12, 4:01pm (Europe/Rome)'), null);
+  assert.equal(reset('8:05pm (UTC)'), '2026-12-04T20:05:00.000Z');
+  assert.equal(reset('8:06pm (UTC)'), null);
   assert.equal(reset('Dec 4, 2pm (Europe/Rome)'), null);
   assert.equal(reset('6:30pm (Europe/Rome)'), '2026-12-04T17:30:00.000Z');
-  assert.equal(reset('6:30pm (Europe/Rome)', Date.parse('2026-12-04T17:30:00Z')), '2026-12-05T17:30:00.000Z');
-  assert.equal(reset('Jan 1, 12am (Asia/Kolkata)', Date.parse('2026-12-31T12:00:00Z')), '2026-12-31T18:30:00.000Z');
+  assert.equal(reset('6pm (Europe/Rome)', Date.parse('2026-12-04T17:00:01Z')), null);
+  assert.equal(week('6pm (Europe/Rome)', Date.parse('2026-12-04T17:00:01Z')), '2026-12-05T17:00:00.000Z');
+  assert.equal(reset('Jan 1, 12am (Asia/Kolkata)', Date.parse('2026-12-31T14:00:00Z')), '2026-12-31T18:30:00.000Z');
   assert.equal(reset('Mar 29, 2:30am (Europe/Rome)', Date.parse('2026-03-28T15:00:00Z')), null);
   assert.equal(reset('Oct 25, 2:30am (Europe/Rome)', Date.parse('2026-10-25T00:45:00Z')), '2026-10-25T01:30:00.000Z');
+});
+
+test('an overflowed usage percentage keeps its display shape but is unverified', () => {
+  const { windows: [window] } = read(session('7:15pm (Europe/Rome)', '9'.repeat(310)));
+  assert.equal(window.unverifiedPercent, true);
+  assert.deepEqual(plain(window), { ...WINDOWS[0], usedPercent: 100 });
 });
 
 test('bounds and cleans advice and ignores unknown lines', () => {
@@ -166,7 +178,7 @@ function evaluate(file, dependencies, globals = {}) {
 }
 
 test('runs the fixed local command with a 70 second host timeout', async () => {
-  assert.equal(parse.CLAUDE_USAGE_COMMAND, 'cd /tmp && timeout 60 /root/.local/bin/claude -p /usage --output-format json 2>&1; true');
+  assert.equal(parse.CLAUDE_USAGE_COMMAND, 'cd /tmp && timeout 60 /root/.local/bin/claude -p /usage --tools "" --strict-mcp-config --setting-sources "" --no-session-persistence --output-format json 2>&1; true');
   assert.doesNotMatch(parse.CLAUDE_USAGE_COMMAND, /\$\{|\$\(|credentials/);
   let output = envelope(SAMPLE);
   const runner = evaluate('lib/claude-probe.ts', {
@@ -189,6 +201,7 @@ test('runs the fixed local command with a 70 second host timeout', async () => {
 function harness({ usage, probe, emails = ['fixture@example.invalid', 'other@example.invalid'] }) {
   const calls = [];
   const clock = { now: Date.parse('2026-12-04T15:00:00Z') };
+  const generation = { current: 0 };
   const FakeDate = class extends Date { static now() { return clock.now; } };
   const real = evaluate('lib/claude-probe.ts', {
     '@/lib/subscription-claude-parse': parse,
@@ -202,13 +215,13 @@ function harness({ usage, probe, emails = ['fixture@example.invalid', 'other@exa
   const logs = [];
   const mod = evaluate('lib/subscription-claude-usage.ts', {
     '@/lib/subscriptions-parse': require('../lib/subscriptions-parse.js'),
-    '@/lib/subscriptions': { subscriptionGeneration: () => 0 },
+    '@/lib/subscriptions': { subscriptionGeneration: () => generation.current },
     '@/lib/subscription-claude': { findClaudeSources: async () => new Map(emails.map((e, n) => [e, `c${n + 1}`])), claudePlanFor: () => 'Pro' },
     '@/lib/subscription-claude-parse': parse,
     '@/lib/claude-probe': probeModule,
   }, { console: { info: (line) => logs.push(line) }, Date: FakeDate });
   const email = emails[0];
-  return { mod, real, calls, logs, clock, email, get: (opts = {}) => mod.getClaudeUsage({ email, ...opts }) };
+  return { mod, real, calls, logs, clock, email, generation, get: (opts = {}) => mod.getClaudeUsage({ email, ...opts }) };
 }
 const flushAll = () => new Promise((resolve) => setImmediate(resolve));
 const sorted = (list) => [...list].sort();
@@ -227,7 +240,7 @@ test('first read: one probe for the terms and /usage for the quotas; then /usage
   assert.ok(h.logs.every((line) => !line.includes('@')), 'no email in logs');
 });
 
-test('a terms-required answer wins over quotas, is asked again on every read, and clears on a probe without it', async () => {
+test('a terms notice wins over quotas and is rechecked at most once a minute on ordinary reads', async () => {
   let haiku = { termsRequired: true };
   const h = harness({ usage: () => read(SAMPLE), probe: () => haiku });
   assert.equal((await h.get()).errors[0].code, 'terms-required');
@@ -237,19 +250,31 @@ test('a terms-required answer wins over quotas, is asked again on every read, an
   assert.equal((await h.get()).errors[0].code, 'terms-required');
   assert.deepEqual(h.calls.splice(0), ['c1:probe'], 'quotas cached, the pending notice asked again');
   haiku = { windows: WINDOWS };
+  h.clock.now += 10_000;
   assert.equal((await h.get({ terms: true })).accounts.length, 1);
   assert.equal(h.real.claudeTermsAnswer(h.email).required, false);
 });
 
 test('a "Check again" whose probe fails is an error, never "accepted"; a marked account stays marked', async () => {
-  let haiku = { failed: true };
-  const h = harness({ usage: () => read(SAMPLE), probe: () => haiku });
+  const h = harness({ usage: () => read(SAMPLE), probe: () => ({ failed: true }) });
   const first = await h.get({ terms: true });
   assert.equal(first.accounts.length, 0);
   assert.equal(first.errors[0].message, 'Could not check the Anthropic terms for this account. Try again.');
   h.real.recordClaudeTerms(h.email, true, h.real.beginClaudeTermsCall());
-  assert.equal((await h.get({ terms: true })).errors[0].code, 'terms-required');
+  assert.deepEqual(plain(await h.get({ terms: true })), plain(first));
+  assert.equal(h.real.claudeTermsAnswer(h.email).required, true);
   assert.equal((await h.get()).errors[0].code, 'terms-required', 'a failed probe never clears the answer');
+});
+
+test('an explicit email with no running source returns a check error', async () => {
+  const h = harness({ emails: [], usage: assert.fail, probe: assert.fail });
+  const email = 'missing@example.invalid';
+  h.real.recordClaudeTerms(email, true, h.real.beginClaudeTermsCall());
+  assert.deepEqual(plain(await h.get({ email, terms: true })), {
+    accounts: [], errors: [{ email, message: h.mod.CLAUDE_TERMS_CHECK_ERROR }],
+  });
+  assert.deepEqual(plain(await h.get({ email })), { accounts: [], errors: [] });
+  assert.deepEqual(h.calls, []);
 });
 
 test('a /usage read pending when a terms answer arrives returns the terms error', async () => {
@@ -279,6 +304,19 @@ test('answers that arrive out of order never overwrite a newer one (probe vs con
   h.real.recordClaudeTerms(h.email, true, newerConnect);
   h.real.recordClaudeTerms(h.email, false, olderConnect);
   assert.equal(h.real.claudeTermsAnswer(h.email).required, true);
+});
+
+test('an older terms notice superseded by a clear register answer returns the check error', async () => {
+  let release;
+  const h = harness({ usage: assert.fail, probe: () => new Promise((resolve) => { release = resolve; }) });
+  const check = h.get({ terms: true });
+  await flushAll();
+  h.real.recordClaudeTerms(h.email, false, h.real.beginClaudeTermsCall());
+  release({ termsRequired: true });
+  assert.deepEqual(plain(await check), {
+    accounts: [], errors: [{ email: h.email, message: h.mod.CLAUDE_TERMS_CHECK_ERROR }],
+  });
+  assert.equal(h.real.claudeTermsAnswer(h.email).required, false);
 });
 
 test('the whole response is assembled after every account answered', async () => {
@@ -315,6 +353,76 @@ test('a terms check answers from the probe alone, without waiting for /usage', a
   assert.equal(usageCalls, 0);
 });
 
+test('a successful terms check repairs failed or absent quotas and preserves local advice', async () => {
+  for (const previous of ['failed', 'absent', 'local']) {
+    let result = { termsRequired: true };
+    const h = harness({
+      usage: () => previous === 'local' ? read(SAMPLE) : { failed: true },
+      probe: () => result,
+    });
+    if (previous !== 'absent') {
+      assert.equal((await h.get()).errors[0].code, 'terms-required');
+      h.clock.now += 10_000;
+    }
+    result = { windows: WINDOWS };
+    const checked = (await h.get({ terms: true })).accounts[0];
+    assert.ok(checked);
+    assert.equal('insights' in checked, false);
+    h.calls.length = 0;
+    h.clock.now += 1000;
+    const cached = (await h.get()).accounts[0];
+    assert.deepEqual(h.calls, []);
+    assert.deepEqual(plain(cached.windows), WINDOWS);
+    if (previous === 'local') assert.deepEqual(plain(cached.insights), read(SAMPLE).insights);
+    else assert.deepEqual(plain(cached), plain(checked));
+  }
+});
+
+test('a terms check started before a subscription change cannot populate its quota cache', async () => {
+  let release;
+  const h = harness({ usage: () => read(SAMPLE), probe: () => new Promise((resolve) => { release = resolve; }) });
+  const check = h.get({ terms: true });
+  await flushAll();
+  h.generation.current++;
+  release({ windows: WINDOWS });
+  assert.equal((await check).accounts.length, 1);
+  assert.deepEqual(plain((await h.get()).accounts[0].insights), read(SAMPLE).insights);
+  assert.deepEqual(h.calls, ['c1:probe', 'c1:usage']);
+});
+
+test('the fallback and pending terms polls share the failed-probe cooldown', async () => {
+  for (const required of [false, true]) {
+    const h = harness({ usage: () => ({ failed: true }), probe: () => ({ failed: true }) });
+    h.real.recordClaudeTerms(h.email, required, h.real.beginClaudeTermsCall());
+    await h.get();
+    h.clock.now += 61_000;
+    const cachedFailure = await h.get({ refresh: true });
+    assert.equal(cachedFailure.errors[0].code, required ? 'terms-required' : undefined);
+    h.clock.now += 118_999;
+    await h.get({ refresh: true });
+    assert.equal(h.calls.filter((call) => call === 'c1:probe').length, 1);
+    h.clock.now++;
+    await h.get({ refresh: true });
+    assert.equal(h.calls.filter((call) => call === 'c1:probe').length, 2);
+  }
+});
+
+test('explicit checks reuse the last result inside ten seconds and can bypass a failed probe cooldown', async () => {
+  let result = { failed: true };
+  const h = harness({ usage: assert.fail, probe: () => result });
+  const failed = await h.get({ terms: true });
+  result = { windows: WINDOWS };
+  h.clock.now += 9999;
+  assert.deepEqual(plain(await h.get({ terms: true })), plain(failed));
+  assert.equal(h.calls.length, 1);
+  h.clock.now++;
+  const checked = await h.get({ terms: true });
+  assert.equal(checked.accounts.length, 1);
+  h.clock.now += 1000;
+  assert.deepEqual(plain(await h.get({ terms: true })), plain(checked));
+  assert.deepEqual(h.calls, ['c1:probe', 'c1:probe']);
+});
+
 test('older Claude Code: a probe answer is reused by the /usage fallback; a failed probe is not retried at once', async () => {
   let haiku = { windows: WINDOWS }; let probes = 0;
   const h = harness({ usage: () => ({ failed: true }), probe: () => { probes++; return haiku; } });
@@ -339,4 +447,25 @@ test('parsing stays bounded on huge outputs', () => {
   const parsed = parse.parseClaudeUsageText(env(rows), NOW);
   assert.ok(parsed.windows.length <= 8);
   assert.ok(Date.now() - started < 300, 'well under the event-loop budget');
+});
+
+test('a terms check never repairs the quota cache with a probe started before a subscription change', async () => {
+  let release;
+  let quota = 3;
+  const h = harness({
+    usage: () => ({ failed: true }),
+    probe: () => new Promise((resolve) => { const q = quota; release = () => resolve({ windows: [{ label: '5 hours', usedPercent: q, resetAt: null }] }); }),
+  });
+  const old = h.get({ terms: true });
+  await flushAll();
+  h.generation.current = 1; // the account moved to another agent meanwhile
+  quota = 74;
+  release();
+  await old;
+  h.clock.now += 11_000;
+  const next = h.get();
+  await flushAll(); await flushAll();
+  release?.();
+  const response = await next;
+  assert.notEqual(response.accounts[0]?.windows[0]?.usedPercent, 3, 'the pre-change probe must not be served from the cache');
 });

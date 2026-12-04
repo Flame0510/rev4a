@@ -135,9 +135,10 @@ A ChatGPT Plus or Pro (Codex) account connected to one agent from the Subscripti
 
 ## Subscription usage pace
 Rev4a compares actual quota use with how much of a five-hour or weekly window has elapsed.
-A positive reserve means the account has used less than expected. A deficit can show as
-**Above pace** or **Runs out** when the current rate is projected to exhaust the window before
-reset. The projection uses recent observations for the same reset when available.
+A positive reserve means the account has used less than expected. **Above pace** indicates
+a deficit of more than five percentage points without a forecast of exhaustion before reset.
+**Runs out** takes priority when the rate predicts exhaustion before reset. The projection
+uses recent observations for the same reset when available.
 
 ## Traefik
 Optional reverse proxy an operator can configure in front of the Rev4a dashboard or an agent's port. Rev4a runs on port 3740 by default. In Domain mode (1.30.0), Rev4a manages a Caddy import and Open uses the agent's HTTPS subdomain. With a direct publish, the Control UI uses its published port.

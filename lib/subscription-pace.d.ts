@@ -22,5 +22,7 @@ export function paceFor(input: {
   resetAt: string | null;
   lengthMs: number | null;
   now: number;
+  /** Epoch milliseconds of the usage observation. Defaults to now. */
+  observedAt?: number;
   samples?: readonly UsagePaceSample[];
 }): UsagePace | null;

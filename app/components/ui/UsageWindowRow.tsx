@@ -41,7 +41,7 @@ export function UsageWindowRow({ window, compact = false, paceTitle, limitMessag
     <div className={compact ? 'usage-window usage-window--compact' : 'usage-window'}>
       <div className="usage-window__title ui-muted">{title}</div>
       <div className="usage-window__bar">
-        <Meter percent={usedPercent} level={level} label={`${title} usage`} />
+        <Meter percent={pct} level={level} label={`${title} usage`} />
         {!atLimit && <PacePill pace={pace} highUsage={highUsage} title={paceTitle} />}
       </div>
       <div className="usage-window__details">

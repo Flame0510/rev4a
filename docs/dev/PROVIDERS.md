@@ -363,16 +363,22 @@ single exec and returns profile metadata. OAuth tokens stay inside the agent.
 Claude subscription usage is read with the local `claude -p /usage --output-format json`
 command in one running connected agent per account. It uses zero plan tokens. Rev4a
 keeps only the parsed quota windows and usage advice from the command's result text.
-The local command cannot see Anthropic's terms notice, so Rev4a uses the token-consuming
-Haiku probe only to check Anthropic's terms notice — on the first read of each account after the dashboard starts, then at most every 30 minutes, on every read while the notice is pending, and for **Check again** — and for the quotas when the local command fails. Connect also uses the Haiku probe to check Anthropic's terms.
+Quota reads and failures are cached for three minutes per account. Anthropic terms answers live
+in a separate in-memory register fed by the token-consuming Haiku probe and the connect
+check. Rev4a uses Haiku on the first read after server start, every 30 minutes after a
+"not required" answer, and at most once per 60 s while a notice is pending. Ordinary reads
+wait three minutes after a failed probe. Haiku also supplies quotas when `/usage` fails.
+**Check again** uses `terms=1` to join an in-flight probe or retry as often as every 10 s
+per account.
 
 ## Subscription usage pace
 
 Rev4a calculates pace for five-hour and weekly windows, including weekly windows for individual
 models. It compares usage with the share of the window elapsed and projects exhaustion using
-average usage since the window started. When history is available, the projection uses the oldest
-sample between 30 minutes and three hours ago for that account and label, with a matching reset
-within 60 seconds. A flat or falling rate has no exhaustion forecast. Usage more than five
+average usage from the window start to the observation. When history is available, the projection
+uses the oldest sample from 30 minutes to three hours before the observation for that account
+and label, with the reset matching within 60 seconds. Expected usage and time remaining use
+the current clock. A flat or falling rate has no exhaustion forecast. Usage more than five
 percentage points below expected shows a reserve. Usage more than five points over expected
 shows above pace. A run-out forecast before reset takes precedence over either verdict. Except at the limit, Rev4a
 suppresses the verdict for the first 10% of a window or below 5% used. When history is unavailable,

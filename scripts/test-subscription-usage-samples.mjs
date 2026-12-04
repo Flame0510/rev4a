@@ -117,6 +117,44 @@ test('prunes only samples older than eight days, leaving existing events alone',
     { count: 100000, first: 1, last: 100000 });
 });
 
+test('samples only finite provider percentages and recognized window labels', (t) => {
+  const { samples, rows } = fixture(t);
+  const { parseUsageStatus } = require('../lib/subscriptions-parse.js');
+  const parsed = parseUsageStatus(JSON.stringify({
+    usage: { providers: [{
+      provider: 'openai', accountEmail: EMAIL, windows: [
+        { label: '5h', usedPercent: null },
+        { label: '5 hours', usedPercent: '7' },
+        { label: 'Week', usedPercent: true },
+        { label: 'Weekly' },
+        { label: 'week · Sonnet 4.5 (+)', usedPercent: 79.5 },
+        { label: 'Week · account@example.invalid', usedPercent: 55 },
+        { label: 'Week · ' + 'a'.repeat(41) + '@example.invalid', usedPercent: 30 },
+        { label: 'Unrecognized', usedPercent: 40 },
+      ],
+    }] },
+  })).accounts[0];
+  assert.deepEqual(JSON.parse(JSON.stringify(parsed.windows.slice(0, 4))), [
+    { label: '5h', usedPercent: 0, resetAt: null },
+    { label: '5 hours', usedPercent: 7, resetAt: null },
+    { label: 'Week', usedPercent: 1, resetAt: null },
+    { label: 'Weekly', usedPercent: 0, resetAt: null },
+  ]);
+  const history = samples();
+  history.recordSamples('openai', parsed);
+  history.recordSamples('anthropic', {
+    ...account,
+    windows: [
+      { label: '5H', usedPercent: 0, resetAt: RESET },
+      { label: 'Week', usedPercent: Infinity, resetAt: RESET },
+      { label: 'Week · ' + 'a'.repeat(41), usedPercent: 10, resetAt: RESET },
+    ],
+  });
+  assert.deepEqual(rows().map(({ label, used_percent }) => [label, used_percent]), [
+    ['5H', 0], ['week · Sonnet 4.5 (+)', 79.5],
+  ]);
+});
+
 test('a history read error returns no samples, logs once, and recovers after retry', (t) => {
   const { samples, db, clock, warnings } = fixture(t, 'DELETE');
   const history = samples();
@@ -165,12 +203,13 @@ test('the usage route samples fresh successful reads, preserves cache hits and p
   };
   const parse = require('../lib/subscriptions-parse.js');
   let openaiWindows = account.windows;
+  let openaiEmail = EMAIL;
   const openai = load('lib/subscription-usage.ts', {
     '@/lib/subscriptions': subscriptions,
     '@/lib/subscriptions-parse': parse,
     '@/lib/gateway-cli': { gatewayCliArgv: (argv) => argv },
     '@/lib/docker-exec': { dockerExec: async () => openaiWindows ? JSON.stringify({
-      usage: { providers: [{ provider: 'openai', accountEmail: EMAIL, windows: openaiWindows }] },
+      usage: { providers: [{ provider: 'openai', accountEmail: openaiEmail, windows: openaiWindows }] },
     }) : '' },
   }, globals);
   let claudeWindow = { ...account.windows[0], label: '5 hours' };
@@ -210,6 +249,8 @@ test('the usage route samples fresh successful reads, preserves cache hits and p
   const first = (await read('openai')).accounts[0];
   assert.equal(first.windows[0].pace.basis, 'linear');
   assert.equal(first.windows[1].pace, null);
+  assert.equal(first.updatedAt, null);
+  assert.equal('observedAt' in first, false);
   await Promise.all([read('anthropic'), read('anthropic')]);
   await Promise.all([read('openai'), read('anthropic')]);
   assert.deepEqual(sampleCalls, ['openai', 'anthropic']);
@@ -250,7 +291,74 @@ test('the usage route samples fresh successful reads, preserves cache hits and p
   assert.equal(rows().length, 4);
 
   probe = { windows: [claudeWindow] };
+  clock.now += 10_000;
   assert.equal((await read('anthropic', '&terms=1')).accounts.length, 1);
   assert.deepEqual(sampleCalls, ['anthropic']);
   assert.equal(rows().length, 5);
+
+  openaiEmail = 'different@example.invalid';
+  openaiWindows = account.windows;
+  const relabelled = (await read('openai', '&refresh=1')).accounts[0];
+  assert.equal(relabelled.email, EMAIL);
+  assert.deepEqual(sampleCalls, ['anthropic'], 'the single-account fallback remains display-only');
+  assert.equal(rows().length, 5);
+});
+
+test('the usage route looks up history at observation time and refuses cross-site terms checks', async () => {
+  let now = START;
+  const calls = [];
+  const { GET } = load('app/api/subscriptions/usage/route.ts', {
+    'next/server': require('next/server'),
+    '@/lib/rev4a-auth': { requireAuthJWT: async () => null },
+    '@/lib/subscriptions': { SubscriptionError: class extends Error {} },
+    '@/lib/subscription-usage': { getSubscriptionUsage: assert.fail },
+    '@/lib/subscription-claude-usage': {
+      getClaudeUsage: async (opts) => {
+        calls.push(opts);
+        return { accounts: [{ ...account, updatedAt: new Date(START).toISOString() }], errors: [] };
+      },
+    },
+    '@/lib/subscription-providers': { providerFromParam: (id) => ({ id, hasUsage: true }) },
+    '@/lib/subscription-pace': pace,
+    '@/lib/subscription-usage-samples': {
+      recordSamples: assert.fail,
+      recentSamples: (_provider, _email, _label, since) => {
+        assert.equal(since, START - 3 * HOUR);
+        return [{ ts: START - 3 * HOUR, resetAt: Date.parse(RESET), usedPercent: 5 }];
+      },
+    },
+  }, { Date: class extends Date { static now() { return now; } }, URL });
+  const url = 'http://localhost/api/subscriptions/usage?provider=anthropic';
+  const crossSite = { headers: { 'Sec-Fetch-Site': 'cross-site' } };
+  const refused = await GET(new Request(url + '&terms=1', crossSite));
+  assert.equal(refused.status, 403);
+  assert.deepEqual(await refused.json(), { error: 'Cross-site request refused' });
+  assert.equal(calls.length, 0);
+
+  for (const [suffix, init] of [['', crossSite], ['&terms=1', undefined], ['&terms=1', { headers: { 'Sec-Fetch-Site': 'same-origin' } }]]) {
+    const response = await GET(new Request(url + suffix, init));
+    assert.equal(response.status, 200);
+    assert.equal((await response.json()).accounts[0].windows[0].pace.basis, 'recent');
+    now += 60_000;
+  }
+  assert.deepEqual(calls.map(({ terms }) => terms), [false, true, true]);
+});
+
+test('a malformed percentage drops only its own window; a clipped label is never sampled', (t) => {
+  const { samples, rows } = fixture(t);
+  const { parseUsageStatus } = require('../lib/subscriptions-parse.js');
+  const parsed = parseUsageStatus(JSON.stringify({
+    usage: { providers: [{
+      provider: 'openai', accountEmail: EMAIL, windows: [
+        { label: '5h', usedPercent: { toString: null } },
+        { label: 'Week', usedPercent: 43 },
+        { label: 'Week · ' + 'b'.repeat(40) + 'X', usedPercent: 10 },
+        { label: 'Week · ' + 'b'.repeat(40) + 'Y', usedPercent: 38 },
+      ],
+    }] },
+  })).accounts[0];
+  assert.equal(parsed.windows.length, 4);
+  assert.equal(parsed.windows[1].usedPercent, 43);
+  samples().recordSamples('openai', parsed);
+  assert.deepEqual(rows().map(({ label, used_percent }) => [label, used_percent]), [['Week', 43]]);
 });

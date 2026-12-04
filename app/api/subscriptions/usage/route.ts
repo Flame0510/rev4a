@@ -1,5 +1,5 @@
 /**
- * GET /api/subscriptions/usage[?email=<account>][&refresh=1][&provider=<id>]
+ * GET /api/subscriptions/usage[?email=<account>][&refresh=1][&provider=<id>][&terms=1]
  *
  * `{ accounts: [{ email, plan, windows: [{ label, usedPercent, resetAt, pace }], updatedAt }], errors: [{ email, message, code? }] }`:
  * The quota belongs to the account and is shared by every agent signed in with it and the owner's
@@ -31,24 +31,32 @@ export async function GET(request: Request): Promise<NextResponse> {
   if (denied) return denied as any;
   try {
     const params = new URL(request.url).searchParams;
+    const terms = params.get('terms') === '1';
+    if (terms && request.headers.get('Sec-Fetch-Site') === 'cross-site') {
+      return NextResponse.json({ error: 'Cross-site request refused' }, { status: 403, headers: NO_STORE });
+    }
     const provider = providerFromParam(params.get('provider'));
     if (!provider) return NextResponse.json({ error: 'Unknown subscription provider' }, { status: 400, headers: NO_STORE });
     if (!provider.hasUsage) return NextResponse.json({ error: 'This subscription provider has no usage limits' }, { status: 400, headers: NO_STORE });
     const email = params.get('email')?.trim() || null;
     if (email && email.length > 200) return NextResponse.json({ error: 'Invalid email' }, { status: 400, headers: NO_STORE });
-    const opts = { email, refresh: params.get('refresh') === '1', terms: params.get('terms') === '1' };
+    const opts = { email, refresh: params.get('refresh') === '1', terms };
     const usage = await (provider.id === 'anthropic' ? getClaudeUsage(opts, recordSamples) : getSubscriptionUsage(opts, recordSamples));
     const now = Date.now();
-    const accounts = usage.accounts.map((account) => ({
-      ...account,
-      windows: account.windows.map((window) => {
-        const lengthMs = windowLengthMs(window.label);
-        const samples = account.email && lengthMs !== null && window.resetAt !== null
-          ? recentSamples(provider.id, account.email, window.label, now - RECENT_LOOKBACK_MS)
-          : [];
-        return { ...window, pace: paceFor({ ...window, lengthMs, now, samples }) };
-      }),
-    }));
+    const accounts = usage.accounts.map((account) => {
+      const updatedAt = Date.parse(account.updatedAt ?? '');
+      const observedAt = Math.min(account.observedAt ?? (Number.isFinite(updatedAt) ? updatedAt : now), now);
+      return {
+        ...account,
+        windows: account.windows.map((window) => {
+          const lengthMs = windowLengthMs(window.label);
+          const samples = account.email && lengthMs !== null && window.resetAt !== null
+            ? recentSamples(provider.id, account.email, window.label, observedAt - RECENT_LOOKBACK_MS)
+            : [];
+          return { ...window, pace: paceFor({ ...window, lengthMs, now, observedAt, samples }) };
+        }),
+      };
+    });
     return NextResponse.json({ ...usage, accounts }, { headers: NO_STORE });
   } catch (e) {
     if (e instanceof SubscriptionError) return NextResponse.json({ error: e.message }, { status: e.status, headers: NO_STORE });

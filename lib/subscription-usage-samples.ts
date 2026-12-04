@@ -7,6 +7,7 @@ import type { UsageAccount } from './subscriptions-parse';
 const SAMPLE_INTERVAL_MS = 5 * 60_000;
 const RETENTION_MS = 8 * 24 * 60 * 60_000;
 const RETRY_MS = 60_000;
+const SAMPLE_LABEL = /^(5h|5 hours|week|weekly|week · [A-Za-z0-9 .()+-]{1,40})$/i;
 const SCHEMA = `
   CREATE TABLE IF NOT EXISTS subscription_usage_samples (
     provider TEXT NOT NULL,
@@ -54,7 +55,11 @@ function withSamplesDb<T>(fallback: T, operation: (db: Database.Database) => T):
 }
 
 export function recordSamples(provider: string, account: UsageAccount, ts = Date.now()): void {
-  if (!account.email || !account.windows.length) return;
+  if (!account.email || !Number.isFinite(ts)) return;
+  // A clipped label (providerLabel set) could collide with another window's: never sampled.
+  const windows = account.windows.filter(({ unverifiedPercent, usedPercent, label, providerLabel }) =>
+    !unverifiedPercent && Number.isFinite(usedPercent) && providerLabel === undefined && SAMPLE_LABEL.test(label));
+  if (!windows.length) return;
   const hash = accountHash(account.email);
   const now = Date.now();
   withSamplesDb(undefined, (db) => {
@@ -68,7 +73,7 @@ export function recordSamples(provider: string, account: UsageAccount, ts = Date
     `);
     const prune = db.prepare('DELETE FROM subscription_usage_samples WHERE ts < ?');
     db.transaction(() => {
-      for (const window of account.windows) {
+      for (const window of windows) {
         const reset = window.resetAt === null ? NaN : Date.parse(window.resetAt);
         insert.run({
           provider, account: hash, label: window.label, usedPercent: window.usedPercent,
@@ -81,6 +86,7 @@ export function recordSamples(provider: string, account: UsageAccount, ts = Date
 }
 
 export function recentSamples(provider: string, email: string, label: string, since: number): UsagePaceSample[] {
+  if (!SAMPLE_LABEL.test(label)) return [];
   // WAL can serve readable history even while another connection has the write lock.
   return withSamplesDb<UsagePaceSample[]>([], (db) => db.prepare(`
     SELECT ts, reset_at AS resetAt, used_percent AS usedPercent

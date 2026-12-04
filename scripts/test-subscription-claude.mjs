@@ -984,7 +984,7 @@ const eventWith = (five, seven) => JSON.stringify({
 test('usage: the exact event among other stream-json lines gives both windows', () => {
   assert.deepEqual(claude.parseClaudeUsageEvent(stream(EVENT)), [
     { label: '5 hours', usedPercent: 16, resetAt: new Date(1794671400 * 1000).toISOString() },
-    { label: 'Week', usedPercent: 14, resetAt: new Date(1795190400 * 1000).toISOString() },
+    { label: 'Week', usedPercent: 0.14 * 100, resetAt: new Date(1795190400 * 1000).toISOString() },
   ]);
 });
 
@@ -994,6 +994,8 @@ test('usage: 0, 1, 1.5 and -0.2 are clamped to 0..100', () => {
   assert.equal(p(1), 100);
   assert.equal(p(1.5), 100);
   assert.equal(p(-0.2), 0);
+  assert.equal(p(0.795), 79.5);
+  assert.equal(p(0.995), 99.5);
 });
 
 test('usage: a missing or non-finite utilization leaves the window out', () => {
@@ -1021,16 +1023,21 @@ test('usage: only the three known fields come back, nothing else from the stream
 
 test('usage: the probe is the fixed command, with no input in it and no credential read', () => {
   assert.match(claude.CLAUDE_USAGE_PROBE, /^cd \/tmp && timeout 60 \/root\/\.local\/bin\/claude -p "\." --model haiku /);
-  assert.match(claude.CLAUDE_USAGE_PROBE, /--tools "" --strict-mcp-config --setting-sources "" --no-session-persistence --output-format stream-json --verbose 2>&1; true$/);
+  const reportExit = 'printf "\\nrev4a-exit=%s\\n" "$?"';
+  assert.ok(claude.CLAUDE_USAGE_PROBE.endsWith(
+    '--tools "" --strict-mcp-config --setting-sources "" --no-session-persistence --output-format stream-json --verbose 2>&1; ' + reportExit,
+  ));
   // A call refused at the limit exits 1 but prints the event: the shell must not turn it into a failed exec.
-  const refused = execFileSync('sh', ['-c', 'printf %s\\\\n ' + JSON.stringify(JSON.stringify({ type: 'rate_limit_event', rate_limit_info: { status: 'rejected', unifiedWindows: { five_hour: { utilization: 1, resetsAt: 1794671400, status: 'rejected' } } } })) + '; false; true'], { encoding: 'utf8' });
+  const refusedEvent = JSON.stringify({ type: 'rate_limit_event', rate_limit_info: { status: 'rejected', unifiedWindows: { five_hour: { utilization: 1, resetsAt: 1794671400, status: 'rejected' } } } });
+  const refused = execFileSync('sh', ['-c', 'printf \'%s\' "$1"; false; ' + reportExit, 'probe-fixture', refusedEvent], { encoding: 'utf8' });
+  assert.match(refused, /\nrev4a-exit=1\n$/);
   assert.deepEqual(claude.parseClaudeUsageEvent(refused).map((w) => w.usedPercent), [100]);
   // A first event without windows does not hide a later good one; a reset time in milliseconds is dropped.
   const twoEvents = [
     JSON.stringify({ type: 'rate_limit_event', rate_limit_info: { status: 'allowed' } }),
     JSON.stringify({ type: 'rate_limit_event', rate_limit_info: { unifiedWindows: { seven_day: { utilization: 0.14, resetsAt: 1795190400000 } } } }),
   ].join('\n');
-  assert.deepEqual(claude.parseClaudeUsageEvent(twoEvents), [{ label: 'Week', usedPercent: 14, resetAt: null }]);
+  assert.deepEqual(claude.parseClaudeUsageEvent(twoEvents), [{ label: 'Week', usedPercent: 0.14 * 100, resetAt: null }]);
   assert.equal(/credentials|\$\{|\$\(/.test(claude.CLAUDE_USAGE_PROBE), false);
 });
 
