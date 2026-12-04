@@ -43,6 +43,8 @@ interface QuotaRead {
 interface Entry {
   at: number;
   result: Quotas;
+  /** The subscription generation of the read: an entry from before a connect or disconnect is never used. */
+  gen: number;
 }
 interface ProbeRead {
   /** The subscription generation when the probe started: an older probe never feeds the quota cache. */
@@ -103,7 +105,9 @@ function probeOnce(container: string, email: string, fresh: boolean, gen: number
         else lastProbe().delete(other);
       }
       if (!newer) lastProbe().set(key, read);
-      if (!('failed' in result)) recordClaudeTerms(email, 'termsRequired' in result, seq, read.at);
+      // Only a probe of the current generation (the agent the account is on now) may answer for the
+      // account: a probe of the previous agent finishing late must not set or clear its terms notice.
+      if (!('failed' in result) && gen === subscriptionGeneration()) recordClaudeTerms(email, 'termsRequired' in result, seq, read.at);
       return read;
     })
     .finally(() => { probes().delete(key); });
@@ -134,8 +138,14 @@ async function readQuotas(container: string, email: string, gen: number): Promis
   return { error: { email, message: CLAUDE_USAGE_ERROR } };
 }
 
+/** The cached quotas of an account, only when they were read in this generation. */
+function cachedFor(email: string, gen: number): Entry | undefined {
+  const entry = cache().get(email);
+  return entry && entry.gen === gen ? entry : undefined;
+}
+
 function quotasFor(email: string, container: string, refresh: boolean, gen: number, recordSamples?: UsageSampleRecorder): Promise<QuotaRead> {
-  const hit = cache().get(email);
+  const hit = cachedFor(email, gen);
   if (hit?.result && usageCacheAction(hit, Date.now(), refresh, TTL_MS) === 'use') return Promise.resolve({ quotas: hit.result });
   const key = `${email}\u0000${gen}`;
   const pending = inflight().get(key);
@@ -143,13 +153,13 @@ function quotasFor(email: string, container: string, refresh: boolean, gen: numb
   const p = readQuotas(container, email, gen)
     .then((quotas): QuotaRead => {
       if (subscriptionGeneration() !== gen) return { quotas };
-      const current = cache().get(email);
+      const current = cachedFor(email, gen);
       // A concurrent terms check can repair the cache while this quota read is in flight.
       if ('error' in quotas && current && current !== hit && 'account' in current.result) {
         return { quotas: current.result };
       }
       const at = Date.now();
-      cache().set(email, { at, result: quotas });
+      cache().set(email, { at, result: quotas, gen });
       if (!recordSamples || !('account' in quotas)) return { quotas };
 
       // The final terms check can still reject these quotas. Record once if a caller can use them.
@@ -189,9 +199,9 @@ export async function getClaudeUsage(opts: { email?: string | null; refresh?: bo
         if (termsCheck) {
           const probe = await probeOnce(container, email, true, gen);
           const quotas = termsCheckResult(email, probe);
-          const current = cache().get(email);
+          const current = cachedFor(email, gen);
           if ('account' in quotas && subscriptionGeneration() === gen && (!current || 'error' in current.result)) {
-            cache().set(email, { at: probe.at, result: quotas });
+            cache().set(email, { at: probe.at, result: quotas, gen });
           }
           const recordFreshUsage = 'account' in quotas && recordSamples
             ? () => { if (subscriptionGeneration() === gen) recordSamples('anthropic', quotas.account, probe.at); }

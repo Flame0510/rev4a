@@ -379,15 +379,18 @@ test('a successful terms check repairs failed or absent quotas and preserves loc
 });
 
 test('a terms check started before a subscription change cannot populate its quota cache', async () => {
-  let release;
-  const h = harness({ usage: () => read(SAMPLE), probe: () => new Promise((resolve) => { release = resolve; }) });
+  let release; let probes = 0;
+  const h = harness({ usage: () => read(SAMPLE), probe: () => (++probes === 1 ? new Promise((resolve) => { release = resolve; }) : { windows: WINDOWS }) });
   const check = h.get({ terms: true });
   await flushAll();
   h.generation.current++;
   release({ windows: WINDOWS });
   assert.equal((await check).accounts.length, 1);
+  // The old probe answered for the previous agent: the register ignores it, so the next read asks the
+  // current agent with a real call, and reads its quotas from /usage (with advice), not the old probe.
+  assert.equal(h.real.claudeTermsAnswer(h.email), null);
   assert.deepEqual(plain((await h.get()).accounts[0].insights), read(SAMPLE).insights);
-  assert.deepEqual(h.calls, ['c1:probe', 'c1:usage']);
+  assert.deepEqual(sorted(h.calls), ['c1:probe', 'c1:probe', 'c1:usage']);
 });
 
 test('the fallback and pending terms polls share the failed-probe cooldown', async () => {
@@ -487,4 +490,13 @@ test('a late probe of an older generation never overwrites the current probe coo
   h.clock.now += 1;
   await h.get({ terms: true });
   assert.equal(probes, 2, 'the current generation still reuses its own probe inside 10 s');
+});
+
+test('after a subscription change, quotas cached for the previous agent are never served', async () => {
+  let quota = 3;
+  const h = harness({ usage: () => ({ windows: [{ label: '5 hours', usedPercent: quota, resetAt: null }], insights: [] }), probe: () => ({ windows: WINDOWS }) });
+  assert.equal((await h.get()).accounts[0].windows[0].usedPercent, 3);
+  h.generation.current++;
+  quota = 74;
+  assert.equal((await h.get()).accounts[0].windows[0].usedPercent, 74, 'the new generation reads the current agent');
 });

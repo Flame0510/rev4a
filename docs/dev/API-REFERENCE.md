@@ -3731,8 +3731,9 @@ or `recent`. The rate uses the observation time (`updatedAt`, or the server read
 unavailable), while elapsed time for `expectedPercent` and time left use the response clock.
 See [Provider usage pace](PROVIDERS.md#subscription-usage-pace).
 Usage is read from one running connected agent per account with a known email. Both providers cache results and
-account errors for 3 minutes and share concurrent reads for the same account. Connect and
-disconnect leave the usage cache in place. Account failures are entries in `errors`.
+account errors for 3 minutes and share concurrent reads for the same account. ChatGPT keeps its usage
+cache across a connect or disconnect; Claude does not reuse quotas, probe results or terms answers from
+before one (the next read asks the agent the account is on now). Account failures are entries in `errors`.
 
 - **ChatGPT** reads `openclaw status --usage --json` with an in-container `timeout 120`
   (11 to 50 s on a slow host). Labels are OpenClaw's own, such as "5h" and "Week".
