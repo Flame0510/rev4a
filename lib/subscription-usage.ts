@@ -15,6 +15,7 @@ import { dockerExec } from '@/lib/docker-exec';
 import { gatewayCliArgv } from '@/lib/gateway-cli';
 import { parseUsageStatus, usageCacheAction, type UsageAccount } from '@/lib/subscriptions-parse';
 import { findAccountSources, subscriptionGeneration } from '@/lib/subscriptions';
+import type { recordSamples as saveSamples } from '@/lib/subscription-usage-samples';
 
 const TTL_MS = 3 * 60_000;
 const IN_CONTAINER_TIMEOUT_S = 120;
@@ -30,6 +31,8 @@ export interface SubscriptionUsage {
   accounts: UsageAccount[];
   errors: UsageError[];
 }
+
+export type UsageSampleRecorder = typeof saveSamples;
 
 interface Entry {
   at: number;
@@ -59,7 +62,7 @@ async function readUsage(container: string, email: string): Promise<UsageAccount
   return { ...account, email };
 }
 
-function usageFor(email: string, container: string, refresh: boolean): Promise<UsageAccount> {
+function usageFor(email: string, container: string, refresh: boolean, recordSamples?: UsageSampleRecorder): Promise<UsageAccount> {
   const hit = cache().get(email);
   if (hit && usageCacheAction(hit, Date.now(), refresh, TTL_MS) === 'use') {
     return hit.account ? Promise.resolve(hit.account) : Promise.reject(new Error('usage read failed recently'));
@@ -69,7 +72,11 @@ function usageFor(email: string, container: string, refresh: boolean): Promise<U
   const gen = subscriptionGeneration();
   const p = readUsage(container, email)
     .then((account) => {
-      if (subscriptionGeneration() === gen) cache().set(email, { at: Date.now(), account });
+      if (subscriptionGeneration() === gen) {
+        const at = Date.now();
+        cache().set(email, { at, account });
+        recordSamples?.('openai', account, at);
+      }
       return account;
     })
     .catch((e: unknown) => {
@@ -92,13 +99,13 @@ async function findSources(only: string | null): Promise<Map<string, { container
   return sources;
 }
 
-export async function getSubscriptionUsage(opts: { email?: string | null; refresh?: boolean } = {}): Promise<SubscriptionUsage> {
+export async function getSubscriptionUsage(opts: { email?: string | null; refresh?: boolean } = {}, recordSamples?: UsageSampleRecorder): Promise<SubscriptionUsage> {
   const sources = await findSources(opts.email ?? null);
   const accounts: UsageAccount[] = [];
   const errors: UsageError[] = [];
   await Promise.all([...sources].map(async ([email, src]) => {
     try {
-      accounts.push(await usageFor(email, src.container, !!opts.refresh));
+      accounts.push(await usageFor(email, src.container, !!opts.refresh, recordSamples));
     } catch {
       errors.push({ email, message: `Could not read the usage from ${src.name}` });
     }

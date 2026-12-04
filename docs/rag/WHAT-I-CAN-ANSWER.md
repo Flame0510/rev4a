@@ -1,6 +1,6 @@
 # What PULSE Can Answer
 
-> **Last updated:** 2026-11-30
+> **Last updated:** 2026-12-04
 
 PULSE is the in-dashboard AI concierge for Rev4a. This document defines what she can and cannot answer.
 
@@ -78,6 +78,7 @@ ChatGPT or Claude subscriptions without a Gateway key.
 - "How do I update an agent to a newer OpenClaw version, and how do I go back?"
 - "How do I register a new provider via OAuth?" — Gateway provider OAuth is not supported; the unused endpoint was removed. Add providers by pasting an API key on the Gateway page (`/gateway`). To connect a ChatGPT Plus or Pro account to an agent, use the separate Subscriptions page (`/subscriptions`); that device-code login stays inside the agent. The same page connects a Claude Pro/Max plan through Claude Code (Experimental), with a guided sign-in.
 - "How much of my ChatGPT quota is left?" — Open the Subscriptions page (`/subscriptions`): at the top of "ChatGPT (Codex)" each connected account shows its 5-hour and weekly usage with the reset times (Refresh re-reads it; it is cached for 3 minutes). The agent panel's MODEL section shows the same as "5h 86% left · week 98% left". The quota is the account's, shared by all agents signed in with it and your own Codex use.
+- "Will my ChatGPT or Claude quota run out before reset?" The Dashboard's **Subscriptions** section and the Subscriptions page show each window's pace. **Runs out** gives the estimated time and how far it is before the reset. **Reserve** means you are using less quota than expected for this point in the window. A warning pill appears from 80% used up to the limit, where the window says **Limit reached**.
 - "What is using my Claude plan?" — On the Subscriptions page (`/subscriptions`), open **What is using your plan** below the Claude account's usage limits when it is available. The estimates come from Claude Code sessions on the source agent's machine and the shares overlap. The page also shows per-model weekly limits when Claude Code reports them.
 - "How do I manage agent model fallbacks?"
 - "How do I use my ChatGPT subscription in an agent?" — Open the Subscriptions page (`/subscriptions`), open "ChatGPT (Codex)", press Connect on the agent, open the link, enter the code with your ChatGPT account, then Rev4a automatically sets a subscription model if the agent has no primary or fallbacks. To pick a primary or fallback manually, use the agent panel's MODEL section (subscription models appear next to the Rev4a proxy models). If no fallback is set, the previous model is pre-filled as the first fallback and is used when the subscription reaches its usage limit. Disconnect on the Subscriptions page signs the account out. The agent goes back to a configured fallback of another provider or its Rev4a model. When that subscription supplies the primary model and there is neither, the model is cleared; a primary from another source is kept and the agent shows "No model" until you set one.

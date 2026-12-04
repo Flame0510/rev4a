@@ -1,6 +1,6 @@
 # Rev4a — Database Reference
 
-> **Last updated:** 2026-11-18
+> **Last updated:** 2026-12-04
 
 Rev4a keeps four SQLite files in WAL mode, by default all in the data directory's `data/`:
 `events.db` (events and the agents' sessions, below), `metrics.db` (machine and container metrics, see
@@ -22,12 +22,34 @@ PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
 ```
 
-- The daemon writes; the Next.js API routes open read-only connections
+- The daemon writes events and sessions. Next.js routes use read-only connections for those reads
+  and writable connections for their own tables, including subscription usage samples.
 - `events.db`: `PRAGMA wal_checkpoint(PASSIVE)` after each daemon poll cycle, `FULL` every 10
 - `metrics.db`, `costs.db`: SQLite's automatic checkpoint (every 1000 pages) — no explicit one
 - WAL files (`*.db-shm`, `*.db-wal`) — do not delete while the daemon is running
 
 ## Tables
+
+### `subscription_usage_samples` — subscription quota history
+
+The Next.js usage route opens `events.db` through `lib/subscription-usage-samples.ts`. On open it
+creates this table and its indexes if needed.
+
+| Column | Type | Value |
+|---|---|---|
+| `provider` | `TEXT NOT NULL` | Subscription provider ID |
+| `account` | `TEXT NOT NULL` | SHA-256 hex of the lowercased account email |
+| `label` | `TEXT NOT NULL` | Provider's window label |
+| `reset_at` | `INTEGER` | Window reset in Unix milliseconds, or null |
+| `used_percent` | `REAL NOT NULL` | Percentage of the window used |
+| `ts` | `INTEGER NOT NULL` | Observation time in Unix milliseconds |
+
+The `(provider, account, label, ts)` index serves per-window lookups. A separate `ts` index serves
+retention. Each successful fresh usage read inserts at most one sample per provider, account and label
+every five minutes. The same transaction removes sample rows older than eight days. Failed provider
+reads and cache hits write no samples. The table and its diagnostic log omit raw emails. A SQLite read
+or write error falls back to linear pace. History retries after a minute and logs the SQLite failure
+once per process. A history read that succeeds during a WAL write can still supply the recent rate.
 
 ### `events` — lifecycle events
 

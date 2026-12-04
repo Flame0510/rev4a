@@ -8,15 +8,14 @@
  * the server. The provider picks the usage route's `provider` parameter.
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
-
-/** How often the usage refreshes by itself while the page is visible. */
-const AUTO_REFRESH_MS = 60_000;
-import { Accordion, Button, Meter } from '@/app/components/ui';
+import { Accordion, Button, UsageWindowRow } from '@/app/components/ui';
 import { DEFAULT_SUBSCRIPTION_PROVIDER, type SubscriptionProvider } from '@/lib/subscription-providers';
 import { getProviderCopy } from './providers';
 import { Skeleton } from '@/app/components/Skeleton';
-import { agoText, formatReset, reachedWindow, usageTone, windowTitle, useClaudeTermsAutoCheck, type UsageAccount, type UsageResponse } from './usage';
+import { agoText, formatReset, reachedWindow, usagePaceTitle, useClaudeTermsAutoCheck, type UsageAccount, type UsageResponse } from './usage';
 
+/** How often the usage refreshes by itself while the page is visible. */
+const AUTO_REFRESH_MS = 60_000;
 const DIM = 'var(--text-dim, #888)';
 
 export default function UsageBlock({ provider, emails, fallbackName }: {
@@ -124,7 +123,7 @@ export default function UsageBlock({ provider, emails, fallbackName }: {
         </div>
       )}
       {shown.map((a) => (
-        <AccountUsage key={a.email} account={a} reachedText={getProviderCopy(provider.id)?.usageReached ?? ''} fallbackName={fallbackName} refreshing={refreshingKey === a.email} disabled={loading || refreshingKey !== null} onRefresh={() => { void load(a.email); }} />
+        <AccountUsage key={a.email} account={a} provider={provider.id} reachedText={getProviderCopy(provider.id)?.usageReached ?? ''} fallbackName={fallbackName} refreshing={refreshingKey === a.email} disabled={loading || refreshingKey !== null} onRefresh={() => { void load(a.email); }} />
       ))}
       {errors.map((e) => (
         <div key={e.email ?? e.message} style={{ fontSize: 12, color: 'var(--red)' }}>
@@ -158,10 +157,11 @@ function TermsActions({ email, load, isBusy, checking, disabled }: {
   );
 }
 
-function AccountUsage({ account, reachedText, fallbackName, refreshing, disabled, onRefresh }: {
+function AccountUsage({ account, provider, reachedText, fallbackName, refreshing, disabled, onRefresh }: {
   /** The provider's sentence for a full window (from the copy map). */
   reachedText: string;
   account: UsageAccount;
+  provider: SubscriptionProvider['id'];
   fallbackName: string | null;
   refreshing: boolean;
   /** Another account's Refresh is running. */
@@ -169,10 +169,14 @@ function AccountUsage({ account, reachedText, fallbackName, refreshing, disabled
   onRefresh: () => void;
 }) {
   const reached = reachedWindow(account.windows);
+  const reachedReset = reached && formatReset(reached.resetAt);
+  const limitMessage = reached && reachedText
+    ? `${reachedText}${fallbackName ? ` (${fallbackName})` : ''}${reachedReset ? ` until ${reachedReset}` : ''}.`
+    : undefined;
   return (
     <div style={{ border: '1px solid var(--border)', padding: '10px 12px', display: 'flex', flexDirection: 'column', gap: 10 }}>
       <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', justifyContent: 'space-between' }}>
-        <div style={{ fontSize: 12, fontWeight: 600 }}>{account.email}{account.plan ? ` · ${account.plan}` : ''}</div>
+        <div style={{ fontSize: 12, fontWeight: 600, overflowWrap: 'anywhere' }}>{account.email}{account.plan ? ` · ${account.plan}` : ''}</div>
         <div style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
           <span style={{ fontSize: 11, color: DIM }}>{agoText(account.updatedAt)}</span>
           <Button type="button" variant="secondary" size="sm" loading={refreshing} disabled={disabled} onClick={onRefresh}>
@@ -180,23 +184,9 @@ function AccountUsage({ account, reachedText, fallbackName, refreshing, disabled
           </Button>
         </div>
       </div>
-      {account.windows.map((w) => {
-        const reset = formatReset(w.resetAt);
-        const pct = Math.round(w.usedPercent);
-        return (
-          <div key={w.label} style={{ display: 'grid', gap: 4 }}>
-            <div style={{ fontSize: 11, color: DIM }}>{windowTitle(w.label)}</div>
-            <Meter percent={w.usedPercent} level={usageTone(w.usedPercent)} label={`${windowTitle(w.label)} usage`} />
-            <div style={{ fontSize: 11 }}>{pct}% used{reset ? ` · resets ${/^\d/.test(reset) ? 'at ' : ''}${reset}` : ''}</div>
-          </div>
-        );
-      })}
-      {reached && (
-        <div style={{ fontSize: 12, color: 'var(--red)' }}>
-          {reachedText}{fallbackName ? ` (${fallbackName})` : ''}
-          {formatReset(reached.resetAt) ? ` until ${formatReset(reached.resetAt)}` : ''}.
-        </div>
-      )}
+      {account.windows.map((window) => (
+        <UsageWindowRow key={window.label} window={window} paceTitle={usagePaceTitle(provider, window.label)} limitMessage={window === reached ? limitMessage : undefined} />
+      ))}
       {!!account.insights?.length && <UsageInsights insights={account.insights} />}
     </div>
   );

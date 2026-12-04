@@ -1,6 +1,6 @@
 # Data Freshness in Rev4a
 
-> **Last updated:** 2026-11-18
+> **Last updated:** 2026-12-04
 
 Understanding how current the data in Rev4a is — and what is truly real-time vs. periodically updated.
 
@@ -146,6 +146,13 @@ the agent's detail panel on the Agents page.
 
 **Refresh**, **Check again** and the automatic checks after **Open claude.ai** bypass the
 usage cache for that account with `refresh=1`.
+
+The dashboard's **Subscriptions** section refreshes every three minutes while visible and when
+you return to the tab. It shows accounts with a known email and usage from a running agent.
+The usage API recalculates pace at response time. Successful provider
+reads can add one sample per window every five minutes and keep eight days of history. A run-out
+estimate can use samples up to three hours old from the same reset. Until enough history exists,
+Rev4a estimates the rate from the full time elapsed in the window.
 
 ## Agent base image
 

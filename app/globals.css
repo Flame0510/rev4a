@@ -741,6 +741,20 @@ body > .section-loader { min-height: 100%; }
 .ui-meter__level--warning { color: var(--yellow); }
 .ui-meter__level--critical { color: var(--red); }
 
+.usage-window { display: grid; gap: 4px; min-width: 0; font-size: 11px; overflow-wrap: anywhere; }
+.usage-window__bar { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+.usage-window__bar .ui-meter { flex: 1 1 96px; margin-top: 0; }
+.usage-window__bar .ui-pill { max-width: 100%; }
+.usage-window--compact { grid-template-columns: minmax(0, 1fr) minmax(0, 2fr) minmax(0, 1.6fr); align-items: center; column-gap: 12px; }
+.usage-window--compact .ui-meter__track { height: 4px; }
+.usage-window__limit { font-size: 12px; color: var(--red); }
+.usage-window--compact .usage-window__notice { grid-column: 1 / -1; }
+@media (max-width: 640px) {
+  .usage-window--compact { grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr); }
+  .usage-window--compact .usage-window__bar { grid-column: 1 / -1; grid-row: 2; }
+  .usage-window--compact .usage-window__details { grid-column: 2; grid-row: 1; text-align: right; }
+}
+
 /* TimeSeriesChart: one series, 2px line, 10% peak wash, hairline grid, text in text tokens. */
 .ui-chart { transition: opacity 0.2s; }
 .ui-chart__plot { position: relative; width: 100%; outline: none; }
@@ -869,6 +883,13 @@ body > .section-loader { min-height: 100%; }
 .cockpit__recommendation-head { display: flex; justify-content: space-between; gap: 8px; }
 .cockpit__recommendation-head span { color: var(--text-dim); font-size: 10px; text-transform: uppercase; }
 .cockpit__quick-links { margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--border); display: flex; gap: 8px; flex-wrap: wrap; }
+.cockpit__subscriptions { grid-column: 1 / -1; min-width: 0; }
+.cockpit__subscriptions-header { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
+.cockpit__subscriptions-header .ui-kicker { margin: 0; }
+.cockpit__subscription-accounts { font-size: 12px; }
+.cockpit__subscription-provider, .cockpit__subscription-account { display: grid; gap: 8px; }
+.cockpit__subscription-provider + .cockpit__subscription-provider { margin-top: 12px; }
+.cockpit__subscription-account-heading { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; }
 
 .cockpit__feed-section { margin-top: 16px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
 @container cockpit (width >= 660px) {
