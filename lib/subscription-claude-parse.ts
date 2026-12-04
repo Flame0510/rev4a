@@ -686,7 +686,8 @@ export function parseClaudeUsageEvent(stdout: unknown): ClaudeUsageWindow[] | nu
       const seconds = typeof w.resetsAt === 'number' && Number.isFinite(w.resetsAt) && w.resetsAt > 0 && w.resetsAt < 1e11 ? new Date(w.resetsAt * 1000) : null;
       out.push({
         label,
-        usedPercent: Math.max(0, Math.min(100, w.utilization * 100)),
+        // Two decimals: keeps 79.5 % while removing binary floating-point noise (0.29 × 100 = 28.999…).
+        usedPercent: Math.max(0, Math.min(100, Math.round(w.utilization * 10_000) / 100)),
         resetAt: seconds && !Number.isNaN(seconds.getTime()) ? seconds.toISOString() : null,
       });
     }

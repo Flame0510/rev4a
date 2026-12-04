@@ -52,7 +52,7 @@ export async function GET(request: Request): Promise<NextResponse> {
         ...account,
         windows: account.windows.map((window) => {
           const lengthMs = windowLengthMs(window.label);
-          const samples = account.email && lengthMs !== null && window.resetAt !== null && sampleEligible(window)
+          const samples = account.email && !account.unverifiedAccount && lengthMs !== null && window.resetAt !== null && sampleEligible(window)
             ? recentSamples(provider.id, account.email, window.label, observedAt - RECENT_LOOKBACK_MS)
             : [];
           return { ...window, pace: paceFor({ ...window, lengthMs, now, observedAt, samples }) };

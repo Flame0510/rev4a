@@ -99,6 +99,8 @@ export interface UsageAccount {
   /** Internal server observation time when the provider did not supply updatedAt. */
   observedAt?: number;
   insights?: ClaudeUsageInsight[];
+  /** Internal, not serialised: the provider reported another email; the reading has no usage history. */
+  unverifiedAccount?: true;
 }
 
 export function parseUsageStatus(text: unknown): { accounts: UsageAccount[] };

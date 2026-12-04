@@ -984,7 +984,7 @@ const eventWith = (five, seven) => JSON.stringify({
 test('usage: the exact event among other stream-json lines gives both windows', () => {
   assert.deepEqual(claude.parseClaudeUsageEvent(stream(EVENT)), [
     { label: '5 hours', usedPercent: 16, resetAt: new Date(1794671400 * 1000).toISOString() },
-    { label: 'Week', usedPercent: 0.14 * 100, resetAt: new Date(1795190400 * 1000).toISOString() },
+    { label: 'Week', usedPercent: 14, resetAt: new Date(1795190400 * 1000).toISOString() },
   ]);
 });
 
@@ -1037,7 +1037,7 @@ test('usage: the probe is the fixed command, with no input in it and no credenti
     JSON.stringify({ type: 'rate_limit_event', rate_limit_info: { status: 'allowed' } }),
     JSON.stringify({ type: 'rate_limit_event', rate_limit_info: { unifiedWindows: { seven_day: { utilization: 0.14, resetsAt: 1795190400000 } } } }),
   ].join('\n');
-  assert.deepEqual(claude.parseClaudeUsageEvent(twoEvents), [{ label: 'Week', usedPercent: 0.14 * 100, resetAt: null }]);
+  assert.deepEqual(claude.parseClaudeUsageEvent(twoEvents), [{ label: 'Week', usedPercent: 14, resetAt: null }]);
   assert.equal(/credentials|\$\{|\$\(/.test(claude.CLAUDE_USAGE_PROBE), false);
 });
 

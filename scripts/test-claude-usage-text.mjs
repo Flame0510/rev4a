@@ -500,3 +500,10 @@ test('after a subscription change, quotas cached for the previous agent are neve
   quota = 74;
   assert.equal((await h.get()).accounts[0].windows[0].usedPercent, 74, 'the new generation reads the current agent');
 });
+
+test('probe percentages keep two decimals without floating-point noise', () => {
+  const event = (u) => JSON.stringify({ type: 'rate_limit_event', rate_limit_info: { unifiedWindows: { five_hour: { utilization: u, resetsAt: 1795000000 } } } });
+  for (const [u, expected] of [[0.29, 29], [0.55, 55], [0.795, 79.5], [0.999, 99.9], [1.2, 100], [-0.1, 0]]) {
+    assert.equal(parse.parseClaudeUsageEvent(event(u))[0].usedPercent, expected, String(u));
+  }
+});

@@ -366,3 +366,23 @@ test('a malformed percentage drops only its own window; a clipped label is never
   samples().recordSamples('openai', parsed);
   assert.deepEqual(rows().map(({ label, used_percent }) => [label, used_percent]), [['Week', 43]]);
 });
+
+test('a ChatGPT reading relabelled from another account never looks up the requested account history', async () => {
+  const relabelled = { ...account, updatedAt: new Date(START).toISOString() };
+  Object.defineProperty(relabelled, 'unverifiedAccount', { value: true });
+  const { GET } = load('app/api/subscriptions/usage/route.ts', {
+    'next/server': require('next/server'),
+    '@/lib/rev4a-auth': { requireAuthJWT: async () => null },
+    '@/lib/subscriptions': { SubscriptionError: class extends Error {} },
+    '@/lib/subscription-usage': { getSubscriptionUsage: async () => ({ accounts: [relabelled], errors: [] }) },
+    '@/lib/subscription-claude-usage': { getClaudeUsage: assert.fail },
+    '@/lib/subscription-providers': { providerFromParam: (id) => ({ id: id ?? 'openai', hasUsage: true }) },
+    '@/lib/subscription-pace': pace,
+    '@/lib/subscription-usage-samples': { recordSamples: () => {}, sampleEligible: () => true, recentSamples: assert.fail },
+  }, { Date: class extends Date { static now() { return START; } }, URL });
+  const response = await GET(new Request('http://localhost/api/subscriptions/usage?provider=openai'));
+  assert.equal(response.status, 200);
+  const body = await response.json();
+  assert.equal(body.accounts[0].windows[0].pace?.basis ?? 'linear', 'linear');
+  assert.equal('unverifiedAccount' in body.accounts[0], false, 'the marker is never serialised');
+});

@@ -72,6 +72,9 @@ function usageFor(email: string, container: string, refresh: boolean, recordSamp
   const gen = subscriptionGeneration();
   const p = readUsage(container, email)
     .then(({ account, verifiedEmail }) => {
+      // Shown under the requested email (as before), but it may be another account's reading: it
+      // never writes or reads that email's history.
+      if (!verifiedEmail) Object.defineProperty(account, 'unverifiedAccount', { value: true });
       const at = Date.now();
       // The provider's own timestamp is never later than the read; samples use the server's clock, so a
       // future-dated provider value can never block later samples of the same window.
