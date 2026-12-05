@@ -47,7 +47,7 @@ const g = globalThis as unknown as {
 const cache = (): Map<string, Entry> => (g.__rev4aUsageCache ??= new Map());
 const inflight = (): Map<string, Promise<UsageAccount>> => (g.__rev4aUsageInflight ??= new Map());
 
-async function readUsage(container: string, email: string): Promise<UsageAccount> {
+async function readUsage(container: string, email: string): Promise<{ account: UsageAccount; verifiedEmail: boolean }> {
   const out = await dockerExec(
     container,
     ['timeout', String(IN_CONTAINER_TIMEOUT_S), ...gatewayCliArgv(['status', '--usage', '--json'])],
@@ -59,7 +59,7 @@ async function readUsage(container: string, email: string): Promise<UsageAccount
   // The CLI reports the account its agent is signed in with: prefer the one asked for.
   const account = accounts.find((a) => a.email === email) ?? (accounts.length === 1 ? accounts[0] : null);
   if (!account || account.windows.length === 0) throw new Error('no usage');
-  return { ...account, email };
+  return { account: { ...account, email }, verifiedEmail: account.email === email && !account.emailClipped };
 }
 
 function usageFor(email: string, container: string, refresh: boolean, recordSamples?: UsageSampleRecorder): Promise<UsageAccount> {
@@ -71,11 +71,18 @@ function usageFor(email: string, container: string, refresh: boolean, recordSamp
   if (pending) return pending;
   const gen = subscriptionGeneration();
   const p = readUsage(container, email)
-    .then((account) => {
+    .then(({ account, verifiedEmail }) => {
+      // Shown under the requested email (as before), but it may be another account's reading: it
+      // never writes or reads that email's history.
+      if (!verifiedEmail) Object.defineProperty(account, 'unverifiedAccount', { value: true });
+      const at = Date.now();
+      // The provider's own timestamp is never later than the read; samples use the server's clock, so a
+      // future-dated provider value can never block later samples of the same window.
+      const reported = account.updatedAt === null ? NaN : Date.parse(account.updatedAt);
+      Object.defineProperty(account, 'observedAt', { value: Number.isFinite(reported) ? Math.min(reported, at) : at });
       if (subscriptionGeneration() === gen) {
-        const at = Date.now();
         cache().set(email, { at, account });
-        recordSamples?.('openai', account, at);
+        if (verifiedEmail) recordSamples?.('openai', account, at);
       }
       return account;
     })

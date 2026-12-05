@@ -445,7 +445,7 @@ export const CLAUDE_STATUS_SCRIPT_SRC = [
 /** One usage window, in the shape the ChatGPT usage already has (labels `windowShort` understands). */
 export interface ClaudeUsageWindow {
   label: string;
-  /** 0 to 100, rounded. */
+  /** 0 to 100, with fractional usage preserved for thresholds and pace. */
   usedPercent: number;
   /** ISO time the window resets, or null when Claude Code gave none. */
   resetAt: string | null;
@@ -460,7 +460,7 @@ export interface ClaudeUsageInsight {
 }
 
 export const CLAUDE_USAGE_COMMAND =
-  'cd /tmp && timeout 60 /root/.local/bin/claude -p /usage --output-format json 2>&1; true';
+  'cd /tmp && timeout 60 /root/.local/bin/claude -p /usage --tools "" --strict-mcp-config --setting-sources "" --no-session-persistence --output-format json 2>&1; true';
 
 export const CLAUDE_TERMS_MESSAGE = 'Anthropic asks this account to accept its updated terms before Claude can answer. Sign in at claude.ai with this account and accept them.';
 
@@ -473,15 +473,16 @@ export function claudeTermsRequired(text: unknown): boolean {
 /**
  * The fixed probe that makes Claude Code report the plan's usage: one tiny call (measured live
  * 2026-11-14: about 1.5 s and a few hundred tokens of the plan; Haiku, no tools, no session) whose stream carries a single `rate_limit_event`. It is a
- * fixed string with no input in it; it reads no credential file and keeps no session. It ends in
- * `; true`: a call refused at the plan's limit exits non-zero but still prints the event that says
- * so, and the parsed event (not the exit code) decides; a timeout leaves no event and stays a failure.
+ * fixed string with no input in it; it reads no credential file and keeps no session. The exit
+ * status distinguishes a timeout from a plan-limit refusal, which can still print a usable event.
  */
 export const CLAUDE_USAGE_PROBE =
   'cd /tmp && timeout 60 /root/.local/bin/claude -p "." --model haiku --system-prompt "Answer with one character." '
-  + '--tools "" --strict-mcp-config --setting-sources "" --no-session-persistence --output-format stream-json --verbose 2>&1; true';
+  + '--tools "" --strict-mcp-config --setting-sources "" --no-session-persistence --output-format stream-json --verbose 2>&1; printf "\\nrev4a-exit=%s\\n" "$?"';
 
 const DAY_MS = 86_400_000;
+const SESSION_RESET_BOUND_MS = (5 * 60 + 5) * 60_000;
+const WEEK_RESET_BOUND_MS = 8 * DAY_MS;
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const IANA_SHORT_ZONES = /^(?:CET|EET|EST|GMT|HST|MET|MST|PRC|ROC|ROK|UCT|UTC|WET)$/i;
 
@@ -491,7 +492,7 @@ function wallTime(format: Intl.DateTimeFormat, at: number): number {
   return Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour, parts.minute);
 }
 
-function claudeResetAt(when: string, now: number): string | null {
+function claudeResetAt(when: string, now: number, maxAheadMs: number): string | null {
   const match = /^(?:([A-Z][a-z]{2}) (\d{1,2}), )?(\d{1,2})(?::(\d{2}))?(am|pm) \(([A-Za-z][A-Za-z0-9_+./-]*)\)$/.exec(when);
   if (!match || !Number.isFinite(now)) return null;
   const [, month, day, hour, minute, meridiem, timeZone] = match;
@@ -509,10 +510,11 @@ function claudeResetAt(when: string, now: number): string | null {
     });
     const today = Math.floor(wallTime(format, now) / DAY_MS) * DAY_MS;
     const timeOfDay = ((hours % 12 + (meridiem === 'pm' ? 12 : 0)) * 60 + minutes) * 60_000;
-    const deadline = now + 8 * DAY_MS;
-    // Scan local dates across month and year boundaries. An offset change can add a local date
-    // to the eight elapsed days. Checking both offsets handles repeated hours and skips DST gaps.
-    for (let offset = 0; offset <= 9; offset++) {
+    const deadline = now + maxAheadMs;
+    // Scan across month and year boundaries, allowing an extra local date for an offset change.
+    // Checking both offsets handles repeated hours and skips DST gaps.
+    const lastDate = Math.ceil(maxAheadMs / DAY_MS) + 1;
+    for (let offset = 0; offset <= lastDate; offset++) {
       const date = new Date(today + offset * DAY_MS);
       if (month && (date.getUTCMonth() !== monthIndex || date.getUTCDate() !== Number(day))) continue;
       const wall = date.getTime() + timeOfDay;
@@ -597,14 +599,21 @@ export function parseClaudeUsageText(stdout: unknown, now = Date.now()): { windo
     // The reset clause is optional: a full window may be printed without it.
     const quota = /^Current (session|week \(([^)]+)\)): (-?\d+)% used(?: · resets (.+))?$/.exec(line);
     if (quota) {
-      const model = usageText(quota[2] ?? '', 40);
-      const label = quota[1] === 'session' ? '5 hours' : model === 'all models' ? 'Week' : `Week · ${model}`;
-      if ((quota[1] === 'session' || model) && windows.length < 8) {
-        windows.push({
+      const providerModel = quota[2]?.trim() ?? '';
+      const model = usageText(providerModel, 40);
+      const session = quota[1] === 'session';
+      const label = session ? '5 hours' : model === 'all models' ? 'Week' : `Week · ${model}`;
+      if ((session || model) && windows.length < 8) {
+        const usedPercent = Number(quota[3]);
+        const maxAheadMs = session ? SESSION_RESET_BOUND_MS : WEEK_RESET_BOUND_MS;
+        const window = {
           label,
-          usedPercent: Math.max(0, Math.min(100, Number(quota[3]))),
-          resetAt: quota[4] === undefined ? null : claudeResetAt(quota[4], now),
-        });
+          usedPercent: Math.max(0, Math.min(100, usedPercent)),
+          resetAt: quota[4] === undefined ? null : claudeResetAt(quota[4], now, maxAheadMs),
+        };
+        if (!Number.isFinite(usedPercent)) Object.defineProperty(window, 'unverifiedPercent', { value: true });
+        if (model !== providerModel) Object.defineProperty(window, 'providerLabel', { value: `Week · ${providerModel}` });
+        windows.push(window);
       }
       continue;
     }
@@ -658,6 +667,16 @@ const CLAUDE_USAGE_WINDOWS: readonly (readonly [string, string])[] = [
  * and `resetsAt` epoch seconds. A window with no finite utilization is left out; null when there
  * is no event, nothing usable in it, or the text is not stream-json at all.
  */
+/**
+ * utilization (0..1) as a percentage. Twelve significant digits remove only the binary floating-point
+ * error of the multiplication (0.29 × 100 = 28.999999999999996 → 29), which lives in the 15th-16th
+ * digit; any value the provider actually reports (79.9999999999, 99.9999999999) is kept as it is and
+ * never crosses a threshold.
+ */
+function percentOf(utilization: number): number {
+  return Number((utilization * 100).toPrecision(12));
+}
+
 export function parseClaudeUsageEvent(stdout: unknown): ClaudeUsageWindow[] | null {
   if (typeof stdout !== 'string') return null;
   for (const line of stdout.split('\n')) {
@@ -677,7 +696,7 @@ export function parseClaudeUsageEvent(stdout: unknown): ClaudeUsageWindow[] | nu
       const seconds = typeof w.resetsAt === 'number' && Number.isFinite(w.resetsAt) && w.resetsAt > 0 && w.resetsAt < 1e11 ? new Date(w.resetsAt * 1000) : null;
       out.push({
         label,
-        usedPercent: Math.max(0, Math.min(100, Math.round(w.utilization * 100))),
+        usedPercent: Math.max(0, Math.min(100, percentOf(w.utilization))),
         resetAt: seconds && !Number.isNaN(seconds.getTime()) ? seconds.toISOString() : null,
       });
     }

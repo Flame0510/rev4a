@@ -78,6 +78,19 @@ test('matches reset times within one minute and ignores old windows, unknown res
   assert.equal(atMidpoint(38, [sample(0, HOUR, reset + MIN + 1)]).basis, 'linear');
 });
 
+test('cached observations use the same recent span and linear rate as the original read', () => {
+  const held = (usedPercent, samples, now) => paceFor({
+    usedPercent, resetAt: iso(reset), lengthMs, now, observedAt: NOW, samples,
+  });
+  const tooRecent = [sample(5, 28 * MIN)];
+  assert.equal(held(38, tooRecent, NOW).basis, 'linear');
+  assert.equal(held(38, tooRecent, NOW + 2 * MIN).basis, 'linear');
+  assert.equal(held(38, [sample(5, 3 * HOUR)], NOW + 2 * MIN).basis, 'recent');
+  assert.equal(held(80, [], NOW + 3 * MIN).expectedPercent, 51);
+  assert.equal(held(80, [], NOW + 3 * MIN).runsOutAt, iso(NOW + 40.5 * MIN));
+  assert.equal(held(38, [sample(7, HOUR)], NOW + 3 * MIN).runsOutAt, iso(NOW + 2 * HOUR + 3 * MIN));
+});
+
 test('invalid windows have no pace and the reset can include five minutes of clock skew', () => {
   const calc = (resetAt, length = lengthMs) => paceFor({ usedPercent: 38, resetAt, lengthMs: length, now: NOW });
   for (const missing of [null, 'unreadable', iso(NOW - 1), iso(NOW), iso(NOW + lengthMs + 5 * MIN + 1)]) {
@@ -85,7 +98,9 @@ test('invalid windows have no pace and the reset can include five minutes of clo
   }
   for (const length of [windowLengthMs('Month'), 0, -1, NaN, Infinity]) assert.equal(calc(iso(reset), length), null);
   for (const usage of [NaN, Infinity, -Infinity]) assert.equal(atMidpoint(usage), null);
-  assert.equal(calc(iso(NOW + lengthMs + 5 * MIN)).state, 'early');
+  assert.deepEqual(calc(iso(NOW + lengthMs + 5 * MIN)), {
+    state: 'early', expectedPercent: 0, reservePercent: -38, runsOutAt: null, basis: 'linear',
+  });
 });
 
 function loadUi(file, dependencies = {}) {
@@ -139,6 +154,16 @@ test('both usage rows show Limit reached per window, including a model window wi
       assert.match(html, /Limit reached/);
       assert.doesNotMatch(html, /ui-pill/);
     }
+  }
+});
+
+test('the accessible meter uses the same floored percentage as the text', () => {
+  for (const compact of [false, true]) {
+    const window = { label: '5 hours', usedPercent: 99.5, resetAt: null, pace: null };
+    const html = renderToStaticMarkup(createElement(UsageWindowRow, { window, compact }));
+    assert.match(html, /aria-valuenow="99"/);
+    assert.match(html, compact ? /1% left/ : /99% used/);
+    assert.doesNotMatch(html, /Limit reached/);
   }
 });
 

@@ -81,6 +81,10 @@ export const STOP_CODEX_SCRIPT: string;
 export interface UsageWindow {
   label: string;
   usedPercent: number;
+  /** Internal, non-enumerable marker for a displayed value coerced from provider output. */
+  unverifiedPercent?: true;
+  /** Internal, non-enumerable label before display clipping or cleanup. */
+  providerLabel?: string;
   /** ISO time the window resets; null when unknown. */
   resetAt: string | null;
   /** Present on the usage API response. Raw provider reads omit it. */
@@ -92,7 +96,13 @@ export interface UsageAccount {
   plan: string | null;
   windows: UsageWindow[];
   updatedAt: string | null;
+  /** Internal server observation time when the provider did not supply updatedAt. */
+  observedAt?: number;
   insights?: ClaudeUsageInsight[];
+  /** Internal, not serialised: the provider reported another email; the reading has no usage history. */
+  unverifiedAccount?: true;
+  /** Internal, not serialised: the provider email was longer than 200 characters and was clipped. */
+  emailClipped?: true;
 }
 
 export function parseUsageStatus(text: unknown): { accounts: UsageAccount[] };

@@ -142,17 +142,32 @@ the agent's detail panel on the Agents page.
 
 ## Subscriptions (ChatGPT / Codex and Claude)
 
-**Update frequency:** the status of each agent is read live (about 0.5 s for ChatGPT, up to about 40 s for Claude Code, on every request; a read that fails is retried up to twice (1 s, then 2 s; a timeout only once, so at most about 27 s) and then shown as an error with a Retry button, never read through the slower CLI); the model list of either provider is cached 10 minutes. The server caches ChatGPT and Claude usage limits for 3 minutes per account, including failed reads. A Claude read normally uses the local, zero-token Claude Code `/usage` command. If that fails or a cached Anthropic terms error needs rechecking, it uses the Haiku probe. The Subscriptions page and the agent panel re-read the cache every 60 s while visible and when the tab gets focus. The container list behind these reads is cached 5 s and the account-to-agent lookup 60 s. The Claude login dialog polls the in-memory job every 2 s while it runs.
+Each agent's status is read live. ChatGPT usually answers in about 0.5 s. Failed ChatGPT
+reads retry after 1 s and then 2 s. A timeout is retried once at most, for a worst case of
+about 27 s. Claude status is one read with a 40 s exec timeout. Read errors appear with a
+Retry button. Each provider's model list is cached for 10 minutes.
 
-**Refresh**, **Check again** and the automatic checks after **Open claude.ai** bypass the
-usage cache for that account with `refresh=1`.
+The server caches quota results and failures for 3 minutes per account. The Subscriptions
+page and agent panel read usage every 60 s while visible and when the tab gets focus. The
+container list is cached for 5 s and the account-to-agent lookup for 60 s. The Claude login
+dialog polls the in-memory job every 2 s while it runs.
+
+**Refresh** sends `refresh=1` to bypass the quota cache. **Check again**, the automatic
+checks after **Open claude.ai**, and Claude model setup send `refresh=1&terms=1`.
+`terms=1` selects a Haiku-only check, shares in-flight probes and limits new probes to
+one per 10 s per account. Ordinary Claude quota reads use the local, zero-token
+`/usage` command and fall back to Haiku on failure. Terms answers live in a separate
+in-memory register. Ordinary reads check the terms on the first read after server start,
+every 30 minutes after a "not required" answer and at most once per 60 s while a notice
+is pending. After a failed probe, ordinary reads wait 3 minutes.
 
 The dashboard's **Subscriptions** section refreshes every three minutes while visible and when
 you return to the tab. It shows accounts with a known email and usage from a running agent.
-The usage API recalculates pace at response time. Successful provider
-reads can add one sample per window every five minutes and keep eight days of history. A run-out
-estimate can use samples up to three hours old from the same reset. Until enough history exists,
-Rev4a estimates the rate from the full time elapsed in the window.
+The usage API recalculates expected use and time left at response time. A run-out estimate
+uses the usage observation time to measure the rate, with samples 30 minutes to three hours
+earlier from the same reset when available. Otherwise it uses the time elapsed in the
+window at the observation. Verified provider readings can add one sample per window every
+five minutes. History is kept about eight days and pruned on the next write.
 
 ## Agent base image
 
