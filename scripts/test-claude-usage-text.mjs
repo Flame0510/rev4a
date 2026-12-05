@@ -501,7 +501,7 @@ test('after a subscription change, quotas cached for the previous agent are neve
   assert.equal((await h.get()).accounts[0].windows[0].usedPercent, 74, 'the new generation reads the current agent');
 });
 
-test('probe percentages keep two decimals without floating-point noise', () => {
+test('probe percentages drop floating-point noise and never round across a threshold', () => {
   const event = (u) => JSON.stringify({ type: 'rate_limit_event', rate_limit_info: { unifiedWindows: { five_hour: { utilization: u, resetsAt: 1795000000 } } } });
   for (const [u, expected] of [[0.29, 29], [0.55, 55], [0.795, 79.5], [0.999, 99.9], [1.2, 100], [-0.1, 0]]) {
     assert.equal(parse.parseClaudeUsageEvent(event(u))[0].usedPercent, expected, String(u));
@@ -512,8 +512,5 @@ test('probe percentages keep two decimals without floating-point noise', () => {
     const got = parse.parseClaudeUsageEvent(event(u))[0].usedPercent;
     assert.equal(got, expected, String(u));
     assert.ok(Math.floor(got) < Math.ceil(expected) || Number.isInteger(expected), String(u));
-  }
-  for (const [u, expected] of []) {
-    assert.equal(parse.parseClaudeUsageEvent(event(u))[0].usedPercent, expected, String(u));
   }
 });

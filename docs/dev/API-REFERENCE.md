@@ -3749,7 +3749,8 @@ a probe of the previous agent that finishes after the change is ignored. Account
 
 `/usage` cannot see Anthropic's terms notice, so Claude keeps a separate in-memory terms answer per
 account, from the most recent real call (Haiku probe or connect check; a late answer never overwrites a
-newer one). Rev4a uses Haiku on the first read after server start, every 30 minutes after a
+newer one). Rev4a uses Haiku on the first read after server start (unless a connect check already
+answered for the account), every 30 minutes after a
 "not required" answer, and at most once per 60 seconds while a notice is pending. A
 `terms=1` check or a failed `/usage` read also uses Haiku. Ordinary reads share a probe in
 flight, reuse answered probes for 60 seconds, and wait three minutes after a failed probe.
