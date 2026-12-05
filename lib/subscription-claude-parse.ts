@@ -667,6 +667,16 @@ const CLAUDE_USAGE_WINDOWS: readonly (readonly [string, string])[] = [
  * and `resetsAt` epoch seconds. A window with no finite utilization is left out; null when there
  * is no event, nothing usable in it, or the text is not stream-json at all.
  */
+/**
+ * utilization (0..1) as a percentage, never rounded across a threshold: only binary floating-point noise
+ * (0.29 × 100 = 28.999999999999996) snaps to the integer it stands for; 99.9999 stays below 100.
+ */
+function percentOf(utilization: number): number {
+  const value = utilization * 100;
+  const nearest = Math.round(value);
+  return Math.abs(value - nearest) < 1e-9 ? nearest : value;
+}
+
 export function parseClaudeUsageEvent(stdout: unknown): ClaudeUsageWindow[] | null {
   if (typeof stdout !== 'string') return null;
   for (const line of stdout.split('\n')) {
@@ -686,8 +696,7 @@ export function parseClaudeUsageEvent(stdout: unknown): ClaudeUsageWindow[] | nu
       const seconds = typeof w.resetsAt === 'number' && Number.isFinite(w.resetsAt) && w.resetsAt > 0 && w.resetsAt < 1e11 ? new Date(w.resetsAt * 1000) : null;
       out.push({
         label,
-        // Two decimals: keeps 79.5 % while removing binary floating-point noise (0.29 × 100 = 28.999…).
-        usedPercent: Math.max(0, Math.min(100, Math.round(w.utilization * 10_000) / 100)),
+        usedPercent: Math.max(0, Math.min(100, percentOf(w.utilization))),
         resetAt: seconds && !Number.isNaN(seconds.getTime()) ? seconds.toISOString() : null,
       });
     }

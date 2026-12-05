@@ -506,4 +506,12 @@ test('probe percentages keep two decimals without floating-point noise', () => {
   for (const [u, expected] of [[0.29, 29], [0.55, 55], [0.795, 79.5], [0.999, 99.9], [1.2, 100], [-0.1, 0]]) {
     assert.equal(parse.parseClaudeUsageEvent(event(u))[0].usedPercent, expected, String(u));
   }
+  // Never rounded across a threshold: just below 80 % and 100 % stays below.
+  for (const u of [0.799999, 0.999999, 0.550001]) {
+    const got = parse.parseClaudeUsageEvent(event(u))[0].usedPercent;
+    assert.ok(Math.abs(got - u * 100) < 1e-9, String(u));
+  }
+  for (const [u, expected] of []) {
+    assert.equal(parse.parseClaudeUsageEvent(event(u))[0].usedPercent, expected, String(u));
+  }
 });

@@ -3727,8 +3727,8 @@ an elapsed reset or a reset more than five minutes beyond the window length. Oth
 time elapsed, with elapsed time floored at zero during clock skew. `reservePercent` is expected
 minus used, so positive means a reserve. `runsOutAt`
 is an ISO timestamp when the rate projects exhaustion before reset, or null. `basis` is `linear`
-or `recent`. The rate uses the observation time (`updatedAt`, or the server read time when
-unavailable), while elapsed time for `expectedPercent` and time left use the response clock.
+or `recent`. The rate uses the observation time (`updatedAt`, but never later than the server read time, which
+is used when `updatedAt` is unavailable), while elapsed time for `expectedPercent` and time left use the response clock.
 See [Provider usage pace](PROVIDERS.md#subscription-usage-pace).
 Usage is read from one running connected agent per account with a known email. Both providers cache results and
 account errors for 3 minutes and share concurrent reads for the same account. ChatGPT keeps its usage
