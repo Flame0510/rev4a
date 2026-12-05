@@ -386,3 +386,14 @@ test('a ChatGPT reading relabelled from another account never looks up the reque
   assert.equal(body.accounts[0].windows[0].pace?.basis ?? 'linear', 'linear');
   assert.equal('unverifiedAccount' in body.accounts[0], false, 'the marker is never serialised');
 });
+
+test('a provider email clipped at 200 characters is never a verified match', () => {
+  const { parseUsageStatus } = require('../lib/subscriptions-parse.js');
+  const long = `${'a'.repeat(190)}@example.invalid`; // 206 characters
+  const [parsed] = parseUsageStatus(JSON.stringify({ usage: { providers: [{ provider: 'openai', accountEmail: long, windows: [{ label: 'Week', usedPercent: 88 }] }] } })).accounts;
+  assert.equal(parsed.email.length, 200);
+  assert.equal(parsed.emailClipped, true);
+  assert.equal('emailClipped' in JSON.parse(JSON.stringify(parsed)), false, 'internal marker, never serialised');
+  const [short] = parseUsageStatus(JSON.stringify({ usage: { providers: [{ provider: 'openai', accountEmail: 'a@example.invalid', windows: [{ label: 'Week', usedPercent: 1 }] }] } })).accounts;
+  assert.equal(short.emailClipped, undefined);
+});

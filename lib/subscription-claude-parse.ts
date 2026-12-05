@@ -668,13 +668,13 @@ const CLAUDE_USAGE_WINDOWS: readonly (readonly [string, string])[] = [
  * is no event, nothing usable in it, or the text is not stream-json at all.
  */
 /**
- * utilization (0..1) as a percentage, never rounded across a threshold: only binary floating-point noise
- * (0.29 × 100 = 28.999999999999996) snaps to the integer it stands for; 99.9999 stays below 100.
+ * utilization (0..1) as a percentage. Twelve significant digits remove only the binary floating-point
+ * error of the multiplication (0.29 × 100 = 28.999999999999996 → 29), which lives in the 15th-16th
+ * digit; any value the provider actually reports (79.9999999999, 99.9999999999) is kept as it is and
+ * never crosses a threshold.
  */
 function percentOf(utilization: number): number {
-  const value = utilization * 100;
-  const nearest = Math.round(value);
-  return Math.abs(value - nearest) < 1e-9 ? nearest : value;
+  return Number((utilization * 100).toPrecision(12));
 }
 
 export function parseClaudeUsageEvent(stdout: unknown): ClaudeUsageWindow[] | null {

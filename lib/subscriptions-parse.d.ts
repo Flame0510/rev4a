@@ -101,6 +101,8 @@ export interface UsageAccount {
   insights?: ClaudeUsageInsight[];
   /** Internal, not serialised: the provider reported another email; the reading has no usage history. */
   unverifiedAccount?: true;
+  /** Internal, not serialised: the provider email was longer than 200 characters and was clipped. */
+  emailClipped?: true;
 }
 
 export function parseUsageStatus(text: unknown): { accounts: UsageAccount[] };

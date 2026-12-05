@@ -59,7 +59,7 @@ async function readUsage(container: string, email: string): Promise<{ account: U
   // The CLI reports the account its agent is signed in with: prefer the one asked for.
   const account = accounts.find((a) => a.email === email) ?? (accounts.length === 1 ? accounts[0] : null);
   if (!account || account.windows.length === 0) throw new Error('no usage');
-  return { account: { ...account, email }, verifiedEmail: account.email === email };
+  return { account: { ...account, email }, verifiedEmail: account.email === email && !account.emailClipped };
 }
 
 function usageFor(email: string, container: string, refresh: boolean, recordSamples?: UsageSampleRecorder): Promise<UsageAccount> {
