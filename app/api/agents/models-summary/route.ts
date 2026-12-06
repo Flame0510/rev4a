@@ -10,38 +10,67 @@
  * Three agents silently moved to DeepSeek V4.1, and one has been pointing at a
  * model absent from its own catalogue, precisely because nothing surfaced it.
  *
- * Fan-out uses the NoFail variants: one unreachable container must degrade its
- * own row, not blank the page. `mapWithConcurrency` is fail-fast, so a throwing
- * mapper would discard every result already computed.
+ * The server caches per-container model data. One unreadable config degrades
+ * its own row.
  */
 import { NextResponse } from 'next/server';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
-import { dockerExecNoFail, mapWithConcurrency } from '@/lib/docker-exec';
+import { dockerExecNoFail } from '@/lib/docker-exec';
 import { loadModelsConfig, loadOfferedModels } from '@/lib/model-catalogue';
 import { singleFileFromTar } from '@/lib/container-file';
 import { requireAuthJWT } from '@/lib/rev4a-auth';
 import { effectiveAgentPrimary } from '@/lib/agent-model-setup';
+import { listAgentContainersCached } from '@/lib/agent-containers';
+import { cachedAgentRead } from '@/lib/agent-read-cache';
 
 const execFileAsync = promisify(execFile);
 
 export const dynamic = 'force-dynamic';
 
-/** Matches the per-agent query cap used elsewhere for fleet walks. */
-const CONCURRENCY = 6;
-
 const CONFIG_PATH = '/root/.openclaw/openclaw.json';
 
-/** A not-running agent's config, through `docker cp`. Empty string when unreadable. */
+/** A not-running agent's config, through `docker cp`. Empty when unreadable. */
 async function readNotRunningConfig(container: string): Promise<string> {
   try {
     const { stdout } = await execFileAsync('docker', ['cp', `${container}:${CONFIG_PATH}`, '-'], {
       encoding: 'buffer', timeout: 8000, maxBuffer: 1024 * 1024,
     });
-    return singleFileFromTar(stdout as unknown as Buffer).body.toString('utf-8');
+    return singleFileFromTar(stdout).body.toString('utf-8');
   } catch {
     return '';
   }
+}
+
+/** Project the config before caching so that credentials and other settings stay out of the cache. */
+async function readModelConfig(container: string, running: boolean) {
+  const raw = running
+    ? await dockerExecNoFail(container, ['cat', CONFIG_PATH], { timeoutMs: 8000 })
+    : await readNotRunningConfig(container);
+  let config: Record<string, unknown>;
+  try {
+    config = JSON.parse(raw);
+  } catch {
+    // A parse error can quote the config. Cache a fixed failure instead.
+    throw new Error('Agent model config could not be read');
+  }
+  const primary = effectiveAgentPrimary(config);
+  const defaults = ((config.agents ?? {}) as Record<string, unknown>).defaults ?? {};
+  const model = (defaults as Record<string, unknown>).model;
+  const fallbacks = model && typeof model === 'object' && Array.isArray((model as Record<string, unknown>).fallbacks)
+    ? ((model as Record<string, unknown>).fallbacks as unknown[])
+    : [];
+  const models = ((config.models ?? {}) as Record<string, unknown>).providers ?? {};
+  const rev4a = ((models as Record<string, unknown>).rev4a ?? {}) as Record<string, unknown>;
+  const ids = (Array.isArray(rev4a.models) ? rev4a.models : [])
+    .map((m) => (m && typeof m === 'object' ? (m as Record<string, unknown>).id : null))
+    .filter((id): id is string => typeof id === 'string');
+  return {
+    primary,
+    fallbackCount: fallbacks.length,
+    firstFallback: typeof fallbacks[0] === 'string' ? fallbacks[0] : null,
+    ids,
+  };
 }
 
 /**
@@ -66,30 +95,14 @@ export async function GET(request: Request): Promise<NextResponse> {
   const denied = await requireAuthJWT(request);
   if (denied) return denied as any;
 
-  let agents: { agentId: string; containerName: string; running: boolean }[] = [];
+  let agents: Awaited<ReturnType<typeof listAgentContainersCached>>;
   try {
-    // `-a`: a stopped agent is the likeliest to be sitting on a model that has
-    // since been removed or disabled, and it needs a chip as much as any.
-    const { stdout } = await execFileAsync(
-      'docker',
-      ['ps', '-a', '--filter', 'label=AGENT_ID', '--format', '{{.Label "AGENT_ID"}}\t{{.Names}}\t{{.State}}'],
-      { encoding: 'utf8', timeout: 5000 },
-    );
-    agents = stdout.trim().split('\n')
-      .map((line) => {
-        const [agentId, containerName, state] = line.split('\t');
-        if (!containerName?.trim()) return null;
-        return {
-          agentId: agentId?.trim() || containerName.trim(),
-          containerName: containerName.trim(),
-          running: state?.trim() === 'running',
-        };
-      })
-      .filter(Boolean) as { agentId: string; containerName: string; running: boolean }[];
+    agents = await listAgentContainersCached();
   } catch (e) {
+    const reason = ((e as Error).cause ?? e) as Error;
     // Not an empty list: that reads as "every agent is fine".
     return NextResponse.json(
-      { agents: [], error: `Docker is unreachable: ${(e as Error).message.split('\n')[0]}` },
+      { agents: [], error: `Docker is unreachable: ${reason.message.split('\n')[0]}` },
       { status: 503 },
     );
   }
@@ -102,43 +115,23 @@ export async function GET(request: Request): Promise<NextResponse> {
   // so this set, not the container's copy, decides whether an agent can work.
   const offered = new Set(loadOfferedModels().map((m) => m.id));
 
-  const rows = await mapWithConcurrency(agents, CONCURRENCY, async (agent): Promise<AgentModelRow> => {
+  const rows = await Promise.all(agents.map(async (agent): Promise<AgentModelRow> => {
+    const { agentId, name, running, containerId } = agent;
     const base: AgentModelRow = {
-      agentId: agent.agentId,
-      containerName: agent.containerName,
+      agentId: agentId || name,
+      containerName: name,
       primary: null,
       fallbackCount: 0,
       firstFallback: null,
       health: 'unknown',
     };
 
-    const raw = agent.running
-      ? await dockerExecNoFail(agent.containerName, ['cat', CONFIG_PATH], { timeoutMs: 8000 })
-      : await readNotRunningConfig(agent.containerName);
-    // An empty body means unreachable *or* a read killed by the deadline —
-    // `docker exec` exits 0 either way, so both stay 'unknown' rather than
-    // being reported as a healthy agent with no model.
-    if (!raw) return base;
-
-    let config: Record<string, unknown>;
-    try { config = JSON.parse(raw); } catch { return base; }
-
-    const defaults = ((config.agents ?? {}) as Record<string, unknown>).defaults ?? {};
-    const model = (defaults as Record<string, unknown>).model;
-    const primary = effectiveAgentPrimary(config);
-    const fallbacks = model && typeof model === 'object' && Array.isArray((model as Record<string, unknown>).fallbacks)
-      ? ((model as Record<string, unknown>).fallbacks as unknown[])
-      : [];
-
+    const config = await cachedAgentRead('model-config', agent, () => readModelConfig(containerId, running)).catch(() => null);
+    if (!config) return base;
+    const { primary, fallbackCount, firstFallback, ids } = config;
     if (!primary) return { ...base, health: 'unset' };
 
     const bare = primary.replace(/^rev4a\//, '');
-    const models = ((config.models ?? {}) as Record<string, unknown>).providers ?? {};
-    const rev4a = ((models as Record<string, unknown>).rev4a ?? {}) as Record<string, unknown>;
-    const ids = (Array.isArray(rev4a.models) ? rev4a.models : [])
-      .map((m) => (m && typeof m === 'object' ? (m as Record<string, unknown>).id : null))
-      .filter((id): id is string => typeof id === 'string');
-
     const entry = catalogue.get(bare);
     let health: ModelHealth;
     // Ordered by remedy. Each case asks something different of the operator, and
@@ -152,11 +145,11 @@ export async function GET(request: Request): Promise<NextResponse> {
     return {
       ...base,
       primary,
-      fallbackCount: fallbacks.length,
-      firstFallback: typeof fallbacks[0] === 'string' ? (fallbacks[0] as string) : null,
+      fallbackCount,
+      firstFallback,
       health,
     };
-  });
+  }));
 
   return NextResponse.json({ agents: rows });
 }

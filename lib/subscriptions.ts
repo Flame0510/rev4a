@@ -585,6 +585,7 @@ async function patchModelAndVerify(container: string, patch: object, readBack: (
     readBack,
   );
   if (result !== 'ok') throw modelWriteError(result);
+  globalThis.__rev4aInvalidateAgentRead?.('model-config', container);
 }
 
 async function writeDefaultModel(container: string, model: ModelPair | null): Promise<void> {
@@ -677,6 +678,7 @@ export async function disconnectAgent(agentId: unknown): Promise<{ removed: numb
     if (removed > 0) {
       await dockerExec(a.container, ['sh', '-c', STOP_CODEX_SCRIPT], { timeoutMs: 10_000 }).catch(() => undefined);
     }
+    globalThis.__rev4aInvalidateAgentRead?.('model-config', a.container);
     return { removed };
   });
 }

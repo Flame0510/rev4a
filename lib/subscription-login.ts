@@ -160,6 +160,7 @@ async function confirmEarly(j: Job): Promise<void> {
       if (profiles.length > 0 && ACTIVE.includes(j.state)) {
         j.email = profiles.find((x) => x.email)?.email ?? null;
         invalidateSubscriptions();
+        globalThis.__rev4aInvalidateAgentRead?.('model-config', j.container);
         finish(j, 'connected');
         return;
       }
@@ -191,7 +192,12 @@ async function run(j: Job): Promise<void> {
   child.stdout?.on('data', (c: string) => onOutput(j, c));
   child.stderr?.on('data', (c: string) => onOutput(j, c));
   child.on('error', () => finish(j, 'failed', 'Could not start the login in the agent.'));
-  child.on('close', (code) => { j.exited = true; void settle(j, code); });
+  child.on('close', (code) => {
+    j.exited = true;
+    // The CLI may still have been writing the config when an early confirmation cleared the cache.
+    globalThis.__rev4aInvalidateAgentRead?.('model-config', j.container);
+    void settle(j, code);
+  });
 }
 
 async function settle(j: Job, code: number | null): Promise<void> {
@@ -214,6 +220,7 @@ async function settle(j: Job, code: number | null): Promise<void> {
       if (profiles.length > 0) {
         j.email = profiles.find((x) => x.email)?.email ?? null;
         invalidateSubscriptions();
+        globalThis.__rev4aInvalidateAgentRead?.('model-config', j.container);
         finish(j, 'connected');
         return;
       }

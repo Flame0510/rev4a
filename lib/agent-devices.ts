@@ -13,9 +13,10 @@
  * agent whose Gateway cannot be read answers "unknown" rather than guessing.
  */
 import { dockerExec, dockerExecNoFail } from '@/lib/docker-exec';
-import { dockerFetch } from '@/lib/docker-socket';
+import { dockerFetch, resolveDockerSocket } from '@/lib/docker-socket';
 import { isValidAgentId } from '@/lib/container';
 import { gatewayCliArgv } from '@/lib/gateway-cli';
+import { listAgentContainersCached } from '@/lib/agent-containers';
 
 const CLI_TIMEOUT_MS = 20_000;
 const LINK_TIMEOUT_MS = 30_000;
@@ -46,6 +47,7 @@ export interface AgentContainer {
 }
 
 interface DockerContainer {
+  Id: string;
   Names?: string[];
   State?: string;
   Labels?: Record<string, string>;
@@ -68,12 +70,18 @@ export async function findAgentContainer(agentId: string, readDocker = dockerFet
 }
 
 /** Running agent containers, for the fleet summary. */
-export async function listRunningAgentContainers(): Promise<{ agentId: string; name: string }[]> {
+export async function listRunningAgentContainers(): Promise<{ agentId: string; name: string; containerId: string }[]> {
+  if (resolveDockerSocket()) {
+    try {
+      return (await listAgentContainersCached()).filter((c) => c.running && c.agentId);
+    } catch { /* The Engine API can still answer if the CLI failed. */ }
+  }
+  // Keep the Engine API's response and error text when shared CLI discovery is unavailable.
   const filters = encodeURIComponent(JSON.stringify({ label: ['AGENT_ID'] }));
   const list = await dockerFetch<DockerContainer[]>('GET', `/containers/json?filters=${filters}`);
   return (Array.isArray(list) ? list : [])
     .filter((c) => c.State === 'running' && c.Labels?.AGENT_ID)
-    .map((c) => ({ agentId: c.Labels!.AGENT_ID, name: (c.Names?.[0] ?? '').replace(/^\//, '') }));
+    .map((c) => ({ agentId: c.Labels!.AGENT_ID, name: (c.Names?.[0] ?? '').replace(/^\//, ''), containerId: c.Id }));
 }
 
 /**

@@ -22,6 +22,7 @@ function load(file, mocks = {}) {
 const navigation = load('lib/control-ui-navigation.ts', { './cron-ids': load('lib/cron-ids.ts') });
 const devices = load('lib/agent-devices.ts', {
   '@/lib/docker-exec': {}, '@/lib/docker-socket': {}, '@/lib/container': {}, '@/lib/gateway-cli': {},
+  '@/lib/agent-containers': {}, '@/lib/agent-read-cache': {},
 });
 let passed = 0;
 const test = (name, fn) => { fn(); passed++; console.log(`ok   ${name}`); };

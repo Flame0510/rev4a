@@ -209,7 +209,7 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
   }
 
   try {
-    const cron = await listOpenClawCronJobs();
+    const cron = await listOpenClawCronJobs({ useLastKnown: true });
     const enabled = cron.jobs.filter((job) => job.enabled !== false).length;
     // When Docker is down or an agent did not answer, an empty list proves nothing: no "no enabled cron" claim.
     const degraded = cron.dockerUnavailable || cron.errors.length > 0;

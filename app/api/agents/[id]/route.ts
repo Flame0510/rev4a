@@ -5,6 +5,7 @@ import * as path from 'path';
 import { resolveAgentedContainer, isValidAgentId } from '@/lib/container';
 import { agentBusyReason } from '@/lib/agent-busy';
 import { agentEditView, EditRefusedError, startAgentEdit } from '@/lib/agent-edit';
+import { invalidateAgentReads } from '@/lib/agent-read-cache';
 import { DB_FILE } from '@/lib/rev4a-paths';
 import { requireAuthJWT } from '@/lib/rev4a-auth';
 import { deleteAssignmentsForAgent } from '@/lib/credentials/assignments';
@@ -42,6 +43,7 @@ export async function DELETE(request: Request,
       encoding: 'utf-8',
       timeout: 30000,
     });
+    invalidateAgentReads(containerName);
 
     if (process.env.REV4A_DOMAIN?.trim()) {
       let timer: ReturnType<typeof setTimeout> | undefined;

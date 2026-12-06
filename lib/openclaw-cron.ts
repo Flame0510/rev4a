@@ -1,12 +1,11 @@
-import { execFileSync, execFile } from 'child_process';
-import { promisify } from 'util';
-import { dockerExecNoFail, mapWithConcurrency, buildExecArgs, clientTimeoutMs, isWrapperMissing, unwrappedContainers } from '@/lib/docker-exec';
+import { execFileSync } from 'child_process';
+import { dockerExecNoFail, buildExecArgs, clientTimeoutMs, isWrapperMissing, unwrappedContainers } from '@/lib/docker-exec';
+import { listAgentContainersCached } from '@/lib/agent-containers';
+import { agentReadFailed, cachedAgentRead } from '@/lib/agent-read-cache';
 
 import { gatewayCliArgv } from '@/lib/gateway-cli';
 import { describeAgent, CONTAINER_NAME_RE } from '@/lib/agent-names';
 import { isValidCronJobId } from '@/lib/cron-ids';
-
-const execFileAsync = promisify(execFile);
 
 /**
  * `docker exec` for the synchronous cron paths, with the command bounded INSIDE the
@@ -45,17 +44,6 @@ function wrapperReallyMissingSync(containerName: string): boolean {
     return typeof err.status === 'number' && isWrapperMissing(err.status, `${err.stdout ?? ''}\n${err.stderr ?? ''}`);
   }
 }
-
-/**
- * How many agents to query at once.
- *
- * Each one costs a `docker exec` plus an OpenClaw CLI boot — ~2.5-3s measured,
- * and the route used to pay them in sequence: 19.2s on a seven-agent host, with
- * the event loop blocked throughout. Running them concurrently makes the total
- * the slowest agent rather than the sum. The cap is here because every one of
- * these is a process, and the Docker daemon serialises past a point regardless.
- */
-const AGENT_QUERY_CONCURRENCY = 6;
 
 // ── Types ─────────────────────────────────────────────────────────────────
 
@@ -120,15 +108,10 @@ export interface OpenClawCronListResult {
   ok: boolean;
   jobs: OpenClawCronJob[];
   total: number;
-  /** True when `docker ps` failed: the jobs list is empty because nothing could be asked, not because there are none. */
+  /** True when Docker discovery failed, so there are no container results to report. */
   dockerUnavailable: boolean;
   /** Agents that were running but whose jobs could not be read. */
   errors: CronReadError[];
-}
-
-export interface AgentInfo {
-  agentId: string;
-  containerName: string;
 }
 
 // ── Extract schedule expression ──────────────────────────────────────────
@@ -142,42 +125,14 @@ function extractScheduleExpr(job: OpenClawCronJob): string {
   return '';
 }
 
-// ── Discover agent containers ────────────────────────────────────────────
-
-async function discoverAgentContainers(): Promise<{ agents: AgentInfo[]; dockerUnavailable: boolean }> {
-  try {
-    // One `docker ps` for everything. This used to run an extra `docker inspect`
-    // per container just to read the AGENT_ID label — but `docker ps` prints
-    // labels itself, so that was N+1 process spawns (~260ms each) for data the
-    // first call already had.
-    const raw = await execFileAsync('docker', [
-      'ps', '--filter', 'label=AGENT_ID', '--format', '{{.Label "AGENT_ID"}}\t{{.Names}}',
-    ], { encoding: 'utf8', timeout: 5000 });
-
-    const agents = raw.stdout.trim().split('\n')
-      .map((line) => {
-        const [agentId, containerName] = line.split('\t');
-        if (!containerName?.trim()) return null;
-        return {
-          containerName: containerName.trim(),
-          agentId: agentId?.trim() || containerName.trim(),
-        };
-      })
-      .filter(Boolean) as AgentInfo[];
-    return { agents, dockerUnavailable: false };
-  } catch {
-    return { agents: [], dockerUnavailable: true };
-  }
-}
-
 // ── Parse CLI output ─────────────────────────────────────────────────────
 
-function parseCronListOutput(raw: string): OpenClawCronJob[] | null {
+function parseCronListOutput(raw: string): unknown[] | null {
   try {
     const parsed = JSON.parse(raw.trim()) as unknown;
-    if (Array.isArray(parsed)) return parsed as OpenClawCronJob[];
+    if (Array.isArray(parsed)) return parsed;
     if (parsed && typeof parsed === 'object' && Array.isArray((parsed as { jobs?: unknown[] }).jobs)) {
-      return (parsed as { jobs: OpenClawCronJob[] }).jobs;
+      return (parsed as { jobs: unknown[] }).jobs;
     }
     return null;
   } catch {
@@ -185,7 +140,11 @@ function parseCronListOutput(raw: string): OpenClawCronJob[] | null {
   }
 }
 
-async function listJobsInContainer(containerName: string): Promise<OpenClawCronJob[] | null> {
+function isCronJob(job: unknown): job is OpenClawCronJob & { id: string } {
+  return job !== null && typeof job === 'object' && typeof (job as { id?: unknown }).id === 'string';
+}
+
+async function listJobsInContainer(containerName: string): Promise<OpenClawCronJob[]> {
   // Try both common agent gateway ports. Agents default to 3000 (OpenClaw
   // gateway --bind lan --port 3000) but may also run on 18789 (default).
   // Kept sequential on purpose: the second is a fallback for the first, so
@@ -203,10 +162,12 @@ async function listJobsInContainer(containerName: string): Promise<OpenClawCronJ
     );
     if (!raw) continue;
     const parsed = parseCronListOutput(raw);
-    if (parsed) return parsed;
+    if (!parsed) continue;
+    if (parsed.every(isCronJob)) return parsed;
+    throw new Error('The agent returned invalid cron jobs');
   }
 
-  return null;
+  throw new Error('The agent did not answer');
 }
 
 // ── PATCH helpers ────────────────────────────────────────────────────────
@@ -229,34 +190,37 @@ function toggleInContainer(containerName: string, jobId: string, enabled: boolea
 
 // ── List: per-container cron ─────────────────────────────
 
-export async function listOpenClawCronJobs(): Promise<OpenClawCronListResult> {
+export async function listOpenClawCronJobs({ useLastKnown = false }: { useLastKnown?: boolean } = {}): Promise<OpenClawCronListResult> {
   const seen = new Set<string>();
   const jobs: OpenClawCronJob[] = [];
 
-  const { agents, dockerUnavailable } = await discoverAgentContainers();
+  const containers = await listAgentContainersCached({ revalidate: true }).catch(() => null);
+  if (!containers) return { ok: true, jobs, total: 0, dockerUnavailable: true, errors: [] };
+  const agents = containers.filter((container) => container.active);
   const errors: CronReadError[] = [];
 
   // Agent container cron jobs, queried concurrently and merged in discovery order, so the
   // response doesn't shuffle between polls just because a container answered sooner.
-  const perAgent = await mapWithConcurrency(
-    agents,
-    AGENT_QUERY_CONCURRENCY,
-    (agent) => listJobsInContainer(agent.containerName),
-  );
+  const perAgent = await Promise.all(agents.map((agent) =>
+    cachedAgentRead('cron', agent, () => listJobsInContainer(agent.containerId), { useLastKnown }).catch(() => null),
+  ));
 
   for (const [i, containerJobs] of perAgent.entries()) {
     const agent = agents[i];
-    if (!containerJobs) {
-      errors.push({ container: agent.containerName, error: 'The agent did not answer' });
-      continue;
+    const { name, agentId: label } = agent;
+    if (!containerJobs || agentReadFailed('cron', agent)) {
+      errors.push({ container: name, error: 'The agent did not answer' });
     }
-    for (const job of containerJobs) {
+    if (!containerJobs) continue;
+    const agentId = label || name;
+    for (const raw of containerJobs) {
+      const job = { ...raw };
       job.scheduleExpr = extractScheduleExpr(job);
       job.source = 'container';
-      job.containerName = agent.containerName;
+      job.containerName = name;
       // Discovery owns this field. An upstream job cannot choose a different Rev4a agent.
-      job.rev4aAgentId = agent.agentId;
-      if (!job.agentId) job.agentId = agent.agentId;
+      job.rev4aAgentId = agentId;
+      if (!job.agentId) job.agentId = agentId;
 
       if (job.id && seen.has(job.id)) continue;
 
@@ -265,7 +229,7 @@ export async function listOpenClawCronJobs(): Promise<OpenClawCronListResult> {
     }
   }
 
-  return { ok: true, jobs, total: jobs.length, dockerUnavailable, errors };
+  return { ok: true, jobs, total: jobs.length, dockerUnavailable: false, errors };
 }
 
 // ── Patch: always inside an agent container ─────────────────────────────

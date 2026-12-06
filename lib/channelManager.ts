@@ -26,6 +26,7 @@ import { dockerExec, dockerExecShellNoFail } from '@/lib/docker-exec';
 import { gatewayCliArgv, gatewayShellScript } from '@/lib/gateway-cli';
 import { withAgentConfigLock } from '@/lib/agent-config-lock';
 import { writeContainerFileAtomic } from '@/lib/container-file-write';
+import { invalidatePrefix } from '@/lib/agent-read-cache';
 import { PAIRING_STORE_SCRIPT, parsePairingStoreOutput, type PairingStoreResult } from '@/lib/channel-pairing-store';
 
 // ── Types ────────────────────────────────────
@@ -187,6 +188,7 @@ export async function setTelegramConfig(
     ensureBinding(config, agentId, 'telegram', undefined);
 
     writeConfigJson(container, config);
+    invalidatePrefix(`channels:${container}:`);
     return { success: true };
     });
   } catch (e) {
@@ -220,6 +222,7 @@ export async function removeTelegram(agentId: string): Promise<{ success: boolea
 
     removeBindings(config, agentId, 'telegram');
     writeConfigJson(container, config);
+    invalidatePrefix(`channels:${container}:`);
     return { success: true };
     });
   } catch (e) {
@@ -389,6 +392,7 @@ export async function approvePairing(agentId: string, code: string, channel: str
       return { success: false, error: out };
     }
 
+    invalidatePrefix(`channels:${container}:`);
     return { success: true };
   } catch (e) {
     return { success: false, error: (e as Error).message };
@@ -411,6 +415,7 @@ export async function revokePairing(agentId: string, senderId: string, channel: 
   if (!isSafeChannel(channel)) return { success: false, error: 'Invalid channel id' };
 
   const result = await runPairingStore(container, 'remove', channel, senderId);
+  if (result.status === 'ok' || result.status === 'absent') invalidatePrefix(`channels:${container}:`);
   if (result.status === 'ok') return { success: true };
   if (result.status === 'absent') return { success: true }; // already gone — the desired state
   if (result.status === 'unsupported') {

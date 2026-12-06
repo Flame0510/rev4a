@@ -373,13 +373,34 @@ export interface AgentContainer {
 
 /** `docker ps -a` format for the agent containers: name, AGENT_ID label, state. */
 export const AGENT_PS_FORMAT = '{{.Names}}|{{.Label "AGENT_ID"}}|{{.State}}';
+export const AGENT_PS_FORMAT_WITH_ID = `${AGENT_PS_FORMAT}|{{.ID}}`;
 
-export function parseAgentPs(out: string): AgentContainer[] {
+export interface AgentContainerIdentity extends AgentContainer {
+  containerId: string;
+  /** Containers included by `docker ps` without `-a`. */
+  active: boolean;
+}
+
+export function parseAgentPs(out: string): AgentContainer[];
+export function parseAgentPs(out: string, withIdentity: true): AgentContainerIdentity[];
+export function parseAgentPs(out: string, withIdentity = false): AgentContainer[] {
   const rows: AgentContainer[] = [];
   for (const line of out.split('\n')) {
-    const [name, agentId, state] = line.split('|');
-    if (!name || !agentId || !CONTAINER_NAME_RE.test(name)) continue;
-    rows.push({ name, agentId, running: state === 'running' });
+    const fields = line.split('|');
+    const [name, label, state] = fields;
+    if (!name || !CONTAINER_NAME_RE.test(name)) continue;
+    if (withIdentity) {
+      const containerId = fields.at(-1);
+      if (!containerId || fields.length < 4) continue;
+      const agentId = fields.slice(1, -2).join('|').trim();
+      const summaryState = fields.at(-2);
+      const running = summaryState === 'running';
+      const active = running || summaryState === 'paused' || summaryState === 'restarting';
+      const row: AgentContainerIdentity = { name, agentId, running, active, containerId };
+      rows.push(row);
+    } else if (label) {
+      rows.push({ name, agentId: label, running: state === 'running' });
+    }
   }
   return rows;
 }

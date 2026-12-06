@@ -1,6 +1,6 @@
 # What is Rev4a?
 
-> **Last updated:** 2026-12-04
+> **Last updated:** 2026-12-06
 
 Rev4a is the control panel for your AI agent infrastructure. It shows you everything your agents are doing, how much they cost, and whether the system is healthy — all in one dashboard.
 
@@ -185,6 +185,12 @@ The subscription **API** also knows a Claude (Pro/Max) plan through Claude Code:
 
 ### Crons (`/crons`)
 Scheduled tasks auto-discovered from every running Docker container with the `AGENT_ID` label (via `docker exec openclaw cron list --json`); there is no host source. Filter jobs by agent using the toolbar tabs (an agent by its display name; the container name is a secondary detail). Each job shows name, description, cron expression, next run, last run, and last status. Toggle on/off per job. The run history panel shows recent cron run executions for the selected job, loaded on demand from the container's gateway.
+
+The Crons page and the Dashboard's System health card share a 60-second
+server cache per agent container. A toggle or deletion in Rev4a makes the
+next Crons request wait for an updated list. System health can show its last
+result while the refresh runs. Changes made inside an agent appear after a
+poll and background refresh.
 
 ### Context (`/memory`)
 A read-only, per-agent overview of what OpenClaw puts in the agent's prompt. Pick an agent (it must be running) and the page shows the files OpenClaw injects (AGENTS.md, SOUL.md, IDENTITY.md, USER.md, then BOOTSTRAP.md while pending on a brand-new workspace and MEMORY.md when present) with their size in characters, how much of each is injected, and a "truncated" badge when a file is cut. OpenClaw cuts a file longer than the per-file cap (20000 characters by default); once the running total reaches the total cap (60000 by default), the file that crosses it is cut to the characters that remain and later files get nothing. The agent never sees the cut part. The caps in force are shown, with where they come from (the agent's config or the OpenClaw default). The page also lists the files under `memory/` (newest first) and the read-only Rev4a rules file. Every file name links to the Workspace page, where the file can be opened and edited; the Context page itself changes nothing.

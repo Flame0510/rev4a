@@ -44,6 +44,7 @@ function loadModule(file, dependencies, routeConsole = console) {
   };
   vm.runInNewContext('(function(require,module,exports){' + code + '\n})', sandbox)(
     (name) => {
+      if (name === '@/lib/agent-read-cache' && !(name in dependencies)) return { invalidate() {}, invalidatePrefix() {}, invalidateAgentReadKind() {}, invalidateAgentReads() {}, cachedAgentRead: (_key, _ttl, load) => load() };
       if (!(name in dependencies)) throw new Error('Unexpected dependency: ' + name);
       return dependencies[name];
     },

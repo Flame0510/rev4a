@@ -393,6 +393,7 @@ export async function patchRev4aProvider(container: string): Promise<void> {
   await withAgentConfigLock(container, async () => {
     try {
       await dockerExecWithInput(container, gatewayCliArgv(['config', 'patch', '--stdin']), input, { timeoutMs: 15000 });
+      globalThis.__rev4aInvalidateAgentRead?.('model-config', container);
     } catch (e) {
       throw new Error(String((e as Error).message || e).split('\n')[0]);
     }
@@ -571,6 +572,7 @@ function syncContainer(
   config.models = models;
 
   writeContainerJson(container, remotePath, snapshot);
+  globalThis.__rev4aInvalidateAgentRead?.('model-config', container.name);
 
   // No gateway restart: this only writes models.providers.rev4a, and the Gateway
   // watches openclaw.json and hot-applies it. OpenClaw's own config tooling says

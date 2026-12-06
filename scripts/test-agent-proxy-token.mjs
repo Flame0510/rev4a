@@ -29,6 +29,7 @@ function load(file, dependencies, globals = {}) {
   const module = { exports: {} };
   vm.runInNewContext(code, { module, exports: module.exports, Buffer, Response, Headers, console, process: { env: {} },
     require: (name) => {
+      if (name === '@/lib/agent-read-cache' && !Object.hasOwn(dependencies, name)) return { invalidate() {}, invalidatePrefix() {}, invalidateAgentReadKind() {}, invalidateAgentReads() {}, cachedAgentRead: (_key, _ttl, load) => load() };
       assert.ok(Object.hasOwn(dependencies, name), `Unexpected dependency: ${name}`);
       return dependencies[name];
     }, ...globals,
@@ -268,6 +269,7 @@ let busy = [];
 let backup = '';
 // The stopped container's file as docker cp would read it back (BUG-44 read-back check).
 let stoppedBody = null;
+const invalidatedModels = [];
 const config = { agents: { defaults: { model: 'unchanged' } }, padding: 'x'.repeat(400_000), models: { providers: { custom: { apiKey: 'fixture-custom' } } } };
 const sync = load('app/api/gateway/sync.ts', {
   child_process: {
@@ -322,9 +324,12 @@ const sync = load('app/api/gateway/sync.ts', {
   '@/lib/agent-edit-state': { activeEditAgentIds: () => [] },
   '@/lib/agent-names': { getAgentDisplayNames: async () => new Map() },
   '@/lib/model-pricing': {}, '@/lib/proxy-usage': usage, '@/lib/agent-proxy-token': tokens,
+}, {
+  __rev4aInvalidateAgentRead: (kind, container) => invalidatedModels.push([kind, container]),
 });
 await test('sync: single-agent model patch uses the Gateway wrapper and stdin', async () => {
   await sync.patchRev4aProvider('c-atlas');
+  assert.deepEqual(invalidatedModels.splice(0), [['model-config', 'c-atlas']]);
   assert.equal(patches.length, 1);
   const [container, argv, input, options] = patches[0];
   assert.equal(container, 'c-atlas');
@@ -419,6 +424,7 @@ await test('sync: catalogue-unavailable check keeps its existing behavior with a
 await test('sync: running and stopped agents migrate idempotently without changing other config', async () => {
   for (let pass = 0; pass < 2; pass++) {
     assert.equal((await sync.syncAllAgents()).ok, true);
+    assert.deepEqual(invalidatedModels.splice(0), [['model-config', 'c-atlas'], ['model-config', 'c-beta']]);
     for (const id of ['atlas', 'beta']) {
       const written = writes.get(`c-${id}`);
       assert.equal(written.models.providers.rev4a.apiKey, derive(key, id));

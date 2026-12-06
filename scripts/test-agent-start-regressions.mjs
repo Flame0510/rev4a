@@ -11,7 +11,7 @@ function load(file, deps = {}, globals = {}) {
   const module = { exports: {} };
   const code = ts.transpileModule(source, { fileName: file, compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
   vm.runInNewContext(code, { module, exports: module.exports, console: { log() {}, warn() {}, error() {} }, process,
-    require: name => { assert.ok(name in deps, `Unexpected dependency ${name}`); return deps[name]; }, ...globals });
+    require: name => { if (name === '@/lib/agent-read-cache' && !(name in deps)) return { invalidate() {}, invalidatePrefix() {}, invalidateAgentReadKind() {}, invalidateAgentReads() {}, cachedAgentRead: (_key, _ttl, load) => load() }; assert.ok(name in deps, `Unexpected dependency ${name}`); return deps[name]; }, ...globals });
   return module.exports;
 }
 const rules = load('lib/agent-ports.ts');

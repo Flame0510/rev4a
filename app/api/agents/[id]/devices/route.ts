@@ -11,6 +11,7 @@
  */
 import { NextResponse, type NextRequest } from 'next/server';
 import { requireAuthJWT } from '@/lib/rev4a-auth';
+import { invalidatePrefix } from '@/lib/agent-read-cache';
 import {
   approveBrowser,
   cleanDeviceName,
@@ -85,6 +86,7 @@ export async function POST(request: NextRequest, { params }: Ctx): Promise<NextR
   try {
     if (body.action === 'approve') await approveBrowser(agent.name, body.requestId);
     else await rejectBrowser(agent.name, body.requestId);
+    invalidatePrefix(`devices:${agent.name}:`);
     return NextResponse.json({ ok: true });
   } catch (e) {
     return failed(e);
@@ -103,6 +105,7 @@ export async function PATCH(request: NextRequest, { params }: Ctx): Promise<Next
   if (agent instanceof NextResponse) return agent;
   try {
     await renameBrowser(agent.name, body.deviceId, name);
+    invalidatePrefix(`devices:${agent.name}:`);
     return NextResponse.json({ ok: true });
   } catch (e) {
     return failed(e);
@@ -119,6 +122,7 @@ export async function DELETE(request: NextRequest, { params }: Ctx): Promise<Nex
   if (agent instanceof NextResponse) return agent;
   try {
     await removeBrowser(agent.name, deviceId);
+    invalidatePrefix(`devices:${agent.name}:`);
     return NextResponse.json({ ok: true });
   } catch (e) {
     return failed(e);

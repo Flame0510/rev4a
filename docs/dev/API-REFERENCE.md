@@ -1,6 +1,6 @@
 # Rev4a API Reference
 
-> **Last updated:** 2026-12-04
+> **Last updated:** 2026-12-06
 
 All routes are under `/api/`. Authentication is required on every endpoint
 unless otherwise noted.
@@ -1124,6 +1124,11 @@ model is still in good standing. Feeds the model chip on the agent cards. Runnin
 agents are read with `docker exec`, others with `docker cp`. If Docker cannot be
 reached the route answers `503` with an `error`, not an empty list.
 
+The per-agent config summary has a 30-second freshness TTL. Gateway model
+writes, catalogue sync, subscription model changes, start, stop, restart and
+delete invalidate that agent's summary. The route reads the model catalogue
+separately on each request to calculate health.
+
 `primary` and `health` use the effective primary in the same order as
 `PUT /api/gateway/agent` with `onlyIfUnset`. Fallback metadata comes from
 `agents.defaults.model`.
@@ -2033,9 +2038,9 @@ already approved.
 
 **Auth:** browser cookie
 
-Runs `openclaw devices list --json` inside the container with the async `dockerExec`;
-see `lib/agent-devices.ts`. When the Gateway cannot be read `requiresApproval` is null
-and both lists are empty.
+Reads browser access live using `openclaw devices list --json` inside the
+container. Approve, reject, rename and remove invalidate the cached fleet
+summary entry for this agent.
 
 **Response:**
 ```json
@@ -2245,6 +2250,9 @@ triggers a background Caddy sync.
 Browsers waiting for approval, per running agent — the "browser waiting" badge on the
 agent list.
 
+The per-agent browser list has a 30-second freshness TTL. Approve, reject,
+remove and rename invalidate the changed entry.
+
 **Auth:** browser cookie
 
 **Response:**
@@ -2299,7 +2307,21 @@ Lightweight channel status for all running agents (used for TG chips on the agen
 
 - Only includes agents with `AGENT_ID` Docker label
 - `telegram: true` means the channel is connected and configured
-- Cached for 15 seconds (maxDuration)
+- The per-agent status has a 30-second freshness TTL. Telegram configuration
+  and pairing changes invalidate that agent's entry.
+
+Model, channel and device summaries share successful Docker discovery for
+3 seconds. Crons and System Health verify Docker on each poll. Successful start,
+stop, restart and delete invalidate discovery and the affected agent's entries.
+When a replacement container is discovered, its new ID starts with empty
+per-agent caches. Restoring volume data in the same container becomes eligible
+for refresh within the normal TTL (30 seconds for these summaries, 60 seconds
+for crons), then appears after the next poll and successful refresh.
+
+The first request after a per-agent TTL elapses can receive the previous value
+while a refresh runs. A failed refresh keeps that value and waits 10 seconds
+before retrying. Values ten times the TTL or older wait for a fresh read, with
+the System Health exception below. A cold read failure is cached for 10 seconds.
 
 ---
 
@@ -2763,6 +2785,12 @@ check ("Daemon heartbeat") reads the age of the newest machine metrics sample in
 the two run on separate timers. A `metrics.db` that cannot be read makes this one check
 say so; it does not fail the others.
 
+The cron check shares the per-agent 60-second cron cache with `GET /api/crons`.
+Once a result has been loaded for a container, the check returns it while a
+refresh runs, including after a mutation invalidates the Crons page's entry.
+Before a container has a retained result, the check waits for the shared read.
+Failed or malformed cron reads raise a warning.
+
 **Auth:** browser cookie or bearer token
 
 **Response:**
@@ -2797,6 +2825,10 @@ a warning above $10 or with calls without a price, each with its recommendation,
 
 ### `GET /api/crons`
 List of scheduled cron jobs from every running Docker container with the `AGENT_ID` label (via `docker exec openclaw cron list --json`). There is no host source: Rev4a never calls an `openclaw` binary on the host.
+
+The per-agent list has a 60-second freshness TTL and is shared with
+`GET /api/system-health`. A successful toggle or delete invalidates the
+affected container's entry. The next Crons request waits for the updated list.
 
 Every job includes `containerName` and `source: "container"` fields, plus `agentName`: the agent's display name (the container's `AGENT_NAME`), or `null` when the agent has none. The page labels tabs, pills and the detail by `agentName` and shows `containerName` only as a secondary detail. The names come from `lib/agent-names.ts` (one cached `docker inspect` for all containers).
 

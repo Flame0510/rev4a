@@ -8,6 +8,7 @@ import { dockerFetch } from '@/lib/docker-socket';
 import { currentAgentPortsListen } from '@/lib/agent-ports-server';
 import { agentPortContainerState, publishesDifferently, type PortBindings } from '@/lib/agent-ports';
 import { startAgentRecreate, recreateErrorStatus } from '@/lib/agent-recreate';
+import { invalidateAgentReads } from '@/lib/agent-read-cache';
 import { AgentOperationBusyError, runAgentOperation } from '@/lib/agent-operation';
 
 export const dynamic = 'force-dynamic';
@@ -72,6 +73,7 @@ export async function POST(request: Request,
     }
 
     await runAgentOperation(id, () => execSync(`docker restart ${containerName}`, { timeout: 30000 }));
+    invalidateAgentReads(containerName);
     if (process.env.REV4A_DOMAIN?.trim()) {
       void import('@/lib/domain-sync').then(({ syncDomainRoutes }) => syncDomainRoutes())
         .catch(() => console.warn('[restart] Could not start the Caddy sync'));

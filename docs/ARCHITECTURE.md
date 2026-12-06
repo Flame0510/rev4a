@@ -1,7 +1,7 @@
 # Rev4a Architecture — Design & Vision
 
 > **Status:** Active — `main` branch
-> **Last updated:** 2026-12-01
+> **Last updated:** 2026-12-06
 > **Goal:** Transform Rev4a from a monitoring dashboard into a central orchestrator for a distributed multi-container agency.
 
 ---
@@ -451,6 +451,30 @@ probe. A conflict is an explicit refusal before either job can mutate the agent.
   retaining readable approved results. No new pairing schema or fleet probe is introduced.
 
 
+**Agent summary read cache** (`lib/agent-read-cache.ts`):
+
+- The dashboard's Next.js routes share a process-local store on
+  `globalThis.__rev4aReadCache`. The fleet summaries share successful discovery
+  for 3 seconds. Crons and System Health revalidate through the same discovery
+  helper on every request so they can report a Docker outage immediately.
+  Discovery errors expire immediately, and mutation and validation callers
+  discover containers live. Browser access, model config and Telegram summaries
+  use a 30-second freshness TTL. Crons and System Health share a 60-second
+  freshness TTL. Each per-agent key contains the Docker name and full container ID.
+- Concurrent cold reads await one loader. Once the TTL elapses, a request can
+  use the previous value while one background refresh runs, up to ten times
+  the TTL. A failed refresh keeps a usable value and delays retries by 10 seconds.
+  A cold per-agent failure uses a 10-second error TTL. Process-wide queues enforce
+  per-read concurrency limits. At most 1,024 keys can have active or queued
+  loaders, and at most 1,024 completed entries are retained.
+- Invalidation drops the value and prevents any running loader from storing
+  its result. Post-invalidation callers share a single follow-up after the old
+  loader settles. Start, stop, restart and delete clear discovery and every
+  cached container ID for the affected name. System Health keeps a separate,
+  bounded history of the last cron results and can answer from that history
+  while a new read is pending, including after invalidation. A dashboard restart
+  clears all cache state.
+
 **Running commands inside containers** (`lib/docker-exec.ts`):
 
 This module is how a route reaches an agent container. The migration to it is
@@ -473,10 +497,7 @@ the rules for anything you touch, not as a description of the whole tree:
   computed for other containers are discarded. Fanning out over a fleet requires
   the `…NoFail` variants, or an explicit per-item try/catch, so one unreachable
   container cannot blank an entire page. Callers: `app/api/skills/route.js`,
-  `app/api/agents/models-summary/route.ts`,
-  `app/api/agents/channels-summary/route.ts`,
-  `app/api/agents/devices-summary/route.ts`,
-  `lib/openclaw-cron.ts`, `app/api/credentials/detect/route.ts`,
+  `app/api/credentials/detect/route.ts`,
   `lib/credentials/delivery.ts`, `app/api/workspace/route.ts` (every read, listing and
   save, including the write script fed on stdin).
 - **Never interpolate a secret into a command string.** Pass it through the `env`

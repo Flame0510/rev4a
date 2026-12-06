@@ -547,6 +547,7 @@ function loadRoute(file, globals, dependencies) {
   const { outputText } = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true } });
   const module = { exports: {} };
   vm.runInNewContext(outputText, { module, exports: module.exports, ...globals, require: name => {
+    if (name === '@/lib/agent-read-cache' && !Object.hasOwn(dependencies, name)) return { invalidate() {}, invalidatePrefix() {}, invalidateAgentReadKind() {}, invalidateAgentReads() {}, cachedAgentRead: (_key, _ttl, load) => load() };
     assert.ok(Object.hasOwn(dependencies, name), `Unexpected dependency: ${name}`);
     return dependencies[name];
   } });

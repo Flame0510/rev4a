@@ -21,28 +21,40 @@ function load(file, dependencies = {}) {
   return module.exports;
 }
 
+const containerId = 'a'.repeat(64);
+const workspace = load('lib/workspace-fs.ts', { 'node:path': { posix: {} } });
 const agent = { agentId: 'atlas', containerName: 'openclaw-atlas' };
 const catalogue = [{ id: 'default' }, { id: 'listed', deprecated: true }, { id: 'keyed' }];
 const models = { providers: { rev4a: { models: catalogue } } };
 
 async function summary(agents) {
+  const childProcess = {
+    execFile(command, args, _options, callback) {
+      assert.equal(command, 'docker');
+      assert.equal(args[0], 'ps');
+      callback(null, { stdout: `${agent.containerName}|${agent.agentId}|running|${containerId}` });
+    },
+  };
+  const containerStates = load('lib/agent-containers.ts', {
+    child_process: childProcess,
+    util: { promisify },
+    './agent-names': { CONTAINER_NAME_RE: /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/ },
+    './agent-read-cache': { cachedRead: async (_key, _ttl, read) => read() },
+    './docker-socket': { resolveDockerSocket: () => null },
+    './workspace-fs': workspace,
+  });
   const { GET } = load('app/api/agents/models-summary/route.ts', {
     'next/server': { NextResponse: Response },
-    child_process: {
-      execFile(command, args, _options, callback) {
-        assert.equal(command, 'docker');
-        assert.equal(args[0], 'ps');
-        callback(null, { stdout: `${agent.agentId}\t${agent.containerName}\trunning` });
-      },
-    },
+    child_process: childProcess,
     util: { promisify },
+    '@/lib/agent-containers': containerStates,
+    '@/lib/agent-read-cache': { cachedAgentRead: async (_kind, _container, read) => read() },
     '@/lib/docker-exec': {
       async dockerExecNoFail(name, args) {
-        assert.equal(name, agent.containerName);
+        assert.equal(name, containerId);
         assert.deepEqual(Array.from(args), ['cat', '/root/.openclaw/openclaw.json']);
         return JSON.stringify({ agents, models });
       },
-      mapWithConcurrency: (items, _limit, mapper) => Promise.all(items.map(mapper)),
     },
     '@/lib/model-catalogue': { loadModelsConfig: () => catalogue, loadOfferedModels: () => catalogue.slice(0, 2) },
     '@/lib/container-file': {},

@@ -1,6 +1,6 @@
 # Data Freshness in Rev4a
 
-> **Last updated:** 2026-12-04
+> **Last updated:** 2026-12-06
 
 Understanding how current the data in Rev4a is — and what is truly real-time vs. periodically updated.
 
@@ -222,6 +222,13 @@ System health is a card on the **Dashboard**, not a page of its own. Its checks
 cover session runtime, the daemon heartbeat, failed runs in the last 24 hours
 ("Failed runs (24h)": failed or timed-out runs), what the agents spent today, and cron jobs. CPU, RAM and disk are on the System page (`/system`)
 and the Dashboard's Machine card instead.
+
+The Dashboard's cron check shares a 60-second freshness TTL with the Crons
+page and can show its last result while a refresh runs, even after a cron
+change. The agent-list summaries for browser access, model configuration and
+Telegram status use a 30-second TTL. The first poll after a TTL can show the
+previous value while Rev4a refreshes it in the background. Browser access
+details are read live.
 
 To check directly on the server:
 ```bash
