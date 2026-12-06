@@ -90,7 +90,7 @@ export async function PUT(
     if (busy) return NextResponse.json({ error: busy }, { status: 409 });
     // Held for the whole `docker update`: an edit, recreate, update or restore that starts
     // meanwhile is refused with 409 by agentBusyReason.
-    if (!claimMemoryLimit(id)) return NextResponse.json({ error: 'A memory limit change for this agent is being applied' }, { status: 409 });
+    if (!claimMemoryLimit(id)) return NextResponse.json({ error: 'Another operation for this agent is in progress' }, { status: 409 });
     try {
       await applyMemoryLimit(id, limitMb);
     } finally {

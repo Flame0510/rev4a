@@ -2,12 +2,13 @@
 
 import { useState, useMemo, useEffect, useRef, useCallback } from 'react';
 import { useRouter } from 'next/navigation';
-import { Button, Input, MemoryLimitPicker, Select, Surface, Switch, TemplateOption, showToast, useDockerTotalMb } from '../../components/ui';
+import { Button, CpuLimitPicker, Input, MemoryLimitPicker, Select, Surface, Switch, TemplateOption, readCpuLimitInput, showToast, useDockerTotalMb } from '../../components/ui';
 import { OpenControlUiButton, useControlUiPublicUrl } from '../BrowserAccessSection';
 import { DEFAULT_BLOCK_SIZE, findAvailablePortBlock, validatePortInput } from '@/lib/agent-ports';
 import { gb, memoryLimitPolicyError } from '@/lib/agent-resource-policy';
 import type { AgentResourcePreview } from '@/lib/agent-resource-preflight';
 import type { CreateWarning } from '@/lib/agent-create-warnings';
+import { apiFetch } from '@/lib/apiFetch';
 
 interface TemplateInfo {
   id: string;
@@ -83,6 +84,22 @@ export default function CreatePageClient({ templates, models, usedNames, usedPor
   // null means no limit. The picker opens on the global default, which is none unless set.
   const [memoryLimitMb, setMemoryLimitMb] = useState<number | null>(defaultMemoryLimitMb ?? null);
   const [memoryError, setMemoryError] = useState('');
+  const [cpuDefaults, setCpuDefaults] = useState<{ cpuLimitCores: number | null; hostCores: number } | null>();
+  const [cpuOverride, setCpuOverride] = useState<string | null>(null);
+  const cpuValue = cpuOverride ?? cpuDefaults?.cpuLimitCores?.toString() ?? '';
+  const hostCores = cpuDefaults?.hostCores ?? null;
+  const cpuLimit = readCpuLimitInput(cpuValue, hostCores);
+  useEffect(() => {
+    const controller = new AbortController();
+    apiFetch('/api/agent-defaults', { signal: controller.signal })
+      .then(async (res) => {
+        if (!res.ok) throw new Error(`Error ${res.status}`);
+        const defaults = await res.json();
+        if (!controller.signal.aborted) setCpuDefaults(defaults);
+      })
+      .catch(() => { if (!controller.signal.aborted) setCpuDefaults(null); });
+    return () => controller.abort();
+  }, []);
   const dockerTotalMb = useDockerTotalMb();
   const [memoryCheck, setMemoryCheck] = useState<AgentResourcePreview | null>(null);
   const [checkingMemory, setCheckingMemory] = useState<'automatic' | 'retry' | null>('automatic');
@@ -192,7 +209,8 @@ export default function CreatePageClient({ templates, models, usedNames, usedPor
 
   const canProceed = (): boolean => {
     if (step === 'template') return selectedTemplate !== '';
-    if (step === 'config') return agentName.length > 0 && !nameError && !portError && !memoryError && !memoryLimitPolicyError(openclawVersion, memoryLimitMb);
+    if (step === 'config') return agentName.length > 0 && !nameError && !portError && !memoryError && !memoryLimitPolicyError(openclawVersion, memoryLimitMb)
+      && !cpuLimit.error && (cpuDefaults !== undefined || cpuOverride !== null);
     return false;
   };
 
@@ -216,6 +234,7 @@ export default function CreatePageClient({ templates, models, usedNames, usedPor
         if (fallbacks.length > 0) body.fallbacks = fallbacks;
       }
       if (memoryLimitMb !== null) body.memoryLimitMb = memoryLimitMb;
+      if (cpuLimit.cores !== null) body.cpuLimitCores = cpuLimit.cores;
 
       const res = await fetch('/api/agents/create', {
         method: 'POST',
@@ -431,6 +450,12 @@ export default function CreatePageClient({ templates, models, usedNames, usedPor
             />
           </div>
 
+          <div style={{ marginBottom: 16 }}>
+            <CpuLimitPicker value={cpuValue} onChange={setCpuOverride} hostCores={hostCores} />
+            {cpuDefaults === undefined && <div className="ui-text-small ui-muted">Loading the CPU limit default…</div>}
+            {cpuDefaults === null && <div className="ui-text-small ui-muted">Could not load the CPU limit default. Enter a limit or leave it blank.</div>}
+          </div>
+
           <section aria-labelledby="create-memory-check" className="ui-text-small" style={{ marginBottom: 16, overflowWrap: 'anywhere' }}>
             <div id="create-memory-check" style={{ marginBottom: 6 }}>Memory check</div>
             <div aria-live="polite">
@@ -590,6 +615,7 @@ export default function CreatePageClient({ templates, models, usedNames, usedPor
               setMemoryCheck(null);
               setCheckingMemory('automatic');
               setNewAgentNonce((nonce) => nonce + 1);
+              setCpuOverride(null);
               setToast(null);
               setStep('template');
               setSelectedTemplate('');

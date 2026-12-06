@@ -4,7 +4,7 @@ import { useEffect, useMemo, useRef, useState, useCallback } from 'react';
 import { updateCachedRev4aTimezone } from '@/lib/timezone';
 import { apiFetch } from '@/lib/apiFetch';
 import { RUNTIME_ONLY_ENV_KEYS } from '@/lib/env-file';
-import { Button, Input, MemoryLimitPicker, Page, PageHeader, Surface, Pill, Modal, useDockerTotalMb } from '../components/ui';
+import { Button, CpuLimitPicker, Input, MemoryLimitPicker, Page, PageHeader, Surface, Pill, Modal, readCpuLimitInput, useDockerTotalMb } from '../components/ui';
 import PasswordInput from '../components/PasswordInput';
 
 interface EnvVars {
@@ -313,15 +313,29 @@ export default function ConfigPageClient() {
 /**
  * "Agent defaults": the memory limit the create wizard starts with. Empty by default and
  * only a prefill for new agents: no agent that exists is ever changed from here.
- * Saved on its own (GET/PUT /api/agent-defaults), not with the environment variables.
+ * Saved on its own (GET/PUT /api/agent-defaults).
  */
+type AgentDefaultsResponse = { memoryLimitMb: number | null; cpuLimitCores: number | null; hostCores: number };
+
+async function readAgentDefaultsResponse(response: Response): Promise<AgentDefaultsResponse> {
+  const body = await response.json().catch(() => null);
+  if (!response.ok) throw new Error(body?.error || `Error ${response.status}`);
+  if (!body
+    || (body.memoryLimitMb !== null && !Number.isFinite(body.memoryLimitMb))
+    || (body.cpuLimitCores !== null && !Number.isFinite(body.cpuLimitCores))
+    || !Number.isInteger(body.hostCores) || body.hostCores < 1) {
+    throw new Error('Could not read the agent defaults response');
+  }
+  return body;
+}
+
 function AgentDefaults() {
   // The default in MB (null for none), what is saved, and the picker's error text.
   const [value, setValue] = useState<number | null>(null);
-  const [saved, setSaved] = useState<number | null>(null);
+  const [saved, setSaved] = useState<AgentDefaultsResponse | null>(null);
+  const [cpuValue, setCpuValue] = useState('');
   const [pickError, setPickError] = useState('');
   const dockerTotalMb = useDockerTotalMb();
-  const [loaded, setLoaded] = useState(false);
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState<{ ok: boolean; text: string } | null>(null);
   const savingRef = useRef(false);
@@ -332,48 +346,56 @@ function AgentDefaults() {
     const controller = new AbortController();
     abortRef.current = controller;
     apiFetch('/api/agent-defaults', { signal: controller.signal })
-      .then((res) => {
-        if (!res.ok) throw new Error(`Error ${res.status}`);
-        return res.json();
-      })
-      .then((body: { memoryLimitMb?: number | null }) => {
-        const v = body?.memoryLimitMb ? body.memoryLimitMb : null;
-        setValue(v);
-        setSaved(v);
-        setLoaded(true);
+      .then(readAgentDefaultsResponse)
+      .then((body) => {
+        if (controller.signal.aborted) return;
+        setValue(body.memoryLimitMb);
+        setCpuValue(body.cpuLimitCores?.toString() ?? '');
+        setSaved(body);
         setMessage(null);
       })
       .catch((e: unknown) => {
-        if ((e as Error)?.name !== 'AbortError') setMessage({ ok: false, text: 'Could not load the agent defaults' });
+        if (!controller.signal.aborted && (e as Error)?.name !== 'AbortError') setMessage({ ok: false, text: 'Could not load the agent defaults' });
       });
-    return () => controller.abort();
+    return () => abortRef.current?.abort();
   }, []);
 
-  const parseError = pickError;
+  const cpuLimit = readCpuLimitInput(cpuValue, saved?.hostCores ?? null);
+  const cpuChanged = saved !== null && cpuLimit.cores !== saved.cpuLimitCores;
+  const memoryChanged = saved !== null && value !== saved.memoryLimitMb;
+  const canSave = !pickError && (!cpuLimit.error || cpuValue === saved?.cpuLimitCores?.toString())
+    && (memoryChanged || (cpuChanged && !cpuLimit.error));
 
   const save = async () => {
-    if (savingRef.current || parseError) return;
+    if (savingRef.current || !canSave) return;
     savingRef.current = true;
     setSaving(true);
     setMessage(null);
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
     try {
       const res = await apiFetch('/api/agent-defaults', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ memoryLimitMb: value }),
+        body: JSON.stringify({
+          ...(memoryChanged ? { memoryLimitMb: value } : {}),
+          ...(cpuChanged && !cpuLimit.error ? { cpuLimitCores: cpuLimit.cores } : {}),
+        }),
+        signal: controller.signal,
       });
-      const body = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(body?.error || `Error ${res.status}`);
-      const v = body.memoryLimitMb ? (body.memoryLimitMb as number) : null;
-      setValue(v);
+      const body = await readAgentDefaultsResponse(res);
+      if (controller.signal.aborted) return;
+      setValue(body.memoryLimitMb);
+      setCpuValue(body.cpuLimitCores?.toString() ?? '');
       setPickError('');
-      setSaved(v);
+      setSaved(body);
       setMessage({ ok: true, text: 'Saved' });
     } catch (e: unknown) {
-      setMessage({ ok: false, text: (e as Error).message || 'Could not save' });
+      if (!controller.signal.aborted) setMessage({ ok: false, text: (e as Error).message || 'Could not save' });
     } finally {
       savingRef.current = false;
-      setSaving(false);
+      if (!controller.signal.aborted) setSaving(false);
     }
   };
 
@@ -382,20 +404,30 @@ function AgentDefaults() {
       <div style={{ padding: '14px 16px', display: 'grid', gap: 8, marginBottom: 20 }}>
         <div style={{ fontWeight: 600, fontSize: 13, letterSpacing: '0.02em' }}>Agent defaults</div>
         <div style={{ fontSize: 12, color: 'var(--text-dim)', lineHeight: 1.4 }}>
-          No limit by default. This only prefills the memory limit when you create a new agent: it never changes an agent that exists.
+          These values prefill the memory and CPU limit fields when you create an agent.
         </div>
-        {loaded && (
-          <MemoryLimitPicker
-            label="Default memory limit for new agents"
-            value={saved}
-            dockerTotalMb={dockerTotalMb}
-            disabled={saving}
-            onChange={(mb, error) => { setValue(mb); setPickError(error); setMessage(null); }}
-          />
+        {saved && (
+          <>
+            <MemoryLimitPicker
+              key={saved.memoryLimitMb}
+              label="Default memory limit for new agents"
+              value={saved.memoryLimitMb}
+              dockerTotalMb={dockerTotalMb}
+              disabled={saving}
+              onChange={(mb, error) => { setValue(mb); setPickError(error); setMessage(null); }}
+            />
+            <CpuLimitPicker
+              label="Default CPU limit for new agents"
+              value={cpuValue}
+              hostCores={saved.hostCores}
+              disabled={saving}
+              onChange={(next) => { setCpuValue(next); setMessage(null); }}
+            />
+          </>
         )}
         <div style={{ display: 'flex', gap: 12, alignItems: 'center' }}>
-          <Button type="button" variant="primary" size="sm" loading={saving} disabled={!loaded || !!parseError || value === saved} onClick={save}>
-            {saving ? 'Saving…' : 'Save default'}
+          <Button type="button" variant="primary" size="sm" loading={saving} disabled={!canSave} onClick={save}>
+            {saving ? 'Saving…' : 'Save defaults'}
           </Button>
           {message && <span style={{ fontSize: 12, color: message.ok ? 'var(--green)' : 'var(--red)' }}>{message.text}</span>}
         </div>

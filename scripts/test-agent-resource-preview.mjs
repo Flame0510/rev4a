@@ -379,8 +379,9 @@ function createWizard(initialPreview) {
       return next;
     }, deps),
   };
-  const ui = Object.fromEntries(['Button', 'Input', 'MemoryLimitPicker', 'Surface', 'TemplateOption'].map((name) => [name, function primitive() {}]));
+  const ui = Object.fromEntries(['Button', 'CpuLimitPicker', 'Input', 'MemoryLimitPicker', 'Surface', 'TemplateOption'].map((name) => [name, function primitive() {}]));
   ui.useDockerTotalMb = () => 7834;
+  ui.readCpuLimitInput = (text) => ({ cores: text ? Number(text) : null, error: '' });
   const { default: CreatePage } = load('app/agents/create/PageClient.tsx', {
     react, 'react/jsx-runtime': require('react/jsx-runtime'),
     'next/navigation': { useRouter: () => ({}) },
@@ -388,6 +389,12 @@ function createWizard(initialPreview) {
     '../BrowserAccessSection': { useControlUiPublicUrl: () => undefined },
     '@/lib/agent-ports': load('lib/agent-ports.ts', {}),
     '@/lib/agent-resource-policy': policy,
+    '@/lib/apiFetch': {
+      apiFetch: async (url) => {
+        assert.equal(url, '/api/agent-defaults');
+        return Response.json({ memoryLimitMb: null, cpuLimitCores: null, hostCores: 4 });
+      },
+    },
   }, {
     ...clock,
     async fetch(url, options) {

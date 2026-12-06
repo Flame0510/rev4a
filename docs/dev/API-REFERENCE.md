@@ -1222,7 +1222,8 @@ Create a new agent container from a template. `docker run` is spawned without a 
 | `model` | no | Primary model id in any form the proxy accepts. The model must be offered by this deployment (in the catalogue, enabled, provider has a key), otherwise `400`. A missing or empty string defaults to `rev4a/deepseek/deepseek-flash` when `noModel` is absent or false |
 | `noModel` | no | Boolean. Set to `true` to create without a primary or fallbacks. Omit `model` or send an empty string, and omit `fallbacks`. Invalid values or conflicting fields return `400` |
 | `fallbacks` | no | Array of fallback model IDs. Allowed when `noModel` is absent or false |
-| `memoryLimitMb` | no | Memory limit in MB, an integer from 256 to 1048576 (1 TiB); absent, `null`, `0` or `''` mean no limit and the `docker run` command is exactly what it was. Validated before anything is created (`400` on a bad value); when set, adds `--memory <bytes> --memory-swap <bytes>` (swap equal to the limit) built from the validated integer only |
+| `memoryLimitMb` | no | Memory limit in MB, an integer from 256 to 1048576 (1 TiB). Absent, `null`, `0` or `''` mean no memory limit. Validated before anything is created (`400` on a bad value). Adds `--memory <bytes> --memory-swap <bytes>` when set (swap equals the limit). |
+| `cpuLimitCores` | no | Number or decimal string from 0.1 through the server's available core count, with up to two decimal places. Absent, `null` or empty means no CPU limit. Invalid values return `400` before Docker mutation. When set, adds `--cpus <cores>` to `docker run`. |
 
 **Gateway readiness.** Create waits up to 300 s for `/startupz` on native and emulated images. During the wait it reads the container state with the Docker CLI (`docker inspect`, the same client and engine as `docker run`, never the API socket, which can point at another engine) and fails at once when the container has exited, is restarting, or the CLI says it does not exist. A Gateway that answers ready on a running container is kept even after an earlier restart; the server logs the restart count. A failed state read without a confirmed exit or removal lets the wait continue. The route declares `maxDuration` 600 s (enforced only by platforms that apply it; a self-hosted `rev4a serve` does not cut requests).
 
@@ -2671,10 +2672,27 @@ The agent's memory limit, read from the container inspect.
 
 `{ "limitMb": null }` removes it. `docker update` cannot (0 means "unchanged"), so an edit job (`startAgentEdit` with `removeMemoryLimit`) rebuilds the container without the flags — no backup, the data volume is kept — and the answer is `202 { "started": true, "id": 4 }`, followed through `GET /api/agents/[id]` like any edit. Answers `200` with the current body when there is nothing to remove. The edit is recorded in `agent_edits.memory_limit_removed`.
 
-**Auth:** browser cookie or Bearer `REV4A_TOKEN`. **Errors:** `400` invalid id, missing `limitMb`, or a value outside 256–1048576 MB or not a whole number (`0`, `''` and `"0"` included: only a literal JSON `null` removes the limit); `404` no container; `409` another long operation (update, recreate, restore, edit, backup) is running on the agent.
+**Auth:** browser cookie or Bearer `REV4A_TOKEN`. **Errors:** `400` invalid id, missing `limitMb`, or a value outside 256–1048576 MB or not a whole number (`0`, `''` and `"0"` included: only a literal JSON `null` removes the limit); `404` no container; `409` another long operation is running, or recovery has put the stopped agent on hold and removal would start it.
 
 ### `GET /api/agent-defaults` / `PUT /api/agent-defaults`
-`{ "memoryLimitMb": 2048 }`, or `null`: the default memory limit that **prefills** the create wizard. It never applies to an existing agent. `PUT` validates like the create route (`400` on a bad value; `null`, `0` or `''` clear it). Stored in `agent-defaults.json` (see DATABASE.md). **Auth:** browser cookie or Bearer `REV4A_TOKEN`.
+
+**Auth:** browser cookie or Bearer `REV4A_TOKEN`.
+
+`GET` returns `{ "memoryLimitMb": 2048, "cpuLimitCores": null, "hostCores": 16 }`. `PUT` accepts either or both default fields, validates them like Create, and returns the same shape. Send `null` or an empty string to clear a default. The memory field also accepts zero to clear its default. An omitted field keeps its saved value. Defaults in `agent-defaults.json` only prefill the wizard. An older file without `cpuLimitCores` reads as `null`. Invalid request values return `400`. If an existing defaults file cannot be read (permissions, I/O), `PUT` returns `500` without writing it; a file that is not valid JSON, or a saved value that is no longer valid, reads as `null` and the save replaces it.
+
+### `GET /api/agents/[id]/cpu-limit`
+
+**Auth:** browser cookie or Bearer `REV4A_TOKEN`.
+
+`{ "limitCores": 0.5, "hostCores": 16, "cpusetCpus": null }`. Reads the bandwidth cap from Docker inspect. An uncapped container returns `limitCores: null`. A hand-set CFS quota is reported as quota divided by period. `hostCores` is the available core count on the Rev4a server. `cpusetCpus` reports a Docker CPU affinity list when one is set. An unknown agent returns `404`.
+
+### `PUT /api/agents/[id]/cpu-limit`
+
+**Auth:** browser cookie or Bearer `REV4A_TOKEN`. Browser writes use the API's same-origin checks.
+
+Send `{ "limitCores": 0.5 }` to apply a cap live with `docker update --cpus`. Containers configured with CFS flags use `docker update --cpu-quota` and adjust the period only when necessary to express the requested cap. A live change returns `200` with the GET shape. Use `{ "limitCores": null }` or an empty field value to remove a cap. This starts an edit job that keeps the existing data volume, valid CPU pins and CPU shares and returns `202 { "started": true, "id": 123 }`. Follow that edit through `GET /api/agents/[id]`. A request for the current value returns `200` without a write.
+
+Missing or invalid values return `400`. The allowed range is 0.1 through `hostCores`, with up to two decimal places. Busy agents and rebuilds refused by stopped-agent recovery checks return `409`. The same recovery checks apply to memory-limit removal.
 
 ### `GET /api/settings` / `PUT /api/settings`
 `{ "timezone": "Europe/Rome", "source": "saved" }`: the time zone every dashboard page shows times in. `source` is `"saved"` when one was saved; otherwise `"env"` when `REV4A_TIMEZONE` holds a valid zone, else `"server"` (the server's own zone, `"UTC"` if it cannot tell). `PUT { "timezone": "Europe/Rome" }` accepts only an IANA name the runtime knows (the `Intl.supportedValuesOf("timeZone")` list, `UTC`, or an alias it resolves, such as `Asia/Kolkata`); anything else is `400`. The name is stored and returned in canonical spelling (`europe/rome` becomes `Europe/Rome`, `utc` becomes `UTC`). `PUT { "timezone": null }` forgets the saved zone and answers with the default now in effect. Stored in `settings.json` (see DATABASE.md). **Auth:** browser cookie or Bearer `REV4A_TOKEN`.

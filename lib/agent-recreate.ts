@@ -3,9 +3,8 @@
  * persistent volume, the AGENT_*, MODEL_*, OPENCLAW_* and TZ environment, the AGENT_ID
  * and routing labels, the published ports and the network.
  *
- * Shared by the Update action (another version), the recreate action (same version,
- * `startAgentRecreate`) and the edit route (PATCH, synchronous, no backup). The caller
- * picks the image and takes care of backups.
+ * Shared by Update, Rollback, Recreate and Edit. The caller picks the image and
+ * takes care of backups.
  *
  * Arguments go to `docker` as an argv array, and environment values reach it through
  * its own environment (`-e KEY`), so the gateway token never sits in the process table.
@@ -23,6 +22,7 @@ import { patchRev4aProvider } from '@/app/api/gateway/sync';
 import { activeRecreateAgentIds, insertRecreate, isRecreateActive, latestRecreate, markInterruptedRecreates, updateRecreateRow, type AgentRecreateRow } from '@/lib/agent-recreate-state';
 import { agentBusyReason } from '@/lib/agent-busy';
 import { rebuildLimitArgs } from '@/lib/agent-memory-limit';
+import type { CpuHostConfig } from '@/lib/agent-cpu-limit';
 import { removeAgentContainer } from '@/lib/agent-stop';
 
 const KEEP_ENV_PREFIXES = ['AGENT_', 'MODEL_', 'OPENCLAW_', 'TZ='];
@@ -40,7 +40,7 @@ export interface AgentContainerInspect {
   Image?: string;
   Config?: { Image?: string; Env?: string[]; Labels?: Record<string, string> };
   State?: { Running?: boolean; Status?: string };
-  HostConfig?: {
+  HostConfig?: CpuHostConfig & {
     NetworkMode?: string;
     PortBindings?: Record<string, { HostIp?: string; HostPort?: string }[] | null>;
     /** Memory limit in bytes; 0 or absent means none. */
@@ -52,12 +52,12 @@ export interface AgentContainerInspect {
 }
 
 /** The container carrying `AGENT_ID=<agentId>`, inspected; null when there is none. */
-export async function inspectAgentContainer(agentId: string): Promise<AgentContainerInspect | null> {
+export async function inspectAgentContainer(agentId: string, signal?: AbortSignal): Promise<AgentContainerInspect | null> {
   const filters = encodeURIComponent(JSON.stringify({ label: [`AGENT_ID=${agentId}`] }));
-  const list = await dockerFetch<{ Id?: string }[]>('GET', `/containers/json?all=true&filters=${filters}`);
+  const list = await dockerFetch<{ Id?: string }[]>('GET', `/containers/json?all=true&filters=${filters}`, undefined, signal);
   const id = Array.isArray(list) ? list[0]?.Id : undefined;
   if (!id) return null;
-  const info = await dockerFetch<AgentContainerInspect & { Id?: string }>('GET', `/containers/${id}/json`);
+  const info = await dockerFetch<AgentContainerInspect & { Id?: string }>('GET', `/containers/${id}/json`, undefined, signal);
   return typeof info?.Id === 'string' ? info : null;
 }
 
@@ -111,13 +111,14 @@ async function imageForRecreateRetry(image: string, requestedId: string | null):
  * (HostConfig.Memory and MemorySwap — without this a limit would be lost at every
  * update, rollback, recreate and edit; a restore keeps the container), a number sets that limit with the swap equal to
  * it, null rebuilds without any limit (the only way to remove one: `docker update`
- * cannot).
+ * cannot). `opts.cpuLimitCores` carries, removes or replaces the CPU cap with the same
+ * override semantics.
  */
 export async function recreateAgentContainer(
   agentId: string,
   container: AgentContainerInspect,
   image: string,
-  opts: { env?: Record<string, string>; portArgs?: string[]; memoryLimitMb?: number | null; gracefulStop?: boolean; onWarning?: (message: string) => void } = {},
+  opts: { env?: Record<string, string>; portArgs?: string[]; memoryLimitMb?: number | null; cpuLimitCores?: number | null; gracefulStop?: boolean; onWarning?: (message: string) => void } = {},
 ): Promise<void> {
   // A running container carries its attached networks; a container whose network
   // endpoint was lost (or one inspected while detached) reports none, so the mode it
@@ -146,6 +147,26 @@ export async function recreateAgentContainer(
   // An address the host no longer has would fail `docker run` after the old container is gone.
   assertPortArgsHostIps(portArgs);
 
+  const hostConfig = container.HostConfig;
+  const carriesBandwidth = opts.cpuLimitCores === undefined && ((hostConfig?.NanoCpus ?? 0) > 0 || (hostConfig?.CpuQuota ?? 0) > 0);
+  let cpuHostCores: number | undefined;
+  if (carriesBandwidth || hostConfig?.CpusetCpus || opts.cpuLimitCores != null) {
+    // Docker Desktop's engine may have fewer CPUs than the machine running Rev4a. Asked through the CLI,
+    // the same engine the `docker run` below goes to (the API socket can point at another one).
+    let ncpuOut = '';
+    await runDocker(['info', '--format', '{{.NCPU}}'], { timeoutMs: 10_000, onStdout: (line) => { ncpuOut += line; } });
+    const NCPU = Number(ncpuOut.trim());
+    if (typeof NCPU !== 'number' || !Number.isSafeInteger(NCPU) || NCPU < 1) {
+      throw new Error('Cannot verify CPU settings for the rebuild: Docker did not report its core count');
+    }
+    cpuHostCores = NCPU;
+  }
+  const resourceArgs = rebuildLimitArgs(hostConfig, {
+    ...opts,
+    cpuHostCores,
+    onWarning: opts.onWarning ?? ((message) => console.warn(`[agent:recreate] ${agentId}: ${message}`)),
+  });
+
   // The exact build requested, recorded before the port check so that check stays the last
   // step before the old container is removed (a slow lookup must not widen the window in
   // which another job can take a port).
@@ -173,8 +194,6 @@ export async function recreateAgentContainer(
     }
   }
 
-  const memoryArgs = rebuildLimitArgs(container.HostConfig, opts.memoryLimitMb);
-
   const oldName = (container.Name ?? '').replace(/^\//, '') || agentId;
   // Update and Rollback retain their previous removal policy. Only the claimed
   // Edit (including memory-limit removal) and Recreate jobs opt into this stop.
@@ -194,7 +213,7 @@ export async function recreateAgentContainer(
     '--add-host', 'host.docker.internal:host-gateway',
     '-v', `agent-${agentId}-data:/root`,
     ...getMountFlags(),
-    ...memoryArgs,
+    ...resourceArgs,
     ...labelArgs,
     ...portArgs,
     img,
@@ -259,7 +278,7 @@ export async function startAgentRecreate(agentId: string): Promise<number> {
   running.add(agentId);
   try {
     // One source for every long operation: an update, recreate, restore, edit or backup.
-    const busy = await agentBusyReason(agentId);
+    const busy = await agentBusyReason(agentId, { lifecycleClaim: running });
     if (busy) throw new RecreateRefusedError(busy);
 
     const container = await inspectAgentContainer(agentId);
@@ -296,8 +315,8 @@ async function runRecreate(id: number, agentId: string, image: string, wasRunnin
   let warning: string | null = null;
   // Best effort: a failed write of the warning must not change what Recreate does next.
   const onWarning = (message: string) => {
-    warning = message;
-    try { updateRecreateRow(id, { error: message }); } catch (e) { console.warn(`[agent:recreate] could not save the warning: ${String((e as Error | null)?.message ?? e)}`); }
+    warning = warning ? `${warning}. ${message}` : message;
+    try { updateRecreateRow(id, { error: warning }); } catch (e) { console.warn(`[agent:recreate] could not save the warning: ${String((e as Error | null)?.message ?? e)}`); }
   };
   try {
     const { file } = await startColdBackup(agentId, {

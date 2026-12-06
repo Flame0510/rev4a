@@ -93,8 +93,9 @@ export async function startAgentRestore(agentId: string, file: string): Promise<
   if (running.has(agentId) || isRestoreActive(agentId)) throw new RestoreRefusedError('A restore of this agent is already running');
   running.add(agentId);
   let id: number | null = null;
+  let backgroundOwnsClaim = false;
   try {
-    const busy = await agentBusyReason(agentId);
+    const busy = await agentBusyReason(agentId, { lifecycleClaim: running });
     if (busy) throw new RestoreRefusedError(busy);
     const source = await fsp.lstat(path.join(BACKUPS_DIR, file)).catch(() => null);
     if (!source?.isFile()) throw new RestoreRefusedError('The backup is not available as a local regular archive. Wait for the legacy backups migration or select a completed local backup.');
@@ -103,11 +104,14 @@ export async function startAgentRestore(agentId: string, file: string): Promise<
     updateRestoreRow(id, { phase: 'preflight' });
     void runRestore(id, agentId, file).catch(() => console.warn('[restore] restore state could not be finalized; review the interrupted operation'))
       .finally(() => running.delete(agentId));
+    backgroundOwnsClaim = true;
     return id;
   } catch (error) {
     if (id !== null) updateRestoreRow(id, { status: 'failed', phase: 'preflight_failed', error: safeFailure(error) });
-    running.delete(agentId);
     throw error instanceof RestoreRefusedError ? error : new RestoreRefusedError(safeFailure(error));
+  } finally {
+    // The busy registry observes this same set. A failed status write must release both claims.
+    if (!backgroundOwnsClaim) running.delete(agentId);
   }
 }
 

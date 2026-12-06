@@ -320,7 +320,7 @@ container started again. Rows are never pruned.
 
 ### `agent-defaults.json` — defaults for new agents
 
-An optional file in the root of the Rev4a data directory, next to `.env`. It is written as `{ "memoryLimitMb": 2048 }`, or `{ "memoryLimitMb": null }` for no default. It only prefills the create wizard; nothing reads it to change an existing agent. A missing, unreadable or invalid file reads as `null` and never raises. Written with mode `0600` through a temp file and a rename (`lib/agent-defaults.ts`).
+An optional file in the root of the Rev4a data directory, next to `.env`, for example `{ "memoryLimitMb": 2048, "cpuLimitCores": 1.5 }`. Each field accepts `null` for no default. These values only prefill the create wizard. Prefill treats missing or invalid values as `null`. A partial write preserves the other field. A missing file starts with empty defaults; a file that cannot be read (permissions, I/O) prevents the write; invalid JSON or an invalid saved value reads as `null` and the write repairs it. Writes use mode `0600` and replace the file by renaming a temporary file (`lib/agent-defaults.ts`).
 
 ### `settings.json` — application settings
 

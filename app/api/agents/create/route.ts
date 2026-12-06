@@ -65,6 +65,7 @@ interface CreateBody {
   fallbacks?: string[];
   /** Optional memory limit in MB (256 to 1048576); absent, null or 0 means no limit. */
   memoryLimitMb?: number | string | null;
+  cpuLimitCores?: number | string | null;
 }
 
 function shellQuote(value: string): string {
@@ -116,11 +117,16 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       );
     }
 
-    // Optional memory limit: validated before anything is created. The flags below are
-    // built from the validated integer only, never from the request text.
+    // Validate optional limits before anything is created. Flags use the parsed values.
     let memoryLimitMb: number | null;
+    let cpuLimitCores: number | null = null;
     try {
       memoryLimitMb = parseLimitMb(body.memoryLimitMb);
+      if (body.cpuLimitCores !== undefined) {
+        const { parseCpuLimitCores } = await import('@/lib/agent-cpu-limit');
+        const { hostCpuCores } = await import('@/lib/agent-cpu-limit-server');
+        cpuLimitCores = parseCpuLimitCores(body.cpuLimitCores, hostCpuCores());
+      }
     } catch (e) {
       return NextResponse.json({ success: false, error: (e as Error).message }, { status: 400 });
     }
@@ -274,6 +280,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       network,
       mountFlags,
       memoryBytes: memoryLimitMb === null ? null : mbToBytes(memoryLimitMb),
+      cpuLimitCores,
       labels,
       envVars,
       portArgs: portMappingArgs(portStart, portEnd, agentPortsHostIp()),

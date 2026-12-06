@@ -1,9 +1,9 @@
 /**
- * Editing an agent's display name and/or port range.
+ * Editing an agent's display name, ports or resource limits that require a rebuild.
  *
  * The container is rebuilt on its current image build when the local listing
  * identifies it, with the new environment value (`AGENT_NAME`), port bindings
- * and/or without its memory limit. The rebuild keeps the persistent volume.
+ * and with any requested resource limit changes. The rebuild keeps the persistent volume.
  * The job is recorded in `agent_edits` and runs in the background, so a
  * page reload or a Rev4a restart never loses track of it and a second edit (or a backup)
  * cannot start on top of the first (lib/agent-busy.ts answers 409 while one runs).
@@ -53,6 +53,8 @@ export interface EditOptions {
   portRange?: string;
   /** Rebuild the container without its memory limit (`docker update` cannot remove one). */
   removeMemoryLimit?: boolean;
+  /** Replace the CPU cap, or remove it with null. */
+  cpuLimitCores?: number | null;
 }
 
 /** Start an edit. Returns once the job is recorded; the rebuild continues in the background. */
@@ -61,7 +63,7 @@ export async function startAgentEdit(agentId: string, opts: EditOptions): Promis
 
   const displayName = opts.displayName === undefined ? undefined : (opts.displayName.trim() || null);
   if (opts.displayName !== undefined && !displayName) throw new EditRefusedError('Display name must not be empty');
-  if (!displayName && !opts.portRange && !opts.removeMemoryLimit) throw new EditRefusedError('No fields to update');
+  if (!displayName && !opts.portRange && !opts.removeMemoryLimit && opts.cpuLimitCores === undefined) throw new EditRefusedError('No fields to update');
   const portRange = opts.portRange?.trim() || null;
 
   if (running.has(agentId) || isEditActive(agentId)) throw new EditRefusedError('An edit of this agent is already running');
@@ -69,17 +71,22 @@ export async function startAgentEdit(agentId: string, opts: EditOptions): Promis
   running.add(agentId);
   try {
     // One source for every long operation: an update, recreate, restore, edit or backup.
-    const busy = await agentBusyReason(agentId);
+    const busy = await agentBusyReason(agentId, { lifecycleClaim: running });
     if (busy) throw new EditRefusedError(busy);
 
     const container = await inspectAgentContainer(agentId);
     if (!container) throw new EditRefusedError(`No container found with AGENT_ID '${agentId}'`);
+    if (!container.State?.Running && (opts.removeMemoryLimit || opts.cpuLimitCores !== undefined)) {
+      const { editRecoveryBlockReason } = await import('@/lib/agent-update');
+      const reason = await editRecoveryBlockReason(agentId, container);
+      if (reason) throw new EditRefusedError(reason);
+    }
     // A bad range is refused before any state is written, and before the container is
     // removed — the only failure mode that could leave the agent without one.
     const portArgs = opts.portRange ? await parsePortArgs(opts.portRange, container) : undefined;
 
     const id = insertEdit(agentId, displayName ?? null, portRange, !!opts.removeMemoryLimit);
-    void runEdit(id, agentId, container, displayName ?? null, portArgs, !!opts.removeMemoryLimit).finally(() => {
+    void runEdit(id, agentId, container, displayName ?? null, portArgs, !!opts.removeMemoryLimit, opts.cpuLimitCores).finally(() => {
       running.delete(agentId);
       if (process.env.REV4A_DOMAIN?.trim()) {
         void import('@/lib/domain-sync').then(({ syncDomainRoutes }) => syncDomainRoutes())
@@ -96,10 +103,9 @@ export async function startAgentEdit(agentId: string, opts: EditOptions): Promis
   }
 }
 
-async function runEdit(id: number, agentId: string, container: Awaited<ReturnType<typeof inspectAgentContainer>>, displayName: string | null, portArgs?: string[], removeMemoryLimit = false): Promise<void> {
+async function runEdit(id: number, agentId: string, container: NonNullable<Awaited<ReturnType<typeof inspectAgentContainer>>>, displayName: string | null, portArgs?: string[], removeMemoryLimit = false, cpuLimitCores?: number | null): Promise<void> {
   let warning: string | null = null;
   try {
-    if (!container) throw new Error(`No container found with AGENT_ID '${agentId}'`);
     const image = await resolveEditImage(container);
 
     await recreateAgentContainer(agentId, container, image, {
@@ -107,8 +113,13 @@ async function runEdit(id: number, agentId: string, container: Awaited<ReturnTyp
       portArgs,
       // null rebuilds without any memory flag; undefined carries the container's own limit.
       memoryLimitMb: removeMemoryLimit ? null : undefined,
+      cpuLimitCores,
       gracefulStop: true,
-      onWarning: (message) => { warning = message; updateEditRow(id, { error: message }); },
+      onWarning: (message) => {
+        warning = warning ? `${warning}. ${message}` : message;
+        // A warning write must not interrupt the replacement after removing the old container.
+        try { updateEditRow(id, { error: warning }); } catch (e) { console.warn('[agent:edit] Could not save the warning:', (e as Error).message); }
+      },
     });
 
     if (!(await waitForGatewayReady(agentId, EDIT_READY_TIMEOUT_MS))) {
@@ -169,7 +180,13 @@ export async function recoverInterruptedEdits(): Promise<number> {
   for (const agentId of ids) {
     const container = await inspectAgentContainer(agentId).catch(() => null);
     const name = container?.Name?.replace(/^\//, '');
-    if (!name || container?.State?.Running) continue;
+    if (!container || !name || container.State?.Running) continue;
+    const { editRecoveryBlockReason } = await import('@/lib/agent-update');
+    const reason = await editRecoveryBlockReason(agentId, container);
+    if (reason) {
+      console.warn(`[agent:edit] ${agentId}: ${reason}`);
+      continue;
+    }
     const started = await startAndVerifyContainer(agentId, name);
     if (!started.ok) console.warn(`[agent:edit] ${agentId} did not come back after an interrupted edit: ${started.error}`);
   }
