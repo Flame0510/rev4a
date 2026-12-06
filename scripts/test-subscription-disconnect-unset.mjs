@@ -28,11 +28,13 @@ function load(file, dependencies = {}, globals = {}) {
 
 const agentId = 'atlas';
 const container = 'agent-atlas';
+const containerId = 'a'.repeat(64);
 const configPath = '/root/.openclaw/openclaw.json';
 const gatewayCli = load('lib/gateway-cli.ts');
 const providers = load('lib/subscription-providers.ts');
 const providerCopy = load('app/subscriptions/providers.ts', { '@/lib/subscription-providers': providers });
 const claudeParse = load('lib/subscription-claude-parse.ts');
+const workspace = load('lib/workspace-fs.ts', { 'node:path': { posix: {} } });
 const agentModelSetup = load('lib/agent-model-setup.ts');
 const { needsModelSetup } = agentModelSetup;
 
@@ -82,7 +84,7 @@ function harness(provider, { defaults = {}, list = [], blockWrite, keepNull = fa
     return '';
   };
   const dockerExecNoFail = async (name, args) => {
-    assert.equal(name, container);
+    assert.ok(name === container || name === containerId);
     assert.deepEqual(Array.from(args), ['cat', configPath]);
     if (locked) events.push('read-config');
     return JSON.stringify(config);
@@ -114,7 +116,10 @@ function harness(provider, { defaults = {}, list = [], blockWrite, keepNull = fa
     execFile: (cmd, args, _opts, callback) => {
       assert.equal(cmd, 'docker');
       assert.equal(args[0], 'ps');
-      callback(null, { stdout: `${agentId}\t${container}\trunning` });
+      const stdout = args.includes('--no-trunc')
+        ? [container, agentId, 'running', containerId].join('|')
+        : [agentId, container, 'running'].join('\t');
+      callback(null, { stdout });
     },
   };
   const docker = { dockerExec, dockerExecNoFail, dockerExecWithInput, mapWithConcurrency: (items, _limit, fn) => Promise.all(items.map(fn)) };
@@ -133,6 +138,7 @@ function harness(provider, { defaults = {}, list = [], blockWrite, keepNull = fa
     '@/lib/subscriptions-parse': subscriptionsParse,
   };
   const globals = {};
+  const readCache = load('lib/agent-read-cache.ts', {}, globals);
   const subscriptions = load('lib/subscriptions.ts', {
     ...shared, util: { promisify },
     '@/lib/agent-names': { getAgentDisplayNames: async () => new Map() },
@@ -150,8 +156,17 @@ function harness(provider, { defaults = {}, list = [], blockWrite, keepNull = fa
     '@/lib/claude-sandbox-env': {},
     '@/lib/subscription-claude-parse': claudeParse,
   }, globals);
+  const containerStates = load('lib/agent-containers.ts', {
+    child_process: childProcess, util: { promisify },
+    './agent-names': { CONTAINER_NAME_RE: /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/ },
+    './agent-read-cache': readCache,
+    './docker-socket': { resolveDockerSocket: () => '/fixture/docker.sock' },
+    './workspace-fs': workspace,
+  });
   const summary = load('app/api/agents/models-summary/route.ts', {
     '@/lib/agent-model-setup': agentModelSetup,
+    '@/lib/agent-containers': containerStates,
+    '@/lib/agent-read-cache': readCache,
     child_process: childProcess, util: { promisify },
     'next/server': { NextResponse: { json: (body) => body } },
     '@/lib/docker-exec': docker,
@@ -180,6 +195,7 @@ for (const [provider, service] of [['openai', 'ChatGPT'], ['anthropic', 'Claude'
   const model = { primary, fallbacks: [] };
   await test(`${provider}: clears the only model, verifies absence, then signs out; summary is unset`, async () => {
     const h = harness(provider, { defaults: { model } });
+    assert.equal((await h.summary()).primary, primary);
     assert.equal((await h.disconnect()).removed, 1);
     assert.equal(Object.hasOwn(h.config.agents.defaults, 'model'), false);
     assert.equal(h.config.agents.defaults.workspace, '/workspace');

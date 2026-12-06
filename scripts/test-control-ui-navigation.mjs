@@ -6,7 +6,6 @@ import path from 'node:path';
 import vm from 'node:vm';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
-import { promisify } from 'node:util';
 
 const require = createRequire(import.meta.url);
 const ts = require('typescript');
@@ -236,10 +235,11 @@ await test('shared Open button navigates synchronously for known routes and retr
 
 await test('cron collector preserves internal agentId and overwrites spoofed Rev4a identity with discovery', async () => {
   const upstream = { id: job, agentId: 'main', rev4aAgentId: 'spoofed-other-agent', name: 'fixture' };
-  const execFile = (_cmd, _args, _options, callback) => callback(null, { stdout: 'agent_trusted\tlegacy-container-name\n', stderr: '' });
   const cron = load('lib/openclaw-cron.ts', {
-    child_process: { execFile, execFileSync: () => { throw new Error('Mutation forbidden'); } }, util: { promisify },
-    '@/lib/docker-exec': { dockerExecNoFail: async () => JSON.stringify({ jobs: [upstream] }), mapWithConcurrency: async (items, _limit, fn) => Promise.all(items.map(fn)) },
+    child_process: { execFileSync: () => { throw new Error('Mutation forbidden'); } },
+    '@/lib/agent-containers': { listAgentContainersCached: async () => [{ agentId: 'agent_trusted', name: 'legacy-container-name', containerId: 'fixture-id', active: true }] },
+    '@/lib/agent-read-cache': { cachedAgentRead: async (_kind, _container, read) => read(), agentReadFailed: () => false },
+    '@/lib/docker-exec': { dockerExecNoFail: async () => JSON.stringify({ jobs: [upstream] }) },
     '@/lib/gateway-cli': { gatewayCliArgv: (args) => args }, '@/lib/agent-names': {}, '@/lib/cron-ids': ids,
   });
   const result = await cron.listOpenClawCronJobs();

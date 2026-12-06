@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server';
+import { invalidateAgentReads } from '@/lib/agent-read-cache';
 import { execSync } from 'child_process';
 import { resolveAgentedContainer, isValidAgentId, isLifecycleCoolingDown, markLifecycleCooldown } from '@/lib/container';
 import { requireAuthJWT } from '@/lib/rev4a-auth';
@@ -125,6 +126,7 @@ export async function POST(
       } else {
         execSync(`docker ${action} ${containerName}`, { timeout: 30000 });
       }
+      invalidateAgentReads(containerName);
 
       if (process.env.REV4A_DOMAIN?.trim()) {
         void import('@/lib/domain-sync').then(({ syncDomainRoutes }) => syncDomainRoutes())

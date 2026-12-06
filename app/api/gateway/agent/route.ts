@@ -14,6 +14,7 @@
  */
 import { NextRequest, NextResponse } from 'next/server';
 import { agentBusyReason } from '@/lib/agent-busy';
+import { invalidateAgentReadKind } from '@/lib/agent-read-cache';
 import { execSync } from 'child_process';
 import { withAgentConfigLock } from '@/lib/agent-config-lock';
 import { writeContainerFileAtomic } from '@/lib/container-file-write';
@@ -243,6 +244,7 @@ export async function PUT(request: NextRequest) {
       // Write back
       const newConfig = JSON.stringify(config, null, 2);
       writeContainerFileAtomic(safeContainer, '/root/.openclaw/openclaw.json', newConfig, { timeoutMs: 15000 });
+      invalidateAgentReadKind('model-config', safeContainer);
 
       // Read back under the same lock: a second save landing in between would make this one look failed.
       const verifyRaw = readFileFromContainer(safeContainer, '/root/.openclaw/openclaw.json');

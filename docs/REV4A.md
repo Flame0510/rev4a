@@ -1,6 +1,6 @@
 # Rev4a — VPS Dashboard
 
-> **Last updated:** 2026-12-04
+> **Last updated:** 2026-12-06
 
 A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
@@ -12,6 +12,8 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 ---
 
 ## Unreleased
+
+- The dashboard and agent cards share short caches for cron jobs, browser access, model configuration and Telegram status. Successful cron, browser access, Gateway catalogue and model, subscription model and Telegram changes invalidate the affected entry. System Health shows its last cron result while a refresh runs. Browser access details are read live. Changes made inside an agent are picked up after the next refresh (60 seconds for crons and 30 seconds for the other summaries, plus polling and refresh time) (PERF-7).
 
 ## 1.39.0 — Subscription pace and warnings, Claude usage limits read without using the plan
 

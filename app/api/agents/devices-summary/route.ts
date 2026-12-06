@@ -7,30 +7,29 @@
  */
 import { NextResponse, type NextRequest } from 'next/server';
 import { requireAuthJWT } from '@/lib/rev4a-auth';
-import { mapWithConcurrency } from '@/lib/docker-exec';
 import { listBrowserAccess, listRunningAgentContainers } from '@/lib/agent-devices';
+import { cachedAgentRead } from '@/lib/agent-read-cache';
 
 export const dynamic = 'force-dynamic';
-
-const CONCURRENCY = 3;
 
 export async function GET(request: NextRequest): Promise<NextResponse> {
   const denied = await requireAuthJWT(request); if (denied) return denied as NextResponse;
 
-  let containers: { agentId: string; name: string }[];
+  let containers: Awaited<ReturnType<typeof listRunningAgentContainers>>;
   try {
     containers = await listRunningAgentContainers();
   } catch (e) {
     return NextResponse.json({ agents: [], error: `Docker is unreachable: ${(e as Error).message}` }, { status: 503 });
   }
 
-  const agents = await mapWithConcurrency(containers, CONCURRENCY, async ({ agentId, name }) => {
+  const agents = await Promise.all(containers.map(async (container) => {
+    const { agentId, containerId } = container;
     try {
-      const access = await listBrowserAccess(name);
+      const access = await cachedAgentRead('devices', container, () => listBrowserAccess(containerId));
       return { agentId, requiresApproval: access.requiresApproval, pending: access.pending.length };
     } catch {
       return { agentId, requiresApproval: null, pending: 0, error: true };
     }
-  });
+  }));
   return NextResponse.json({ agents });
 }

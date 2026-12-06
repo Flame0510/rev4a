@@ -200,6 +200,7 @@ export async function removeChannelAllowFromStoreEntry() { save([]); return { ch
           },
         };
         if (spec === '@/lib/agent-config-lock') return { withAgentConfigLock: (_id, fn) => fn() };
+        if (spec === '@/lib/agent-read-cache') return { invalidate: () => {}, invalidatePrefix: () => {} };
         if (spec === '@/lib/container-file-write') return {
           writeContainerFileAtomic(container, path, content, opts) {
             assert.equal(container, 'fixture-container');

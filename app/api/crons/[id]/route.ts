@@ -2,6 +2,7 @@ import { NextResponse, type NextRequest } from 'next/server';
 
 import { patchCronJob, removeCronJob } from '@/lib/openclaw-cron';
 import { isValidAgentContainer, listAgentContainers } from '@/lib/agent-containers';
+import { invalidatePrefix } from '@/lib/agent-read-cache';
 import { checkCronRequest } from '@/lib/cron-ids';
 import { requireAuthJWT } from '@/lib/rev4a-auth';
 
@@ -47,6 +48,7 @@ export async function PATCH(
     return NextResponse.json({ error: result.error }, { status });
   }
 
+  invalidatePrefix(`cron:${allowed.containerName}:`);
   return NextResponse.json(result.job);
 }
 
@@ -72,5 +74,6 @@ export async function DELETE(
     return NextResponse.json({ error: result.error }, { status });
   }
 
+  invalidatePrefix(`cron:${containerName}:`);
   return NextResponse.json({ ok: true });
 }

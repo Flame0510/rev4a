@@ -1,11 +1,13 @@
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { getAgentDisplayNames } from './agent-names';
+import { cachedRead } from './agent-read-cache';
 import { resolveDockerSocket } from './docker-socket';
-import { AGENT_PS_FORMAT, parseAgentPs, parseWorkspaceId } from './workspace-fs';
+import { AGENT_PS_FORMAT, AGENT_PS_FORMAT_WITH_ID, parseAgentPs, parseWorkspaceId } from './workspace-fs';
 
 const execFileAsync = promisify(execFile);
 const HOST_DOCKER_TIMEOUT_MS = 5000;
+const CONTAINER_TTL_MS = 3000;
 
 export interface AgentContainerRow {
   container: string;
@@ -14,9 +16,25 @@ export interface AgentContainerRow {
 }
 
 export class DockerDownError extends Error {
-  constructor() {
-    super('Docker is not available');
+  constructor(cause?: unknown) {
+    super('Docker is not available', cause === undefined ? undefined : { cause });
   }
+}
+
+/** Fleet summaries share successful CLI discovery. Cron reads confirm Docker on each poll. */
+export function listAgentContainersCached({ revalidate = false }: { revalidate?: boolean } = {}) {
+  return cachedRead('containers:all', CONTAINER_TTL_MS, async () => {
+    try {
+      const { stdout } = await execFileAsync(
+        'docker',
+        ['ps', '-a', '--filter', 'label=AGENT_ID', '--no-trunc', '--format', AGENT_PS_FORMAT_WITH_ID],
+        { timeout: HOST_DOCKER_TIMEOUT_MS, encoding: 'utf-8' },
+      );
+      return parseAgentPs(stdout, true);
+    } catch (error) {
+      throw new DockerDownError(error);
+    }
+  }, { errorTtlMs: 0, staleWhileRevalidate: false, revalidate });
 }
 
 /**

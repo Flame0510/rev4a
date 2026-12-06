@@ -10,6 +10,7 @@ function load(file, dependencies = {}, source = fs.readFileSync(file, 'utf8')) {
   const module = { exports: {} };
   const code = ts.transpileModule(source, { fileName: file, compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
   vm.runInNewContext(code, { module, exports: module.exports, console, process, require: name => {
+    if (name === '@/lib/agent-read-cache' && !(name in dependencies)) return { invalidate() {}, invalidatePrefix() {}, invalidateAgentReadKind() {}, invalidateAgentReads() {}, cachedAgentRead: (_key, _ttl, load) => load() };
     assert.ok(name in dependencies, `Unexpected dependency: ${name}`); return dependencies[name];
   } }, { filename: file });
   return module.exports;

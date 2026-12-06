@@ -37,6 +37,8 @@ const browserUrl = `http://127.0.0.1:3000/prefix/control?lang=en&encoded=%2B#${f
 function devicesFixture(mode = 'one-time', issuedUrl = browserUrl) {
   const calls = [];
   const devices = load('lib/agent-devices.ts', {
+    '@/lib/agent-containers': {},
+    '@/lib/agent-read-cache': {},
     '@/lib/docker-exec': {
       dockerExecNoFail: async () => mode === 'old-agent' ? '' : '{"version":"2026.9.9"}',
       dockerExec: async (_container, args) => {

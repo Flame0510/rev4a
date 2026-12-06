@@ -126,6 +126,8 @@ function portsFixture({ file = render(), settings = env, activeBindings = bindin
     } },
   });
   const devices = load('lib/agent-devices.ts', {
+    '@/lib/agent-containers': {},
+    '@/lib/agent-read-cache': {},
     '@/lib/docker-exec': {},
     '@/lib/docker-socket': { dockerFetch: () => assert.fail('Unbounded Docker request') },
     '@/lib/container': { isValidAgentId: id => id === 'atlas-id' },

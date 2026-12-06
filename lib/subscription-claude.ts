@@ -561,6 +561,7 @@ async function patchConfig(container: string, patch: object, applied: (models: C
 /** Switch every `anthropic/*` model of the agent to Claude Code and read the rule back. */
 async function writeRouteOn(container: string): Promise<void> {
   await patchConfig(container, ROUTE_ON_PATCH, (models) => routeOnFrom(models));
+  globalThis.__rev4aInvalidateAgentRead?.('model-config', container);
 }
 
 /**
@@ -848,6 +849,7 @@ async function removeClaudeRoute(container: string): Promise<void> {
   const patch = routeRemovalPatch({ agents: { defaults: { models: before.models } } });
   if (!patch) return;
   await patchConfig(container, patch, (models) => !routeOnFrom(models));
+  globalThis.__rev4aInvalidateAgentRead?.('model-config', container);
 }
 
 /**
@@ -891,6 +893,7 @@ export async function disconnectClaudeAgent(agentId: unknown): Promise<{ removed
     const confirmation = claudeSignOutConfirmed(after);
     if (confirmation === 'signed-in') throw new SubscriptionError(502, 'The sign-out did not complete. Try again.');
     if (confirmation === 'unknown') throw new SubscriptionError(502, 'Could not confirm the sign-out. Try again.');
+    globalThis.__rev4aInvalidateAgentRead?.('model-config', a.container);
     return { removed: wasLoggedIn ? 1 : 0 };
   });
 }
