@@ -5,6 +5,7 @@ const CEILINGS: Record<string, { state: number; agent: number }> = {
   '2026.9.3': { state: 16, agent: 19 },
   '2026.9.9': { state: 19, agent: 24 },
   '2026.10.10': { state: 22, agent: 27 },
+  '2026.12.3': { state: 41, agent: 43 },
 };
 /** A copy keeps callers from mutating the shared verified policy. Unknown releases stay unknown. */
 export function verifiedBackupSchemasFor(version: string | null): { state: number; agent: number } | null {

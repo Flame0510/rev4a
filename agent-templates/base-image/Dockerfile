@@ -20,7 +20,7 @@ FROM node:24-bookworm-slim
 
 # The OpenClaw release this image runs, also recorded as a label so it can be read
 # with `docker image inspect` without starting a container.
-ARG OPENCLAW_VERSION=2026.10.10
+ARG OPENCLAW_VERSION=2026.12.3
 ARG SUPABASE_VERSION=2.109.1
 # The short commit sha of this build; the workflow passes it. It matches the immutable
 # `<version>-<sha>` tag, which is what lib/agent-versions.json's `imageRevision` names.

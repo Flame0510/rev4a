@@ -363,7 +363,7 @@ The central container, running the Next.js dashboard + orchestration API.
   the range is refused, instead of letting the server refuse it on submit.
 - **Memory limit** (`lib/agent-memory-limit.js`, pure helpers shared with the daemon; `lib/agent-memory-limit-server.ts`): optional and never defaulted. `recreateAgentContainer()` carries `HostConfig.Memory` and `MemorySwap` from the inspect into `docker run` (`--memory`, `--memory-swap`), so no rebuild loses a limit; `opts.memoryLimitMb` overrides it (a number sets it with swap equal, `null` rebuilds without any flag). Setting a limit is `docker update --memory <b> --memory-swap <b>` (live); removal goes through an agent edit with `removeMemoryLimit`, because `docker update` cannot lift a limit. The global default for new agents lives in `agent-defaults.json` (`lib/agent-defaults.ts`).
   Create/Update admission uses shared pure version-specific resource policy plus bounded Docker API
-  facts (`lib/agent-resource-policy.js`, `lib/agent-resource-preflight.ts`). Exact 2026.10.10 refuses
+  facts (`lib/agent-resource-policy.js`, `lib/agent-resource-preflight.ts`). Exact 2026.10.10 and 2026.12.3 refuse
   a finite limit below 4096 MiB; 9.3/9.9 retain the operator's cap choice. Unlimited remains unlimited.
   Host planning counts running agent caps, unlimited usage plus headroom, other container usage and
   in-flight reservations. Unknown/insufficient facts refuse before mutation. Process-local claims

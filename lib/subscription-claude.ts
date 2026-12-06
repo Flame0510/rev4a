@@ -86,7 +86,9 @@ export const CLAUDE_MODEL_PREFIX = 'anthropic/';
 
 const CLAUDE_BIN = '/root/.local/bin/claude';
 const INSTALL_URL = 'https://claude.ai/install.sh';
-const INSTALL_TIMEOUT_S = 300;
+// Claude Code is a single binary of about 400 MB (2.1.337); at 1.4 MB/s it took 370 s, so 300 s failed on
+// ordinary connections. 15 minutes covers about 0.5 MB/s.
+const INSTALL_TIMEOUT_S = 900;
 const LOGIN_TIMEOUT_S = 600;
 /** A login job that has not finished this long after it started counts as expired (install + login + tail). */
 const LOGIN_DEADLINE_S = INSTALL_TIMEOUT_S + LOGIN_TIMEOUT_S + 60;

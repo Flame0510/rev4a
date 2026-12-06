@@ -4162,7 +4162,7 @@ Common status codes: `400` bad request, `401` unauthorized, `404` not found, `50
 ## OpenClaw compatibility safeguards
 
 Create (`POST /api/agents/create`) and Update refuse resource admission before lifecycle mutation.
-For exact 2026.10.10 a finite cap must be at least 4096 MiB; no cap remains unlimited and no global
+For exact 2026.10.10 and 2026.12.3 a finite cap must be at least 4096 MiB; no cap remains unlimited and no global
 default changes. Unknown/insufficient Docker capacity is explicit (Create:409; Update refusal:409).
 Running containers and concurrent requests share a conservative planning budget; this is not a
 universal native-host minimum. Older 9.3/9.9 operator-selected caps remain supported.

@@ -640,6 +640,31 @@ await test('rev4a-deps C4 + triage T6: a legacy path FROM already had or only a 
   assert.equal(t6('s1-unknown', { legacy: [{ path: 'agents.list', exact: true }] }).result, 'full');
 });
 
+await test('rev4a-deps KW1 finds the bundled hook in both package layouts and reports a missing hook', () => {
+  for (const [name, hookRoot] of [['legacy', 'hooks/bundled'], ['current', 'bundled'], ['missing', null]]) {
+    const work = path.join(TMP, `hook-${name}`);
+    const pkg = path.join(work, 'package');
+    const dist = path.join(pkg, 'dist');
+    fs.mkdirSync(dist, { recursive: true });
+    fs.writeFileSync(path.join(pkg, 'package.json'), '{"name":"openclaw"}');
+    if (hookRoot) {
+      const hook = path.join(dist, hookRoot, 'bootstrap-extra-files');
+      fs.mkdirSync(hook, { recursive: true });
+      fs.writeFileSync(path.join(hook, 'HOOK.md'), '---\nname: bootstrap-extra-files\n---\n');
+    } else {
+      fs.writeFileSync(path.join(dist, 'config.js'), 'export const hookId = "bootstrap-extra-files";\n');
+    }
+    const r = node('rev4a-deps.mjs', ['--to-schema', path.join(TMP, 'sb.json'), '--to-package', pkg, '--work', work, '--repo', ROOT]);
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    const report = JSON.parse(fs.readFileSync(path.join(work, 'rev4a-deps.json'), 'utf8'));
+    assert.equal(report.ids.find((id) => id.id === 'KW1').found, hookRoot !== null, name);
+    if (!hookRoot) {
+      assert.match(fs.readFileSync(path.join(work, 'rev4a-deps.md'), 'utf8'),
+        /KW1 hook `bootstrap-extra-files`: \*\*NOT FOUND in TO\*\*/);
+    }
+  }
+});
+
 // ── neutralize-backup.mjs on a fixture archive ─────────────────
 /** A gzipped ustar archive of [name, content | null (directory)] entries, as `tar -C <volume> .` writes them. */
 function makeTar(entries) {
@@ -674,35 +699,111 @@ function readTar(gz) {
   }
   return out;
 }
-await test('neutralize-backup refuses PAX extraction paths and gzip-valid truncated tar data without an output', () => {
+await test('neutralize-backup refuses PAX, truncated tar data and unsupported database entries without an output', () => {
   const config = ['./.openclaw/openclaw.json','{}'];
+  const agentDb = './.openclaw/agents/main/agent/openclaw-agent.sqlite';
   const cases = {
     pax: makeTar([config,['./PaxHeaders/auth','43 path=./.openclaw/credentials/auth.json\n','x'],['./safe-name','secret']]),
     header: zlib.gzipSync(Buffer.concat([zlib.gunzipSync(makeTar([config])).subarray(0,1024),Buffer.alloc(23,1)])),
     body: zlib.gzipSync(zlib.gunzipSync(makeTar([config])).subarray(0,513)),
+    orphanWal: makeTar([config, [`${agentDb}-wal`, 'wal']]),
+    linkedDb: makeTar([config, [agentDb, null, '2']]),
+    rollbackJournal: makeTar([config, [`${agentDb}-journal`, 'journal']]),
   };
   for(const [name,bytes] of Object.entries(cases)) {
     const input=path.join(TMP,`unsafe-${name}.tar.gz`);const output=path.join(TMP,`unsafe-${name}-out.tar.gz`);
     fs.writeFileSync(input,bytes);
     const result=node('neutralize-backup.mjs',['--in',input,'--out',output]);
     assert.equal(result.status,2,result.stdout+result.stderr);
-    assert.ok(!fs.existsSync(output));assert.ok(!fs.existsSync(output+'.partial'));
+    assert.ok(!fs.existsSync(output));
+    assert.ok(!fs.readdirSync(TMP).some((file) => file.startsWith(path.basename(output) + '.tmp-')));
   }
 });
 let sqlite = null;
 // node:sqlite prints an ExperimentalWarning on Node 22; it says nothing about this test.
 process.removeAllListeners('warning');
 try { sqlite = await import('node:sqlite'); } catch { /* reported below */ }
+await test('neutralize-backup refuses SQLite shapes that can change unrelated tables', () => {
+  if (!sqlite) { console.log(`     (SQLite fixtures not run: node:sqlite is not in Node ${process.versions.node})`); return; }
+  for (const [name, schema, error] of [
+    ['trigger', `CREATE TABLE transcript_events (body TEXT);
+      CREATE TRIGGER rewrite_transcript AFTER DELETE ON auth_profile_store BEGIN
+        UPDATE transcript_events SET body = 'changed';
+      END;
+      INSERT INTO transcript_events VALUES ('original');`, /unsupported trigger/],
+    ['cascade', `CREATE TABLE transcript_events (store_key TEXT REFERENCES auth_profile_store ON DELETE CASCADE);
+      INSERT INTO transcript_events VALUES ('primary');`, /also changed other rows/],
+  ]) {
+    const root = path.join(TMP, `unsafe-db-${name}`);
+    const db = new sqlite.DatabaseSync(root + '.sqlite');
+    db.exec(`CREATE TABLE auth_profile_store (store_key TEXT PRIMARY KEY, store_json TEXT);
+      INSERT INTO auth_profile_store VALUES ('primary', '{}');` + schema);
+    db.close();
+    const input = root + '.tar.gz';
+    const output = root + '-out.tar.gz';
+    fs.writeFileSync(input, makeTar([['./.openclaw/openclaw.json', '{}'],
+      ['./.openclaw/agents/main/agent/openclaw-agent.sqlite', fs.readFileSync(root + '.sqlite')]]));
+    const result = node('neutralize-backup.mjs', ['--in', input, '--out', output]);
+    assert.equal(result.status, 2, result.stdout + result.stderr);
+    assert.match(result.stderr, error);
+    assert.ok(!fs.existsSync(output));
+  }
+});
+
 await test('neutralize-backup.mjs: channels, cron, tokens, credentials and sign-ins are gone; the rest is untouched', () => {
-  if (!sqlite) { console.log(`     (state DB part not run: node:sqlite is not in Node ${process.versions.node})`); }
+  if (!sqlite) { console.log(`     (SQLite fixtures not run: node:sqlite is not in Node ${process.versions.node})`); }
   const dbFile = path.join(TMP, 'nb-state.sqlite');
-  let dbBytes = null;
+  const agentDbPath = './.openclaw/agents/main/agent/openclaw-agent.sqlite';
+  const otherDbPath = './.openclaw/agents/worker/agent/openclaw-agent.sqlite';
+  const agentDbFile = path.join(TMP, 'nb-agent.sqlite');
+  const otherDbFile = path.join(TMP, 'nb-other-agent.sqlite');
+  const dbEntries = [];
+  const tokens = ['sk-models-json-key', 'PROXYKEY', 'SECRETVALUE123', 'OAUTHSECRET', 'STATE_AUTH_SECRET', 'AGENT_ACCESS_FIXTURE',
+    'AGENT_REFRESH_FIXTURE', 'AGENT_STATE_FIXTURE', 'OTHER_AGENT_ACCESS_FIXTURE',
+    'BAK_BOT_TOKEN_FIXTURE', 'LAST_GOOD_FIXTURE', 'CAPTURE_REFRESH_FIXTURE', 'PREMIGRATION_FIXTURE', 'CODEX_HOME_FIXTURE'];
+  const workerTranscript = 'worker transcript '.repeat(64 * 1024);
   if (sqlite) {
     const d = new sqlite.DatabaseSync(dbFile);
     d.exec("CREATE TABLE secret_store_entries (name, value, kind, deleted_at_ms); INSERT INTO secret_store_entries VALUES ('n', 'SECRETVALUE123', 'env', NULL);"
-      + "CREATE TABLE config_machine_state (state_key, value_json); INSERT INTO config_machine_state VALUES ('authProfiles.store', '{\"t\":\"OAUTHSECRET\"}'), ('other', '1');");
+      + "CREATE TABLE config_machine_state (state_key, value_json); INSERT INTO config_machine_state VALUES "
+      + "('authProfiles.store', '{\"t\":\"OAUTHSECRET\"}'), ('authProfiles.state', '{\"t\":\"STATE_AUTH_SECRET\"}'), "
+      + "('auth.sharedStore', '\"state-db\"'), ('other', '1');");
     d.close();
-    dbBytes = fs.readFileSync(dbFile);
+    dbEntries.push(['./.openclaw/state/openclaw.sqlite', fs.readFileSync(dbFile)]);
+
+    const agent = new sqlite.DatabaseSync(agentDbFile);
+    try {
+      agent.exec(`
+        PRAGMA journal_mode = WAL;
+        PRAGMA wal_autocheckpoint = 0;
+        CREATE TABLE auth_profile_store (store_key TEXT PRIMARY KEY, store_json TEXT);
+        CREATE TABLE auth_profile_state (state_key TEXT PRIMARY KEY, state_json TEXT);
+        CREATE TABLE transcript_events (id INTEGER PRIMARY KEY, body TEXT);
+        INSERT INTO auth_profile_store VALUES ('primary', '{"access":"AGENT_ACCESS_FIXTURE"}');
+        INSERT INTO transcript_events VALUES (1, 'checkpointed transcript');
+        PRAGMA wal_checkpoint(TRUNCATE);
+        INSERT INTO auth_profile_store VALUES ('secondary', '{"refresh":"AGENT_REFRESH_FIXTURE"}');
+        INSERT INTO auth_profile_state VALUES ('primary', '{"t":"AGENT_STATE_FIXTURE"}');
+        INSERT INTO transcript_events VALUES (2, 'WAL-only transcript');
+      `);
+      const bytes = fs.readFileSync(agentDbFile);
+      const wal = fs.readFileSync(`${agentDbFile}-wal`);
+      assert.ok(bytes.includes('AGENT_ACCESS_FIXTURE'));
+      assert.ok(!bytes.includes('WAL-only transcript') && wal.includes('WAL-only transcript'));
+      assert.ok(wal.includes('AGENT_REFRESH_FIXTURE') && wal.includes('AGENT_STATE_FIXTURE'));
+      dbEntries.push([`${agentDbPath}-wal`, wal], [agentDbPath, bytes],
+        [`${agentDbPath}-shm`, fs.readFileSync(`${agentDbFile}-shm`)]);
+    } finally { agent.close(); }
+
+    const other = new sqlite.DatabaseSync(otherDbFile);
+    other.exec(`
+      CREATE TABLE AUTH_PROFILE_STORE (store_key TEXT PRIMARY KEY, store_json TEXT);
+      CREATE TABLE transcript_events (id INTEGER PRIMARY KEY, body TEXT);
+      INSERT INTO auth_profile_store VALUES ('primary', '{"access":"OTHER_AGENT_ACCESS_FIXTURE"}');
+    `);
+    other.prepare('INSERT INTO transcript_events VALUES (1, ?)').run(workerTranscript);
+    other.close();
+    dbEntries.push([otherDbPath, fs.readFileSync(otherDbFile)]);
   }
   const cfg = { channels: { telegram: { botToken: '1:x', enabled: true } }, bindings: [{ agentId: 'main', match: { channel: 'telegram' } }], gateway: { auth: { token: 'real' } },
     models: { providers: { rev4a: { apiKey: 'k', headers: { 'x-rev4a-agent': 'agent_real' }, models: [{ id: 'm' }] } } }, skills: { entries: { notion: { enabled: true, env: { NOTION_TOKEN: 'n' } } } } };
@@ -712,7 +813,13 @@ await test('neutralize-backup.mjs: channels, cron, tokens, credentials and sign-
     ['./.openclaw/credentials/github/hosts.yml', 'oauth_token: x'], ['./.openclaw/agents/main/agent/auth-profiles.json', '{}'],
     ['./.openclaw/agents/main/agent/models.json', '{"providers":{"rev4a":{"apiKey":"sk-models-json-key"}}}'], ['./.openclaw/.env', 'REV4A_PROXY_KEY=PROXYKEY'],
     ['./.openclaw/agents/main/sessions/s.jsonl', 'transcript'], ['./.codex/auth.json', '{}'],
-    ...(dbBytes ? [['./.openclaw/state/openclaw.sqlite', dbBytes]] : []),
+    // OpenClaw's own copies of the config and databases (seen in a real 2026.10.10 backup, OC-11).
+    ['./.openclaw/openclaw.json.bak', '{"channels":{"telegram":{"botToken":"BAK_BOT_TOKEN_FIXTURE"}}}'],
+    ['./.openclaw/openclaw.json.bak.2', '{"x":"BAK_BOT_TOKEN_FIXTURE"}'], ['./.openclaw/openclaw.json.last-good', '{"x":"LAST_GOOD_FIXTURE"}'],
+    ['./.openclaw.update-captures/doctor-1/payload/1', '{"refresh":"CAPTURE_REFRESH_FIXTURE"}'],
+    ['./.openclaw/state/openclaw.sqlite.pre-startup-migration-abc.bak', 'PREMIGRATION_FIXTURE'],
+    ['./.openclaw/agents/main/agent/codex-home/logs_2.sqlite', 'CODEX_HOME_FIXTURE'],
+    ...dbEntries,
   ]));
   const before = fs.readFileSync(input);
   const out = path.join(TMP, 'clean.tar.gz');
@@ -720,8 +827,13 @@ await test('neutralize-backup.mjs: channels, cron, tokens, credentials and sign-
   assert.equal(r.status, 0, r.stdout + r.stderr);
   assert.ok(fs.readFileSync(input).equals(before), 'the input is unchanged');
   const files = readTar(fs.readFileSync(out));
+  for (const [name, bytes] of files) {
+    for (const token of tokens) assert.ok(!bytes.includes(token), `fixture secret survived in ${name}`);
+  }
   for (const gone of ['./.agent-token', './.openclaw/credentials/github/hosts.yml', './.openclaw/agents/main/agent/auth-profiles.json', './.codex/auth.json',
-    './.openclaw/agents/main/agent/models.json', './.openclaw/.env']) assert.ok(!files.has(gone), gone);
+    './.openclaw/agents/main/agent/models.json', './.openclaw/.env', './.openclaw/openclaw.json.bak', './.openclaw/openclaw.json.bak.2',
+    './.openclaw/openclaw.json.last-good', './.openclaw.update-captures/doctor-1/payload/1',
+    './.openclaw/state/openclaw.sqlite.pre-startup-migration-abc.bak', './.openclaw/agents/main/agent/codex-home/logs_2.sqlite']) assert.ok(!files.has(gone), gone);
   assert.ok(!r.stdout.includes('sk-models-json-key') && !r.stdout.includes('PROXYKEY'), 'no dropped secret is printed');
   assert.equal(files.get('./.openclaw/agents/main/sessions/s.jsonl').toString(), 'transcript');
   const c = JSON.parse(files.get('./.openclaw/openclaw.json').toString());
@@ -734,12 +846,30 @@ await test('neutralize-backup.mjs: channels, cron, tokens, credentials and sign-
   assert.deepEqual(c.skills.entries.notion, { enabled: true });
   if (sqlite) {
     const db = files.get('./.openclaw/state/openclaw.sqlite');
-    assert.ok(!db.includes('SECRETVALUE123') && !db.includes('OAUTHSECRET'), 'no secret survives in the file');
     fs.writeFileSync(dbFile, db);
     const d = new sqlite.DatabaseSync(dbFile);
     assert.equal(d.prepare('SELECT COUNT(*) AS n FROM secret_store_entries').get().n, 0);
-    assert.deepEqual(d.prepare('SELECT state_key FROM config_machine_state').all().map((x) => x.state_key), ['other']);
+    assert.deepEqual(d.prepare('SELECT state_key FROM config_machine_state').all().map((x) => x.state_key), ['auth.sharedStore', 'other']);
     d.close();
+
+    for (const suffix of ['-wal', '-shm']) assert.ok(!files.has(agentDbPath + suffix), agentDbPath + suffix);
+    fs.writeFileSync(agentDbFile, files.get(agentDbPath));
+    const agent = new sqlite.DatabaseSync(agentDbFile);
+    assert.equal(agent.prepare('PRAGMA journal_mode').get().journal_mode, 'delete');
+    assert.equal(agent.prepare('SELECT COUNT(*) AS n FROM auth_profile_store').get().n, 0);
+    assert.equal(agent.prepare('SELECT COUNT(*) AS n FROM auth_profile_state').get().n, 0);
+    assert.deepEqual(agent.prepare('SELECT body FROM transcript_events ORDER BY id').all().map((x) => x.body),
+      ['checkpointed transcript', 'WAL-only transcript']);
+    agent.close();
+
+    fs.writeFileSync(otherDbFile, files.get(otherDbPath));
+    const other = new sqlite.DatabaseSync(otherDbFile);
+    assert.equal(other.prepare('SELECT COUNT(*) AS n FROM auth_profile_store').get().n, 0);
+    assert.equal(other.prepare('SELECT body FROM transcript_events').get().body, workerTranscript);
+    other.close();
+    assert.match(r.stdout, /agent DB .*\/main\/.*: deleted 2 auth_profile_store row\(s\)/);
+    assert.match(r.stdout, /agent DB .*\/main\/.*: deleted 1 auth_profile_state row\(s\)/);
+    assert.match(r.stdout, /state DB: deleted 1 authProfiles\.state row\(s\)/);
   }
   assert.equal(node('neutralize-backup.mjs', ['--in', input, '--out', out]).status, 1, 'an existing output needs --force');
 });

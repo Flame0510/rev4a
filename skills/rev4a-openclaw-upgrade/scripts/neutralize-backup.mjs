@@ -18,15 +18,20 @@
 //                   under a secret-looking key (token, apiKey, password, secret…), set to
 //                   "rev4a-neutralized"; `skills.entries.*.env` and `.apiKey`;
 //   state DB        `.openclaw/state/openclaw.sqlite`: every `secret_store_entries` row and the
-//                   `authProfiles.store` row of `config_machine_state` (Codex/ChatGPT and other
-//                   sign-ins) are deleted, the WAL is folded in and the file VACUUMed, so deleted
-//                   values do not survive in free pages; the `-wal`/`-shm` entries are dropped;
+//                   `authProfiles.store` and `authProfiles.state` rows of `config_machine_state`;
+//   agent DBs       `.openclaw/agents/*/agent/openclaw-agent.sqlite`: every `auth_profile_store`
+//                   and `auth_profile_state` row (ChatGPT, Claude and other sign-ins). Both DB
+//                   layouts are scrubbed regardless of the `auth.sharedStore` marker. For each
+//                   DB, SQLite folds in the WAL, switches to DELETE journaling and VACUUMs away
+//                   deleted values. The archive's `-wal` and `-shm` entries are dropped;
 //   files dropped   `.agent-token`, `.openclaw/credentials/**`, `agents/*/agent/auth-profiles.json`,
 //                   `agents/*/agent/models.json` (provider settings with their keys), `.openclaw/.env`,
 //                   `.codex/**` (Codex CLI sign-in), and the CLI credential files Rev4a's detect
-//                   probe knows (gh, vercel, supabase, trello, notion).
-// Transcripts, memory, workspace files and databases other than the state DB are kept: they are
-// the realistic data the rehearsal needs. They may still hold personal data; the copy is for the
+//                   probe knows (gh, vercel, supabase, trello, notion); OpenClaw's own copies of
+//                   the config and databases (openclaw.json.bak*, .last-good, .openclaw.update-captures/**,
+//                   *.pre-startup-migration-*.bak) and agents/*/agent/codex-home/**.
+// Other database tables, transcripts, memory and workspace files are kept: they are the realistic
+// data the rehearsal needs. They may still hold personal data; the copy is for the
 // owner's own host, with the owner's ok, and is deleted at the end of the evaluation.
 //
 // Needs Node with node:sqlite (22.13 or later without a flag). Refuses to write inside a git tree,
@@ -49,6 +54,7 @@ const SPEC = { in: 'string', out: 'string', force: 'boolean' };
 
 const CONFIG = '.openclaw/openclaw.json';
 const STATE_DB = '.openclaw/state/openclaw.sqlite';
+const AGENT_DB = /^\.openclaw\/agents\/[^/]+\/agent\/openclaw-agent\.sqlite$/;
 const DROP = [
   /^\.agent-token$/, /^\.openclaw\/credentials(\/|$)/, /^\.openclaw\/agents\/[^/]+\/agent\/auth-profiles\.json$/, /^\.codex(\/|$)/,
   // Per-agent copies of the provider settings (apiKey and the Rev4a proxy key included), and the
@@ -56,10 +62,21 @@ const DROP = [
   /^\.openclaw\/agents\/[^/]+\/agent\/models\.json$/, /^\.openclaw\/\.env$/,
   /^\.config\/gh\/hosts\.yml$/, /^\.local\/share\/com\.vercel\.cli\/auth\.json$/, /^\.supabase\/access-token$/,
   /^\.config\/trello\/config\.json$/, /^\.config\/notion\/config\.json$/,
+  // Copies OpenClaw keeps of the config and databases, which hold the same secrets as the originals
+  // (seen in a real 2026.10.10 backup during OC-11): config backups, the doctor's update captures
+  // (database and config payloads), pre-migration database copies, and the agent's Codex home
+  // (sign-in, logs, plugin cache: Codex rebuilds it).
+  /^\.openclaw\/openclaw\.json\.(bak(\.\d+)?|last-good)$/, /^\.openclaw\.update-captures(\/|$)/,
+  /\.pre-startup-migration-[^/]*\.bak$/, /^\.openclaw\/agents\/[^/]+\/agent\/codex-home(\/|$)/,
 ];
 const SECRET_KEY = /^(token|botToken|controlToken|accessToken|refreshToken|idToken|apiKey|api_key|password|secret|clientSecret|webhookToken|privateKey|[A-Z][A-Z0-9_]*(_KEY|_TOKEN|_SECRET|PASSWORD|_PAT))$/;
 
 const norm = (n) => n.replace(/^\.\//, '').replace(/\/$/, '');
+
+function databaseEntry(name) {
+  const db = name.replace(/-(wal|shm|journal)$/, '');
+  return db === STATE_DB || AGENT_DB.test(db) ? db : null;
+}
 
 // ── A minimal tar reader/writer (ustar and GNU; long names through `L`/`K` entries) ──
 
@@ -88,7 +105,9 @@ const padded = (n) => Math.ceil(n / 512) * 512;
 /** A copy of a header with a new size and a recomputed checksum. */
 function withSize(h, size) {
   const n = Buffer.from(h);
-  n.write(size.toString(8).padStart(11, '0') + '\0', 124, 12, 'ascii');
+  const octal = size.toString(8);
+  if (octal.length > 11) throw new Untrustworthy('replacement exceeds the supported tar entry size');
+  n.write(octal.padStart(11, '0') + '\0', 124, 12, 'ascii');
   n.fill(0x20, 148, 156);
   let sum = 0; for (const x of n) sum += x;
   n.write(sum.toString(8).padStart(6, '0') + '\0 ', 148, 8, 'ascii');
@@ -98,7 +117,8 @@ function withSize(h, size) {
 /**
  * Walk the archive: `visit(entry)` gets { name, type, size, meta: [Buffer…], header } and returns
  * 'skip' | 'body' (a Buffer of the content is passed to `onBody`) | 'stream' (content copied
- * to `onChunk` in pieces). `meta` holds the GNU L/K blocks that belong to the entry.
+ * to `onChunk(chunk, entry, offset)` in pieces, including tar padding).
+ * `meta` holds the GNU L/K blocks that belong to the entry.
  */
 async function walkTar(file, visit, { onBody, onChunk, onEnd } = {}) {
   const r = new Reader(fs.createReadStream(file).pipe(zlib.createGunzip()));
@@ -112,6 +132,7 @@ async function walkTar(file, visit, { onBody, onChunk, onEnd } = {}) {
     if (cstr(h.subarray(257, 263)) && !/^ustar/.test(cstr(h.subarray(257, 263)))) throw new Untrustworthy('not a ustar/GNU tar archive');
     const type = String.fromCharCode(h[156] || 48);
     const size = sizeOf(h);
+    if (!Number.isSafeInteger(size) || size < 0) throw new Untrustworthy('invalid tar entry size');
     if (type === 'L' || type === 'K' || type === 'x' || type === 'g') {
       if (type === 'x' || type === 'g') throw new Untrustworthy('the archive has a pax header: not handled safely');
       const body = await r.read(padded(size));
@@ -127,12 +148,13 @@ async function walkTar(file, visit, { onBody, onChunk, onEnd } = {}) {
     if (what === 'body') {
       const body = await r.read(padded(size));
       await onBody?.(entry, body.subarray(0, size));
-    } else if (what === 'stream') {
-      let left = padded(size);
-      while (left > 0) { const c = await r.read(Math.min(left, 1 << 20)); if (!c.length) throw new Untrustworthy(`archive truncated inside ${name}`); left -= c.length; await onChunk?.(c); }
     } else {
-      let left = padded(size);
-      while (left > 0) { const c = await r.read(Math.min(left, 1 << 20)); if (!c.length) throw new Untrustworthy(`archive truncated inside ${name}`); left -= c.length; }
+      const end = padded(size);
+      for (let offset = 0; offset < end;) {
+        const c = await r.read(Math.min(end - offset, 1 << 20));
+        if (what === 'stream') await onChunk?.(c, entry, offset);
+        offset += c.length;
+      }
     }
   }
   await onEnd?.();
@@ -169,23 +191,63 @@ function neutralizeConfig(cfg, log) {
   return cfg;
 }
 
-async function neutralizeStateDb(dir, log) {
+async function neutralizeDatabases(databases, log) {
+  if (!databases.has(STATE_DB)) log('state DB: not in the archive');
+  if (!databases.size) return;
+
   let DatabaseSync;
   // Node 22 prints an ExperimentalWarning for node:sqlite: noise in the list of what was removed.
   process.removeAllListeners('warning');
   try { ({ DatabaseSync } = await import('node:sqlite')); } catch {
     throw new UsageError(`node:sqlite is not available in Node ${process.versions.node}: use Node 22.13 or later`);
   }
-  // A -shm from another host is only an index: SQLite rebuilds it from the WAL.
-  fs.rmSync(path.join(dir, 'openclaw.sqlite-shm'), { force: true });
-  const db = new DatabaseSync(path.join(dir, 'openclaw.sqlite'));
-  try {
-    const has = (t) => !!db.prepare('SELECT 1 FROM sqlite_master WHERE type = ? AND name = ?').get('table', t);
-    if (has('secret_store_entries')) { const n = db.prepare('DELETE FROM secret_store_entries').run().changes; log(`state DB: deleted ${n} secret_store_entries row(s)`); } else log('state DB: no secret_store_entries table');
-    if (has('config_machine_state')) { const n = db.prepare("DELETE FROM config_machine_state WHERE state_key = 'authProfiles.store'").run().changes; log(`state DB: deleted ${n} authProfiles.store row(s) (sign-ins)`); } else log('state DB: no config_machine_state table');
-    db.exec('PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE; VACUUM;');
-  } finally { db.close(); }
-  return fs.readFileSync(path.join(dir, 'openclaw.sqlite'));
+  for (const [name, file] of databases) {
+    const state = name === STATE_DB;
+    const label = state ? 'state DB' : `agent DB ${name}`;
+    let db;
+    try {
+      db = new DatabaseSync(file);
+      const tables = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? COLLATE NOCASE");
+      const triggers = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND tbl_name = ? COLLATE NOCASE");
+      const total = db.prepare('SELECT total_changes() AS n');
+      const deleteRows = (table, statement, ...params) => {
+        if (triggers.get(table)) throw new Untrustworthy(`${label}: unsupported trigger on ${table}`);
+        const before = total.get().n;
+        const { changes } = statement.run(...params);
+        if (total.get().n - before !== changes) {
+          throw new Untrustworthy(`${label}: deleting from ${table} also changed other rows`);
+        }
+        return changes;
+      };
+      const clear = (table) => {
+        if (!tables.get(table)) { log(`${label}: no ${table} table`); return; }
+        const changes = deleteRows(table, db.prepare(`DELETE FROM ${table}`));
+        log(`${label}: deleted ${changes} ${table} row(s)`);
+      };
+      if (state) {
+        clear('secret_store_entries');
+        if (tables.get('config_machine_state')) {
+          const remove = db.prepare('DELETE FROM config_machine_state WHERE state_key = ?');
+          for (const key of ['authProfiles.store', 'authProfiles.state']) {
+            const changes = deleteRows('config_machine_state', remove, key);
+            log(`${label}: deleted ${changes} ${key} row(s)`);
+          }
+        } else log(`${label}: no config_machine_state table`);
+      } else {
+        clear('auth_profile_store');
+        clear('auth_profile_state');
+      }
+      db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+      if (db.prepare('PRAGMA journal_mode = DELETE').get()?.journal_mode !== 'delete') {
+        throw new Untrustworthy(`${label}: could not switch to DELETE journal mode`);
+      }
+      db.exec('VACUUM;');
+      log(`${label}: consolidated the database and vacuumed deleted data`);
+    } catch (error) {
+      if (error.code !== 'ERR_SQLITE_ERROR') throw error;
+      throw new Untrustworthy(`${label}: could not neutralize SQLite database (SQLite code ${error.errcode})`);
+    } finally { db?.close(); }
+  }
 }
 
 await main(USAGE, SPEC, async (args) => {
@@ -214,22 +276,46 @@ await main(USAGE, SPEC, async (args) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rev4a-neutralize-'));
   fs.chmodSync(tmp, 0o700);
   try {
-    // Pass 1: read the config and the state DB (with its WAL) out of the archive.
-    let cfgText = null; let sawDb = false;
-    const want = new Set([CONFIG, STATE_DB, `${STATE_DB}-wal`, `${STATE_DB}-shm`]);
-    await walkTar(input, (e) => (want.has(e.name) && e.type === '0' ? 'body' : 'skip'), {
-      onBody: (e, body) => {
-        if (e.name === CONFIG) cfgText = body.toString('utf8');
-        else { sawDb ||= e.name === STATE_DB; fs.writeFileSync(path.join(tmp, path.basename(e.name)), body, { mode: 0o600 }); }
+    // Pass 1: extract the config, databases and WALs. SQLite rebuilds the host-specific SHM index.
+    let cfgText = null;
+    const databases = new Map();
+    const extracted = new Map();
+    await walkTar(input, (e) => {
+      if (e.name === CONFIG && e.type === '0') return 'body';
+      const name = databaseEntry(e.name);
+      if (!name || e.name === `${name}-shm`) return 'skip';
+      if (e.name === `${name}-journal`) {
+        throw new Untrustworthy(`rollback journal needs recovery before neutralization: ${e.name}`);
+      }
+      if (e.type !== '0' || extracted.has(e.name)) {
+        throw new Untrustworthy(`unsupported database archive entry: ${e.name}`);
+      }
+      if (!databases.has(name)) {
+        // The archive name is never used as a temporary directory path.
+        const dir = path.join(tmp, String(databases.size));
+        fs.mkdirSync(dir, { mode: 0o700 });
+        databases.set(name, path.join(dir, path.basename(name)));
+      }
+      const file = databases.get(name) + e.name.slice(name.length);
+      fs.writeFileSync(file, '', { flag: 'wx', mode: 0o600 });
+      extracted.set(e.name, file);
+      return 'stream';
+    }, {
+      onBody: (_e, body) => { cfgText = body.toString('utf8'); },
+      onChunk: (chunk, e, offset) => {
+        fs.appendFileSync(extracted.get(e.name), chunk.subarray(0, e.size - offset));
       },
     });
     if (cfgText === null) throw new Untrustworthy(`no ${CONFIG} in the archive: not an agent backup (lib/cold-backup.ts requires it)`);
     let cfg;
     try { cfg = JSON.parse(cfgText); } catch (e) { throw new Untrustworthy(`${CONFIG} is not JSON: ${e.message}`); }
     const newCfg = Buffer.from(JSON.stringify(neutralizeConfig(cfg, log), null, 2) + '\n');
-    const newDb = sawDb ? await neutralizeStateDb(tmp, log) : (log('state DB: not in the archive'), null);
+    for (const name of databases.keys()) {
+      if (!extracted.has(name)) throw new Untrustworthy(`WAL without its database: ${name}`);
+    }
+    await neutralizeDatabases(databases, log);
 
-    // Pass 2: copy everything, replacing the two files and dropping the rest of the list.
+    // Pass 2: write the sanitized files and copy the remaining entries, except for the drop list.
     partial = output + '.tmp-' + randomUUID();
     rejectInputAlias(partial);
     const fd = fs.openSync(partial, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600);
@@ -246,15 +332,22 @@ await main(USAGE, SPEC, async (args) => {
     void done.catch(() => {});
     let dropped = 0;
     try { await walkTar(input, async (e) => {
-      if (DROP.some((re) => re.test(e.name)) || (newDb && (e.name === `${STATE_DB}-wal` || e.name === `${STATE_DB}-shm`))) {
-        if (e.type === '0') { dropped++; log(`dropped ${e.name}`); }
+      const db = databaseEntry(e.name);
+      if ((db && db !== e.name) || DROP.some((re) => re.test(e.name))) {
+        if (db || e.type === '0') { dropped++; log(`dropped ${e.name}`); }
         return 'skip';
       }
-      const replace = e.type === '0' && (e.name === CONFIG ? newCfg : e.name === STATE_DB ? newDb : null);
-      if (replace) {
+      const replaceConfig = e.type === '0' && e.name === CONFIG;
+      if (db || replaceConfig) {
+        const file = db ? databases.get(db) : null;
+        if (db && (!file || e.type !== '0')) throw new Untrustworthy(`unexpected database archive entry: ${e.name}`);
+        const size = file ? fs.statSync(file).size : newCfg.length;
         for (const m of e.meta) await write(m);
-        await write(withSize(e.header, replace.length));
-        await write(Buffer.concat([replace, Buffer.alloc(padded(replace.length) - replace.length)]));
+        await write(withSize(e.header, size));
+        if (file) {
+          for await (const chunk of fs.createReadStream(file)) await write(chunk);
+        } else await write(newCfg);
+        await write(Buffer.alloc(padded(size) - size));
         return 'skip';
       }
       for (const m of e.meta) await write(m);

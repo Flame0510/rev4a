@@ -247,4 +247,38 @@ test('verified audit requires positive preservation/retirement and exact backup 
 });
 db.close();
 
+test('a heartbeat monitor converted to an Automations job (same id and agent, declaration dropped) is kept, not missing', () => {
+  const move = { fromVersion: '2026.10.10', toVersion: '2026.12.3' };
+  const converted = { ...heartbeat, declarationKey: null };
+  const result = m.verifyUpdateBaseline(baseline([user, heartbeat]), transcripts, [user, converted], move);
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.missingCronJobs, []);
+  assert.deepEqual(result.convertedCronJobs, ['heartbeat-main']);
+});
+
+test('only that exact conversion is accepted: another agent, another declaration, or a removed job stay missing', () => {
+  const move = { fromVersion: '2026.10.10', toVersion: '2026.12.3' };
+  const otherAgent = { ...heartbeat, declarationKey: null, agentId: 'other' };
+  assert.deepEqual(m.verifyUpdateBaseline(baseline([heartbeat]), transcripts, [otherAgent], move).missingCronJobs, ['heartbeat-main']);
+  const memory = { id: 'mem', name: 'Memory Dreaming Promotion', declarationKey: 'memory-core:memory-dreaming-promotion', agentId: null };
+  assert.deepEqual(m.verifyUpdateBaseline(baseline([memory]), transcripts, [{ ...memory, declarationKey: null }], move).missingCronJobs, ['Memory Dreaming Promotion']);
+  assert.deepEqual(m.verifyUpdateBaseline(baseline([heartbeat]), transcripts, [], move).missingCronJobs, ['heartbeat-main']);
+  const renamedDeclaration = { ...heartbeat, declarationKey: 'heartbeat:other' };
+  assert.deepEqual(m.verifyUpdateBaseline(baseline([heartbeat]), transcripts, [renamedDeclaration], move).missingCronJobs, ['heartbeat-main']);
+});
+
+test('the skill-collection-review retirement also applies to 9.x straight to the evaluated 2026.12.3, and to nothing else', () => {
+  assert.equal(m.hasKnownCronRetirement({ fromVersion: '2026.9.3', toVersion: '2026.12.3' }), true);
+  assert.equal(m.hasKnownCronRetirement({ fromVersion: '2026.9.9', toVersion: '2026.10.10' }), true);
+  assert.equal(m.hasKnownCronRetirement({ fromVersion: '2026.9.9', toVersion: '2026.9.9' }), false);
+  assert.equal(m.hasKnownCronRetirement({ fromVersion: '2026.10.10', toVersion: '2026.12.3' }), false);
+  assert.equal(m.hasKnownCronRetirement({ fromVersion: '2026.9.9', toVersion: 'garbage' }), false);
+  assert.equal(m.hasKnownCronRetirement({ fromVersion: '2026.9.9', toVersion: '2026.12.4' }), false);
+  assert.equal(m.hasKnownCronRetirement({ fromVersion: '2026.9.9', toVersion: '2026.11.13' }), false);
+  const r = m.verifyUpdateBaseline(baseline([owned, user, heartbeat]), transcripts, [user, { ...heartbeat, declarationKey: null }], { fromVersion: '2026.9.3', toVersion: '2026.12.3' });
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.retiredCronJobs, ['skill-collection-review-main']);
+  assert.deepEqual(r.convertedCronJobs, ['heartbeat-main']);
+});
+
 console.log(`\n${passed} passed`);

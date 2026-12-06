@@ -20,6 +20,11 @@ export interface UpdateVerification {
   missingCronJobs: string[] | null;
   /** Proven upstream-owned retirements, not lost user jobs. */
   retiredCronJobs?: string[];
+  /**
+   * Heartbeat monitors OpenClaw converted into ordinary Automations jobs (2026.11.5+ doctor): same
+   * id and agent, the `heartbeat:<agent>` declaration dropped. Kept, not lost.
+   */
+  convertedCronJobs?: string[];
   ok: boolean;
 }
 
@@ -91,10 +96,15 @@ export function readUpdateBaseline(json: string | null): UpdateBaseline | null {
   try { return parseUpdateBaseline(JSON.parse(json)); } catch { return null; }
 }
 
-/** Restrict this exception to the source/target releases actually evaluated in OC-10. */
+/**
+ * OpenClaw 2026.10.10 retired the skill-collection-review cron jobs (OC-10). The exception applies
+ * only to target releases actually evaluated for it: 2026.10.10 (OC-10) and 2026.12.3 (OC-11, the
+ * jobs stay retired). A later target is added here only after its own evaluation.
+ */
+const EVALUATED_RETIREMENT_TARGETS = ['2026.10.10', '2026.12.3'];
 export function hasKnownCronRetirement(transition: CronTransition): boolean {
   return (transition.fromVersion === '2026.9.3' || transition.fromVersion === '2026.9.9')
-    && transition.toVersion === '2026.10.10';
+    && EVALUATED_RETIREMENT_TARGETS.includes(transition.toVersion);
 }
 
 export function isRetiredOwnedCron(job: CronJobIdentity, transition?: CronTransition): boolean {
@@ -103,6 +113,17 @@ export function isRetiredOwnedCron(job: CronJobIdentity, transition?: CronTransi
   if (!job.declarationKey?.startsWith(prefix)) return false;
   const owner = job.declarationKey.slice(prefix.length);
   return text(owner) && (!job.agentId || job.agentId === owner);
+}
+
+/**
+ * OpenClaw 2026.11.5 retired heartbeat monitors: its doctor turns each one into an ordinary,
+ * editable Automations job that keeps its id, agent, schedule, state and history, and drops the
+ * `heartbeat:<agent>` declaration. Capability-based (what the job shows), not version-based.
+ */
+export function isConvertedHeartbeat(before: CronJobIdentity, after: CronJobIdentity): boolean {
+  return text(before.declarationKey) && before.declarationKey.startsWith('heartbeat:')
+    && after.id === before.id && after.agentId === before.agentId
+    && (after.declarationKey === null || after.declarationKey === undefined);
 }
 
 /** Compare rich baselines by identity; legacy baselines keep conservative name/multiplicity checks. */
@@ -119,6 +140,7 @@ export function verifyUpdateBaseline(
     .map(([session, before]) => ({ session, before, after: transcripts[session] ?? 0 }));
   let missingCronJobs: string[] | null = null;
   const retiredCronJobs: string[] = [];
+  const convertedCronJobs: string[] = [];
   if (baseline.cronJobs !== null && after !== null) {
     if (baseline.cronBaselineVersion === 1) {
       const identities = parseCronJobIdentities(after);
@@ -128,6 +150,7 @@ export function verifyUpdateBaseline(
         for (const job of baseline.cronJobIdentities) {
           const found = current.get(job.id);
           if (found && found.declarationKey === job.declarationKey && found.agentId === job.agentId) continue;
+          if (found && isConvertedHeartbeat(job, found)) { convertedCronJobs.push(job.name ?? job.id); continue; }
           if (!found && isRetiredOwnedCron(job, transition)) retiredCronJobs.push(job.name ?? job.id);
           else missingCronJobs.push(job.name ?? job.id);
         }
@@ -152,6 +175,7 @@ export function verifyUpdateBaseline(
     lostEvents,
     missingCronJobs,
     ...(retiredCronJobs.length ? { retiredCronJobs } : {}),
+    ...(convertedCronJobs.length ? { convertedCronJobs } : {}),
     ok: lostEvents.length === 0 && missingCronJobs !== null && missingCronJobs.length === 0,
   };
 }
