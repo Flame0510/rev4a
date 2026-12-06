@@ -32,7 +32,10 @@ and a clean amd64 Ubuntu 24.04 host (8 cores, 23 GB), with real ChatGPT and Clau
 - Not in 12.3 (cut from main 2026-11-24): Claude CLI cache fixes #209525, #208879, #208337 (in 12.6 beta).
   Still open upstream: #143017, #186683, #212925.
 
-**Verdict:** pending (release gate: published image, pin, release).
+- Release gate passed 2026-12-07: image `2026.12.3-1fc6653` published for amd64 and arm64 (pulled and run on
+  the arm64 Mac and the amd64 test host), pinned in `lib/agent-versions.json`, offered in Rev4a 1.40.0.
+
+**Verdict:** go (released in Rev4a 1.40.0).
 
 ## 2026.9.9 → 2026.10.10 (OC-10, 2026-11-07)
 
