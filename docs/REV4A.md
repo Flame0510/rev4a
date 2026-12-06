@@ -15,6 +15,10 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
 - **OpenClaw 2026.12.3** is offered as an update and for new agents. ChatGPT subscriptions can use GPT-6.2 Sol and GPT-6.2 Astra on it (its Codex client is 0.172). Claude's manual Compact reads the prompt cache instead of rewriting it, and failed Claude CLI processes are cleaned up at once. Each agent keeps its version until you update it from its panel; Roll back returns to the previous version from the pre-update backup.
 - The first update to 2026.12.3 migrates the agent's data: about 2 to 3 minutes for a small agent, 10 to 15 minutes for one with a large history (Rev4a keeps waiting). It happens once per agent. An agent on 2026.12.3 uses about 1.2 GB idle (peaks around 2.3 GB); Create and Update need a limit of at least 4 GB, as for 2026.10.10. A backup taken on 2026.12.3 can be restored only on an agent running 2026.12.3: an older OpenClaw cannot read its data, and Restore says so before changing anything.
+- The first start of Rev4a after this update downloads the 2026.12.3 agent image (about 1 GB) before the dashboard comes back, as with earlier new OpenClaw versions: allow a few minutes on a slow connection. Existing agents keep running meanwhile.
+- Restoring a backup from an older OpenClaw onto a 2026.12.3 agent migrates its data on the first boot, like an Update: Restore now waits up to 40 minutes for it (10 minutes when the versions match) instead of stopping the agent half-way.
+- Going back to Rev4a 1.39.0 after creating or updating agents on 2026.12.3: those agents keep running, but 1.39.0 does not know that version (no subscriptions, Restore or Update for them), and its rebuilds drop a CPU limit.
+- The Crons page and the agent cards can show data up to about a minute old for changes made outside Rev4a (an automation the agent created or ran, a model changed in the Control UI); changes made in Rev4a show at once.
 - On 2026.12.3 an automation with no channel to deliver to ends as failed instead of ok, and the heartbeat setting is replaced by OpenClaw's Automations (the existing heartbeat job is kept, disabled).
 - The dashboard and agent cards share short caches for cron jobs, browser access, model configuration and Telegram status. Successful cron, browser access, Gateway catalogue and model, subscription model and Telegram changes invalidate the affected entry. System Health shows its last cron result while a refresh runs. Browser access details are read live. Changes made inside an agent are picked up after the next refresh (60 seconds for crons and 30 seconds for the other summaries, plus polling and refresh time) (PERF-7).
 - Set an optional CPU limit in the create wizard or an agent's Resources section (FEAT-34). Rev4a applies caps live through Docker and carries them across container rebuilds, including caps set by hand. Rebuilds warn if they must reduce a cap or drop CPU affinity after a change in Docker host capacity. Removing a cap uses a rebuild. Agents without a limit stay uncapped. If you downgrade Rev4a, an older version can still run the agent but drops the CPU cap the next time it rebuilds the container.
@@ -1356,7 +1360,8 @@ reports `heartbeat-main` as converted (OpenClaw moved heartbeat to Automations i
 keeps its id and stays disabled) and the upstream `skill-collection-review` job as retired.
 
 Restore first checks a pinned copy of the archive, saves a cold recovery copy, and only reports
-completion after the restored Gateway is ready. Recovery archives referenced by retained restore
+completion after the restored Gateway is ready: within 10 minutes, or 40 when the archive comes from an older
+OpenClaw and its first boot migrates the data (OC-11: about 10 minutes for a 1.8 GB agent on 2026.12.3). Recovery archives referenced by retained restore
 history survive automatic pruning. Partial/interrupted jobs require review and retain recovery
 information; they are never automatically extracted over newer work. The BACKUP panel shows the
 phase, retained failure and recovery filename. Older completed restores without Gateway evidence

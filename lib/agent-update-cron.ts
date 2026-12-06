@@ -121,7 +121,10 @@ export function isRetiredOwnedCron(job: CronJobIdentity, transition?: CronTransi
  * `heartbeat:<agent>` declaration. Capability-based (what the job shows), not version-based.
  */
 export function isConvertedHeartbeat(before: CronJobIdentity, after: CronJobIdentity): boolean {
-  return text(before.declarationKey) && before.declarationKey.startsWith('heartbeat:')
+  const prefix = 'heartbeat:';
+  if (!text(before.declarationKey) || !before.declarationKey.startsWith(prefix)) return false;
+  const owner = before.declarationKey.slice(prefix.length);
+  return text(owner) && (!before.agentId || before.agentId === owner)
     && after.id === before.id && after.agentId === before.agentId
     && (after.declarationKey === null || after.declarationKey === undefined);
 }

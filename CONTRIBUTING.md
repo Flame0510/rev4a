@@ -196,7 +196,10 @@ This triggers `.github/workflows/release-publish.yml`, which:
 
 1. Checks out the tag and derives the version from it (validated as semver — a
    malformed tag like `v1.2` fails before publishing anything), then runs the release-notes
-   check above (a dispatch dry run only warns)
+   check above and `scripts/check-pinned-versions.mjs` (every supported OpenClaw version in
+   `lib/agent-versions.json` names its published image build in `imageRevision`; a new
+   version is pinned after its image is published, before the release) — a dispatch dry run
+   only warns
 2. Installs, bumps `package.json` and `npm-shrinkwrap.json` to that version, checks the
    packed package under `node_modules`, and builds — a broken package or build cannot
    be published

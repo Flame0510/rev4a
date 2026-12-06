@@ -87,6 +87,9 @@ jobs:
       - name: Check the release notes
         continue-on-error: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
         run: node scripts/check-release-notes.mjs "${{ steps.resolve.outputs.version }}"
+      - name: Every supported OpenClaw version is pinned to a published image
+        continue-on-error: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        run: node scripts/check-pinned-versions.mjs
 
       # npm ci before the bump: the published dependency tree stays committed.
       - name: Install

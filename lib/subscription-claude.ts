@@ -105,9 +105,12 @@ const FINISHED_KEEP_MS = 30 * 60_000;
 /**
  * Anthropic's own installer, run once when the binary is missing. `curl` and `timeout` exist in
  * the agent images; the binary lands in `/root/.local/bin`, which is the agent's data volume, so
- * it survives a restart and a recreate.
+ * it survives a restart and a recreate. `flock` (util-linux, in every agent image) keeps one
+ * installer per container: a Connect cancelled during the install leaves its installer running
+ * (up to the timeout), and a second Connect waits for it, then skips the download when the binary
+ * is already there instead of starting a second 400 MB install beside it.
  */
-const INSTALL_CMD = `timeout ${INSTALL_TIMEOUT_S} sh -c 'curl -fsSL ${INSTALL_URL} | bash'`;
+const INSTALL_CMD = `timeout ${INSTALL_TIMEOUT_S} flock /tmp/rev4a-claude-install.lock sh -c '[ -x ${CLAUDE_BIN} ] || curl -fsSL ${INSTALL_URL} | bash'`;
 
 /**
  * The sign-in, driven exactly as verified: a TTY is needed, so `script -e` runs it and returns

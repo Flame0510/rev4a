@@ -265,6 +265,11 @@ test('only that exact conversion is accepted: another agent, another declaration
   assert.deepEqual(m.verifyUpdateBaseline(baseline([heartbeat]), transcripts, [], move).missingCronJobs, ['heartbeat-main']);
   const renamedDeclaration = { ...heartbeat, declarationKey: 'heartbeat:other' };
   assert.deepEqual(m.verifyUpdateBaseline(baseline([heartbeat]), transcripts, [renamedDeclaration], move).missingCronJobs, ['heartbeat-main']);
+  // The dropped declaration must have named the job's own agent: a bare or foreign one is not a conversion.
+  for (const declarationKey of ['heartbeat:', 'heartbeat:other']) {
+    const job = { ...heartbeat, declarationKey };
+    assert.deepEqual(m.verifyUpdateBaseline(baseline([job]), transcripts, [{ ...job, declarationKey: null }], move).missingCronJobs, ['heartbeat-main']);
+  }
 });
 
 test('the skill-collection-review retirement also applies to 9.x straight to the evaluated 2026.12.3, and to nothing else', () => {

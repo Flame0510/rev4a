@@ -21,7 +21,7 @@ function fixture(opts={}){
     inspectAgentContainer:async()=>opts.inspectUnknown&&stopAttempted?null:{...container,State:{Running:agentRunning}},
     updateRestoreRow:(id,patch)=>{Object.assign(row,patch);events.push(['state',structuredClone(patch)]);},
     startColdBackup:async()=>{agentRunning=false;return{file:'recovery.tar.gz'};},waitForColdBackup:async()=>({status:'succeeded',file:'recovery.tar.gz'}),isColdBackupRunning:async()=>false,
-    startAndVerifyContainer:async()=>{events.push(['agent-start']);agentRunning=true;return{ok:true};},waitForGatewayReady:async()=>opts.ready!==false,reapplyWhenReady:async()=>{},
+    startAndVerifyContainer:async()=>{events.push(['agent-start']);agentRunning=true;return{ok:true};},waitForGatewayReady:async()=>opts.ready!==false,reapplyWhenReady:async()=>{},invalidateAgentReads:()=>{},
     fsp:{rm:async()=>{sourceDeleted=true;events.push(['delete-source']);}},
     runDocker:async args=>{events.push(Array.from(args));if(args[0]==='run'||(args[0]==='start'&&args.includes('--attach'))){alive=true;if(opts.timeout)throw Error('docker start timed out');alive=false;}
       if(args[0]==='stop'){if(args.at(-1)==='fixture'){stopAttempted=true;if(opts.stopFails)throw Error('stop failed');agentRunning=false;}else if(!opts.cleanupFails)alive=false;}
