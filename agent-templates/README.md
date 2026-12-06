@@ -23,8 +23,11 @@ agents with existing volumes can load them too. Rev4a re-applies its own setting
 at create and recreate.
 
 The image clears `/root/.npm` in each npm install layer. After installing DuckDuckGo,
-the build adds its plugin path, then patches the web search provider, heartbeat,
-compaction and context pruning defaults. New volumes inherit those defaults.
+the build adds its plugin path, then patches the web search provider, compaction
+and context pruning defaults. New volumes inherit those defaults. A separate
+build step tries to seed `agents.defaults.heartbeat.every: "0m"`. If OpenClaw
+accepts it, the step writes `/opt/rev4a-image/heartbeat-config`. If OpenClaw
+refuses it, the build continues without that marker.
 
 On first boot, the entrypoint runs `openclaw doctor --fix --non-interactive` before
 starting the Gateway. Doctor initializes per-agent state, including the shared
@@ -38,7 +41,8 @@ or differs from the running version. After doctor succeeds it writes the full
 images and to `.rev4a-doctor-version` for subsequent boots. Doctor and marker-write
 failures are logged and retried on the next boot. The Gateway still starts.
 The entrypoint patches a missing plugin path first, then batches any other missing
-defaults and retries them individually if the batch is refused.
+defaults and retries them individually if the batch is refused. It includes the
+heartbeat default only if the image marker is present.
 See [Entrypoint behavior](../docs/REV4A.md#agent-templates).
 
 ### Durable apt installs

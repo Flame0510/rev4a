@@ -55,8 +55,8 @@ fi
 # defaults before the gateway starts, preserving explicit choices:
 #   - plugins.load.paths includes the plugins shipped under /opt/openclaw-plugins
 #   - tools.web.search.provider is "duckduckgo" when no provider is set
-#   - agents.defaults.heartbeat.every is "0m" when unset: every heartbeat tick is a
-#     model-calling turn, so the recurring cadence is opt-in
+#   - agents.defaults.heartbeat.every is "0m" when unset, only where the image's
+#     OpenClaw accepts it. Each tick calls the model, so the cadence is opt-in.
 #   - agents.defaults.compaction.maxActiveTranscriptBytes is "20mb" when unset: a run
 #     compacts before the model-visible transcript grows past it, so a long-lived
 #     session cannot keep inflating memory and cost
@@ -68,7 +68,11 @@ fi
 # provider is refused at validation unless its plugin is already discoverable.
 # Nothing here blocks boot.
 DDG_PLUGIN_DIR=/opt/openclaw-plugins/node_modules/@openclaw/duckduckgo-plugin
-DEFAULTS=$(DDG_PLUGIN_DIR="$DDG_PLUGIN_DIR" node -e '
+HEARTBEAT_CONFIG=0
+if [ -f /opt/rev4a-image/heartbeat-config ]; then
+  HEARTBEAT_CONFIG=1
+fi
+DEFAULTS=$(DDG_PLUGIN_DIR="$DDG_PLUGIN_DIR" HEARTBEAT_CONFIG="$HEARTBEAT_CONFIG" node -e '
   const fs = require("fs");
   const dir = process.env.DDG_PLUGIN_DIR;
   let cfg = {};
@@ -84,7 +88,9 @@ DEFAULTS=$(DDG_PLUGIN_DIR="$DDG_PLUGIN_DIR" node -e '
   const out = {};
   if (hasPlugin && !paths.includes(dir)) out.paths = { plugins: { load: { paths: [...paths, dir] } } };
   if (hasPlugin && !cfg.tools?.web?.search?.provider) out.provider = { tools: { web: { search: { provider: "duckduckgo" } } } };
-  if (cfg.agents?.defaults?.heartbeat?.every === undefined) out.heartbeat = { agents: { defaults: { heartbeat: { every: "0m" } } } };
+  if (process.env.HEARTBEAT_CONFIG === "1" && cfg.agents?.defaults?.heartbeat?.every === undefined) {
+    out.heartbeat = { agents: { defaults: { heartbeat: { every: "0m" } } } };
+  }
   if (cfg.agents?.defaults?.compaction?.maxActiveTranscriptBytes === undefined) out.compaction = { agents: { defaults: { compaction: { maxActiveTranscriptBytes: "20mb" } } } };
   if (cfg.agents?.defaults?.contextPruning?.mode === undefined) out.contextPruning = { agents: { defaults: { contextPruning: { mode: "cache-ttl", ttl: "1h" } } } };
   for (const [name, patch] of Object.entries(out)) console.log(name + " " + JSON.stringify(patch));

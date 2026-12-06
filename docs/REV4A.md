@@ -15,6 +15,7 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
 - The dashboard and agent cards share short caches for cron jobs, browser access, model configuration and Telegram status. Successful cron, browser access, Gateway catalogue and model, subscription model and Telegram changes invalidate the affected entry. System Health shows its last cron result while a refresh runs. Browser access details are read live. Changes made inside an agent are picked up after the next refresh (60 seconds for crons and 30 seconds for the other summaries, plus polling and refresh time) (PERF-7).
 - Set an optional CPU limit in the create wizard or an agent's Resources section (FEAT-34). Docker applies caps live and carries them across container rebuilds, including caps set by hand. Rebuilds warn if they must reduce a cap or drop CPU affinity after a change in Docker host capacity. Removing a cap uses a rebuild. Agents without a limit stay uncapped. If you downgrade Rev4a, an older version can still run the agent but drops the CPU cap the next time it rebuilds the container.
+- Agent images now build on OpenClaw versions that retired the heartbeat setting. Agents on existing images keep their current behavior (IMG-7).
 
 ## 1.39.0 — Subscription pace and warnings, Claude usage limits read without using the plan
 
@@ -1099,8 +1100,8 @@ their existing `.last-version` matches.
   the gateway starts:
   - the image's plugin directories in `plugins.load.paths`
   - `tools.web.search.provider: "duckduckgo"` when no provider is set
-  - `agents.defaults.heartbeat.every: "0m"` when unset: every heartbeat tick is a
-    model-calling turn, so the recurring cadence is opt-in
+  - `agents.defaults.heartbeat.every: "0m"` when unset, only on images whose OpenClaw
+    accepts the setting. Each heartbeat tick calls the model, so the cadence is opt-in.
   - `agents.defaults.compaction.maxActiveTranscriptBytes: "20mb"` when unset: a run
     compacts before the model-visible transcript grows past that, so a long-lived session
     cannot keep inflating memory and cost
@@ -1108,6 +1109,12 @@ their existing `.last-version` matches.
     unset: old tool results are trimmed from the in-memory context before each request. The
     patch sets both `mode` and `ttl` (other `contextPruning` keys are kept: `openclaw config
     patch` merges objects), so a `ttl` set without a `mode` is replaced by `1h`
+
+  The build patches heartbeat separately and writes `/opt/rev4a-image/heartbeat-config`
+  only if OpenClaw accepts it. The entrypoint checks this marker outside the agent
+  volume before adding the legacy default. On upgrades to OpenClaw 2026.11.5 and
+  later, doctor migrates the legacy heartbeat setting to an Automations job, keeping
+  a disabled heartbeat disabled. Fresh agents on those versions start without a heartbeat job.
 
   Any other explicit value, such as a heartbeat turned on for one agent, is never overwritten.
   One Node process checks the config. The entrypoint first patches a missing plugin path

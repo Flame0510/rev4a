@@ -755,6 +755,11 @@ only have the older `.last-version` marker. On success the entrypoint writes
 `.last-version` for older images, then the new marker. Doctor and marker-write
 failures are logged and retried on the next boot. The Gateway still starts.
 
+The build tries the legacy heartbeat default (`agents.defaults.heartbeat.every: "0m"`)
+in a separate patch. Only an accepted patch creates `/opt/rev4a-image/heartbeat-config`.
+The entrypoint checks this image marker outside `/root` before filling a missing heartbeat
+value. OpenClaw versions that moved heartbeat to Automations boot without that default.
+
 **Volume mounts (per agent):**
 ```
 ~/.config/rev4a/shared/shared-skills  → /data/.openclaw/shared-skills    (ro)
