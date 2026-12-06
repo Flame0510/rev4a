@@ -152,9 +152,9 @@ When you ask a question, PULSE knows which page you're currently on (e.g. `/agen
 3. **Ask follow-ups.** PULSE remembers the conversation within the same chat session.
 
 ## OpenClaw migration safety
-- "Why does Create or Update refuse my memory limit?" — Exact OpenClaw 2026.10.10 requires at least
-  a 4 GB finite cap for these operations: 2 GB failed compatibility checks, and repeated CLI
-  configuration/model checks exhausted 3 GB. This is bounded guidance, not a universal minimum. No limit stays unlimited; host capacity is checked separately.
+- "Why does Create or Update refuse my memory limit?" — OpenClaw 2026.10.10 and 2026.12.3 require at least
+  a 4 GB finite cap for these operations. On 10.10, 2 GB failed compatibility checks and repeated CLI
+  configuration/model checks exhausted 3 GB; 12.3 idles at about 1.2 GB and peaked at 2.3 GB migrating a large agent. This is bounded guidance, not a universal minimum. No limit stays unlimited; host capacity is checked separately.
   Existing caps/defaults are never raised or removed automatically.
 - "Why did a completed old restore get a warning?" — Older restore jobs did not record actual Gateway
   readiness. The warning asks you to check the current agent; it does not prove historical data loss.

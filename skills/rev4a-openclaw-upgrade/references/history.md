@@ -13,6 +13,27 @@ reason after it. `triage.mjs` (P3) allows the minor track on a line only when a 
 entry for that line has the line `**Verdict:** go`; a minor entry never opens the track. Write `go`
 only after the release gate (SKILL.md step 13) is passed.
 
+## 2026.10.10 → 2026.12.3 (OC-11, 2026-12-06)
+
+**Scope:** full evaluation for GPT-6.2 on ChatGPT subscriptions (needs Codex >= 0.172: 11.9+), on an arm64 Mac
+and a clean amd64 Ubuntu 24.04 host (8 cores, 23 GB), with real ChatGPT and Claude sign-ins.
+
+- Image: 12.x rejects `agents.defaults.heartbeat`; the seed is probed (IMG-7). Built on both arches.
+- Update 10.10 → 12.3 108 s; 9.3 → 12.3 146-604 s; a neutralized 1.8 GB real agent 757 s (doctor ~10 min).
+  Verification needed two adapters: heartbeat-main converted to Automations (same id, declarationKey dropped)
+  and the OC-10 `skill-collection-review` retirement for the 12.3 target. Rollbacks 53-228 s. Restore of a
+  10.10 archive onto 12.3 ok; a 12.3 archive onto 10.10 refused in preflight (schema 41/43).
+- 9.3 → 12.3 with ChatGPT automations (default and explicit model): both run on the account afterwards, so
+  the 10.10 account adoption is not needed for 12.3.
+- Turns: GPT-6.2 Sol via the subscription 17-22 s; Claude (claude-cli, Haiku 5.5) 16 s; lean-tools deny
+  written. Model switched three times mid-turn (both directions): no #212925 stall. Idle 1.2 GB, peak 2.3 GB.
+- Rev4a defect found on every version: Claude Code is now a ~400 MB download; the 300 s install limit failed
+  at 1.4 MB/s. Raised to 900 s.
+- Not in 12.3 (cut from main 2026-11-24): Claude CLI cache fixes #209525, #208879, #208337 (in 12.6 beta).
+  Still open upstream: #143017, #186683, #212925.
+
+**Verdict:** pending (release gate: published image, pin, release).
+
 ## 2026.9.9 → 2026.10.10 (OC-10, 2026-11-07)
 
 **Scope:** local acceptance of the fix branch with real channels and a release rehearsal.
@@ -124,6 +145,20 @@ records `go`, `triage.mjs` P3 keeps every 10.x release on the full track)
   Migration took ~10 minutes instead of ~3; the Gateway repaired it on its next start.
   `scripts/snapshot.mjs`'s `file.volume-plugins` now lists the `@openai/codex*` packages next to
   `@openclaw/*`, so a missing platform package shows in the diff. A slow first start is not a failure by itself.
+
+- **Heartbeat moved to Automations in 2026.11.5.** OpenClaw 12.x rejects
+  `agents.defaults.heartbeat`. The Rev4a image probes the key at build time (IMG-7), and
+  `entrypoint.sh` fills the default only when the image marker records support.
+
+- **The 12.x CLI refuses to run while older client credentials need migration.**
+  Run `openclaw doctor --fix --non-interactive` on the test volume before
+  interpreting CLI probes as compatibility failures. The Rev4a entrypoint runs doctor before the
+  Gateway starts.
+
+- **Bundled hooks moved in 2026.12.3.** `bootstrap-extra-files` ships in
+  `dist/bundled/bootstrap-extra-files`, and `openclaw config validate` accepts its existing
+  `hooks.internal.entries.bootstrap-extra-files` config. The KW1 package check in
+  `scripts/rev4a-deps.mjs` searches both `dist/hooks/bundled` and `dist/bundled`.
 
 - **A loaded host can push a FROM create past the create wait.**
   With another agent at ~300 % CPU, two 9.9 creates exceeded `NATIVE_READY_TIMEOUT_MS` (120 s,
@@ -287,8 +322,10 @@ records `go`, `triage.mjs` P3 keeps every 10.x release on the full track)
 - **A restore starts the agent as soon as the archive is extracted** (`lib/agent-restore.ts`). A copy
   of real data must be neutralized before the restore (`neutralize-backup.mjs`: channels,
   `cron.enabled: false`, secrets, sign-ins, credential files, `.agent-token`), and its file name must
-  carry the target agent's id (`isValidBackupFile`, `lib/backups.ts`). It keeps transcripts and memory:
-  personal data stays in the copy.
+  carry the target agent's id (`isValidBackupFile`, `lib/backups.ts`). Scrub both SQLite sign-in
+  stores. OpenClaw 9.x through 12.x can keep sign-ins in per-agent SQLite databases, and a backup
+  can contain both stores. Regenerate rehearsal copies made before this fix from the original backup.
+  The copy retains transcripts, memory and other personal data.
 - **A rollback does not re-apply Rev4a's config**, only credentials (`runRollback`), and is refused once
   the Rev4a running it no longer lists FROM.
 - **An update carries the container's memory limit** (`rebuildLimitArgs`, `lib/agent-recreate.ts`). A

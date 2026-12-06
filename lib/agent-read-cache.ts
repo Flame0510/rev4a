@@ -121,8 +121,9 @@ export function cachedRead<T>(
             };
             remember(cache.results, key, entry);
             if (keepLastKnown) remember(cache.lastKnown, key, entry);
-            cache.failed.delete(key);
           }
+          // The agent answered: an invalidated (stale) value is not stored, but no failure remains.
+          cache.failed.delete(key);
           return value;
         },
         (error: unknown) => {

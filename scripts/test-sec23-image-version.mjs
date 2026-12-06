@@ -637,8 +637,11 @@ await test('resolver preserves all three tag and image states for supported and 
   console.log(`RESOLVER_MATRIX => ${JSON.stringify(results)}`);
 });
 
+// Build-prompt tests need a pinned build; a version just added is pinned only after its image is published.
+const newestPinnedVersion = () => versions.SUPPORTED_VERSIONS.find((v) => versions.pinnedImageRevision(v.version)).version;
+
 await test('agents GET suppresses exec-only build prompts before and after same-image recreation', async () => {
-  const version = versions.newestSupportedVersion();
+  const version = newestPinnedVersion();
   const pinnedId = 'sha256:pinned';
   const h = harness([legacy, {
     Id: pinnedId, RepoTags: [ref(version), versions.localRevisionRef(version, versions.pinnedImageRevision(version))],
@@ -664,7 +667,7 @@ await test('agents GET suppresses exec-only build prompts before and after same-
 });
 
 await test('metadata versions still produce actionable build prompts, including unlisted inspected images', async () => {
-  const version = versions.newestSupportedVersion();
+  const version = newestPinnedVersion();
   const pinned = { Id: 'sha256:pinned', RepoTags: [ref(version), versions.localRevisionRef(version, versions.pinnedImageRevision(version))],
     Labels: { [label]: version } };
   for (const source of ['label', 'version tag', 'inspected label', 'inspected version tag']) {
@@ -681,7 +684,7 @@ await test('metadata versions still produce actionable build prompts, including 
 });
 
 await test('exec-only versions remain available for update planning', async () => {
-  const version = versions.newestSupportedVersion();
+  const version = newestPinnedVersion();
   const h = harness([legacy, { Id: 'sha256:new-version', RepoTags: [ref(version)], Labels: { [label]: version } }]);
   h.answers.set('id-victim', oldVersion);
   const [agent] = await agentsWith(h, [{ Id: 'id-victim', Names: ['/victim'], ImageID: legacyId,

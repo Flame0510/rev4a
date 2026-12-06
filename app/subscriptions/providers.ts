@@ -147,7 +147,7 @@ const CLAUDE: SubscriptionProviderCopy = {
   },
   linkCode: {
     starting: 'Starting…',
-    installing: 'Installing Claude Code in the agent… This takes about a minute, only the first time.',
+    installing: 'Installing Claude Code in the agent… The first time it downloads about 400 MB, which can take several minutes.',
     signInStep: 'Sign in on claude.com with your Claude account.',
     openSignIn: "Open Anthropic's sign-in page",
     copyLink: 'Copy link',

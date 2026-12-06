@@ -334,9 +334,11 @@ try {
         if (spec === '@/lib/agent-restore-state') return state;
         if (spec === '@/lib/backup-inspection') return { async inspectBackupArchive(...args) { await inspectionGate; return inspectBackupArchive(...args); }, BackupInspectionError };
         if (spec === '@/lib/backup-compatibility') return { checkBackupCompatibility };
+        if (spec === '@/lib/agent-read-cache') return { invalidateAgentReads: () => {} };
+        if (spec === '@/lib/agent-versions') return { compareVersions: (a, b) => { const x = a.split('.').map(Number), y = b.split('.').map(Number); for (let i = 0; i < 3; i++) if ((x[i] ?? 0) !== (y[i] ?? 0)) return (x[i] ?? 0) - (y[i] ?? 0); return 0; } };
         if (spec === '@/lib/credentials/delivery') return { reapplyWhenReady: async () => { reapplied++; } };
         if (spec === '@/lib/domain-sync') return { syncDomainRoutes: async () => { events.push({ kind: 'domain-sync' }); } };
-        if (spec === '@/lib/agent-readiness') return { waitForGatewayReady: async () => { events.push({ kind: 'readiness' }); return ready; } };
+        if (spec === '@/lib/agent-readiness') return { waitForGatewayReady: async (_name, timeoutMs) => { events.push({ kind: 'readiness', timeoutMs }); return ready; } };
         if (spec === '@/lib/agent-recreate') return {
           async inspectAgentContainer() {
             inspectCount++;
@@ -428,6 +430,15 @@ try {
     assert.equal(m.rows[0].phase, 'complete'); assert.equal(m.reapplied, 1);
     assert.deepEqual(m.events.filter(row => ['backup', 'extract', 'start', 'readiness'].includes(row.kind)).map(row => row.kind), ['backup', 'extract', 'start', 'readiness']);
     assert.ok(m.api.agentRestoreView('agent_fixture').preflight.archiveSha256);
+  });
+  await test('an archive from an older OpenClaw migrates on first boot, so its restore waits 40 minutes; the same version waits 10', async () => {
+    for (const [options, minutes] of [[{ version: '2026.9.9', state: 19, agentSchema: 24, target: '2026.10.10' }, 40],
+      [{ version: '2026.10.10', state: 22, agentSchema: 27, target: '2026.10.10' }, 10]]) {
+      const m = restoreHarness(options);
+      await m.api.startAgentRestore('agent_fixture', m.name);
+      await waitUntil(() => m.rows[0].status === 'done');
+      assert.deepEqual(m.events.filter(row => row.kind === 'readiness').map(row => row.timeoutMs), [minutes * 60 * 1000]);
+    }
   });
   await test('only a successful restore in Domain mode requests a route sync after readiness', async () => {
     for (const [opts, expected] of [[{}, false], [{ domain: 'rev4a.example.test', ready: false }, false],

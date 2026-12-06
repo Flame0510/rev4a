@@ -226,7 +226,10 @@ await main(USAGE, SPEC, async (args) => {
       let found;
       if (i.kind === 'plugin') found = fs.existsSync(path.join(toPkg, 'dist', 'extensions', i.name)) || dist.some((t) => t.includes(`"${i.name}"`));
       else if (i.kind === 'skill') found = fs.existsSync(path.join(toPkg, 'skills', i.name)) || dist.some((t) => t.includes(`"${i.name}"`));
-      else found = dist.some((t) => t.includes(`"${i.name}"`) || t.includes(`'${i.name}'`));
+      // Since 2026.12.3, bundled hooks can live directly under dist/bundled.
+      // Check the installed directory, where the hook's files ship together.
+      else found = ['hooks/bundled', 'bundled'].some((dir) =>
+        fs.statSync(path.join(toPkg, 'dist', dir, i.name), { throwIfNoEntry: false })?.isDirectory());
       facts.ids.push({ id: i.id, kind: i.kind, name: i.name, found });
     }
   } else unverified.push('ids: no TO package');

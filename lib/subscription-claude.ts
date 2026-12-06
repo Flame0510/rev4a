@@ -86,7 +86,9 @@ export const CLAUDE_MODEL_PREFIX = 'anthropic/';
 
 const CLAUDE_BIN = '/root/.local/bin/claude';
 const INSTALL_URL = 'https://claude.ai/install.sh';
-const INSTALL_TIMEOUT_S = 300;
+// Claude Code is a single binary of about 400 MB (2.1.337); at 1.4 MB/s it took 370 s, so 300 s failed on
+// ordinary connections. 15 minutes covers about 0.5 MB/s.
+const INSTALL_TIMEOUT_S = 900;
 const LOGIN_TIMEOUT_S = 600;
 /** A login job that has not finished this long after it started counts as expired (install + login + tail). */
 const LOGIN_DEADLINE_S = INSTALL_TIMEOUT_S + LOGIN_TIMEOUT_S + 60;
@@ -103,9 +105,12 @@ const FINISHED_KEEP_MS = 30 * 60_000;
 /**
  * Anthropic's own installer, run once when the binary is missing. `curl` and `timeout` exist in
  * the agent images; the binary lands in `/root/.local/bin`, which is the agent's data volume, so
- * it survives a restart and a recreate.
+ * it survives a restart and a recreate. `flock` (util-linux, in every agent image) keeps one
+ * installer per container: a Connect cancelled during the install leaves its installer running
+ * (up to the timeout), and a second Connect waits for it, then skips the download when the binary
+ * is already there instead of starting a second 400 MB install beside it.
  */
-const INSTALL_CMD = `timeout ${INSTALL_TIMEOUT_S} sh -c 'curl -fsSL ${INSTALL_URL} | bash'`;
+const INSTALL_CMD = `timeout ${INSTALL_TIMEOUT_S} flock /tmp/rev4a-claude-install.lock sh -c '[ -x ${CLAUDE_BIN} ] || curl -fsSL ${INSTALL_URL} | bash'`;
 
 /**
  * The sign-in, driven exactly as verified: a TTY is needed, so `script -e` runs it and returns
@@ -120,7 +125,7 @@ const LOGIN_CMD = `timeout ${LOGIN_TIMEOUT_S} script -e -qfc "${CLAUDE_BIN} auth
  * operator's own login for another provider is spared; the script skips its own shell. The
  * search phrase is split by a quote ("claude auth "login) so that the script text, which is in the
  * command line of the `timeout ... sh -c` wrapper that runs it, never matches itself (the script
- * would kill its own parent and stop scanning). The in-container `timeout` stays the backstop, and a running installer keeps its own `timeout 300`.
+ * would kill its own parent and stop scanning). The in-container `timeout` stays the backstop, and a running installer keeps its own `timeout 900`.
  */
 const KILL_CLAUDE_SCRIPT =
   'exec 2>/dev/null; for p in /proc/[0-9]*; do c=$(tr "\\0" " " < "$p/cmdline" 2>/dev/null); ' +

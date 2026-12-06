@@ -112,7 +112,7 @@ await test('dialog step: every login state maps to the step that shows it', () =
 });
 
 await test('dialog copy: the first install and the wrong-code answer are exact', () => {
-  assert.equal(anthropic.linkCode.installing, 'Installing Claude Code in the agent… This takes about a minute, only the first time.');
+  assert.equal(anthropic.linkCode.installing, 'Installing Claude Code in the agent… The first time it downloads about 400 MB, which can take several minutes.');
   assert.equal(anthropic.linkCode.invalidCode, "This doesn't look like a code from Anthropic. Copy it again.");
   assert.equal(anthropic.linkCode.checking, 'Checking…');
   assert.equal(anthropic.linkCode.startAgain, 'Start again');

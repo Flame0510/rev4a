@@ -413,7 +413,7 @@ For interactive pages that can change view/file/tab quickly:
 For every new/changed page:
 
 1. No new one-off card styles unless justified.
-2. Use `app/components/ui/*` primitives first — `Button`, `Input`, `Select`, `Modal`, `Toast`, `Surface`, `Metric`, `StatusCard`, `Meter`, `TimeSeriesChart`, `Pill`, `Page`, `Tabs`, `ItemList`, `AgentCard`, `FilterBar`, `PropertyList`, `TemplateOption`, `LoadingSpinner`, `MemoryLimitPicker`.
+2. Use `app/components/ui/*` primitives first — `Button`, `Input`, `Select`, `Modal`, `Toast`, `Surface`, `Metric`, `StatusCard`, `Meter`, `TimeSeriesChart`, `Pill`, `Page`, `Tabs`, `ItemList`, `AgentCard`, `FilterBar`, `PropertyList`, `TemplateOption`, `LoadingSpinner`, `MemoryLimitPicker`, `CpuLimitPicker`.
 3. Async data must render skeleton, not fake zero values.
 4. Business logic stays in `lib`/API routes; UI consumes typed payloads.
 5. If a pattern is introduced, name it and keep it in `lib/patterns` or `app/components/ui`.

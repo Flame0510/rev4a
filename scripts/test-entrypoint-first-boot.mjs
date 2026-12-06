@@ -15,34 +15,68 @@ const dockerfile = readFileSync(new URL('Dockerfile', image), 'utf8');
 const entrypoint = readFileSync(new URL('entrypoint.sh', image), 'utf8');
 const version = 'OpenClaw 2026.10.10 (7dc3350)';
 const olderVersion = 'OpenClaw 2026.9.9 (abcdef0)';
+const newerVersion = 'OpenClaw 2026.12.3';
 const pluginDir = '/opt/openclaw-plugins/node_modules/@openclaw/duckduckgo-plugin';
 const provider = { tools: { web: { search: { provider: 'duckduckgo' } } } };
 const heartbeat = { every: '0m' };
 const compaction = { maxActiveTranscriptBytes: '20mb' };
 const contextPruning = { mode: 'cache-ttl', ttl: '1h' };
 const agentDefaults = (defaults) => ({ agents: { defaults } });
+const mergedWithoutHeartbeat = { ...provider, ...agentDefaults({ compaction, contextPruning }) };
 const merged = { ...provider, ...agentDefaults({ heartbeat, compaction, contextPruning }) };
-const imageDefaults = { ...merged, agents: { entries: { main: {} }, ...merged.agents } };
+const entries = { main: {} };
 const pluginPaths = (...paths) => ({ plugins: { load: { paths } } });
-const seededConfig = (plugin) => ({ ...imageDefaults, ...pluginPaths(plugin) });
+const seededConfig = (plugin) => ({ ...merged, agents: { entries, ...merged.agents }, ...pluginPaths(plugin) });
+const runs = dockerfile.replace(/ +\\\n +/g, ' ').split('\n').filter((line) => line.startsWith('RUN '));
 
 test('npm cache is removed after each npm install within its RUN layer', () => {
-  const installs = dockerfile.replace(/\\\n\s*/g, ' ').split('\n')
-    .filter((line) => line.startsWith('RUN ') && line.includes('npm install '));
+  const installs = runs.filter((line) => line.includes('npm install '));
   assert.equal(installs.length, 2);
   assert.match(installs[0], /npm install -g .* && rm -rf \/root\/\.npm$/);
   assert.match(installs[1], /npm install .*@openclaw\/duckduckgo-plugin.* && rm -rf \/root\/\.npm$/);
 });
 
-test('the image seeds all five defaults and the agent roster after installing the plugin', () => {
-  const install = dockerfile.indexOf('npm install --no-save --ignore-scripts "@openclaw/duckduckgo-plugin@');
+test('the image seeds the required defaults and roster separately from the optional heartbeat probe', () => {
+  const install = runs.findIndex((run) => run.includes('npm install --no-save --ignore-scripts "@openclaw/duckduckgo-plugin@'));
   assert.ok(install >= 0);
-  const afterInstall = dockerfile.slice(install).replace(/\\\n\s*/g, ' ');
-  const patches = [...afterInstall.matchAll(/echo '([^']+)' +\| openclaw config patch --stdin/g)];
-  assert.deepEqual(patches.map(([, json]) => JSON.parse(json)), [pluginPaths(pluginDir), imageDefaults]);
+  const [seed, probe, ...laterRuns] = runs.slice(install + 1);
+  const seedPatches = seed.match(/^RUN echo '([^']+)' \| openclaw config patch --stdin && echo '([^']+)' \| openclaw config patch --stdin$/);
+  assert.ok(seedPatches, seed);
+  assert.deepEqual(seedPatches.slice(1).map((json) => JSON.parse(json)), [
+    pluginPaths(pluginDir),
+    { ...mergedWithoutHeartbeat, agents: { entries, ...mergedWithoutHeartbeat.agents } },
+  ]);
+  const heartbeatProbe = probe.match(/^RUN if out=\$\(echo '([^']+)' \| openclaw config patch --stdin 2>&1\); then /);
+  assert.ok(heartbeatProbe, probe);
+  assert.deepEqual(JSON.parse(heartbeatProbe[1]), agentDefaults({ heartbeat }));
+  // Run the probe step for real in sh, with a stub openclaw, in its three cases.
+  const dir = mkdtempSync(path.join(tmpdir(), 'rev4a-heartbeat-probe-'));
+  try {
+    const bin = path.join(dir, 'bin');
+    const marker = path.join(dir, 'opt', 'rev4a-image', 'heartbeat-config');
+    mkdirSync(bin, { recursive: true });
+    const script = probe.slice('RUN '.length).split('/opt/rev4a-image').join(path.join(dir, 'opt', 'rev4a-image'));
+    const runProbe = (stub) => {
+      rmSync(path.join(dir, 'opt'), { recursive: true, force: true });
+      writeFileSync(path.join(bin, 'openclaw'), `#!/bin/sh\ncat >/dev/null\n${stub}\n`, { mode: 0o755 });
+      const r = spawnSync('sh', ['-c', script], { encoding: 'utf8', env: { ...process.env, PATH: `${bin}:${process.env.PATH}` } });
+      let hasMarker = true;
+      try { statSync(marker); } catch { hasMarker = false; }
+      return { status: r.status, hasMarker, stderr: r.stderr };
+    };
+    const accepted = runProbe('echo "Applied 1 config update(s)."; exit 0');
+    assert.deepEqual([accepted.status, accepted.hasMarker], [0, true], 'accepted: seed kept, marker written');
+    const retired = runProbe('echo "Config validation failed: agents.defaults: Unrecognized key: \\"heartbeat\\""; exit 1');
+    assert.deepEqual([retired.status, retired.hasMarker], [0, false], 'retired key: build continues, no marker');
+    const otherPath = runProbe('echo "Config validation failed: plugins.entries: Unrecognized key: \\"heartbeat\\""; exit 1');
+    assert.deepEqual([otherPath.status, otherPath.hasMarker], [1, false], 'the same words under another config path still fail the build');
+    const broken = runProbe('echo "Error: Cannot load device identity" >&2; exit 1');
+    assert.deepEqual([broken.status, broken.hasMarker], [1, false], 'any other failure fails the build');
+    assert.match(broken.stderr, /Cannot load device identity/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
   // Later build steps leave the seeded state alone.
-  const laterRuns = afterInstall.slice(afterInstall.lastIndexOf('openclaw config patch --stdin'))
-    .split('\n').filter((line) => /^RUN\b/.test(line));
   for (const run of laterRuns) assert.doesNotMatch(run, /\/root\/\.openclaw|openclaw (config|doctor|plugins|onboard|setup)|\brm\b[^&]*\/root/, run);
 });
 
@@ -52,15 +86,16 @@ test('the image leaves doctor and both version markers to the entrypoint', () =>
   assert.doesNotMatch(buildSteps.replace(/\\\n\s*/g, ' '), /\bopenclaw\s+doctor\b/);
 });
 
-// Keep all container paths and helper calls inside the temporary test volume.
+// Redirect container paths and helper calls to the test fixture.
 const boot = entrypoint
   .replace('"/root/.openclaw/openclaw.json"', 'process.env.TEST_STATE_DIR + "/openclaw.json"')
   .replaceAll('/root/', '"$TEST_ROOT"/')
   .replaceAll('/usr/local/sbin/rev4a-', '"$TEST_ROOT"/rev4a-')
+  .replace('/opt/rev4a-image/heartbeat-config', '"$TEST_HEARTBEAT_MARKER"')
   .replace(`DDG_PLUGIN_DIR=${pluginDir}`, 'DDG_PLUGIN_DIR="$TEST_PLUGIN_DIR"');
 
 function prepareVolume(context, {
-  config = {}, previous = version, previousDoctor = version, blockedMarker,
+  config = {}, previous = version, previousDoctor = version, blockedMarker, heartbeatSupported = true,
 } = {}) {
   const tmp = mkdtempSync(path.join(tmpdir(), 'rev4a-first-boot-'));
   context.after(() => rmSync(tmp, { recursive: true, force: true }));
@@ -68,6 +103,7 @@ function prepareVolume(context, {
   const lastVersion = path.join(stateDir, '.last-version');
   const doctorVersion = path.join(stateDir, '.rev4a-doctor-version');
   const plugin = path.join(tmp, 'duckduckgo-plugin');
+  const heartbeatMarker = path.join(tmp, 'heartbeat-config');
   const trace = path.join(tmp, 'calls.jsonl');
   mkdirSync(stateDir);
   mkdirSync(plugin);
@@ -76,6 +112,7 @@ function prepareVolume(context, {
   if (previous !== null) writeFileSync(lastVersion, previous);
   if (previousDoctor !== null) writeFileSync(doctorVersion, previousDoctor);
   if (blockedMarker) mkdirSync(path.join(stateDir, blockedMarker));
+  if (heartbeatSupported) writeFileSync(heartbeatMarker, '');
   writeFileSync(path.join(plugin, 'openclaw.plugin.json'), '{}');
   writeFileSync(path.join(tmp, 'rev4a-gateway-auth'), '#!/bin/sh\nprintf "env\\n"\n', { mode: 0o755 });
   writeFileSync(path.join(tmp, 'openclaw'), `#!/usr/bin/env node
@@ -108,6 +145,7 @@ else if (patch) {
         TEST_ROOT: tmp,
         TEST_STATE_DIR: stateDir,
         TEST_PLUGIN_DIR: plugin,
+        TEST_HEARTBEAT_MARKER: heartbeatMarker,
         TEST_TRACE: trace,
         TEST_VERSION: current,
         TEST_REFUSE_COMBINED: Number(refuseCombined).toString(),
@@ -132,11 +170,32 @@ const gatewayLog = '[entrypoint] Starting gateway with auth token (from the envi
 const patchCall = (patch) => ({ args: ['config', 'patch', '--stdin'], patch });
 const applied = (name) => `[entrypoint] image default applied: ${name}\n`;
 
-test('all missing defaults make two patch calls, with the plugin path first', (context) => {
+test('with the heartbeat marker, all missing defaults make two patch calls, with the plugin path first', (context) => {
   const bootVolume = prepareVolume(context, { config: pluginPaths('/custom/plugin') });
   const { calls, output, plugin } = bootVolume();
   assert.deepEqual(calls, [versionCall, patchCall(pluginPaths('/custom/plugin', plugin)), patchCall(merged), gatewayCall]);
   assert.equal(output, ['paths', 'provider', 'heartbeat', 'compaction', 'contextPruning'].map(applied).join('') + gatewayLog);
+});
+
+test('without the heartbeat marker, the entrypoint batches the other missing defaults', (context) => {
+  const bootVolume = prepareVolume(context, {
+    heartbeatSupported: false, previous: newerVersion, previousDoctor: newerVersion,
+  });
+  const { calls, output, plugin } = bootVolume({ current: newerVersion });
+  assert.deepEqual(calls, [
+    versionCall, patchCall(pluginPaths(plugin)), patchCall(mergedWithoutHeartbeat), gatewayCall,
+  ]);
+  assert.equal(output, ['paths', 'provider', 'compaction', 'contextPruning'].map(applied).join('') + gatewayLog);
+});
+
+test('without the heartbeat marker, a missing heartbeat alone produces no patch or log', (context) => {
+  const bootVolume = prepareVolume(context, {
+    config: (plugin) => ({ ...mergedWithoutHeartbeat, ...pluginPaths(plugin) }),
+    heartbeatSupported: false, previous: newerVersion, previousDoctor: newerVersion,
+  });
+  const { calls, output } = bootVolume({ current: newerVersion });
+  assert.deepEqual(calls, [versionCall, gatewayCall]);
+  assert.equal(output, gatewayLog);
 });
 
 test('a refused batch falls back to one patch per default and keeps individual outcomes', (context) => {

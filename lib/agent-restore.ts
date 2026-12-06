@@ -18,9 +18,17 @@ import { startColdBackup, waitForColdBackup, isColdBackupRunning } from '@/lib/c
 import { waitForGatewayReady } from '@/lib/agent-readiness';
 import { inspectBackupArchive, BackupInspectionError, type BackupInspection } from '@/lib/backup-inspection';
 import { checkBackupCompatibility } from '@/lib/backup-compatibility';
+import { compareVersions } from '@/lib/agent-versions';
+import { invalidateAgentReads } from '@/lib/agent-read-cache';
 
 const EXTRACT_TIMEOUT_MS = 30 * 60 * 1000;
 const READY_TIMEOUT_MS = 10 * 60 * 1000;
+/**
+ * An archive from an older OpenClaw migrates on the first boot, like an Update: OpenClaw 2026.12.3's
+ * doctor took about 10 minutes on a 1.8 GB agent (OC-11). Stopping it mid-migration would leave it
+ * half done, so such a restore waits as long as an Update does in all (40 minutes).
+ */
+const MIGRATING_READY_TIMEOUT_MS = 40 * 60 * 1000;
 const MAX_SOURCE_BYTES = 32 * 1024 ** 3;
 export class RestoreRefusedError extends Error {}
 const restoreGlobals = globalThis as unknown as { __rev4aRunningRestores?: Set<string> };
@@ -32,6 +40,8 @@ interface RestorePlan {
   name: string;
   targetVersion: string;
   inspection: BackupInspection;
+  /** The archive was written by an older OpenClaw: its first boot migrates the data. */
+  migrates: boolean;
 }
 
 /** Pin inspected bytes privately; a later replacement/deletion of the listed archive is harmless. */
@@ -72,7 +82,8 @@ async function prepareRestore(agentId: string, file: string): Promise<RestorePla
     const targetVersion = await containerOpenClawVersion({ id: container.Id, name, imageId: container.Image, running: container.State?.Running === true }, await listLocalAgentImages());
     const compatible = checkBackupCompatibility(inspection, targetVersion);
     if (!compatible.compatible || !targetVersion) throw new RestoreRefusedError(compatible.reason ?? 'Backup compatibility could not be established');
-    return { directory, inspection, container, name, targetVersion };
+    const migrates = compatible.sourceVersion !== null && compareVersions(compatible.sourceVersion, targetVersion) < 0;
+    return { directory, inspection, container, name, targetVersion, migrates };
   } catch (error) {
     await fsp.rm(directory, { recursive: true, force: true });
     throw error;
@@ -191,11 +202,13 @@ async function runRestore(id: number, agentId: string, file: string): Promise<vo
     if (!helperGone) throw new RestoreRefusedError('The extraction helper could not be confirmed gone');
     updateRestoreRow(id, { phase: 'awaiting_ready' });
     const started = await startAndVerifyContainer(agentId, plan.name);
-    if (!started.ok || !(await waitForGatewayReady(plan.name, READY_TIMEOUT_MS))) {
+    if (!started.ok || !(await waitForGatewayReady(plan.name, plan.migrates ? MIGRATING_READY_TIMEOUT_MS : READY_TIMEOUT_MS))) {
       throw new RestoreRefusedError('The restored Gateway did not finish startup');
     }
     void reapplyWhenReady(plan.name).catch(() => console.warn('[restore] credential re-apply failed after Gateway readiness'));
     updateRestoreRow(id, { status: 'done', phase: 'complete' });
+    // The container (and so the cache key) is the same, but its data is the archive's now.
+    invalidateAgentReads(plan.name);
     if (process.env.REV4A_DOMAIN?.trim()) {
       void import('@/lib/domain-sync').then(({ syncDomainRoutes }) => syncDomainRoutes())
         .catch(() => console.warn('[domain] Could not load Caddy sync.'));
@@ -222,6 +235,7 @@ async function runRestore(id: number, agentId: string, file: string): Promise<vo
         }
       }
     }
+    if (replacing && plan) invalidateAgentReads(plan.name);
     updateRestoreRow(id, { status: unresolved ? 'unresolved' : 'failed', phase: unresolved ? 'cleanup_unresolved' : replacing ? 'replacement_failed' : plan ? 'backup_failed' : 'preflight_failed', error: failure });
   } finally {
     if (plan && helperGone && !unresolved) await deleteRestoreSource(plan.directory);

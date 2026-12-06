@@ -289,7 +289,8 @@ Then read, do not skim (sub-agents may read in parallel; see "Using sub-agents")
    It checks the config keys Rev4a writes and reads (and the values it writes) against both schemas,
    the CLI commands and flags against TO's docs and `--help` in the image, the hook, skill and plugin
    ids Rev4a names, the internals Rev4a imports (loaded inside the image, never on the host), and the
-   paths TO migrates or retires that Rev4a's code still names. It reads the TO package from
+   paths TO migrates or retires that Rev4a's code still names. For bundled hooks it checks the
+   directories `dist/hooks/bundled/<id>` and `dist/bundled/<id>`. It reads the TO package from
    `release-diff.json`. Always pass `--from-image`: without FROM's schema a key missing from both
    releases reads `MISSING` (a new break) instead of "missing in FROM and TO", and T6 escalates.
    Anything it could not check is listed as unverified, never as passed. `deps.json` is a subset of
@@ -309,7 +310,7 @@ version is created while the branch does not list TO yet; the TO image may alrea
    first). `r4 GET /api/agents/image-status` shows `newestLocal` = FROM.
 2. For each agent pick: a block of 10 free ports (neither `docker ps --format '{{.Ports}}'` nor
    `lsof -nP -iTCP -sTCP:LISTEN` shows them); the cheapest `rev4a/*` model the create wizard offers,
-   never a subscription model; a memory limit of at least the target release policy (4096 MB for 2026.10.10; smaller caps produced false findings).
+   never a subscription model; a memory limit of at least the target release policy (4096 MB for 2026.10.10 and 2026.12.3; smaller caps produced false findings).
 3. Create them one at a time, apply the memory formula before each, and stop each one after seeding
    (`r4 POST /api/agents/<id>/lifecycle '{"action":"stop"}'`):
    ```bash
@@ -404,14 +405,19 @@ codex plugin, custom config keys. Restore a neutralized copy of a real backup in
    supplies fresh credentials to running and stopped agents),
    `skills.entries.*.env` and `.apiKey`, and replaces every other string under
    a secret-looking key (token, apiKey, password, secret…) with `rev4a-neutralized`. In the state
-   database it deletes the `secret_store_entries` rows and the stored sign-ins (`authProfiles.store`),
-   then vacuums it. It drops `.agent-token`, `.openclaw/credentials/`, `agents/*/agent/auth-profiles.json`,
+   database it deletes the `secret_store_entries` rows and the `authProfiles.store` and
+   `authProfiles.state` rows. It clears `auth_profile_store` and `auth_profile_state` from every
+   `.openclaw/agents/*/agent/openclaw-agent.sqlite`. It scrubs both sign-in stores regardless of
+   the `auth.sharedStore` marker, folds each WAL into its database, switches to DELETE journal
+   mode, vacuums the database and drops its archived WAL and SHM files. It drops `.agent-token`,
+   `.openclaw/credentials/`, `agents/*/agent/auth-profiles.json`,
    `agents/*/agent/models.json` (copies of the provider settings, keys included), `.openclaw/.env`,
    `.codex/` and the CLI credential files Rev4a's detection knows (gh, vercel, supabase, trello,
-   notion). It prints every change; read the list. Exit 2: an archive shape it does not handle safely
-   (nothing written): stop and ask the owner.
+   notion). It prints every change. Stop and ask the owner on exit 2. That includes archives with a
+   rollback journal beside one of the databases being scrubbed or a database whose auth deletion
+   would modify other tables.
 
-   **What it keeps:** transcripts, memory, workspace files and every other database (personal data
+   **What it keeps:** other database tables, transcripts, memory and workspace files (personal data
    remains: the copy stays on the owner's host, with the owner's ok, and is deleted at step 12), and
    plugin settings under keys that do not look secret. Anything there that could reach someone (a
    plugin with its own channel or webhook): stop and ask the owner.
@@ -543,7 +549,7 @@ days later. Record the result under "Older agents" in the report.
    and `RestartCount` for 30 minutes. On an earlier OOM, stop the load, capture it and restore the
    safe limit immediately; do not create repeated crashes merely to fill the window. If it fails,
    report the minimum tested memory for TO and the Rev4a
-   change that protects **existing** agents (not only the picker). Put the limit back to the evaluated target cap (4096 MB for 2026.10.10).
+   change that protects **existing** agents (not only the picker). Put the limit back to the evaluated target cap (4096 MB for 2026.10.10 and 2026.12.3).
 5. **Image size.** `docker image inspect --format '{{.Size}}'` of FROM and TO, for the release notes.
 6. **Measured facts for `triage.mjs`.** Write `$WORK/manual.json` with the values measured above (a
    missing key leaves its row `unverified`), then run the final triage:
