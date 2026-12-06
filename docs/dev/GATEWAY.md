@@ -576,7 +576,9 @@ The wizard uses this authenticated endpoint at Finish; Setup restart retains its
    per-agent state. Volumes from Rev4a 1.38.0 or earlier also run it once on their first
    boot with the new image. A successful run records the version in the new marker and
    in `.last-version` for older images. The entrypoint then fills in any missing image
-   defaults. See [REV4A.md](../REV4A.md#agent-templates).
+   defaults. It includes the legacy heartbeat default only when
+   `/opt/rev4a-image/heartbeat-config` records that OpenClaw accepted it at build time.
+   See [REV4A.md](../REV4A.md#agent-templates).
 
 6. **Model setup after gateway readiness** — Create waits for the gateway to finish
    starting (`waitForGatewayReady`) and writes the Control UI origin policy

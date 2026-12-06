@@ -13,6 +13,8 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
 ## Unreleased
 
+- Agent images now build on OpenClaw versions that retired the heartbeat setting. Agents on existing images keep their current behavior (IMG-7).
+
 ## 1.39.0 — Subscription pace and warnings, Claude usage limits read without using the plan
 
 - Subscriptions shows quota usage, resets and pace for each window. The dashboard adds a compact Subscriptions section with the same pace and an **Open** link. The states are **Reserve**, **On pace**, **Above pace**, **Runs out**, **High usage** and **Limit reached**. Both pages warn at 80% used. Verified quota samples are keyed by hashed account email and kept about 8 days (pruned on the next write) (FEAT-33).
@@ -1090,8 +1092,8 @@ their existing `.last-version` matches.
   the gateway starts:
   - the image's plugin directories in `plugins.load.paths`
   - `tools.web.search.provider: "duckduckgo"` when no provider is set
-  - `agents.defaults.heartbeat.every: "0m"` when unset: every heartbeat tick is a
-    model-calling turn, so the recurring cadence is opt-in
+  - `agents.defaults.heartbeat.every: "0m"` when unset, only on images whose OpenClaw
+    accepts the setting. Each heartbeat tick calls the model, so the cadence is opt-in.
   - `agents.defaults.compaction.maxActiveTranscriptBytes: "20mb"` when unset: a run
     compacts before the model-visible transcript grows past that, so a long-lived session
     cannot keep inflating memory and cost
@@ -1099,6 +1101,12 @@ their existing `.last-version` matches.
     unset: old tool results are trimmed from the in-memory context before each request. The
     patch sets both `mode` and `ttl` (other `contextPruning` keys are kept: `openclaw config
     patch` merges objects), so a `ttl` set without a `mode` is replaced by `1h`
+
+  The build patches heartbeat separately and writes `/opt/rev4a-image/heartbeat-config`
+  only if OpenClaw accepts it. The entrypoint checks this marker outside the agent
+  volume before adding the legacy default. On upgrades to OpenClaw 2026.11.5 and
+  later, doctor migrates the legacy heartbeat setting to an Automations job, keeping
+  a disabled heartbeat disabled. Fresh agents on those versions start without a heartbeat job.
 
   Any other explicit value, such as a heartbeat turned on for one agent, is never overwritten.
   One Node process checks the config. The entrypoint first patches a missing plugin path

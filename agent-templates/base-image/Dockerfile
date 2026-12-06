@@ -106,8 +106,23 @@ RUN mkdir -p /opt/openclaw-plugins \
 # Doctor runs on the first boot of each volume to initialize per-agent state.
 RUN echo '{"plugins":{"load":{"paths":["/opt/openclaw-plugins/node_modules/@openclaw/duckduckgo-plugin"]}}}' \
        | openclaw config patch --stdin \
-    && echo '{"tools":{"web":{"search":{"provider":"duckduckgo"}}},"agents":{"entries":{"main":{}},"defaults":{"heartbeat":{"every":"0m"},"compaction":{"maxActiveTranscriptBytes":"20mb"},"contextPruning":{"mode":"cache-ttl","ttl":"1h"}}}}' \
+    && echo '{"tools":{"web":{"search":{"provider":"duckduckgo"}}},"agents":{"entries":{"main":{}},"defaults":{"compaction":{"maxActiveTranscriptBytes":"20mb"},"contextPruning":{"mode":"cache-ttl","ttl":"1h"}}}}' \
        | openclaw config patch --stdin
+
+# OpenClaw 2026.11.5 moved heartbeat to Automations and later releases reject
+# agents.defaults.heartbeat. Seed the legacy "off" default only where this
+# OpenClaw accepts it, and record that in a marker the entrypoint reads (outside
+# /root, so a mounted volume never hides it). Only that exact refusal is
+# tolerated: any other failure fails the build, because a 9.x/10.x image without
+# the seed would start new agents with a model-calling heartbeat.
+RUN if out=$(echo '{"agents":{"defaults":{"heartbeat":{"every":"0m"}}}}' \
+         | openclaw config patch --stdin 2>&1); then \
+      mkdir -p /opt/rev4a-image && touch /opt/rev4a-image/heartbeat-config; \
+    elif printf '%s' "$out" | grep -q 'agents.defaults: Unrecognized key: "heartbeat"'; then \
+      echo "heartbeat setting retired in this OpenClaw: no heartbeat default"; \
+    else \
+      printf '%s\n' "$out" >&2; exit 1; \
+    fi
 
 # Durable apt installs. Only /root (the agent volume) survives a recreate, an OpenClaw
 # update or a restore; what an agent installs with apt lives in the container layer and
