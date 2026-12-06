@@ -4,7 +4,7 @@
  * (lib/agent-recreate.ts), an update (lib/agent-update.ts), a cold backup
  * (lib/cold-backup.ts), a subscription login (lib/subscription-login.ts for ChatGPT,
  * lib/subscription-claude.ts for Claude) or a subscription disconnect (lib/subscription-actions.ts),
- * or a live memory limit being applied (claimMemoryLimit below). The routes that
+ * or a live resource limit being applied. The routes that
  * change an agent answer 409 with this reason.
  */
 import { isColdBackupRunning } from '@/lib/cold-backup';
@@ -26,20 +26,46 @@ function claudeLoginActive(agentId: string): boolean {
   return typeof hook === 'function' ? hook(agentId) : false;
 }
 
-// In-process claim held while `docker update` applies a memory limit. On globalThis so every
-// route bundle sees the same set.
-const g = globalThis as unknown as { __rev4aMemoryLimitClaims?: Set<string> };
+// In-process claims held while `docker update` applies a resource limit. On globalThis
+// so every route bundle sees the same claims.
+const g = globalThis as unknown as {
+  __rev4aMemoryLimitClaims?: Set<string>;
+  __rev4aCpuLimitClaims?: Set<string>;
+  __rev4aLifecycleClaims?: Set<ReadonlySet<string>>;
+};
 const memoryLimitClaims: Set<string> = (g.__rev4aMemoryLimitClaims ??= new Set<string>());
+const cpuLimitClaims: Set<string> = (g.__rev4aCpuLimitClaims ??= new Set<string>());
+const lifecycleClaims = (g.__rev4aLifecycleClaims ??= new Set<ReadonlySet<string>>());
+const CPU_LIMIT_BUSY = 'A CPU limit change for this agent is being applied';
 
-/** Takes the claim; false when this agent already has one. Synchronous, so check-and-claim cannot interleave. */
+/** Takes the claim; false when another operation already owns this agent. */
 export function claimMemoryLimit(agentId: string): boolean {
-  if (memoryLimitClaims.has(agentId)) return false;
-  memoryLimitClaims.add(agentId);
-  return true;
+  return claimResourceLimit(agentId, memoryLimitClaims) === null;
 }
 
 export function releaseMemoryLimit(agentId: string): void {
   memoryLimitClaims.delete(agentId);
+}
+
+/** Returns the reason for refusal, or null once the live change owns the agent. */
+export function claimCpuLimit(agentId: string): string | null {
+  return claimResourceLimit(agentId, cpuLimitClaims);
+}
+
+/** Synchronous check and claim so another request cannot enter between them. */
+function claimResourceLimit(agentId: string, claims: Set<string>): string | null {
+  const busy = currentBusyReason(agentId);
+  if (busy) return busy;
+  for (const claim of lifecycleClaims) {
+    if (claim.size === 0) lifecycleClaims.delete(claim);
+    if (claim.has(agentId)) return 'A lifecycle operation for this agent is being prepared';
+  }
+  claims.add(agentId);
+  return null;
+}
+
+export function releaseCpuLimit(agentId: string): void {
+  cpuLimitClaims.delete(agentId);
 }
 
 /**
@@ -56,6 +82,7 @@ function ignoreLoginSkips(ignore: IgnoreLogin | undefined, provider: 'openai' | 
 /** Synchronous owners, also revalidated inside the short lifecycle command reservation. */
 export function currentBusyReason(agentId: string, opts?: { ignoreLogin?: IgnoreLogin }): string | null {
   if (memoryLimitClaims.has(agentId)) return 'A memory limit change for this agent is being applied';
+  if (cpuLimitClaims.has(agentId)) return CPU_LIMIT_BUSY;
   if (isUpdateActive(agentId)) return 'An update of this agent is running';
   if (isRecreateActive(agentId)) return 'A recreate of this agent is running';
   if (isRestoreActive(agentId)) return 'A restore of this agent is running';
@@ -68,7 +95,11 @@ export function currentBusyReason(agentId: string, opts?: { ignoreLogin?: Ignore
 }
 
 /** `ignoreLogin`: for the login's own start, whose placeholder job would otherwise count as busy. */
-export async function agentBusyReason(agentId: string, opts?: { ignoreLogin?: IgnoreLogin }): Promise<string | null> {
+export async function agentBusyReason(agentId: string, opts?: { ignoreLogin?: IgnoreLogin; lifecycleClaim?: ReadonlySet<string> }): Promise<string | null> {
+  // Lifecycle starters add the id to their own set before this call and delete it on
+  // every exit. Register it before awaiting Docker so a live resource change cannot slip
+  // between the initial busy check and the snapshot or persisted job claim.
+  if (opts?.lifecycleClaim) lifecycleClaims.add(opts.lifecycleClaim);
   const before = currentBusyReason(agentId, opts);
   if (before) return before;
   if (await isColdBackupRunning(agentId)) return 'A backup of this agent is running';

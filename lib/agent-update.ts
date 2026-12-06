@@ -38,14 +38,14 @@ import { inspectAgentContainer, recreateAgentContainer, startAndVerifyContainer,
 import { applyRuntimeConfig } from '@/lib/agent-setup';
 import { probeGateway, waitForGatewayReady } from '@/lib/agent-readiness';
 import { patchRev4aProvider } from '@/app/api/gateway/sync';
-import { ACTIVE_STATUSES as ACTIVE_STATUSES_FOR_VIEW, activeUpdateRows, claimRollbackUpdate, insertUpdate, latestUpdate, markInterruptedUpdates, markUpdateResolved, recordCronRepairAudit, unresolvedFailedUpdates, updateHistory, updateRow, type AgentUpdateRow } from '@/lib/agent-update-state';
+import { ACTIVE_STATUSES as ACTIVE_STATUSES_FOR_VIEW, activeUpdateRows, claimRollbackUpdate, insertUpdate, latestUpdate, markInterruptedUpdates, markUpdateResolved, recordCronRepairAudit, rollbackVersionMatches, unresolvedFailedUpdates, updateHistory, updateRow, type AgentUpdateRow } from '@/lib/agent-update-state';
 import { baselineWithCronEvidence, cronNames, isCronRepairCandidate, parseCronListForUpdate, readCronRepairAudit, readUpdateBaseline, verifyUpdateBaseline, type CronJobIdentity, type CronRepairAudit, type CronTransition, type PreUpdateCronEvidenceReader, type UpdateBaseline, type UpdateVerification } from '@/lib/agent-update-cron';
 import { agentBusyReason } from '@/lib/agent-busy';
 import { latestRecreate } from '@/lib/agent-recreate-state';
 import { latestRestore } from '@/lib/agent-restore-state';
 import { laterJob, type LaterJob } from '@/lib/agent-update-later-job';
 import { reapplyWhenReady } from '@/lib/credentials/delivery';
-import { DEFAULT_FINISH_TIMINGS, dueForRecheck, evaluateResolution, finishAfterRecreate, resolutionText, offersRollback, offersRollbackAnyway, verifyJsonForStore, whenEligible, type ContainerState } from '@/lib/agent-update-resolution';
+import { DEFAULT_FINISH_TIMINGS, INTERRUPTED_ROLLBACK, dueForRecheck, evaluateResolution, finishAfterRecreate, resolutionText, offersRollback, offersRollbackAnyway, verifyJsonForStore, whenEligible, type ContainerState } from '@/lib/agent-update-resolution';
 import { adoptCronInferenceAccount, type CronAccountAdoption } from '@/lib/agent-update-cron-account';
 import { readPreUpdateCronEvidence } from '@/lib/backup-cron-evidence';
 import { configErrorSummary, redactSecret } from '@/lib/redact-secret';
@@ -191,7 +191,7 @@ export async function startAgentUpdate(agentId: string, requestedVersion?: strin
   running.add(agentId);
   try {
     // One source for every long operation: an update, recreate, restore, edit or backup.
-    const busy = await agentBusyReason(agentId);
+    const busy = await agentBusyReason(agentId, { lifecycleClaim: running });
     if (busy) throw new UpdateRefusedError(busy);
 
     return await runUpdateStart(agentId, requestedVersion);
@@ -379,12 +379,7 @@ export async function recoverInterruptedUpdates(): Promise<number> {
       // never hang here. Unknown counts as "not the previous version": the agent stays stopped.
       const lookup = listLocalAgentImages({ timeoutMs: 5_000 })
         .then((images) => containerOpenClawVersion({ id: container.Id, name, imageId: container.Image ?? '', running: false }, images));
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const version = await Promise.race([
-        lookup,
-        new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), 10_000); }),
-      ]).catch(() => null).finally(() => clearTimeout(timer));
-      if (!version || version !== fromVersion) {
+      if (!(await rollbackVersionMatches(fromVersion, lookup))) {
         // The row keeps the standard interrupted-rollback text the panel recognises (Roll back is offered).
         console.warn(`[agent:update] ${agentId}: a rollback (row ${id}) was interrupted by a Rev4a restart; the agent stays stopped instead of starting another OpenClaw version on the restored data. Use Roll back in its OPENCLAW VERSION section if it is offered (it needs the pre-update backup and its previous version).`);
         continue;
@@ -394,6 +389,21 @@ export async function recoverInterruptedUpdates(): Promise<number> {
     if (!started.ok) console.warn(`[agent:update] ${agentId} did not come back after an interrupted update: ${started.error}`);
   }
   return interrupted;
+}
+
+/** An edit that would start a stopped container must respect startup recovery. */
+export async function editRecoveryBlockReason(agentId: string, container: AgentContainerInspect): Promise<string | null> {
+  if (container.State?.Running) return null;
+  const update = latestUpdate(agentId);
+  // An interrupted rollback, or a rollback that failed after restoring the older archive, leaves data the
+  // current image may not be able to run: only a matching version may start.
+  const heldByRollback = (update?.status === 'interrupted' && update.error === INTERRUPTED_ROLLBACK) || update?.status === 'rollback_failed';
+  if (!update || !heldByRollback) return null;
+  const name = (container.Name ?? '').replace(/^\//, '');
+  const lookup = listLocalAgentImages({ timeoutMs: 5_000 })
+    .then((images) => containerOpenClawVersion({ id: container.Id, name, imageId: container.Image ?? '', running: false }, images));
+  if (await rollbackVersionMatches(update.from_version, lookup)) return null;
+  return 'A rollback that did not finish left this agent stopped. Use Roll back in OpenClaw Version before rebuilding it.';
 }
 
 /** The agent's current version and the version an Update would move it to, if any. */
@@ -462,7 +472,7 @@ export async function startAgentRollback(agentId: string): Promise<number> {
   // Claimed synchronously, then the same single busy source as the update.
   running.add(agentId);
   try {
-    const busy = await agentBusyReason(agentId);
+    const busy = await agentBusyReason(agentId, { lifecycleClaim: running });
     if (busy) throw new UpdateRefusedError(busy);
     return await runRollbackStart(agentId);
   } catch (e) {

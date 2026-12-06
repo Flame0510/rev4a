@@ -267,11 +267,11 @@ export interface PanelUpdate {
 }
 
 /** An interruption that cut a ROLLBACK: the volume may already hold the pre-update backup. */
-const INTERRUPTED_ROLLBACK = /^Rev4a restarted while this step was running: rolling_back$/;
+export const INTERRUPTED_ROLLBACK = 'Rev4a restarted while this step was running: rolling_back';
 
 /** A failed or interrupted update that has been proved fine since. */
 export function isResolvedFailure(update: PanelUpdate): boolean {
-  if (update.error && INTERRUPTED_ROLLBACK.test(update.error)) return false;
+  if (update.error === INTERRUPTED_ROLLBACK) return false;
   return isResolvable(update.status) && typeof update.resolvedAtMs === 'number';
 }
 

@@ -15,12 +15,13 @@ const { outputText } = ts.transpileModule(`const handleSubmit = ${submit.initial
   compilerOptions: { target: ts.ScriptTarget.ES2022 },
 });
 
-async function submitBody(noModel, models) {
+async function submitBody(noModel, models, cpuCores = null) {
   let body;
   const ignore = () => {};
   await runInNewContext(`${outputText}\nhandleSubmit();`, {
     noModel, models, selectedModel: 'gateway-model', fallbacks: ['fallback-model'],
     agentName: 'Test agent', selectedTemplate: 'atlas', portRange: '', memoryLimitMb: null,
+    cpuLimit: { cores: cpuCores },
     setSubmitting: ignore, setStep: ignore, setErrorMsg: ignore,
     async fetch(_url, request) {
       body = JSON.parse(request.body);
@@ -35,4 +36,5 @@ const models = [{ id: 'gateway-model' }];
 assert.deepEqual(await submitBody(true, models), { ...agent, noModel: true });
 assert.deepEqual(await submitBody(false, []), { ...agent, noModel: true });
 assert.deepEqual(await submitBody(false, models), { ...agent, model: 'gateway-model', fallbacks: ['fallback-model'] });
+assert.deepEqual(await submitBody(true, models, 1.5), { ...agent, noModel: true, cpuLimitCores: 1.5 });
 console.log('Create submits only the model fields for the chosen mode.');

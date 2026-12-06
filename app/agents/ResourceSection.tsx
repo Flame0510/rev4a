@@ -4,14 +4,15 @@
  * Resources section of the agent detail panel: what this agent's container consumes now and
  * over the last 24 h (GET /api/metrics/containers, from metrics.db). The history charts are
  * on the System page — one place, linked from here. It also holds the agent's optional
- * memory limit: shown against its usage, set live, or removed (which rebuilds the container).
+ * memory and CPU limits.
  */
 import Link from 'next/link';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { apiFetch } from '@/lib/apiFetch';
 import { formatMb, formatRate, formatSharePercent } from '@/lib/utils/format';
 import { formatLimit } from '@/lib/agent-memory-limit';
-import { Button, MemoryLimitPicker, Modal } from '../components/ui';
+import type { CpuLimitInfo } from '@/lib/agent-cpu-limit-server';
+import { Button, CpuLimitPicker, MemoryLimitPicker, Modal, formatCpuLimit, readCpuLimitInput } from '../components/ui';
 import { PanelRow } from './PanelRow';
 
 interface Overview {
@@ -355,6 +356,161 @@ function MemoryLimitRow({ agentId, container, agentBusy, onStarted, openclawVers
   );
 }
 
+function CpuLimitRow({ agentId, agentBusy, onStarted }: {
+  agentId: string;
+  agentBusy: boolean;
+  onStarted?: () => void;
+}) {
+  const [info, setInfo] = useState<CpuLimitInfo | null>(null);
+  const [loadError, setLoadError] = useState('');
+  const [formError, setFormError] = useState('');
+  const [jobError, setJobError] = useState('');
+  const [jobId, setJobId] = useState<number | null>(null);
+  const [draft, setDraft] = useState<string | null>(null);
+  const [applying, setApplying] = useState(false);
+  const pollInFlight = useRef<AbortController | null>(null);
+  const pollGeneration = useRef(0);
+  const applyRef = useRef<AbortController | null>(null);
+  const agentUrl = `/api/agents/${encodeURIComponent(agentId)}`;
+  const url = `${agentUrl}/cpu-limit`;
+  const parsed = readCpuLimitInput(draft ?? '', info?.hostCores ?? null);
+  const rebuild = parsed.cores === null;
+
+  useEffect(() => () => {
+    applyRef.current?.abort();
+    pollInFlight.current?.abort();
+    pollInFlight.current = null;
+  }, [agentId]);
+
+  useEffect(() => {
+    let active = true;
+    const poll = async () => {
+      if (applyRef.current || pollInFlight.current) return;
+      const controller = new AbortController();
+      const generation = pollGeneration.current;
+      pollInFlight.current = controller;
+      try {
+        const res = await apiFetch(jobId === null ? url : agentUrl, { signal: controller.signal });
+        const body = await res.json();
+        if (!active || controller.signal.aborted || generation !== pollGeneration.current) return;
+        if (!res.ok) throw new Error(body?.error || `Error ${res.status}`);
+        setLoadError('');
+        if (jobId === null) {
+          setInfo(body as CpuLimitInfo);
+          return;
+        }
+        const edit = body.edit as { id: number; status: string; error: string | null } | null;
+        if (edit?.id === jobId && edit.status === 'rebuilding') return;
+        if (!edit || edit.id < jobId) setJobError('The CPU limit rebuild could not be found.');
+        else if (edit.id === jobId && edit.status !== 'done') setJobError(edit.error || 'The CPU limit rebuild did not finish.');
+        setJobId(null);
+      } catch (e) {
+        if (active && !controller.signal.aborted && generation === pollGeneration.current && (e as Error).name !== 'AbortError') {
+          setLoadError((e as Error).message);
+        }
+      } finally {
+        if (pollInFlight.current === controller) pollInFlight.current = null;
+      }
+    };
+    void poll();
+    const timer = setInterval(poll, jobId === null ? 30_000 : 3_000);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [agentUrl, jobId, url]);
+
+  const apply = async () => {
+    if (applyRef.current || agentBusy || draft === null || parsed.error || parsed.cores === info?.limitCores) return;
+    pollGeneration.current += 1;
+    const controller = new AbortController();
+    applyRef.current = controller;
+    setApplying(true);
+    setFormError('');
+    setJobError('');
+    try {
+      const res = await apiFetch(url, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ limitCores: parsed.cores }),
+        signal: controller.signal,
+      });
+      const body = await res.json();
+      if (controller.signal.aborted) return;
+      if (!res.ok) throw new Error(body?.error || `Error ${res.status}`);
+      if (res.status === 202) {
+        setJobId(body.id);
+        onStarted?.();
+      } else {
+        setInfo(body as CpuLimitInfo);
+      }
+      setLoadError('');
+      setDraft(null);
+    } catch (e) {
+      if (!controller.signal.aborted && (e as Error).name !== 'AbortError') setFormError((e as Error).message);
+    } finally {
+      applyRef.current = null;
+      if (!controller.signal.aborted) setApplying(false);
+    }
+  };
+
+  return (
+    <>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, padding: '7px 14px', borderBottom: '1px solid var(--border)', fontSize: 12 }}>
+        <span className="ui-muted">CPU limit</span>
+        <span style={{ display: 'flex', alignItems: 'center', gap: 8, textAlign: 'right' }}>
+          <span aria-live="polite">
+            {jobId !== null ? 'Rebuilding…' : info ? formatCpuLimit(info.limitCores, info.hostCores) : loadError ? 'Unavailable' : 'Loading…'}
+          </span>
+          <Button
+            type="button"
+            variant="secondary"
+            size="sm"
+            aria-label="Edit CPU limit"
+            disabled={!info || agentBusy || applying || jobId !== null}
+            onClick={() => { setFormError(''); setDraft(info?.limitCores?.toString() ?? ''); }}
+          >
+            Edit
+          </Button>
+        </span>
+      </div>
+      {info?.cpusetCpus && <PanelRow label="Pinned CPUs" value={info.cpusetCpus} />}
+      {(jobError || loadError) && (
+        <div className="ui-field__error" style={{ padding: '8px 14px' }} role="status">{jobError || loadError}</div>
+      )}
+      <Modal open={draft !== null && info !== null} onClose={() => { if (!applying) setDraft(null); }} title="CPU limit" maxWidth={420}>
+        <CpuLimitPicker
+          value={draft ?? ''}
+          onChange={(value) => { setDraft(value); setFormError(''); }}
+          hostCores={info?.hostCores ?? null}
+          disabled={applying}
+        />
+        {!parsed.error && parsed.cores !== info?.limitCores && (
+          <p className="ui-text-small ui-muted">
+            {rebuild
+              ? 'This change takes effect on recreate. Applying it now rebuilds and starts the agent with its existing data volume.'
+              : 'Applies live without a restart.'}
+          </p>
+        )}
+        {formError && <p className="ui-field__error" role="alert">{formError}</p>}
+        <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end', marginTop: 16 }}>
+          <Button type="button" variant="secondary" size="sm" disabled={applying} onClick={() => setDraft(null)}>Cancel</Button>
+          <Button
+            type="button"
+            variant="primary"
+            size="sm"
+            loading={applying}
+            disabled={applying || agentBusy || !!parsed.error || parsed.cores === info?.limitCores}
+            onClick={() => void apply()}
+          >
+            {applying ? 'Applying…' : rebuild ? 'Apply and rebuild' : 'Apply'}
+          </Button>
+        </div>
+      </Modal>
+    </>
+  );
+}
+
 const note = (text: string) => <div style={{ padding: '12px 14px', fontSize: 12, color: '#888' }}>{text}</div>;
 
 export default function ResourceSection({ container, agentId, agentBusy = false, onStarted, openclawVersion }: {
@@ -395,8 +551,11 @@ export default function ResourceSection({ container, agentId, agentBusy = false,
     };
   }, [container]);
 
-  const limitRow = <MemoryLimitRow agentId={agentId} container={container} agentBusy={agentBusy} onStarted={onStarted} openclawVersion={openclawVersion} />;
-  const withLimit = (content: ReactNode) => <div>{limitRow}{content}</div>;
+  const limitRows = <>
+    <MemoryLimitRow agentId={agentId} container={container} agentBusy={agentBusy} onStarted={onStarted} openclawVersion={openclawVersion} />
+    <CpuLimitRow key={agentId} agentId={agentId} agentBusy={agentBusy} onStarted={onStarted} />
+  </>;
+  const withLimit = (content: ReactNode) => <div>{limitRows}{content}</div>;
 
   if (error && !data) return withLimit(<div style={{ padding: '12px 14px', fontSize: 12, color: 'var(--red)' }}>{error}</div>);
   if (!data) return withLimit(note('Loading…'));
@@ -412,7 +571,7 @@ export default function ResourceSection({ container, agentId, agentBusy = false,
 
   return (
     <div>
-      {limitRow}
+      {limitRows}
       {error && (
         <div style={{ padding: '8px 14px', fontSize: 11, color: 'var(--yellow)', borderBottom: '1px solid var(--border)' }}>
           Could not refresh ({error}): showing the last answer.

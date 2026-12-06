@@ -55,4 +55,64 @@ await test('helper identity mismatch cannot remove another container or release 
 await test('unsuccessful helper exit cannot start restored data or report done',async()=>{
   const m=fixture({badExit:true});await m.api.runRestore(7,'agent_fixture','input.tar.gz');assert.equal(m.row.status,'failed');assert.ok(!m.events.some(e=>e[0]==='agent-start'));assert.match(m.row.error,/successful exit/);
 });
+
+await test('two failing status writes release restore and live resource claims', async () => {
+  const compile = (text) => ts.transpileModule(text, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  const busy = {};
+  let persistedActive = false;
+  const deps = {
+    '@/lib/cold-backup': { isColdBackupRunning: async () => false },
+    '@/lib/agent-update-state': { isUpdateActive: () => false },
+    '@/lib/agent-recreate-state': { isRecreateActive: () => false },
+    '@/lib/agent-restore-state': { isRestoreActive: () => persistedActive },
+    '@/lib/agent-edit-state': { isEditActive: () => false },
+    '@/lib/subscription-login': { isLoginActive: () => false },
+    '@/lib/subscription-actions': { actionBusyReason: () => null },
+  };
+  vm.runInNewContext(compile(fs.readFileSync(new URL('../lib/agent-busy.ts', import.meta.url), 'utf8')), {
+    exports: busy,
+    require(id) {
+      assert.ok(Object.hasOwn(deps, id), `Unexpected dependency: ${id}`);
+      return deps[id];
+    },
+  });
+  const start = ast.statements.find((node) => ts.isFunctionDeclaration(node) && node.name?.text === 'startAgentRestore');
+  assert.ok(start);
+  const api = {};
+  const running = new Set();
+  const writes = [];
+  let sourceExists = true;
+  vm.runInNewContext(compile(start.getText(ast)), {
+    exports: api, running, path, BACKUPS_DIR: '/fixture-backups', RestoreRefusedError: Error,
+    isValidAgentId: () => true, isValidBackupFile: () => true,
+    isRestoreActive: () => persistedActive, agentBusyReason: busy.agentBusyReason,
+    fsp: { lstat: async () => ({ isFile: () => sourceExists }) },
+    insertRestore: () => { persistedActive = true; return 7; },
+    safeFailure: () => 'Restore preflight failed',
+    updateRestoreRow: (_id, fields) => {
+      writes.push(fields.phase);
+      throw new Error('SQLITE_BUSY');
+    },
+  });
+
+  const restore = api.startAgentRestore('agent_fixture', 'input.tar.gz');
+  assert.match(busy.claimCpuLimit('agent_fixture'), /lifecycle operation/);
+  assert.equal(busy.claimMemoryLimit('agent_fixture'), false);
+  await assert.rejects(restore, /SQLITE_BUSY/);
+  assert.deepEqual(writes, ['preflight', 'preflight_failed']);
+  assert.equal(running.has('agent_fixture'), false);
+
+  // The persisted row can still own the volume until startup recovery marks it interrupted.
+  assert.match(busy.claimCpuLimit('agent_fixture'), /restore of this agent/);
+  persistedActive = false;
+  assert.equal(busy.claimCpuLimit('agent_fixture'), null);
+  busy.releaseCpuLimit('agent_fixture');
+  assert.equal(busy.claimMemoryLimit('agent_fixture'), true);
+  busy.releaseMemoryLimit('agent_fixture');
+  sourceExists = false;
+  await assert.rejects(api.startAgentRestore('agent_fixture', 'input.tar.gz'), /not available as a local regular archive/);
+});
+
 console.log(`\n${passed} passed, ${failed} failed`);if(failed)process.exitCode=1;

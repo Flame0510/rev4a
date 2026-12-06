@@ -26,5 +26,6 @@ export * from './Meter';
 export * from './UsageWindowRow';
 export * from './TimeSeriesChart';
 export * from './MemoryLimitPicker';
+export * from './CpuLimitPicker';
 export * from './AgentCard';
 export { AgentStartDialog, type AgentStartPrompt } from './AgentStartDialog';

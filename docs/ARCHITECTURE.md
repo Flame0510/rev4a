@@ -370,9 +370,10 @@ The central container, running the Next.js dashboard + orchestration API.
   prevent concurrent requests spending the same capacity and are released on all exits. This is a
   measured candidate policy, not a universal memory guarantee or a new global default.
 
+- **CPU limit** (`lib/agent-cpu-limit.js`, `lib/agent-cpu-limit-server.ts`): optional decimal cores stored by Docker as `HostConfig.NanoCpus`. Create and the shared recreate builder emit `--cpus` for a NanoCpus cap. The recreate builder also carries `CpuQuota` and `CpuPeriod` when NanoCpus is absent, plus `CpusetCpus` and `CpuShares`. Before removing a container, it checks Docker's current core count. It reduces oversized bandwidth caps and drops affinity lists that name unavailable CPU indices, warning about each change. Its retry reuses the normalized arguments. Restore and startup recovery start the existing container with its HostConfig. Live settings use `docker update --cpus` or update the quota on containers configured with CFS flags. Live CPU and memory writes are excluded during lifecycle preflight, before a rebuild can capture the settings. Removing either cap starts an edit job that checks whether recovery left the container stopped for review before rebuilding it. The defaults in `agent-defaults.json` only prefill Create.
 - **Agent edits** are `lib/agent-edit.ts`, with their state in the `agent_edits` table
   (`lib/agent-edit-state.ts`). Changing the display name (`AGENT_NAME`), changing the port
-  range or removing the memory limit rebuilds the container on its current image build.
+  range, removing the memory limit or applying a CPU change that requires a recreate rebuilds the container on its current image build.
   `resolveEditImage()` (`lib/agent-images.ts`) matches the container's image ID in the local
   listing and names that exact build with a reference that never moves: its revision tag; a
   build of known version without one gets its identity revision tag (`docker tag`, as the

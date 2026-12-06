@@ -1,4 +1,5 @@
 /** Types for the CommonJS memory-limit helpers shared with daemon.js. */
+import type { CpuHostConfig } from './agent-cpu-limit';
 
 export const MIN_LIMIT_MB: number;
 export const MAX_LIMIT_MB: number;
@@ -17,10 +18,15 @@ export function bytesToMb(bytes: unknown): number | null;
 export function formatLimit(mb: number | null | undefined): string;
 /** `docker run` flags from inspect HostConfig.Memory / MemorySwap. */
 export function limitArgs(memoryBytes?: number | null, memorySwapBytes?: number | null): string[];
-/** Flags for a rebuild: undefined carries the inspect, null removes, a number sets (swap equal). */
+/** Flags for a rebuild. A scalar sets memory only. An object carries or overrides both resources. */
 export function rebuildLimitArgs(
-  hostConfig: { Memory?: number | null; MemorySwap?: number | null } | null | undefined,
-  override?: number | null,
+  hostConfig: (CpuHostConfig & { Memory?: number | null; MemorySwap?: number | null }) | null | undefined,
+  override?: number | null | {
+    memoryLimitMb?: number | null;
+    cpuLimitCores?: number | null;
+    cpuHostCores?: number;
+    onWarning?: (message: string) => void;
+  },
 ): string[];
 
 export interface OomAnomaly {

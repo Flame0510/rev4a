@@ -92,6 +92,16 @@ export function activeUpdateAgentIds(): Set<string> {
 
 type ActiveUpdateRow = { id: number; agentId: string; status: UpdateStatus; fromVersion: string | null };
 
+/** Recovery can boot a stopped rollback container only on the version in the archive. */
+export async function rollbackVersionMatches(fromVersion: string | null, lookup: Promise<string | null>): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const version = await Promise.race([
+    lookup,
+    new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), 10_000); }),
+  ]).catch(() => null).finally(() => clearTimeout(timer));
+  return !!version && version === fromVersion;
+}
+
 /** The newest active row for each affected agent, before startup marks it interrupted. */
 export function activeUpdateRows(): ActiveUpdateRow[] {
   const db = openDb(true);
