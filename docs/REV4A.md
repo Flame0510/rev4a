@@ -13,6 +13,8 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
 ## Unreleased
 
+## 1.40.0 — OpenClaw 2026.12.3 with GPT-6.2 on ChatGPT subscriptions, CPU limits per agent, faster agent cards
+
 - **OpenClaw 2026.12.3** is offered as an update and for new agents. ChatGPT subscriptions can use GPT-6.2 Sol and GPT-6.2 Astra on it (its Codex client is 0.172). Claude's manual Compact reads the prompt cache instead of rewriting it, and failed Claude CLI processes are cleaned up at once. Each agent keeps its version until you update it from its panel; Roll back returns to the previous version from the pre-update backup.
 - The first update to 2026.12.3 migrates the agent's data: about 2 to 3 minutes for a small agent, 10 to 15 minutes for one with a large history (Rev4a keeps waiting). It happens once per agent. An agent on 2026.12.3 uses about 1.2 GB idle (peaks around 2.3 GB); Create and Update need a limit of at least 4 GB, as for 2026.10.10. A backup taken on 2026.12.3 can be restored only on an agent running 2026.12.3: an older OpenClaw cannot read its data, and Restore says so before changing anything.
 - The first start of Rev4a after this update downloads the 2026.12.3 agent image (about 1 GB) before the dashboard comes back, as with earlier new OpenClaw versions: allow a few minutes on a slow connection. Existing agents keep running meanwhile.
