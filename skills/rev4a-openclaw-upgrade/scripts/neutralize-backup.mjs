@@ -17,8 +17,11 @@
 //                   a per-agent provider sync writes the throwaway's own); every other string
 //                   under a secret-looking key (token, apiKey, password, secret…), set to
 //                   "rev4a-neutralized"; `skills.entries.*.env` and `.apiKey`;
-//   state DB        `.openclaw/state/openclaw.sqlite`: every `secret_store_entries` row and the
-//                   `authProfiles.store` and `authProfiles.state` rows of `config_machine_state`;
+//   state DB        `.openclaw/state/openclaw.sqlite`: every row of `secret_store_entries`,
+//                   `mcp_oauth_stores`, `device_pairing_paired`, `device_bootstrap_tokens`,
+//                   `native_hook_relay_bridges`, `apns_registrations`, `web_push_subscriptions`
+//                   (those present), and the `authProfiles.store` and `authProfiles.state` rows of
+//                   `config_machine_state`;
 //   agent DBs       `.openclaw/agents/*/agent/openclaw-agent.sqlite`: every `auth_profile_store`
 //                   and `auth_profile_state` row (ChatGPT, Claude and other sign-ins). Both DB
 //                   layouts are scrubbed regardless of the `auth.sharedStore` marker. For each
@@ -29,7 +32,11 @@
 //                   `.codex/**` (Codex CLI sign-in), and the CLI credential files Rev4a's detect
 //                   probe knows (gh, vercel, supabase, trello, notion); OpenClaw's own copies of
 //                   the config and databases (openclaw.json.bak*, .last-good, .openclaw.update-captures/**,
-//                   *.pre-startup-migration-*.bak) and agents/*/agent/codex-home/**.
+//                   *.pre-startup-migration-*.bak) and agents/*/agent/codex-home/**; Claude Code's
+//                   sign-in and state (`.claude/**`, `.claude.json*`), the CLI client credential
+//                   store (`.openclaw/client/credentials.sqlite`) and `.openclaw/tmp/**`.
+//   config strings  secret-looking keys also include header names (Authorization, Cookie, x-api-key…)
+//                   and string arrays under such keys.
 // Other database tables, transcripts, memory and workspace files are kept: they are the realistic
 // data the rehearsal needs. They may still hold personal data; the copy is for the
 // owner's own host, with the owner's ok, and is deleted at the end of the evaluation.
@@ -68,8 +75,21 @@ const DROP = [
   // (sign-in, logs, plugin cache: Codex rebuilds it).
   /^\.openclaw\/openclaw\.json\.(bak(\.\d+)?|last-good)$/, /^\.openclaw\.update-captures(\/|$)/,
   /\.pre-startup-migration-[^/]*\.bak$/, /^\.openclaw\/agents\/[^/]+\/agent\/codex-home(\/|$)/,
+  // Claude Code's own sign-in (.claude/.credentials.json) and state, the OpenClaw CLI's device
+  // identity and Gateway tokens (12.x client credential store), and OpenClaw's temporary captures
+  // (plugin owner databases): none is rehearsal data, and the first two would act as the real agent.
+  /^\.claude(\/|$)/, /^\.claude\.json(\..*)?$/,
+  /^\.openclaw\/client\/credentials\.sqlite(-wal|-shm|-journal)?$/, /^\.openclaw\/tmp(\/|$)/,
 ];
-const SECRET_KEY = /^(token|botToken|controlToken|accessToken|refreshToken|idToken|apiKey|api_key|password|secret|clientSecret|webhookToken|privateKey|[A-Z][A-Z0-9_]*(_KEY|_TOKEN|_SECRET|PASSWORD|_PAT))$/;
+// State DB tables holding tokens or keys usable outside this agent (seen on 2026.12.3). Local
+// integrity keys (config_revision_keys, audit_identity_keys) are kept: they authorize nothing
+// elsewhere, and dropping them would break the restored agent's own config and audit checks.
+const STATE_SECRET_TABLES = ['secret_store_entries', 'mcp_oauth_stores', 'device_pairing_paired', 'device_bootstrap_tokens',
+  'native_hook_relay_bridges', 'apns_registrations', 'web_push_subscriptions'];
+const SECRET_KEY = /^(token|botToken|controlToken|accessToken|refreshToken|idToken|authToken|bearerToken|apiKey|apiKeys|api_key|x-api-key|authorization|cookie|password|secret|clientSecret|webhookToken|privateKey|[A-Z][A-Z0-9_]*(_KEY|_TOKEN|_SECRET|PASSWORD|_PAT))$/;
+
+const SECRET_HEADER = /^(authorization|proxy-authorization|cookie|x-api-key|api-key|x-auth-token)$/i;
+const isSecretKey = (k) => SECRET_KEY.test(k) || SECRET_HEADER.test(k);
 
 const norm = (n) => n.replace(/^\.\//, '').replace(/\/$/, '');
 
@@ -184,7 +204,10 @@ function neutralizeConfig(cfg, log) {
   const walk = (v, p) => {
     if (!v || typeof v !== 'object') return;
     for (const [k, x] of Object.entries(v)) {
-      if (typeof x === 'string' && x && SECRET_KEY.test(k) && x !== 'rev4a-neutralized') { v[k] = 'rev4a-neutralized'; log(`config: replaced ${p}${k}`); } else walk(x, `${p}${k}.`);
+      if (typeof x === 'string' && x && isSecretKey(k) && x !== 'rev4a-neutralized') { v[k] = 'rev4a-neutralized'; log(`config: replaced ${p}${k}`); }
+      else if (Array.isArray(x) && isSecretKey(k) && x.some((y) => typeof y === 'string' && y && y !== 'rev4a-neutralized')) {
+        v[k] = x.map((y) => (typeof y === 'string' && y ? 'rev4a-neutralized' : y)); log(`config: replaced ${p}${k}[]`);
+      } else walk(x, `${p}${k}.`);
     }
   };
   walk(cfg, '');
@@ -225,7 +248,7 @@ async function neutralizeDatabases(databases, log) {
         log(`${label}: deleted ${changes} ${table} row(s)`);
       };
       if (state) {
-        clear('secret_store_entries');
+        for (const table of STATE_SECRET_TABLES) clear(table);
         if (tables.get('config_machine_state')) {
           const remove = db.prepare('DELETE FROM config_machine_state WHERE state_key = ?');
           for (const key of ['authProfiles.store', 'authProfiles.state']) {
@@ -275,6 +298,13 @@ await main(USAGE, SPEC, async (args) => {
   const log = (s) => { removed.push(s); console.log(s); };
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rev4a-neutralize-'));
   fs.chmodSync(tmp, 0o700);
+  // `finally` does not run on a signal: remove the unscrubbed copies and the partial output first.
+  const onSignal = (signal) => {
+    try { fs.rmSync(tmp, { recursive: true, force: true }); } catch { /* best effort */ }
+    try { if (partial) fs.unlinkSync(partial); } catch { /* best effort */ }
+    process.exit(signal === 'SIGINT' ? 130 : 143);
+  };
+  process.once('SIGINT', onSignal); process.once('SIGTERM', onSignal);
   try {
     // Pass 1: extract the config, databases and WALs. SQLite rebuilds the host-specific SHM index.
     let cfgText = null;

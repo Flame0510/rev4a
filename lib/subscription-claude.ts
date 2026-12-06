@@ -122,7 +122,7 @@ const LOGIN_CMD = `timeout ${LOGIN_TIMEOUT_S} script -e -qfc "${CLAUDE_BIN} auth
  * operator's own login for another provider is spared; the script skips its own shell. The
  * search phrase is split by a quote ("claude auth "login) so that the script text, which is in the
  * command line of the `timeout ... sh -c` wrapper that runs it, never matches itself (the script
- * would kill its own parent and stop scanning). The in-container `timeout` stays the backstop, and a running installer keeps its own `timeout 300`.
+ * would kill its own parent and stop scanning). The in-container `timeout` stays the backstop, and a running installer keeps its own `timeout 900`.
  */
 const KILL_CLAUDE_SCRIPT =
   'exec 2>/dev/null; for p in /proc/[0-9]*; do c=$(tr "\\0" " " < "$p/cmdline" 2>/dev/null); ' +

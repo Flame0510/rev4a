@@ -760,14 +760,20 @@ await test('neutralize-backup.mjs: channels, cron, tokens, credentials and sign-
   const dbEntries = [];
   const tokens = ['sk-models-json-key', 'PROXYKEY', 'SECRETVALUE123', 'OAUTHSECRET', 'STATE_AUTH_SECRET', 'AGENT_ACCESS_FIXTURE',
     'AGENT_REFRESH_FIXTURE', 'AGENT_STATE_FIXTURE', 'OTHER_AGENT_ACCESS_FIXTURE',
-    'BAK_BOT_TOKEN_FIXTURE', 'LAST_GOOD_FIXTURE', 'CAPTURE_REFRESH_FIXTURE', 'PREMIGRATION_FIXTURE', 'CODEX_HOME_FIXTURE'];
+    'BAK_BOT_TOKEN_FIXTURE', 'LAST_GOOD_FIXTURE', 'CAPTURE_REFRESH_FIXTURE', 'PREMIGRATION_FIXTURE', 'CODEX_HOME_FIXTURE',
+    'CLAUDE_CRED_FIXTURE', 'CLAUDE_JSON_FIXTURE', 'CLIENT_CRED_FIXTURE', 'PLUGIN_CAPTURE_FIXTURE', 'MCP_OAUTH_FIXTURE', 'PAIRED_TOKEN_FIXTURE',
+    'BOOTSTRAP_TOKEN_FIXTURE', 'HEADER_BEARER_FIXTURE', 'XAPI_HEADER_FIXTURE', 'APIKEYS_ARRAY_FIXTURE'];
   const workerTranscript = 'worker transcript '.repeat(64 * 1024);
   if (sqlite) {
     const d = new sqlite.DatabaseSync(dbFile);
     d.exec("CREATE TABLE secret_store_entries (name, value, kind, deleted_at_ms); INSERT INTO secret_store_entries VALUES ('n', 'SECRETVALUE123', 'env', NULL);"
       + "CREATE TABLE config_machine_state (state_key, value_json); INSERT INTO config_machine_state VALUES "
       + "('authProfiles.store', '{\"t\":\"OAUTHSECRET\"}'), ('authProfiles.state', '{\"t\":\"STATE_AUTH_SECRET\"}'), "
-      + "('auth.sharedStore', '\"state-db\"'), ('other', '1');");
+      + "('auth.sharedStore', '\"state-db\"'), ('other', '1');"
+      + "CREATE TABLE mcp_oauth_stores (k, store_json); INSERT INTO mcp_oauth_stores VALUES ('s', '{\"refresh\":\"MCP_OAUTH_FIXTURE\"}');"
+      + "CREATE TABLE device_pairing_paired (id, tokens_json); INSERT INTO device_pairing_paired VALUES ('d', 'PAIRED_TOKEN_FIXTURE');"
+      + "CREATE TABLE device_bootstrap_tokens (token_key, token); INSERT INTO device_bootstrap_tokens VALUES ('b', 'BOOTSTRAP_TOKEN_FIXTURE');"
+      + "CREATE TABLE config_revision_keys (id, hmac_key); INSERT INTO config_revision_keys VALUES (1, 'local-integrity-key');");
     d.close();
     dbEntries.push(['./.openclaw/state/openclaw.sqlite', fs.readFileSync(dbFile)]);
 
@@ -806,7 +812,8 @@ await test('neutralize-backup.mjs: channels, cron, tokens, credentials and sign-
     dbEntries.push([otherDbPath, fs.readFileSync(otherDbFile)]);
   }
   const cfg = { channels: { telegram: { botToken: '1:x', enabled: true } }, bindings: [{ agentId: 'main', match: { channel: 'telegram' } }], gateway: { auth: { token: 'real' } },
-    models: { providers: { rev4a: { apiKey: 'k', headers: { 'x-rev4a-agent': 'agent_real' }, models: [{ id: 'm' }] } } }, skills: { entries: { notion: { enabled: true, env: { NOTION_TOKEN: 'n' } } } } };
+    models: { providers: { rev4a: { apiKey: 'k', headers: { 'x-rev4a-agent': 'agent_real' }, models: [{ id: 'm' }] },
+      custom: { baseUrl: 'https://example.invalid', headers: { Authorization: 'Bearer HEADER_BEARER_FIXTURE', 'X-Api-Key': 'XAPI_HEADER_FIXTURE' }, apiKeys: ['APIKEYS_ARRAY_FIXTURE'] } } }, skills: { entries: { notion: { enabled: true, env: { NOTION_TOKEN: 'n' } } } } };
   const input = path.join(TMP, 'agent-x-cold-1.tar.gz');
   fs.writeFileSync(input, makeTar([
     ['./', null], ['./.agent-token', 'tok'], ['./.openclaw/', null], ['./.openclaw/openclaw.json', JSON.stringify(cfg)],
@@ -819,6 +826,11 @@ await test('neutralize-backup.mjs: channels, cron, tokens, credentials and sign-
     ['./.openclaw.update-captures/doctor-1/payload/1', '{"refresh":"CAPTURE_REFRESH_FIXTURE"}'],
     ['./.openclaw/state/openclaw.sqlite.pre-startup-migration-abc.bak', 'PREMIGRATION_FIXTURE'],
     ['./.openclaw/agents/main/agent/codex-home/logs_2.sqlite', 'CODEX_HOME_FIXTURE'],
+    // Claude Code's sign-in, the CLI client credential store and OpenClaw's temporary captures (seen on 2026.12.3).
+    ['./.claude/.credentials.json', '{"claudeAiOauth":{"refreshToken":"CLAUDE_CRED_FIXTURE"}}'],
+    ['./.claude.json', '{"oauthAccount":"CLAUDE_JSON_FIXTURE"}'], ['./.claude.json.backup.1', 'CLAUDE_JSON_FIXTURE'],
+    ['./.openclaw/client/credentials.sqlite', 'CLIENT_CRED_FIXTURE'], ['./.openclaw/client/credentials.sqlite-wal', 'CLIENT_CRED_FIXTURE'],
+    ['./.openclaw/tmp/plugin-captures/x/owner.sqlite', 'PLUGIN_CAPTURE_FIXTURE'],
     ...dbEntries,
   ]));
   const before = fs.readFileSync(input);
@@ -833,7 +845,9 @@ await test('neutralize-backup.mjs: channels, cron, tokens, credentials and sign-
   for (const gone of ['./.agent-token', './.openclaw/credentials/github/hosts.yml', './.openclaw/agents/main/agent/auth-profiles.json', './.codex/auth.json',
     './.openclaw/agents/main/agent/models.json', './.openclaw/.env', './.openclaw/openclaw.json.bak', './.openclaw/openclaw.json.bak.2',
     './.openclaw/openclaw.json.last-good', './.openclaw.update-captures/doctor-1/payload/1',
-    './.openclaw/state/openclaw.sqlite.pre-startup-migration-abc.bak', './.openclaw/agents/main/agent/codex-home/logs_2.sqlite']) assert.ok(!files.has(gone), gone);
+    './.openclaw/state/openclaw.sqlite.pre-startup-migration-abc.bak', './.openclaw/agents/main/agent/codex-home/logs_2.sqlite',
+    './.claude/.credentials.json', './.claude.json', './.claude.json.backup.1', './.openclaw/client/credentials.sqlite',
+    './.openclaw/client/credentials.sqlite-wal', './.openclaw/tmp/plugin-captures/x/owner.sqlite']) assert.ok(!files.has(gone), gone);
   assert.ok(!r.stdout.includes('sk-models-json-key') && !r.stdout.includes('PROXYKEY'), 'no dropped secret is printed');
   assert.equal(files.get('./.openclaw/agents/main/sessions/s.jsonl').toString(), 'transcript');
   const c = JSON.parse(files.get('./.openclaw/openclaw.json').toString());
@@ -843,6 +857,8 @@ await test('neutralize-backup.mjs: channels, cron, tokens, credentials and sign-
   assert.equal(c.gateway.auth.token, undefined);
   assert.equal(c.models.providers.rev4a.apiKey, undefined);
   assert.deepEqual(c.models.providers.rev4a.headers, {});
+  assert.deepEqual(c.models.providers.custom.headers, { Authorization: 'rev4a-neutralized', 'X-Api-Key': 'rev4a-neutralized' });
+  assert.deepEqual(c.models.providers.custom.apiKeys, ['rev4a-neutralized']);
   assert.deepEqual(c.skills.entries.notion, { enabled: true });
   if (sqlite) {
     const db = files.get('./.openclaw/state/openclaw.sqlite');
@@ -850,6 +866,10 @@ await test('neutralize-backup.mjs: channels, cron, tokens, credentials and sign-
     const d = new sqlite.DatabaseSync(dbFile);
     assert.equal(d.prepare('SELECT COUNT(*) AS n FROM secret_store_entries').get().n, 0);
     assert.deepEqual(d.prepare('SELECT state_key FROM config_machine_state').all().map((x) => x.state_key), ['auth.sharedStore', 'other']);
+    for (const table of ['mcp_oauth_stores', 'device_pairing_paired', 'device_bootstrap_tokens']) {
+      assert.equal(d.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get().n, 0, table);
+    }
+    assert.equal(d.prepare('SELECT COUNT(*) AS n FROM config_revision_keys').get().n, 1, 'local integrity keys are kept');
     d.close();
 
     for (const suffix of ['-wal', '-shm']) assert.ok(!files.has(agentDbPath + suffix), agentDbPath + suffix);

@@ -30,7 +30,7 @@ Manage Docker containers running OpenClaw agents. See which agents are running, 
 
 The RESOURCES section of an agent's panel starts with its **memory limit**: the limit, the memory in use against it and an Edit button. A size is applied live without a restart; removing the limit rebuilds the container (the agent restarts, its data is kept). An "Out of memory" note shows when a process in that agent was killed for lack of memory in the last 24 hours.
 
-**CPU limit** is next to memory under RESOURCES and in the create wizard. The default is **No limit**. Enter 0.1 to the server's available core count, with up to two decimal places. A cap applies live. To clear it, leave the field blank and select **Apply and rebuild**. Update, Rollback, Recreate and Edit keep the cap. Restore keeps the existing container. Set the wizard prefill in **Configuration → Agent defaults**.
+**CPU limit** is next to memory under RESOURCES and in the create wizard. The default is **No limit**. Enter 0.1 to the server's available core count, with up to two decimal places. A cap applies live. To clear it, leave the field blank and select **Apply and rebuild**. Update, Rollback, Recreate, Edit and Move and start keep the cap. Restore keeps the existing container. Set the wizard prefill in **Configuration → Agent defaults**.
 
 **Agent Creation Wizard** (`/agents/create`) — two-step flow:
 1. Select **Custom Agent** under **Start from scratch**, then click **Next**. Additional installed templates appear under **Pre-built templates**.
@@ -115,7 +115,7 @@ reported even when it happened while the Agents page was closed or reloading, if
 less than 30 seconds old. Status is polled every 2 seconds.
 
 ### Create Agent (`/agents/create`)
-Select **Custom Agent**, then click **Next** to name your agent, pick a model if one is offered (or turn on **No model — I will use a subscription** to set it up after deployment), and set an optional port range. The default is an auto-assigned 10-port block, for example 3700–3709. The optional **memory limit** offers No limit, 1.5 to 16 GB, or a custom size in GB. The optional **CPU limit** takes decimal cores such as 0.5. Set either prefill on the Config page under Agent defaults. On OpenClaw 2026.10.10, Create refuses a memory limit below 4 GB. On OpenClaw 2026.9.x, the picker warns below 2 GB.
+Select **Custom Agent**, then click **Next** to name your agent, pick a model if one is offered (or turn on **No model — I will use a subscription** to set it up after deployment), and set an optional port range. The default is an auto-assigned 10-port block, for example 3700–3709. The optional **memory limit** offers No limit, 1.5 to 16 GB, or a custom size in GB. The optional **CPU limit** takes decimal cores such as 0.5. Set either prefill on the Config page under Agent defaults. On OpenClaw 2026.10.10 and 2026.12.3, Create refuses a memory limit below 4 GB. On OpenClaw 2026.9.x, the picker warns below 2 GB.
 
 The **Memory check** compares the planned memory with Docker's capacity. When memory is insufficient, it breaks down the new agent's reservation, other reservations, and the memory kept free. **Check again** is available after a refusal or an unavailable check. The server checks admission again on Create. The agent is created as a Docker container with a persistent volume that keeps its config, workspace files, and credentials across restarts.
 

@@ -170,7 +170,7 @@ export function claudeLoginSubmitState(state: ClaudeLoginState, codeSubmitted: b
 }
 
 /**
- * Whether the 960 s job deadline may finish this state. `verifying` and `connecting` are bounded
+ * Whether the 1560 s job deadline may finish this state. `verifying` and `connecting` are bounded
  * by their own operation timeouts (the status read and the configuration patch), so a deadline
  * that fires there would report an expired code the agent accepted.
  */

@@ -1769,7 +1769,7 @@ The agent's OpenClaw version, the update it could take, and its latest update
   offers no rollback from it (only the latest update can be rolled back). The backup is the agent's data from
   before that update: a Restore from the Backup section brings the data back but keeps the OpenClaw version
   (and 2026.9.9 migrates it again), so going back to the previous version is the Roll back of the latest update.
-- `verification`: `{ sessions, lostEvents: [{ session, before, after }], missingCronJobs, ok }`.
+- `verification`: `{ sessions, lostEvents: [{ session, before, after }], missingCronJobs, ok }`, plus `retiredCronJobs` and `convertedCronJobs` when the update accepted an evaluated upstream retirement or a heartbeat job moved to Automations.
 
 `503` when Docker cannot be reached.
 
@@ -3727,7 +3727,7 @@ of `GET /api/subscriptions` announces both providers, in display order (`openai`
 Every status, model and login answer of the subscription routes carries `Cache-Control: no-store`:
 a status can change between two reads, and the login answers carry a link and an account email.
 
-Status is read with **one `docker exec <container> node -e <script>`** inside the agent (about 0.5 s): the script opens `~/.openclaw/state/openclaw.sqlite` read-only, reads the profile store selected by OpenClaw’s `auth.sharedStore` marker and reads `agents.defaults.model` from `openclaw.json`, and prints one JSON line with only `id, type, provider, email, expiresAt, plan` per profile and the model. `access`, `refresh` and `accountId` are never copied: the tokens do not leave the container. Missing `node:sqlite`, the state database or its `config_machine_state` table produces "This agent is not on a supported OpenClaw version (2026.10.x or 2026.9.x). Update it first." for a confirmed unsupported image (the list of supported lines comes from `lib/agent-versions.json`). If the image is supported or its version cannot be determined, the reason is `the agent is still starting`. A read that fails gets "Could not read this agent's subscription status: <reason>". `<reason>` is one fixed phrase, never the agent's own text: `state database locked`, `state database unreadable`, `auth store location unreadable`, `profile store unreadable`, `timed out`, `the read was cut off (timed out)`, `the container is not running`, `the agent answered in an unexpected format`, `the agent is still starting` or `the read failed`. There is no CLI fallback. A failed read is retried by the server up to twice (after 1 s, then 2 s), never an answer that was read; a timeout (12 s per read) is retried once at most and a stopped container not at all, so the worst case is about 27 s and a non-timeout failure costs at most 3 s. How each route answers: `GET /api/subscriptions?agentId=` is **200** with the message in `agent.error`; `POST /api/subscriptions/openai/login` answers **409** (unsupported) or **503** (failed read); a login that ended while the agent could not be read finishes as `failed` with "The login may have succeeded but the agent could not be read: <reason>. Reload to check."; `PUT /api/gateway/agent` with a subscription model answers **409** or **503**; the disconnect job (`POST /api/subscriptions/openai/logout`, then `GET`) ends `failed` with that message when its first read fails, and with "Could not read the subscription status from this agent." when a later check fails. The lookup of accounts behind the models and usage reads reads each agent once, without retries (a failing agent is skipped). The page shows a Retry button next to such a row error. The page therefore loads in steps: the agent list, then one status per row in parallel, then the models. The container list behind these routes is cached 5 s, and the email-to-agent lookup used by the models and usage reads 60 s (dropped by a connect or disconnect).
+Status is read with **one `docker exec <container> node -e <script>`** inside the agent (about 0.5 s): the script opens `~/.openclaw/state/openclaw.sqlite` read-only, reads the profile store selected by OpenClaw’s `auth.sharedStore` marker and reads `agents.defaults.model` from `openclaw.json`, and prints one JSON line with only `id, type, provider, email, expiresAt, plan` per profile and the model. `access`, `refresh` and `accountId` are never copied: the tokens do not leave the container. Missing `node:sqlite`, the state database or its `config_machine_state` table produces "This agent is not on a supported OpenClaw version (2026.12.x or 2026.10.x or 2026.9.x). Update it first." for a confirmed unsupported image (the list of supported lines comes from `lib/agent-versions.json`). If the image is supported or its version cannot be determined, the reason is `the agent is still starting`. A read that fails gets "Could not read this agent's subscription status: <reason>". `<reason>` is one fixed phrase, never the agent's own text: `state database locked`, `state database unreadable`, `auth store location unreadable`, `profile store unreadable`, `timed out`, `the read was cut off (timed out)`, `the container is not running`, `the agent answered in an unexpected format`, `the agent is still starting` or `the read failed`. There is no CLI fallback. A failed read is retried by the server up to twice (after 1 s, then 2 s), never an answer that was read; a timeout (12 s per read) is retried once at most and a stopped container not at all, so the worst case is about 27 s and a non-timeout failure costs at most 3 s. How each route answers: `GET /api/subscriptions?agentId=` is **200** with the message in `agent.error`; `POST /api/subscriptions/openai/login` answers **409** (unsupported) or **503** (failed read); a login that ended while the agent could not be read finishes as `failed` with "The login may have succeeded but the agent could not be read: <reason>. Reload to check."; `PUT /api/gateway/agent` with a subscription model answers **409** or **503**; the disconnect job (`POST /api/subscriptions/openai/logout`, then `GET`) ends `failed` with that message when its first read fails, and with "Could not read the subscription status from this agent." when a later check fails. The lookup of accounts behind the models and usage reads reads each agent once, without retries (a failing agent is skipped). The page shows a Retry button next to such a row error. The page therefore loads in steps: the agent list, then one status per row in parallel, then the models. The container list behind these routes is cached 5 s, and the email-to-agent lookup used by the models and usage reads 60 s (dropped by a connect or disconnect).
 
 ### `GET /api/subscriptions`
 The agent list, at once, from docker ps and inspect only (no exec into any agent). **Query:** optional `provider=<id>` (default `openai`; unknown → **400** `{ "error": "Unknown subscription provider" }`), and `agentId=<id>` for one agent. **Response:** `{ providers: [{ id: "openai", name: "ChatGPT (Codex)", agents: [{ agentId, name, container, running }] }, { id: "anthropic", name: "Claude (via Claude Code)", agents: [...] }] }`. One entry per registry provider that has a server implementation, in registry order (`openai` first, then `anthropic`), so the page renders both accordions. `name` is the agent's display name (its `AGENT_NAME`); `container` is the container name.
@@ -3823,7 +3823,7 @@ Rev4a does not accept terms for the user or drive the interactive notice, becaus
 Consumer Terms §3.7 forbid automated access and Claude Code requires account flows to complete through Anthropic's own flow.
 
 ### `POST /api/subscriptions/openai/login`
-**Body:** `{ "agentId": "atlas" }`. Starts the device-code login (waits for the agent's Gateway to be ready, then runs `openclaw models auth login --provider openai --device-code` inside the container). **Response:** `{ login }` with `state` `starting`. 409 when the agent is stopped, busy, already connected, or not on a supported OpenClaw version ("This agent is not on a supported OpenClaw version (2026.10.x or 2026.9.x). Update it first."); 503 when its subscription status cannot be read ("Could not read this agent's subscription status: <reason>"). Every login answer carries `Cache-Control: no-store` (the body holds the device code). When a login is already running for the agent, the same `{ login }` is returned with 200 (a second tab or a reopened dialog resumes it), also for a login that has just connected and whose CLI is still finishing. `expiresAt` in the login is epoch milliseconds. A busy login lasts at most 60 s readiness + 900 s + 60 s tail; after 1020 s the job counts as expired.
+**Body:** `{ "agentId": "atlas" }`. Starts the device-code login (waits for the agent's Gateway to be ready, then runs `openclaw models auth login --provider openai --device-code` inside the container). **Response:** `{ login }` with `state` `starting`. 409 when the agent is stopped, busy, already connected, or not on a supported OpenClaw version ("This agent is not on a supported OpenClaw version (2026.12.x or 2026.10.x or 2026.9.x). Update it first."); 503 when its subscription status cannot be read ("Could not read this agent's subscription status: <reason>"). Every login answer carries `Cache-Control: no-store` (the body holds the device code). When a login is already running for the agent, the same `{ login }` is returned with 200 (a second tab or a reopened dialog resumes it), also for a login that has just connected and whose CLI is still finishing. `expiresAt` in the login is epoch milliseconds. A busy login lasts at most 60 s readiness + 900 s + 60 s tail; after 1020 s the job counts as expired.
 
 ### `GET /api/subscriptions/openai/login?agentId=<id>`
 **Response:** `{ login }`, or `{ login: null }` when there is none: `{ agentId, state, url, code, expiresAt, email, error }`, `state` one of `starting`, `waiting`, `connected`, `failed`, `expired`, `cancelled`. The job is in memory; a dashboard restart loses it.
@@ -3856,7 +3856,7 @@ one JSON line with only `loggedIn`, `authMethod`, `email`, `orgName`, the plan (
 `planTier`, capitalised) and `loginExpiresAt` — plus the installed version and the model runtime ids.
 `claude auth status --json` holds no token; only those keys are copied out regardless. An agent whose
 image is not on a supported OpenClaw line gets a row with `error` set to the same message as ChatGPT,
-"This agent is not on a supported OpenClaw version (2026.10.x or 2026.9.x). Update it first." (**200**, not an HTTP
+"This agent is not on a supported OpenClaw version (2026.12.x or 2026.10.x or 2026.9.x). Update it first." (**200**, not an HTTP
 error: the read is `GET /api/subscriptions?agentId=<id>&provider=anthropic`); a failed read puts "Could not read this agent's
 subscription status: <reason>" in the row's `error` (same fixed reasons as ChatGPT). When
 `claude auth status` itself fails (a timeout, a non-JSON answer), the row's `error` is
@@ -3888,7 +3888,7 @@ answer `pending: true`, as for ChatGPT.
 ### `POST /api/subscriptions/anthropic/login`
 **Body:** `{ "agentId": "atlas" }`. Starts Anthropic's own sign-in through Claude Code. When
 `/root/.local/bin/claude` is missing it first installs Claude Code with Anthropic's installer
-(`curl -fsSL https://claude.ai/install.sh | bash`, bounded by `timeout 300`), then runs
+(`curl -fsSL https://claude.ai/install.sh | bash`, bounded by `timeout 900`), then runs
 `timeout 600 script -e -qfc "/root/.local/bin/claude auth login" /dev/null` with stdin piped. **Response:** `{ login }`
 with `{ agentId, state, url, email, plan, error, termsRequired }`, `state` one of `starting`, `installing`, `waiting`,
 `verifying`, `connecting`, `connected`, `failed`, `expired`, `cancelled`. `url` is Anthropic's link and
@@ -3909,12 +3909,12 @@ the notice on a scheduled or explicit terms check, including when the local quot
 
 ### `GET /api/subscriptions/anthropic/login?agentId=<id>`
 **Response:** `{ login }`, `{ login: null }` when there is none. It carries no code and no token, only the
-link and the outcome. A job that has not finished 300 + 600 + 60 = 960 s after it started counts as
+link and the outcome. A job that has not finished 900 + 600 + 60 = 1560 s after it started counts as
 expired (its agent stops being busy).
 
 ### `DELETE /api/subscriptions/anthropic/login?agentId=<id>`
 Cancels the login, including the `claude auth login` process inside the container (found through
-`/proc`; the images have no `ps`). An installer already running keeps its own `timeout 300` and
+`/proc`; the images have no `ps`). An installer already running keeps its own `timeout 900` and
 does not start a login afterwards. Once the code has been submitted (`verifying`, `connecting`) it
 changes nothing: the job finishes on its own (connected or failed) and is returned as it stands.
 This includes the final usage probe that checks Anthropic's terms (bounded by its own 60 s timeout):
@@ -4169,7 +4169,7 @@ universal native-host minimum. Older 9.3/9.9 operator-selected caps remain suppo
 
 Update verification preserves cron identity/ownership and accepts only the exact evaluated upstream
 retirement. Update views/history add `cronRepair` for separate legacy failure audit evidence; original
-`verification`, failure and timestamps remain available. `retiredCronJobs` is additive verification
+`verification`, failure and timestamps remain available. `retiredCronJobs` and `convertedCronJobs` (heartbeat jobs OpenClaw 2026.11.5+ moved to Automations: same id and agent, declaration key dropped) are additive verification
 metadata. The retirement-aware repair also handles later bounded panel retries when startup
 verification could not reach the Gateway. Original failure evidence is preserved.
 
