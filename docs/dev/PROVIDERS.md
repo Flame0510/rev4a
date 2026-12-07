@@ -353,47 +353,61 @@ The SDK receives the PAT on stdin. The compatibility path for older OpenClaw
 versions passes the same timeout to the Gateway CLI.
 
 Rev4a reads `agents.entries.main.tools.github.profileId` from `openclaw.json`
-before writing the handoff. If the configure call fails, it checks that field
-up to three times over about 10 seconds. A new profile ID confirms that OpenClaw
-applied the identity and consumed the handoff. When the first read fails, no late success is ever claimed (an existing identity would look new). Without that confirmation, Rev4a
-attempts to remove the handoff and reports the redacted error.
+before writing the handoff. If the configure call fails and the baseline was
+readable, it schedules checks at 0, 5 and 10 seconds after the failure. A check
+can start within the first 12 seconds. The whole confirmation has a 15-second
+wall-clock deadline, and each config or digest read gets the lesser of 5 seconds
+and the remaining time. Rev4a accepts only a changed profile ID matching
+`^[A-Za-z0-9_-]{1,80}$`. Inside the container, it hashes the trimmed `oauth_token`
+from `/root/.openclaw/credentials/github/agents/*/<profileId>/hosts.yml` and returns
+only the first 12 hex characters of SHA256. The digest must match the PAT from
+the vault. Only indented `oauth_token` lines under the top-level `github.com:` key
+count (OpenClaw 2026.12.3 writes the same token twice there, at host level and under
+`users.<login>`); a token under any other key, two different tokens, a missing or
+unreadable file, or conflicting tokens across matching directories prevent confirmation. If confirmation fails, Rev4a attempts to remove
+the handoff and reports the redacted error.
 
 After startup sync, Rev4a retries enabled GitHub assignments with the previous
 `failed — command output hidden` error, using the existing timeout repair's
 per-agent queue and one-candidate-per-provider rule. The repair skips busy or
-unavailable agents. A successful retry clears the stored error. A failed retry
-records the new error for the operator and ends the automatic startup repair
-for that failure.
+unavailable agents and uses the same sibling check as the timer below. Success
+clears the stored error. Failure stores the redacted error with the prefix
+`GitHub credential re-apply failed. ` so later starts skip that startup repair.
+The periodic timer can still retry a transient error with that prefix.
 
 ---
 
 ## Automatic credential delivery retries
 
-The dashboard checks enabled credential assignments three minutes after starting, then
-every two minutes. It retries failures marked `failed — command output hidden`, `timed out`,
-`was killed`, `exit 137`, `ECONNREFUSED`, `ECONNRESET`, `socket hang up`,
+The first pass runs three minutes after the dashboard starts the timer. It ticks
+every two minutes after that and skips any tick while a pass is running. It retries
+failures marked `failed — command output hidden`, `timed out`, `was killed`,
+`exit 137`, `exited with code 137`, `ECONNREFUSED`, `ECONNRESET`, `socket hang up`,
 `Gateway not ready — credentials not re-applied`, `Gateway call failed: … timeout`,
 `Busy:`, `Not running`, and the two slow-reload messages (`The agent is still applying the change`,
 `The secrets reload could not be confirmed`). Bad credentials and unsupported versions stop the retry cycle.
 
-A pass handles assignments in sequence. It skips a Gateway that is still starting or
-unreachable without spending an attempt. After each failed attempt, the backoff is
-2, 5, 10, 20, 40, then 60 minutes. The sixth attempt ends the cycle. Eligibility is checked
-on the next pass after the backoff expires. The count survives a change from one transient
-error to another. Rev4a keeps the count until a pass sees the assignment is healthy,
-switched off or gone, or until Rev4a restarts. Rev4a logs each attempt using a safe error
-summary and logs when it gives up.
+A pass reads enabled assignments with a stored error and no pending removal, then
+handles them in sequence. It checks Gateway readiness via `/startupz` and skips a
+Gateway that is starting or unreachable without spending an attempt. The backoffs
+before attempts two through six are 2, 5, 10, 20 and 40 minutes. The cap is six attempts,
+so the 60-minute backoff entry never schedules a seventh. Eligibility is checked on
+the first pass after backoff expires. The count survives a change from one transient
+error to another. Rev4a keeps it in memory until a pass sees the assignment is healthy,
+switched off, pending removal or gone, or until Rev4a restarts. Rev4a logs each attempt
+using a safe error summary and logs when it gives up.
 
-Each attempt uses the same delivery path as the credential switch, including the busy
-and stopped checks. That path re-reads the assignment under the agent config lock, so
-a switch-off made while the retry was waiting wins. Pending removals are ineligible.
-If the same provider on one agent has multiple transient failures or another profile
-with a pending removal, Rev4a leaves those assignments for the user to resolve in Credentials.
-These conditions are checked again under the agent lock right before delivery (a switch-off
-of a sibling made while the retry waited wins; such a skip is not an attempt). A GitHub token
-rejected by GitHub reaches Rev4a as `failed — command output hidden` and is therefore retried
-like a timeout, at most six times. A row parked by a non-transient error reopens when a
-different error is stored later. One agent failing a check never stops the pass for others.
+The timer rechecks agent ownership and eligibility under the agent config lock
+before delivery. The timer and the legacy GitHub startup repair both skip delivery
+when another assignment for the same provider on the same agent is pending
+removal or is enabled with any error or no recorded delivery. An ownership refusal
+under the lock or an eligibility read that fails there skips the retry without
+spending an attempt. Automatic switch-on results update existing rows only, so
+deleting an agent during delivery cannot recreate its assignment.
+
+A GitHub token rejected by GitHub reaches Rev4a as `failed — command output hidden`
+and can be retried up to six times. A row parked by a non-transient result reopens
+only when a different transient error is stored and it still has attempts left.
 
 ---
 

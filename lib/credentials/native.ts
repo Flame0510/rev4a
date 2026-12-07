@@ -9,6 +9,7 @@
  */
 
 import { gatewayCliArgv } from '../gateway-cli';
+import type { CredentialAssignment } from './assignments';
 
 /** The Rev4a mode of an assignment. `protected` is reserved and not implemented. */
 export type AssignmentMode = 'env' | 'protected';
@@ -228,6 +229,18 @@ export function supportsNative(version: string | null | undefined, min = NATIVE_
 export const needsNativeRemoval = (a: { enabled: boolean; pendingRemoval: boolean } | null | undefined): boolean =>
   !!a && (a.enabled || a.pendingRemoval);
 
+/** A same-provider sibling with unresolved intent must survive an automatic switch-on. */
+export function hasUnresolvedCredentialSibling(
+  row: CredentialAssignment,
+  assignments: readonly CredentialAssignment[],
+  providerOf: (profileId: string) => string | undefined,
+): boolean {
+  const provider = providerOf(row.profileId);
+  return !!provider && assignments.some((sibling) =>
+    sibling.agentId === row.agentId && sibling.profileId !== row.profileId
+    && (sibling.pendingRemoval || (sibling.enabled && (sibling.lastError != null || sibling.syncedAt == null)))
+    && providerOf(sibling.profileId) === provider);
+}
 // ── redaction ───────────────────────────────────────────────────────────────────────
 
 const escapeRe = (t: string): string => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -260,15 +273,16 @@ export function redact(message: string, values: readonly string[]): string {
 /** The two ways to run a command inside an agent. delivery.ts binds them to docker exec. */
 export interface NativeExec {
   /** `opts.timeoutMs` overrides the default deadline (the mongosh install takes minutes). */
-  run(argv: string[], env?: Record<string, string>, opts?: { timeoutMs?: number; maxBuffer?: number }): Promise<string>;
+  run(argv: string[], env?: Record<string, string>, opts?: { timeoutMs?: number; maxBuffer?: number; signal?: AbortSignal }): Promise<string>;
   runWithInput(argv: string[], input: string, opts?: { timeoutMs?: number }): Promise<string>;
 }
 
 /** Read the agent config directly, with room for large files and a five-second limit. */
-export function readOpenClawConfig(exec: NativeExec, timeoutMs = CONFIG_READ_TIMEOUT_MS): Promise<string> {
+export function readOpenClawConfig(exec: NativeExec, timeoutMs = CONFIG_READ_TIMEOUT_MS, signal?: AbortSignal): Promise<string> {
   return exec.run([...CONFIG_READ_ARGV], undefined, {
     timeoutMs: Math.min(timeoutMs, CONFIG_READ_TIMEOUT_MS),
     maxBuffer: CONFIG_READ_MAX_BUFFER,
+    signal,
   });
 }
 

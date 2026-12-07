@@ -1,7 +1,7 @@
 import { probeGateway } from '../agent-readiness';
-import { listAllAssignments, listLiveForAgent, type CredentialAssignment } from './assignments';
+import { listFailedEnabledAssignments, listLiveForAgent, type CredentialAssignment } from './assignments';
 import { enableAssignment, GATEWAY_NOT_READY_ERROR } from './delivery';
-import { CONFIG_PATCH_PENDING_ERROR } from './native';
+import { CONFIG_PATCH_PENDING_ERROR, hasUnresolvedCredentialSibling } from './native';
 import { getProfile } from './vault';
 
 const MINUTE_MS = 60_000;
@@ -17,7 +17,7 @@ interface RetryState {
 }
 
 type RetryDeps = {
-  listAllAssignments: typeof listAllAssignments;
+  listFailedEnabledAssignments: typeof listFailedEnabledAssignments;
   listLiveForAgent: typeof listLiveForAgent;
   providerOf: (profileId: string) => string | undefined;
   probeGateway: typeof probeGateway;
@@ -35,7 +35,7 @@ function transientCredentialReason(error: string): string | undefined {
   // native.ts's own messages for a Gateway that is slow to reload: the textbook transient case.
   if (error.includes(CONFIG_PATCH_PENDING_ERROR)) return 'The agent is still applying the change';
   if (/\bsecrets reload could not be confirmed\b/i.test(error)) return 'The secrets reload could not be confirmed';
-  return /\b(?:failed — command output hidden|timed out|was killed|exit 137|ECONNREFUSED|ECONNRESET|socket hang up)\b/i.exec(error)?.[0];
+  return /\b(?:failed — command output hidden|timed out|was killed|exit(?:ed with code)? 137|ECONNREFUSED|ECONNRESET|socket hang up)\b/i.exec(error)?.[0];
 }
 
 export function isTransientCredentialError(error: string): boolean {
@@ -66,7 +66,7 @@ let stopRetry: (() => void) | undefined;
 let checking = false;
 
 export function startCredentialRetry(deps: RetryDeps = {
-  listAllAssignments,
+  listFailedEnabledAssignments,
   listLiveForAgent,
   providerOf: (profileId) => getProfile(profileId)?.providerId,
   probeGateway,
@@ -80,8 +80,8 @@ export function startCredentialRetry(deps: RetryDeps = {
     if (stopped || checking) return;
     checking = true;
     try {
-      const rows = deps.listAllAssignments();
-      const stillFailed = new Set(rows.filter((row) => row.enabled && row.lastError).map(assignmentKey));
+      const rows = deps.listFailedEnabledAssignments();
+      const stillFailed = new Set(rows.map(assignmentKey));
       for (const key of state.keys()) {
         if (!stillFailed.has(key)) state.delete(key);
       }
@@ -99,24 +99,23 @@ export function startCredentialRetry(deps: RetryDeps = {
             const current = deps.listLiveForAgent(agentId);
             const found = current.find((assignment) => assignment.profileId === profileId);
             if (!found || !hasTransientFailure(found)) return undefined;
-            // A successful delivery supersedes siblings. Leave a choice between
-            // failed profiles of the same provider, or a pending removal, to the user.
-            const peers = current.filter((assignment) => assignment !== found
-              && (assignment.pendingRemoval || hasTransientFailure(assignment)));
-            if (peers.length) {
-              const provider = deps.providerOf(profileId);
-              if (provider && peers.some((peer) => deps.providerOf(peer.profileId) === provider)) return undefined;
-            }
+            if (hasUnresolvedCredentialSibling(found, current, deps.providerOf)) return undefined;
             return found;
           };
           const row = eligibleRow();
           if (!row) continue;
 
+          let seenBeforeAttempt = row.lastError;
           let failure: string | undefined;
           try {
             const result = await deps.enableAssignment(profileId, agentId, row.mode, {
               onlyIfEnabled: true,
-              stillEligible: () => eligibleRow() !== undefined,
+              stillEligible: () => {
+                const current = eligibleRow();
+                if (!current) return false;
+                seenBeforeAttempt = current.lastError;
+                return true;
+              },
             });
             if (result.skipped) continue; // not an attempt: nothing ran
             if (result.status === 'error') failure = result.error ?? '';
@@ -125,7 +124,8 @@ export function startCredentialRetry(deps: RetryDeps = {
           }
 
           const key = assignmentKey(row);
-          const attempts = (state.get(key)?.attempts ?? 0) + 1;
+          const previous = state.get(key);
+          const attempts = (previous?.attempts ?? 0) + 1;
           const reason = failure === undefined ? 'ok' : transientCredentialReason(failure);
           // Some refusals leave the old transient error in the database. Keep a
           // terminal entry until the assignment is cleared so it cannot loop.
@@ -133,10 +133,14 @@ export function startCredentialRetry(deps: RetryDeps = {
             attempts,
             nextAt: reason === undefined ? Infinity : Date.now() + BACKOFF_MINUTES[attempts - 1] * MINUTE_MS,
             error: reason ?? 'error details hidden',
-            // What is stored now: a later different error (a new failure) reopens a parked row.
-          seen: deps.listLiveForAgent(agentId).find((assignment) => assignment.profileId === profileId)?.lastError ?? '',
+            // The refreshed row is the last observed error until the result can be read.
+            seen: seenBeforeAttempt ?? previous?.seen ?? '',
           };
           state.set(key, retry);
+          try {
+            // A later different error reopens a parked row. A failed read must keep the attempt.
+            retry.seen = deps.listLiveForAgent(agentId).find((assignment) => assignment.profileId === profileId)?.lastError ?? '';
+          } catch { /* keep the last known value */ }
 
           const target = `${agentId} (${profileId})`;
           const message = `[credentials] retry ${attempts}/${MAX_ATTEMPTS} on ${target}: ${retry.error}`;

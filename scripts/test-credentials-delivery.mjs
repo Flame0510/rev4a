@@ -61,12 +61,14 @@ const stubs = {
       return state().rows ? [...(state().rows.get(name)?.values() ?? [])]
         : state().assignment ? [state().assignment] : [];
     }
-    export function recordAssignment(id, name, next) {
+    export function recordAssignment(id, name, next, { updateOnly } = {}) {
       if (state().failRecord && next.ok) throw new Error('fixture persistence error');
+      if (updateOnly && !getAssignment(id, name)) return false;
       const row = { profileId: id, ...getAssignment(id, name), ...next, pendingRemoval: next.pendingRemoval ?? false,
         syncedAt: next.ok ? 1 : null, lastError: next.ok ? null : next.error };
       if (state().rows) state().rows.get(name).set(id, row);
       else state().assignment = row;
+      return true;
     }
     export function removalRecordState(_current, _held, errors) {
       return { enabled: false, pendingRemoval: errors.length > 0, ok: errors.length === 0, error: errors.join('; ') };
@@ -196,6 +198,69 @@ try {
     assert.equal(state.calls.find((c) => c.argv.includes('reload')).opts.timeoutMs, 150000);
     assert.equal(state.calls.find((c) => c.argv.includes('GH_TOKEN')).opts.timeoutMs, 30000);
     for (const c of state.calls) assert.ok(!JSON.stringify([c.argv, c.opts]).includes('ghp_offline_test_secret'));
+  });
+  await test('automatic retry skips a lifecycle refusal that appears while waiting for the lock', async () => {
+    reset();
+    state.assignment = assignment('profile');
+    const entered = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const holder = withAgentConfigLock('agent-test', async () => {
+      entered.resolve();
+      await release.promise;
+    });
+    await entered.promise;
+    const retry = d.enableAssignment('profile', 'agent-test', 'env', {
+      onlyIfEnabled: true,
+      stillEligible: () => true,
+    });
+    try {
+      await new Promise(setImmediate);
+      assert.equal(state.agentLists, 1, 'pre-lock ownership check has run');
+      state.busy = 'An update of this agent is running';
+    } finally {
+      release.resolve();
+      await holder;
+    }
+    assert.deepEqual(await retry, { container: 'agent-test', status: 'ok', skipped: true });
+    assert.equal(state.calls.length, 0);
+    assert.equal(state.agentLists, 2, 'ownership was checked again under the lock');
+  });
+  await test('a throwing retry eligibility read is skipped', async () => {
+    reset();
+    state.assignment = assignment('profile');
+    const result = await d.enableAssignment('profile', 'agent-test', 'env', {
+      onlyIfEnabled: true,
+      stillEligible: () => { throw new Error('database busy'); },
+    });
+    assert.deepEqual(result, { container: 'agent-test', status: 'ok', skipped: true });
+    assert.equal(state.calls.length, 0);
+  });
+  await test('an onlyIfEnabled delivery skips an assignment that was switched off', async () => {
+    reset();
+    state.assignment = assignment('profile', { enabled: false });
+    const result = await d.enableAssignment('profile', 'agent-test', 'env', { onlyIfEnabled: true });
+    assert.deepEqual(result, { container: 'agent-test', status: 'ok', skipped: true });
+    assert.equal(state.calls.length, 0);
+  });
+  await test('automatic delivery cannot recreate an assignment deleted during delivery', async () => {
+    for (const failed of [false, true]) {
+      reset();
+      state.assignment = assignment('profile');
+      state.superseded = [];
+      const ordinary = state.onExec;
+      state.onExec = (call) => {
+        if (call.input && JSON.parse(call.input).method === 'tools.github.configure') {
+          state.assignment = null;
+          if (failed) throw new Error('docker exec timed out');
+        }
+        return ordinary(call);
+      };
+      const result = await d.enableAssignment('profile', 'agent-test', 'env', { stillEligible: () => true });
+      assert.deepEqual(result, { container: 'agent-test', status: 'ok', ...(failed ? { skipped: true } : {}) });
+      assert.equal(state.assignment, null);
+      assert.equal(state.status, null);
+      assert.deepEqual(state.superseded, []);
+    }
   });
   await test('unconfirmed patch persists the clear error and skips managed delivery', async () => {
     reset({ lands: false });
@@ -670,7 +735,8 @@ try {
     reset();
     state.agents = [{ container: 'conflict', agentId: 'conflict', running: true }];
     state.superseded = [];
-    const row = (id, lastError) => ({ profileId: id, enabled: true, mode: 'env', lastError });
+    // A delivered credential has syncedAt; a never-delivered one would block the repair (sibling rule).
+    const row = (id, lastError) => ({ profileId: id, enabled: true, mode: 'env', lastError, syncedAt: lastError ? null : 1 });
     // Table order puts the healthy credential last: a full re-apply would leave it delivered.
     state.rows = new Map([['conflict', new Map([
       ['failed', row('failed', 'docker exec timed out or was killed (exit 137) after 30000ms')],

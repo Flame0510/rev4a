@@ -3478,8 +3478,11 @@ Enabling needs OpenClaw 2026.9.0 or newer on the agent (Trello and MongoDB need 
 
 **Slow OpenClaw reloads.** Credential config patches and secrets reloads each request a
 150-second deadline (`OPENCLAW_RELOAD_TIMEOUT_MS`), on enable, disable, MongoDB rollback
-and background re-apply. Other native and managed steps keep their 30-second default;
-MongoDB retains its existing five-minute install and 60-second skill-check ceilings.
+and background re-apply. The two GitHub managed setup steps each use a 60-second
+Gateway RPC timeout and a 90-second exec timeout. If GitHub configure reports a
+failure, Rev4a checks for a new profile whose on-disk PAT matches the saved credential.
+Other native steps default to 30 seconds. MongoDB retains its five-minute install and
+60-second skill-check ceilings.
 After a config-patch timeout, Rev4a reads `/root/.openclaw/openclaw.json` directly with
 `cat` (up to 5 seconds, no Gateway call). If every patched value matches, it continues
 with the remaining delivery steps; unrelated config keys are ignored and a `null` patch
@@ -3493,8 +3496,8 @@ in the per-agent result and `lastError`, with no raw timeout text or secret valu
 One switch can take a few minutes on a slow agent, longer when MongoDB must install
 mongosh or the agent config lock is queued. Self-hosted Rev4a does not enforce the
 route's serverless `maxDuration = 300`; there is no request-wide delivery deadline.
-Each step waits for its docker exec to return or be killed, including any timeout-wrapper
-fallback, before releasing the agent config lock. The UI keeps the active row in a loading state (switch spinner or action-button
+Delivery holds the agent config lock until the result is settled. GitHub late confirmation
+has its own 15-second deadline. The UI keeps the active row in a loading state (switch spinner or action-button
 spinner) and sibling actions disabled until the request settles.
 
 After startup sync, a background repair checks running agents for enabled assignments
@@ -3505,7 +3508,10 @@ supersedes the other credential of that provider; two timed-out credentials of o
 left alone, with a log line asking to choose in Credentials) and logs
 `[rev4a] Credentials re-applied after a timeout: <agent>` or a failure line per agent.
 It never waits for delivery during dashboard startup. Success clears `last_error`, so
-the next start skips the repaired assignment; stopped agents retain their usual
+the next start skips the repaired assignment. Startup repair also checks enabled GitHub
+assignments with the previous `failed — command output hidden` error. A background
+timer makes up to six retries for transient switch-on errors, subject to readiness,
+ownership and assignment checks. Stopped agents retain their usual
 start-time re-apply.
 
 The same pass checks native credential assignments whose `last_error` contains "gateway token

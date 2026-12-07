@@ -9,8 +9,10 @@
  */
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { register } from 'node:module';
 import { pathToFileURL } from 'node:url';
+import { runInNewContext } from 'node:vm';
 
 // managed.ts imports native.ts without an extension, as Next resolves it; a small resolve
 // hook gives plain Node the same view.
@@ -29,6 +31,7 @@ register('data:text/javascript,' + encodeURIComponent(hooks), pathToFileURL(impo
 const m = await import('../lib/credentials/managed.ts');
 const n = await import('../lib/credentials/native.ts');
 const gw = await import('../lib/gateway-cli.ts');
+const { hashToken } = await import('../lib/credentials/hash.ts');
 
 let passed = 0;
 const pending = [];
@@ -239,9 +242,47 @@ const profileConfig = (profileId) => JSON.stringify({
 const OLD_PROFILE = 'ghp_' + 'a'.repeat(32);
 const NEW_PROFILE = 'ghp_' + 'b'.repeat(32);
 
-function failedConfigure(reads) {
+const hosts = (token) => `github.com:\n    oauth_token: "${token}"\n    user: fixture\n`;
+const fileError = (code) => Object.assign(new Error('Fixture file read failed'), { code });
+
+function runProfileHash({ argv, env }, files) {
+  const [node, flag, script, separator, profileId] = argv;
+  assert.deepEqual([node, flag, separator, profileId, env], ['node', '-e', '--', NEW_PROFILE, {}]);
+  const base = '/root/.openclaw/credentials/github/agents';
+  const fs = {
+    readdirSync(path) {
+      assert.equal(path, base);
+      return [...files, undefined].map((_, index) => ({ name: `agent-${index}`, isDirectory: () => true }));
+    },
+    lstatSync(path) {
+      if (!files.some((_, index) => path === `${base}/agent-${index}/${profileId}`)) throw fileError('ENOENT');
+    },
+    readFileSync(path) {
+      const file = files.find((_, index) => path === `${base}/agent-${index}/${profileId}/hosts.yml`);
+      if (file instanceof Error) throw file;
+      return file;
+    },
+  };
+  let stdout = '';
+  const process = { argv: ['node', profileId], stdout: { write: (value) => { stdout += value; } },
+    exit: () => { throw new Error('Rejected profile'); } };
+  runInNewContext(script, {
+    process,
+    require(id) {
+      if (id === 'node:fs') return fs;
+      assert.equal(id, 'node:crypto');
+      return { createHash };
+    },
+  });
+  assert.ok(stdout === '' || /^[a-f0-9]{12}$/.test(stdout), 'only a short digest may leave the container');
+  if (process.exitCode) throw new Error('Credential profile inspection failed');
+  return stdout;
+}
+
+function failedConfigure(reads, readHash = (call) => runProfileHash(call, [hosts(` ${TOKEN} `), hosts(TOKEN)])) {
   let index = 0;
-  return fakeExec(({ argv, input }) => {
+  return fakeExec((call) => {
+    const { argv, input } = call;
     if (argv[0] === 'cat') {
       const read = reads[index++];
       if (read instanceof Error) throw read;
@@ -250,6 +291,7 @@ function failedConfigure(reads) {
     if (input && JSON.parse(input).method === 'tools.github.configure') {
       throw new Error(`Configure client failed: ${TOKEN}`);
     }
+    if (argv[0] === 'node') return readHash(call);
     return '';
   });
 }
@@ -263,11 +305,15 @@ test('configure client failure recovers a changed profile, including when there 
   };
   try {
     const existing = failedConfigure([profileConfig(OLD_PROFILE), profileConfig(OLD_PROFILE), '{}', profileConfig(NEW_PROFILE)]);
-    const missing = failedConfigure([profileConfig(undefined), profileConfig(NEW_PROFILE)]);
+    const missing = failedConfigure([profileConfig(undefined), profileConfig(NEW_PROFILE)], (call) => {
+      const digest = runProfileHash(call, [hosts(` ${TOKEN} `)]);
+      assert.equal(digest, hashToken(TOKEN));
+      return digest;
+    });
     await Promise.all([enableGithub(existing), enableGithub(missing)]);
     for (const [exec, count] of [[existing, 4], [missing, 2]]) {
       assert.equal(configReads(exec).length, count);
-      assert.equal(exec.calls.length, count + 2, 'no handoff removal after a confirmed write');
+      assert.equal(exec.calls.length, count + 3, 'one digest read and no handoff removal after a confirmed write');
       assertNoTokenInExec(exec.calls);
     }
     const expected = `[credentials] GitHub identity applied on ${AGENT} after a slow Gateway answer`;
@@ -275,6 +321,25 @@ test('configure client failure recovers a changed profile, including when there 
     assert.ok(!JSON.stringify(lines).includes(TOKEN));
   } finally { console.log = log; }
 });
+
+for (const [label, files] of [
+  ['different PAT', [hosts('different-fixture-token')]],
+  ['missing profile directory', []],
+  ['missing hosts.yml', [fileError('ENOENT')]],
+  ['unreadable hosts.yml', [hosts(TOKEN), fileError('EACCES')]],
+  ['two profile directories with different PATs', [hosts(TOKEN), hosts('different-fixture-token')]],
+  ['different PATs in the same file', [hosts(TOKEN) + hosts('different-fixture-token')]],
+]) {
+  test(`a changed profile does not confirm success with ${label}`, async () => {
+    const exec = failedConfigure([profileConfig(OLD_PROFILE), ...Array(3).fill(profileConfig(NEW_PROFILE))],
+      (call) => runProfileHash(call, files));
+    await assert.rejects(enableGithub(exec), { message: 'Configure client failed: ***' });
+    const name = JSON.parse(rpcCalls(exec)[0].input).params.name;
+    assert.deepEqual(exec.calls.at(-1).argv, gw.gatewayCliArgv(['secrets', 'store', 'rm', '--yes', name]));
+    assert.equal(exec.calls.filter(({ argv }) => argv[0] === 'node').length, 3);
+    assertNoTokenInExec(exec.calls);
+  });
+}
 
 test('a profile id OpenClaw could not have written never confirms success', async () => {
   for (const bad of [' ', '../invalid', 'x'.repeat(81)]) {
@@ -460,4 +525,63 @@ await import('./test-credentials-detect.mjs');
 await import('./test-credentials-intent.mjs');
 
 await Promise.all(pending);
+
+await (async function testConfirmationDeadline() {
+  const { performance, setTimeout, clearTimeout } = globalThis;
+  let now = 0;
+  const timers = new Map();
+  globalThis.performance = { now: () => now };
+  globalThis.setTimeout = (fn, delay) => {
+    const id = Symbol();
+    timers.set(id, { at: now + delay, fn });
+    return id;
+  };
+  globalThis.clearTimeout = (id) => timers.delete(id);
+  try {
+    const readStarts = [];
+    let hashCall;
+    const exec = fakeExec((call) => {
+      const { argv, input, opts } = call;
+      if (argv[0] === 'cat') {
+        readStarts.push(now);
+        const index = readStarts.length;
+        if (index === 2) return new Promise(() => {}); // The exec transport ignores its first read timeout.
+        if (index === 4) return new Promise((resolve) => globalThis.setTimeout(() => resolve(profileConfig(NEW_PROFILE)), 4000));
+        return profileConfig(OLD_PROFILE);
+      }
+      if (input && JSON.parse(input).method === 'tools.github.configure') throw new Error('Configure client failed');
+      if (argv[0] === 'node') {
+        hashCall = { started: now, ...opts };
+        // Even a matching digest that arrives too late cannot confirm this write.
+        return new Promise((resolve) => globalThis.setTimeout(() => resolve(hashToken(TOKEN)), 3000));
+      }
+      return '';
+    });
+    let finished = false;
+    const outcome = assert.rejects(enableGithub(exec), { message: 'Configure client failed' })
+      .then(() => { finished = true; });
+    while (!finished) {
+      await new Promise(setImmediate);
+      if (finished) break;
+      const [id, timer] = [...timers].sort((a, b) => a[1].at - b[1].at)[0];
+      timers.delete(id);
+      now = timer.at;
+      timer.fn();
+    }
+    await outcome;
+    assert.deepEqual(readStarts, [0, 0, 5000, 10000]);
+    assert.equal(exec.calls[3].opts.signal.aborted, true);
+    assert.equal(hashCall.started, 14000);
+    assert.equal(hashCall.timeoutMs, 1000);
+    assert.equal(hashCall.signal.aborted, true);
+    assert.equal(now, 15000);
+    const name = JSON.parse(rpcCalls(exec)[0].input).params.name;
+    assert.deepEqual(exec.calls.at(-1).argv, gw.gatewayCliArgv(['secrets', 'store', 'rm', '--yes', name]));
+    assertNoTokenInExec(exec.calls);
+    passed++;
+    console.log('ok   late GitHub confirmation aborts slow reads and ends after 15 seconds');
+  } finally {
+    Object.assign(globalThis, { performance, setTimeout, clearTimeout });
+  }
+})();
 console.log(`\n${passed} passed`);

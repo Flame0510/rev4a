@@ -28,6 +28,7 @@
 
 import { randomBytes } from 'crypto';
 import { gatewayCliArgv, gatewayShellScript } from '../gateway-cli';
+import { hashToken } from './hash';
 import { readOpenClawConfig, redact, storeRemoveArgv, type NativeExec } from './native';
 
 /** The single OpenClaw agent inside a Rev4a container. */
@@ -57,6 +58,8 @@ const GITHUB_RPC_TIMEOUT_MS = 60_000;
 const GITHUB_EXEC_TIMEOUT_MS = 90_000;
 const GITHUB_PROFILE_CHECK_WINDOW_MS = 12_000;
 const GITHUB_PROFILE_CHECK_OFFSETS_MS = [0, 5_000, 10_000];
+const GITHUB_PROFILE_CHECK_DEADLINE_MS = 15_000;
+const GITHUB_PROFILE_READ_TIMEOUT_MS = 5_000;
 
 /** One `github-setup-<32 lowercase hex>` handoff name, as OpenClaw's schema requires. */
 export function githubHandoffName(): string {
@@ -143,9 +146,9 @@ function githubRpc(exec: NativeExec): (method: string, params: string) => Promis
 }
 
 /** `null` = the config could not be read; `undefined` = read, no GitHub identity in it. */
-async function readGithubProfileId(exec: NativeExec, timeoutMs?: number): Promise<string | undefined | null> {
+async function readGithubProfileId(exec: NativeExec, timeoutMs?: number, signal?: AbortSignal): Promise<string | undefined | null> {
   try {
-    const config = JSON.parse(await readOpenClawConfig(exec, timeoutMs));
+    const config = JSON.parse(await readOpenClawConfig(exec, timeoutMs, signal));
     const id: unknown = config?.agents?.entries?.[OPENCLAW_AGENT_ID]?.tools?.github?.profileId;
     // Same shape the credential detector accepts: anything else is not a profile OpenClaw wrote.
     return typeof id === 'string' && /^[A-Za-z0-9_-]{1,80}$/.test(id) ? id : undefined;
@@ -154,18 +157,83 @@ async function readGithubProfileId(exec: NativeExec, timeoutMs?: number): Promis
   }
 }
 
-/** OpenClaw writes a fresh profile on each successful configure, even if its answer is lost. */
-async function githubProfileChanged(exec: NativeExec, previous: string | undefined | null): Promise<boolean> {
+/** Emit one truncated digest only after every matching profile directory agrees. */
+const GITHUB_PROFILE_HASH_SCRIPT = String.raw`
+const fs = require('node:fs');
+const { createHash } = require('node:crypto');
+const base = '/root/.openclaw/credentials/github/agents';
+const profileId = process.argv[1];
+if (!/^[A-Za-z0-9_-]{1,80}$/.test(profileId || '')) process.exit(1);
+let token;
+try {
+  for (const agent of fs.readdirSync(base, { withFileTypes: true })) {
+    if (!agent.isDirectory() && !agent.isSymbolicLink()) continue;
+    const dir = base + '/' + agent.name + '/' + profileId;
+    try { fs.lstatSync(dir); } catch (e) {
+      if (e.code === 'ENOENT') continue;
+      throw e;
+    }
+    const file = fs.readFileSync(dir + '/hosts.yml', 'utf8');
+    let found = false;
+    let host = '';
+    for (const line of file.replace(/\r/g, '').split('\n')) {
+      // gh's hosts.yml: top-level host keys, the token indented under github.com.
+      const top = /^([^\s#][^:]*):\s*$/.exec(line);
+      if (top) { host = top[1].trim().replace(/^(["'])(.*)\1$/, '$2'); continue; }
+      const match = /^\s+oauth_token:\s*(.+?)\s*$/.exec(line);
+      if (!match) continue;
+      if (host !== 'github.com') process.exit(1);
+      const value = match[1];
+      const current = (/^(["'])(.*)\1$/.exec(value)?.[2] ?? value).trim();
+      if (!current || (token && token !== current)) process.exit(1);
+      token = current;
+      found = true;
+    }
+    if (!found) process.exit(1);
+  }
+  if (token) process.stdout.write(createHash('sha256').update(token, 'utf8').digest('hex').slice(0, 12));
+} catch { process.exitCode = 1; }
+`;
+
+/** OpenClaw can write a fresh profile even when the configure client loses the answer. */
+async function githubProfileChanged(
+  exec: NativeExec,
+  previous: string | undefined | null,
+  expectedHash: string,
+): Promise<boolean> {
   // Without a readable baseline an existing identity would look new: never claim success then.
   if (previous === null) return false;
   const started = performance.now();
+  const deadline = started + GITHUB_PROFILE_CHECK_DEADLINE_MS;
+  const read = async <T>(run: (timeoutMs: number, signal: AbortSignal) => Promise<T>): Promise<T | null> => {
+    const timeoutMs = Math.min(GITHUB_PROFILE_READ_TIMEOUT_MS, Math.floor(deadline - performance.now()));
+    if (timeoutMs <= 0) return null;
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const expired = new Promise<null>((resolve) => {
+        timer = setTimeout(() => {
+          resolve(null);
+          controller.abort();
+        }, timeoutMs);
+      });
+      return await Promise.race([expired, run(timeoutMs, controller.signal)]);
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
   for (const offset of GITHUB_PROFILE_CHECK_OFFSETS_MS) {
     const wait = started + offset - performance.now();
     if (wait > 0) await new Promise<void>((resolve) => setTimeout(resolve, wait));
-    const remaining = Math.floor(started + GITHUB_PROFILE_CHECK_WINDOW_MS - performance.now());
-    if (remaining <= 0) break;
-    const current = await readGithubProfileId(exec, remaining);
-    if (current && current !== previous) return true;
+    if (performance.now() >= started + GITHUB_PROFILE_CHECK_WINDOW_MS) break;
+    const current = await read((timeoutMs, signal) => readGithubProfileId(exec, timeoutMs, signal));
+    if (!current || current === previous) continue;
+    const hash = await read((timeoutMs, signal) => exec.run(
+      ['node', '-e', GITHUB_PROFILE_HASH_SCRIPT, '--', current], undefined, { timeoutMs, maxBuffer: 1024, signal },
+    ));
+    if (hash === expectedHash && performance.now() < deadline) return true;
   }
   return false;
 }
@@ -180,7 +248,7 @@ export async function githubEnable(exec: NativeExec, token: string, agent: strin
     try {
       await call('tools.github.configure', githubConfigureParams(name));
     } catch (e) {
-      if (!(await githubProfileChanged(exec, previous))) throw e;
+      if (!(await githubProfileChanged(exec, previous, hashToken(token)))) throw e;
       console.log(`[credentials] GitHub identity applied on ${agent} after a slow Gateway answer`);
     }
   } catch (e) {
