@@ -1,6 +1,6 @@
 # Rev4a — VPS Dashboard
 
-> **Last updated:** 2026-12-06
+> **Last updated:** 2026-12-07
 
 A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
@@ -13,9 +13,12 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
 ## Unreleased
 
-- When a GitHub setup call fails on a slow agent, Rev4a confirms success only if OpenClaw created a new profile with the saved PAT. Rev4a retries the previous GitHub delivery error at startup and then periodically for transient failures, up to 6 attempts on the timer. A credential that keeps failing still shows its error.
-- Credentials that failed to switch on or re-apply because an agent was slow or restarting are retried automatically up to 6 times. Rev4a skips attempts that could override an unresolved assignment for the same service on that agent.
-- A rollback to 1.40.0 can use the existing credential data. Its startup repair retries a prefixed GitHub re-apply error containing `timed out or was killed` or `exit 137` at each start while the row still matches.
+## 1.40.1 — Credentials on slow agents: no false GitHub errors, automatic retries
+
+- A GitHub credential switched on for a busy agent is no longer reported as failed when OpenClaw applied it: Rev4a now waits up to 60 seconds for OpenClaw, and when the answer is still lost it checks that the agent holds the saved token before calling it a success (BUG-62).
+- Agents that already show `failed — command output hidden` on a GitHub credential (seen after the 1.40.0 update on busy agents) are re-applied at the first start after this update, and retried later if the agent is still busy.
+- A credential that failed to switch on or re-apply because the agent was slow, restarting or not ready is retried on its own: first about 3 minutes after Rev4a starts, then with growing pauses, up to 6 attempts (BUG-63). A switch-off made meanwhile always wins, and Rev4a never overrides another credential of the same service on that agent that is failing or waiting to be removed. A credential that keeps failing still shows its error; use **Redeliver**.
+- Going back to 1.40.0 reads the same data. Its startup repair may retry a GitHub error that this version marked as already retried once, at each start, while the error still mentions a timeout.
 
 ## 1.40.0 — OpenClaw 2026.12.3 with GPT-6.2 on ChatGPT subscriptions, CPU limits per agent, faster agent cards
 
