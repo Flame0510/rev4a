@@ -365,6 +365,38 @@ unavailable agents. A successful retry clears the stored error. A failed retry
 records the new error for the operator and ends the automatic startup repair
 for that failure.
 
+---
+
+## Automatic credential delivery retries
+
+The dashboard checks enabled credential assignments three minutes after starting, then
+every two minutes. It retries failures marked `failed — command output hidden`, `timed out`,
+`was killed`, `exit 137`, `ECONNREFUSED`, `ECONNRESET`, `socket hang up`,
+`Gateway not ready — credentials not re-applied`, `Gateway call failed: … timeout`,
+`Busy:`, `Not running`, and the two slow-reload messages (`The agent is still applying the change`,
+`The secrets reload could not be confirmed`). Bad credentials and unsupported versions stop the retry cycle.
+
+A pass handles assignments in sequence. It skips a Gateway that is still starting or
+unreachable without spending an attempt. After each failed attempt, the backoff is
+2, 5, 10, 20, 40, then 60 minutes. The sixth attempt ends the cycle. Eligibility is checked
+on the next pass after the backoff expires. The count survives a change from one transient
+error to another. Rev4a keeps the count until a pass sees the assignment is healthy,
+switched off or gone, or until Rev4a restarts. Rev4a logs each attempt using a safe error
+summary and logs when it gives up.
+
+Each attempt uses the same delivery path as the credential switch, including the busy
+and stopped checks. That path re-reads the assignment under the agent config lock, so
+a switch-off made while the retry was waiting wins. Pending removals are ineligible.
+If the same provider on one agent has multiple transient failures or another profile
+with a pending removal, Rev4a leaves those assignments for the user to resolve in Credentials.
+These conditions are checked again under the agent lock right before delivery (a switch-off
+of a sibling made while the retry waited wins; such a skip is not an attempt). A GitHub token
+rejected by GitHub reaches Rev4a as `failed — command output hidden` and is therefore retried
+like a timeout, at most six times. A row parked by a non-transient error reopens when a
+different error is stored later. One agent failing a check never stops the pass for others.
+
+---
+
 ## Subscriptions
 
 ChatGPT sign-in stays in the agent's volume. Rev4a reads OpenClaw's

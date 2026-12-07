@@ -51,6 +51,8 @@ export interface SyncResult {
   container: string;
   status: 'ok' | 'error';
   error?: string;
+  /** Nothing was run: the caller's `stillEligible` check said no under the agent lock. */
+  skipped?: boolean;
   /** The switch worked, but a leftover of an earlier release could not be removed. */
   warning?: string;
 }
@@ -455,7 +457,11 @@ export async function enableAssignment(
   profileId: string,
   container: string,
   mode: AssignmentMode = 'env',
-  opts: { onlyIfEnabled?: boolean } = {},
+  opts: {
+    onlyIfEnabled?: boolean;
+    /** Re-checked under the agent lock, right before delivery (automatic retries). */
+    stillEligible?: () => boolean;
+  } = {},
 ): Promise<SyncResult> {
   const name = safeName(container);
   if (!name) return { container, status: 'error', error: 'Invalid agent name' };
@@ -473,6 +479,8 @@ export async function enableAssignment(
   return serialized(name, async (): Promise<SyncResult> => {
     // A re-delivery (secret edited) must not switch back on what was switched off meanwhile.
     if (opts.onlyIfEnabled && !getAssignment(profileId, name)?.enabled) return { container: name, status: 'ok' };
+    // A sibling switch-off or a new error recorded while this waited for the lock wins.
+    if (opts.stillEligible && !opts.stillEligible()) return { container: name, status: 'ok', skipped: true };
     return deliverEnabledAssignment(name, profileId, profile.providerId, mode);
   });
 }

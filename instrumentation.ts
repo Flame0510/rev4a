@@ -38,6 +38,9 @@ export async function register() {
     import('./lib/credentials/delivery')
       .then(({ repairCredentialTimeoutsAtStartup }) => repairCredentialTimeoutsAtStartup())
       .catch(() => console.warn('[rev4a] Could not check credentials for startup repair'));
+    import('./lib/credentials/retry')
+      .then(({ startCredentialRetry }) => startCredentialRetry())
+      .catch(() => console.warn('[rev4a] Could not start credential retries'));
     // Prices that change with the time of day (DeepSeek off-peak): write the new rates
     // into every agent at each change, so OpenClaw prices each call at the rate it ran at.
     // A startup sync that missed an agent is written again by the first check.
