@@ -61,6 +61,17 @@ export function listAllAssignments(): CredentialAssignment[] {
   }
 }
 
+/** Only assignments the retry timer may need to re-deliver. */
+export function listFailedEnabledAssignments(): CredentialAssignment[] {
+  const db = openCredentialsDb(true);
+  try {
+    return (db.prepare(`${SELECT} WHERE enabled = 1 AND last_error IS NOT NULL AND pending_removal = 0
+      ORDER BY agent_id, profile_id`).all() as Row[]).map(shape);
+  } finally {
+    db.close();
+  }
+}
+
 /** Assignments the agent must hold (enabled) or must still be cleaned of (pending removal). */
 export function listLiveForAgent(agentId: string): CredentialAssignment[] {
   const db = openCredentialsDb(true);
@@ -90,15 +101,17 @@ export function recordAssignment(
   profileId: string,
   agentId: string,
   state: { enabled: boolean; mode?: AssignmentMode; ok: boolean; error?: string | null; pendingRemoval?: boolean },
-): void {
+  opts: { updateOnly?: boolean } = {},
+): boolean {
   const db = openCredentialsDb(false);
   try {
-    db.prepare(
-      `INSERT INTO credential_assignments (profile_id, agent_id, enabled, mode, synced_at, last_error, pending_removal)
+    const result = 'enabled = @e, mode = @m, synced_at = @s, last_error = @err, pending_removal = @pend';
+    const sql = opts.updateOnly
+      ? `UPDATE credential_assignments SET ${result} WHERE profile_id = @p AND agent_id = @a`
+      : `INSERT INTO credential_assignments (profile_id, agent_id, enabled, mode, synced_at, last_error, pending_removal)
        VALUES (@p, @a, @e, @m, @s, @err, @pend)
-       ON CONFLICT(profile_id, agent_id) DO UPDATE SET
-         enabled = @e, mode = @m, synced_at = @s, last_error = @err, pending_removal = @pend`,
-    ).run({
+       ON CONFLICT(profile_id, agent_id) DO UPDATE SET ${result}`;
+    return db.prepare(sql).run({
       p: profileId,
       a: agentId,
       e: state.enabled ? 1 : 0,
@@ -106,7 +119,7 @@ export function recordAssignment(
       s: state.ok ? Date.now() : null,
       err: state.ok ? null : storedErrorText(state.error ?? 'failed'),
       pend: state.pendingRemoval ? 1 : 0,
-    });
+    }).changes > 0;
   } finally {
     db.close();
   }

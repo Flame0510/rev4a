@@ -3,15 +3,22 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import vm from 'node:vm';
+import Database from 'better-sqlite3';
 import ts from 'typescript';
 
 const minute = 60_000;
 const configPatchPending = 'The agent is still applying the change (OpenClaw is slow to reload); try again in a minute.';
 const gatewayNotReady = 'Gateway not ready — credentials not re-applied';
-const { outputText } = ts.transpileModule(readFileSync(new URL('../lib/credentials/retry.ts', import.meta.url), 'utf8'), {
-  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
-});
-const compiled = new vm.Script(outputText, { filename: 'lib/credentials/retry.ts' });
+function compile(name) {
+  const path = `lib/credentials/${name}.ts`;
+  const { outputText } = ts.transpileModule(readFileSync(new URL(`../${path}`, import.meta.url), 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  });
+  return new vm.Script(outputText, { filename: path });
+}
+const compiled = compile('retry');
+const native = {};
+compile('native').runInNewContext({ exports: native, require: () => ({ gatewayCliArgv: (argv) => argv }) });
 
 function loadRetry(logs = []) {
   const exports = {};
@@ -20,7 +27,7 @@ function loadRetry(logs = []) {
     console: { log: (line) => logs.push(line), warn: (line) => logs.push(line) },
     require(id) {
       if (id === './delivery') return { GATEWAY_NOT_READY_ERROR: gatewayNotReady };
-      if (id === './native') return { CONFIG_PATCH_PENDING_ERROR: configPatchPending };
+      if (id === './native') return native;
       assert.ok(['../agent-readiness', './assignments', './vault'].includes(id), `Unexpected dependency: ${id}`);
       return {};
     },
@@ -39,6 +46,7 @@ test('matches only supported transient errors, case-insensitively', () => {
   for (const error of [
     'docker exec agent-1: failed — command output hidden',
     'The command timed out', 'The command was killed', 'docker exec agent-1: exit 137',
+    'docker exec exited with code 137',
     'connect ECONNREFUSED 127.0.0.1', 'read ECONNRESET', 'socket hang up', gatewayNotReady,
     'Gateway call failed: RPC request timeout after 5000ms',
     'Busy: An update of this agent is running — try again when it finishes',
@@ -82,7 +90,8 @@ function retryLoop(t, rows, overrides = {}) {
   const logs = [];
   const { startCredentialRetry, stopCredentialRetry } = loadRetry(logs);
   const deps = {
-    listAllAssignments: () => rows.map((row) => ({ ...row })),
+    listFailedEnabledAssignments: () => rows.filter((row) => row.enabled && row.lastError != null && !row.pendingRemoval)
+      .map((row) => ({ ...row })),
     listLiveForAgent: (agentId) => rows.filter((row) => row.agentId === agentId && (row.enabled || row.pendingRemoval)),
     providerOf: (profileId) => profileId,
     probeGateway: async () => 'ready',
@@ -169,7 +178,7 @@ test('passes cannot overlap and a switch-off while probing wins', async (t) => {
   let finishProbe;
   const probe = new Promise((resolve) => { finishProbe = resolve; });
   const loop = retryLoop(t, rows, {
-    listAllAssignments: () => { calls.push('list'); return rows.map((row) => ({ ...row })); },
+    listFailedEnabledAssignments: () => { calls.push('list failed'); return rows.map((row) => ({ ...row })); },
     probeGateway: async (agentId) => {
       calls.push(agentId);
       return agentId === first.agentId ? probe : 'ready';
@@ -182,12 +191,12 @@ test('passes cannot overlap and a switch-off while probing wins', async (t) => {
   });
   await loop.advance(3);
   await loop.advance(2);
-  assert.deepEqual(calls, ['list', 'agent-1']);
+  assert.deepEqual(calls, ['list failed', 'agent-1']);
   first.enabled = false;
   first.pendingRemoval = true;
   finishProbe('ready');
   await new Promise(setImmediate);
-  assert.deepEqual(calls, ['list', 'agent-1', 'agent-2', 'profile-2']);
+  assert.deepEqual(calls, ['list failed', 'agent-1', 'agent-2', 'profile-2']);
   assert.deepEqual(loop.logs, ['[credentials] retry 1/6 on agent-2 (profile-2): ok']);
 });
 
@@ -206,6 +215,14 @@ test('leaves competing failures and pending removals of the same provider for th
   await loop.advance(3);
   assert.deepEqual(calls, ['profile-3']);
   otherProvider.lastError = null;
+  peer.lastError = 'HTTP 401';
+  peer.syncedAt = 1;
+  await loop.advance(2);
+  assert.deepEqual(calls, ['profile-3'], 'a permanent sibling error blocks');
+  peer.lastError = null;
+  peer.syncedAt = null;
+  await loop.advance(2);
+  assert.deepEqual(calls, ['profile-3'], 'an enabled sibling that was never delivered blocks');
   peer.enabled = false;
   peer.pendingRemoval = true;
   await loop.advance(2);
@@ -224,7 +241,7 @@ test('slow-reload messages from native.ts are transient', () => {
 
 test('a sibling switch-off made while the retry waits for the lock wins (stillEligible)', async (t) => {
   const row = assignment();
-  const peer = assignment({ profileId: 'profile-2', lastError: null });
+  const peer = assignment({ profileId: 'profile-2', lastError: null, syncedAt: 1 });
   const delivered = [];
   const loop = retryLoop(t, [row, peer], {
     enableAssignment: async (profileId, _agent, _mode, opts) => {
@@ -270,9 +287,97 @@ test('a parked row reopens when a different error is stored later', async (t) =>
   assert.equal(calls.length, 1);
   await loop.advance(10);
   assert.equal(calls.length, 1, 'parked while the stored error is unchanged');
+  row.lastError = 'HTTP 403';
+  await loop.advance(2);
+  assert.equal(calls.length, 1, 'a different permanent error does not reopen a parked row');
   row.lastError = 'connect ECONNREFUSED 127.0.0.1';
   result = { status: 'ok' };
   await loop.advance(2);
   assert.equal(calls.length, 2);
   assert.equal(loop.logs.at(-1), '[credentials] retry 2/6 on agent-1 (profile-1): ok');
+});
+
+test('a failed post-attempt read preserves the retry cap', async (t) => {
+  const row = assignment();
+  const attempts = [];
+  let failRead = false;
+  const loop = retryLoop(t, [row], {
+    listLiveForAgent: () => {
+      if (failRead) {
+        failRead = false;
+        throw new Error('database busy during result read');
+      }
+      return [row];
+    },
+    enableAssignment: async () => {
+      attempts.push(Date.now() / minute);
+      failRead = true;
+      return { status: 'error', error: 'docker exec exited with code 137' };
+    },
+  });
+  await loop.advance(3);
+  for (let elapsed = 5; elapsed <= 200; elapsed += 2) await loop.advance(2);
+  assert.deepEqual(attempts, [3, 5, 11, 21, 41, 81]);
+  assert.equal(loop.logs.filter((line) => line.includes('giving up')).length, 1);
+});
+
+test('a failed result read cannot reopen a parked row whose known error is unchanged', async (t) => {
+  const row = assignment();
+  let attempts = 0;
+  let failRead = false;
+  const loop = retryLoop(t, [row], {
+    listLiveForAgent: () => {
+      if (failRead) {
+        failRead = false;
+        throw new Error('database busy during result read');
+      }
+      return [row];
+    },
+    enableAssignment: async (_profile, _agent, _mode, opts) => {
+      attempts++;
+      if (attempts === 1) row.lastError = 'ECONNRESET'; // A different transient error arrived while waiting for the lock.
+      assert.equal(opts.stillEligible(), true);
+      failRead = true;
+      return { status: 'error', error: 'HTTP 401' };
+    },
+  });
+  await loop.advance(3);
+  await loop.advance(2);
+  assert.equal(attempts, 1);
+  row.lastError = 'timed out';
+  await loop.advance(2);
+  assert.equal(attempts, 2);
+});
+
+test('SQLite candidate filtering and update-only writes use existing assignment columns', () => {
+  const db = new Database(':memory:');
+  try {
+    db.exec(`CREATE TABLE credential_assignments (
+      profile_id TEXT, agent_id TEXT, enabled INTEGER, mode TEXT,
+      synced_at INTEGER, last_error TEXT, pending_removal INTEGER,
+      PRIMARY KEY (profile_id, agent_id)
+    )`);
+    const assignments = {};
+    compile('assignments').runInNewContext({
+      exports: assignments,
+      require(id) {
+        if (id === './db') return { openCredentialsDb: () => ({ prepare: db.prepare.bind(db), close() {} }), storedErrorsClean: () => true };
+        if (id === './native') return native;
+        assert.equal(id, '../command-error');
+        return { storedErrorText: (error) => error };
+      },
+    });
+    const { recordAssignment, listFailedEnabledAssignments, deleteAssignmentsForAgent, getAssignment } = assignments;
+    const failed = { enabled: true, ok: false, error: 'timed out' };
+    recordAssignment('healthy', 'agent', { enabled: true, ok: true });
+    recordAssignment('disabled', 'agent', { ...failed, enabled: false });
+    recordAssignment('pending', 'agent', { ...failed, pendingRemoval: true });
+    recordAssignment('candidate', 'agent', failed);
+    assert.deepEqual(Array.from(listFailedEnabledAssignments(), (row) => row.profileId), ['candidate']);
+    assert.equal(recordAssignment('candidate', 'agent', { enabled: true, ok: true }, { updateOnly: true }), true);
+    assert.equal(listFailedEnabledAssignments().length, 0);
+    deleteAssignmentsForAgent('agent');
+    assert.equal(recordAssignment('candidate', 'agent', failed, { updateOnly: true }), false);
+    assert.equal(getAssignment('candidate', 'agent'), null);
+  } finally { db.close(); }
 });

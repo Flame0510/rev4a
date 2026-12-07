@@ -21,6 +21,9 @@ const modules = {
     await s.repair;
     s.events.push('repair finished');
   }`,
+  './lib/credentials/retry': `export function startCredentialRetry() {
+    globalThis.__credentialStartupTest.retryStarted = true;
+  }`,
   './lib/price-schedule-sync': 'export function startPriceScheduleSync() {}',
   './lib/agent-update': 'export async function recoverInterruptedUpdates() { return 0; } export async function resolveFailedUpdatesAtStartup() {}',
   './lib/backup-cron-evidence': 'export function readPreUpdateCronEvidence() {}',
@@ -82,11 +85,15 @@ const deliveryModules = {
     const state = () => globalThis.__githubStartupTest;
     export function getAssignment() { return state().row; }
     export function listAllAssignments() {
-      const { row, ambiguous } = state();
-      return ambiguous ? [row, { ...row, profileId: 'other-github' }] : [row];
+      const { row, ambiguous, pendingSibling } = state();
+      if (ambiguous) return [row, { ...row, profileId: 'other-github' }];
+      if (pendingSibling) return [row, { ...row, profileId: 'other-github', enabled: false, pendingRemoval: true }];
+      return [row];
     }
-    export function recordAssignment(_profile, _agent, write) {
+    export function recordAssignment(_profile, _agent, write, opts) {
+      if (!opts.updateOnly) throw new Error('Expected an update-only repair');
       Object.assign(state().row, { enabled: write.enabled, lastError: write.ok ? null : write.error });
+      return true;
     }
     export function listLiveForAgent() { return listAllAssignments(); }
     export function removalRecordState() {}
@@ -135,14 +142,16 @@ try {
     await until(() => state.events.includes('sync started')); // dynamic imports: wall clock, not turns
     assert.equal(returned, false);
     assert.deepEqual(state.events, ['sync started'], 'repair cannot precede startup sync');
+    assert.equal(state.retryStarted, undefined, 'the timer cannot start before startup sync');
     finishSync();
     let timer;
     try {
       await Promise.race([startup, new Promise((_, reject) => {
         timer = setTimeout(() => reject(new Error('Startup blocked on credential repair')), 2000);
       })]);
-      await until(() => state.events.includes('repair started')); // dynamic imports: wall clock, not turns
+      await until(() => state.events.includes('repair started') && state.retryStarted); // dynamic imports: wall clock, not turns
       assert.deepEqual(state.events, ['sync started', 'sync finished', 'repair started']);
+      assert.equal(state.retryStarted, true);
       console.log(JSON.stringify({ failSync, startupReturned: returned, repairStillPending: true, events: state.events }));
     } finally {
       clearTimeout(timer);
@@ -179,17 +188,18 @@ console.log = console.warn = (...parts) => lines.push(parts.join(' '));
 try {
   for (const flags of [
     {}, { failure: 'RPC refused' }, { failure: killed }, { busy: 'Backup running' }, { unavailable: true },
-    { switchedOff: true }, { ambiguous: true }, { newConflict: true },
+    { switchedOff: true }, { ambiguous: true }, { newConflict: true }, { pendingSibling: true },
   ]) {
     lines.length = 0;
     const state = globalThis.__githubStartupTest = { row: { ...github }, rpcMethods: [], ...flags };
     await repairCredentialTimeoutsAtStartup();
     assert.equal(state.row.enabled, !flags.switchedOff);
     assert.ok(lines.every((line) => !line.includes('offline-credential-fixture')));
-    if (flags.busy || flags.unavailable || flags.switchedOff || state.ambiguous) {
+    if (flags.busy || flags.unavailable || flags.switchedOff || state.ambiguous || flags.pendingSibling) {
       assert.deepEqual(state.rpcMethods, []);
       assert.equal(state.row.lastError, legacyError);
-      if (state.ambiguous) assert.match(lines.join('\n'), /two credentials of the same service/);
+      if (flags.ambiguous) assert.match(lines.join('\n'), /two credentials of the same service/);
+      else if (flags.newConflict || flags.pendingSibling) assert.match(lines.join('\n'), /another credential of the same service needs attention/);
       else if (flags.switchedOff) assert.deepEqual(lines, []);
       else assert.match(lines.join('\n'), /agent is busy, unavailable, or ownership could not be verified/);
       continue;
@@ -206,4 +216,4 @@ try {
   Object.assign(console, { log, warn });
   delete globalThis.__githubStartupTest;
 }
-console.log('ok   startup repairs a legacy GitHub error once and skips busy, unverified, switched-off, or ambiguous cases');
+console.log('ok   startup repairs a legacy GitHub error once and skips busy, unverified, switched-off, ambiguous, or pending sibling cases');

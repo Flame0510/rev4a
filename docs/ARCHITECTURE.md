@@ -894,13 +894,15 @@ for the agent's Gateway (up to 2 minutes; otherwise it is left for the next star
 switches each of those credentials on again through the Switch's delivery path,
 so a success supersedes the other credential of that provider. When two credentials of the same
 provider timed out on one agent, neither is repaired (which one the user meant is unknown) and a
-line says to choose in Credentials. The GitHub repair also checks agent ownership and
-rechecks the assignment and other candidates under the config lock. The outcome is logged
-once per agent from the returned status.
-The repair is one attempt per assignment: a failure records its own (new) error, which the
-selector no longer matches, so later starts do not retry it in a loop; Redeliver in Credentials
-or the agent's next start, restart or update re-applies it. A successful delivery clears `last_error`, making the repair
-idempotent on the next start. Stopped agents retain their usual start-time re-apply.
+line says to choose in Credentials. The legacy GitHub repair checks ownership and
+skips assignments whose sibling of the same provider is pending removal or is enabled
+with an error or no recorded delivery. It rechecks those conditions under the config
+lock. The outcome is logged per agent.
+A failed delivery stores the new error. If it still matches the timeout selector,
+startup repair can retry it again at the next start. Failure to repair the legacy GitHub
+error adds the prefix `GitHub credential re-apply failed. `, which the startup selector
+skips for GitHub. The periodic retry timer can still select a transient error with that
+prefix. Success clears `last_error`. Stopped agents retain their usual start-time re-apply.
 No schema, secret payload, provider key file, environment file or volume format changes.
 
 Two providers skip the environment entry, because it cannot work

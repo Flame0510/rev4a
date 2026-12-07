@@ -34,7 +34,11 @@ const stubs = {
     export function listAssignments() { return s().assignment ? [s().assignment] : []; }
     export function listLiveForAgent() { return listAssignments(); }
     export function listAllAssignments() { return listAssignments(); }
-    export function recordAssignment(profileId, agentId, next) { s().assignment = { profileId, agentId, ...next }; }
+    export function recordAssignment(profileId, agentId, next, opts) {
+      if (opts?.updateOnly) throw new Error('User switch must retain upsert behavior');
+      s().assignment = { profileId, agentId, ...next };
+      return true;
+    }
     export function supersedeSiblings() {}
     export function deleteAssignment() {}
     export function setAssignmentError() {}

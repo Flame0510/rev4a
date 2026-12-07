@@ -22,6 +22,7 @@ import {
 } from './assignments';
 import {
   assertDeliverable,
+  hasUnresolvedCredentialSibling,
   needsNativeRemoval,
   nativeProvider,
   NATIVE_TIMEOUT_MS,
@@ -51,7 +52,7 @@ export interface SyncResult {
   container: string;
   status: 'ok' | 'error';
   error?: string;
-  /** Nothing was run: the caller's `stillEligible` check said no under the agent lock. */
+  /** Automatic delivery was skipped or its failed result had no assignment left to update. */
   skipped?: boolean;
   /** The switch worked, but a leftover of an earlier release could not be removed. */
   warning?: string;
@@ -459,6 +460,7 @@ export async function enableAssignment(
   mode: AssignmentMode = 'env',
   opts: {
     onlyIfEnabled?: boolean;
+    updateOnly?: boolean;
     /** Re-checked under the agent lock, right before delivery (automatic retries). */
     stillEligible?: () => boolean;
   } = {},
@@ -477,11 +479,20 @@ export async function enableAssignment(
   if (refusal) return { container: name, status: 'error', error: refusal };
 
   return serialized(name, async (): Promise<SyncResult> => {
-    // A re-delivery (secret edited) must not switch back on what was switched off meanwhile.
-    if (opts.onlyIfEnabled && !getAssignment(profileId, name)?.enabled) return { container: name, status: 'ok' };
-    // A sibling switch-off or a new error recorded while this waited for the lock wins.
-    if (opts.stillEligible && !opts.stillEligible()) return { container: name, status: 'ok', skipped: true };
-    return deliverEnabledAssignment(name, profileId, profile.providerId, mode);
+    const skipped: SyncResult = { container: name, status: 'ok', skipped: true };
+    // Automatic callers only: an agent whose ownership cannot be verified (Docker unreadable) is skipped too.
+    if (opts.stillEligible && await agentWriteRefusal(name, { requireKnownOwnership: true })) return skipped;
+    try {
+      // Re-read intent after waiting for ownership and the agent lock.
+      if (opts.stillEligible && !opts.stillEligible()) return skipped;
+      if (opts.onlyIfEnabled && !getAssignment(profileId, name)?.enabled) return skipped;
+    } catch (e) {
+      if (opts.stillEligible) return skipped;
+      throw e;
+    }
+    return deliverEnabledAssignment(name, profileId, profile.providerId, mode, {
+      updateOnly: opts.updateOnly || !!opts.stillEligible,
+    });
   });
 }
 
@@ -491,7 +502,7 @@ async function deliverEnabledAssignment(
   profileId: string,
   providerId: string,
   mode: AssignmentMode,
-  opts: { retryingLegacyGithubError?: boolean } = {},
+  opts: { retryingLegacyGithubError?: boolean; updateOnly?: boolean } = {},
 ): Promise<SyncResult> {
   const exec = execFor(name);
   try {
@@ -501,18 +512,24 @@ async function deliverEnabledAssignment(
     const error = opts.retryingLegacyGithubError ? GITHUB_STARTUP_RETRY_FAILURE_PREFIX + message : message;
     // An unsupported version refused delivery before writing anything. Preserve any
     // previous assignment, except when recording the repair of an existing enabled row.
-    if (!(e instanceof UnsupportedNativeVersionError) || opts.retryingLegacyGithubError) {
-      try { recordAssignment(profileId, name, { enabled: true, mode, ok: false, error }); } catch { /* keep the delivery result */ }
-    }
+    try {
+      const recorded = !(e instanceof UnsupportedNativeVersionError) || opts.retryingLegacyGithubError
+        ? recordAssignment(profileId, name, { enabled: true, mode, ok: false, error }, opts)
+        : !opts.updateOnly || !!getAssignment(profileId, name);
+      if (opts.updateOnly && !recorded) return { container: name, status: 'ok', skipped: true };
+    } catch { /* keep the delivery result */ }
     try { markSynced(profileId, 'error'); } catch { /* keep the delivery result */ }
     return { container: name, status: 'error', error };
   }
   // Migration: only this provider, only this agent. Idempotent.
   const warnings = await cleanLegacy(exec, providerId);
   try {
-    supersedeSiblings(profileId, providerId, name);
-    recordAssignment(profileId, name, { enabled: true, mode, ok: true });
-    markSynced(profileId, 'active');
+    // Update-only callers never resurrect a deleted row; siblings are superseded before the
+    // target is marked healthy, so a failed sibling write leaves the target eligible again.
+    if (!opts.updateOnly || getAssignment(profileId, name)) {
+      supersedeSiblings(profileId, providerId, name);
+      if (recordAssignment(profileId, name, { enabled: true, mode, ok: true }, opts)) markSynced(profileId, 'active');
+    }
   } catch (e) {
     console.warn(`[credentials] delivered to ${name} but could not record it:`, (e as Error).message);
   }
@@ -640,7 +657,8 @@ export async function reapplyAssignments(container: string): Promise<void> {
         if (a.enabled) {
           if (a.mode !== 'env') return;
           await applyEnable(execFor(name), name, profile.providerId, getSecret(a.profileId));
-          recordAssignment(a.profileId, name, { enabled: true, mode: a.mode, ok: true });
+          // Update only: an agent deleted meanwhile must not get its row back.
+          recordAssignment(a.profileId, name, { enabled: true, mode: a.mode, ok: true }, { updateOnly: true });
           return;
         }
         if (!(await retryPendingRemoval(name, a.profileId, profile.providerId))) {
@@ -650,7 +668,7 @@ export async function reapplyAssignments(container: string): Promise<void> {
         const error = redact((e as Error).message, secretValues(a.profileId));
         console.warn(`[credentials] re-apply failed on ${name} (${a.profileId}):`, error);
         try {
-          recordAssignment(a.profileId, name, { enabled: a.enabled, mode: a.mode, ok: false, error, pendingRemoval: a.pendingRemoval });
+          recordAssignment(a.profileId, name, { enabled: a.enabled, mode: a.mode, ok: false, error, pendingRemoval: a.pendingRemoval }, { updateOnly: true });
         } catch { /* logged above */ }
       }
     }).catch((e) => console.warn(`[credentials] re-apply failed on ${name}:`, (e as Error).message));
@@ -767,7 +785,7 @@ async function repairMismatchedEnable(name: string, profileId: string): Promise<
         return 'skipped';
       }
     }
-    const result = await deliverEnabledAssignment(name, profileId, profile.providerId, a.mode);
+    const result = await deliverEnabledAssignment(name, profileId, profile.providerId, a.mode, { updateOnly: true });
     return result.status === 'ok' && getAssignment(profileId, name)?.lastError === null ? 'repaired' : 'failed';
   });
 }
@@ -775,20 +793,15 @@ async function repairMismatchedEnable(name: string, profileId: string): Promise<
 async function repairLegacyGithubError(name: string, profileId: string): Promise<StartupRepairOutcome> {
   return withStartupRepairLock(name, async () => {
     const a = getAssignment(profileId, name);
-    if (!a?.enabled || !LEGACY_GITHUB_DELIVERY_ERROR.test(a.lastError ?? '')) return 'skipped';
+    if (!a?.enabled || a.pendingRemoval || !LEGACY_GITHUB_DELIVERY_ERROR.test(a.lastError ?? '')) return 'skipped';
     if (a.mode !== 'env' || getProfile(profileId)?.providerId !== 'github-pat') return 'failed';
-    const ambiguous = listLiveForAgent(name).some((sibling) => {
-      if (!sibling.enabled || sibling.profileId === profileId) return false;
-      const error = sibling.lastError ?? '';
-      return !error.startsWith(GITHUB_STARTUP_RETRY_FAILURE_PREFIX)
-        && (CREDENTIAL_EXEC_TIMEOUT.test(error) || LEGACY_GITHUB_DELIVERY_ERROR.test(error))
-        && getProfile(sibling.profileId)?.providerId === 'github-pat';
-    });
-    if (ambiguous) {
-      console.warn(`[rev4a] Credentials not re-applied on ${name}: two credentials of the same service timed out; switch on the one to keep in Credentials`);
+    if (hasUnresolvedCredentialSibling(a, listLiveForAgent(name), (id) => getProfile(id)?.providerId)) {
+      console.warn(`[rev4a] Credentials not re-applied on ${name}: another credential of the same service needs attention in Credentials`);
       return 'skipped';
     }
-    const result = await deliverEnabledAssignment(name, profileId, 'github-pat', a.mode, { retryingLegacyGithubError: true });
+    const result = await deliverEnabledAssignment(name, profileId, 'github-pat', a.mode, {
+      retryingLegacyGithubError: true, updateOnly: true,
+    });
     return result.status === 'ok' && getAssignment(profileId, name)?.lastError === null ? 'repaired' : 'failed';
   });
 }
@@ -867,9 +880,21 @@ async function repairTimedOutCredentials(container: string, affected: readonly C
         if (outcome === 'failed') failed = true;
         if (outcome === 'repaired') repaired = true;
       } else {
-        const r = await enableAssignment(a.profileId, container, a.mode, { onlyIfEnabled: true });
+        const r = await enableAssignment(a.profileId, container, a.mode, {
+          onlyIfEnabled: true,
+          updateOnly: true,
+          stillEligible: () => {
+            const row = getAssignment(a.profileId, container);
+            if (!row?.enabled || row.pendingRemoval) return false;
+            // A same-provider removal still pending is the user's choice: never clear it by superseding.
+            // (Failed or mismatched siblings keep the existing startup rules above.)
+            const provider = getProfile(a.profileId)?.providerId;
+            return !listLiveForAgent(container).some((o) => o.profileId !== a.profileId && o.pendingRemoval
+              && getProfile(o.profileId)?.providerId === provider);
+          },
+        });
         if (r.status === 'error') failed = true;
-        else repaired = true;
+        else if (!r.skipped) repaired = true;
       }
     }
     if (failed) console.warn(`[rev4a] Credentials re-apply after a timeout failed: ${container}`);

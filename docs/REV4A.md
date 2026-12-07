@@ -13,8 +13,9 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
 ## Unreleased
 
-- A GitHub credential on a busy agent is no longer reported as failed when OpenClaw applied it; agents that show this error clear it on the next start.
-- Credentials that failed to re-apply because an agent was slow after an update or restart are retried on their own (up to 6 times over about 80 minutes).
+- When a GitHub setup call fails on a slow agent, Rev4a confirms success only if OpenClaw created a new profile with the saved PAT. Rev4a retries the previous GitHub delivery error at startup and then periodically for transient failures, up to 6 attempts on the timer. A credential that keeps failing still shows its error.
+- Credentials that failed to switch on or re-apply because an agent was slow or restarting are retried automatically up to 6 times. Rev4a skips attempts that could override an unresolved assignment for the same service on that agent.
+- A rollback to 1.40.0 can use the existing credential data. Its startup repair retries a prefixed GitHub re-apply error containing `timed out or was killed` or `exit 137` at each start while the row still matches.
 
 ## 1.40.0 — OpenClaw 2026.12.3 with GPT-6.2 on ChatGPT subscriptions, CPU limits per agent, faster agent cards
 
@@ -826,16 +827,19 @@ Store third-party service credentials and install them into agent containers.
   but its values are already in the agent's config file, delivery continues. Otherwise the
   row says "The agent is still applying the change (OpenClaw is slow to reload); try again
   in a minute." An unconfirmed secrets reload also asks for a retry instead of showing raw
-  exec output. Other steps keep their existing deadlines, including up to 5 minutes for
-  a MongoDB CLI install. One switch can take a few minutes on a slow agent; self-hosted
+  exec output. Each GitHub setup step allows 60 seconds for the Gateway RPC and 90 seconds
+  for its exec. If configure reports a failure, Rev4a checks for a new profile with the
+  saved PAT. MongoDB CLI install allows up to 5 minutes. One switch can take a few minutes on a slow agent. Self-hosted
   Rev4a does not enforce the route's serverless `maxDuration`. The UI keeps the active
   row loading and sibling actions disabled until the request settles.
-  Each delivery waits for its exec transport to finish before releasing the agent config lock.
   After startup sync, a background repair switches on again, through the Switch's own path, the
   enabled assignments on running agents whose error contains "timed out or was killed" or
   "exit 137", one agent at a time once its Gateway is ready, with a success/failure log per agent.
   Two such credentials of the same service on one agent are left for the user to choose. This never delays dashboard startup. A success clears the
   error, so later starts skip it. Stopped agents keep their start-time re-apply.
+  Startup repair also retries enabled GitHub assignments with the previous hidden command
+  error. A background timer retries transient switch-on failures up to six times when the
+  agent is ready and no unresolved assignment for the same service blocks delivery.
   Token mismatches are also repaired at startup when Rev4a can verify that the running agent is free
   under its config lock. A switch-on is retried only if it is still the sole enabled profile of its
   service and still has the mismatch error. If another enabled profile of the same service was
