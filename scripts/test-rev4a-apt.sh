@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
-# test-rev4a-apt.sh — tests the apt recorder and the restore planning of the base image
+# test-rev4a-apt.sh — tests the apt recorder and restore in the base image
 #
 # Drives agent-templates/base-image/rev4a-apt with a fake apt-get and a fake
-# dpkg-query in a temp dir (the scripts take the real binaries, the state dir, the
-# baseline and a filesystem prefix from the environment), then runs the restore's
-# planning step. Bash only; runs under bash 3.2.
+# dpkg-query in a temp dir, then exercises restore planning and installs with fake
+# apt-get, apt-cache and dpkg. The harness runs under bash 3.2.
 #
 # Run it with:
 #
@@ -32,25 +31,52 @@ mkdir -p "$BIN"
 ln -s "$SRC/rev4a-apt" "$BIN/apt-get"
 ln -s "$SRC/rev4a-apt" "$BIN/apt"
 
-# Fake apt-get: succeeds unless FAKE_APT_RC is set; prints its arguments.
+# Fake apt-get: succeeds unless FAKE_APT_RC is set; prints its arguments. A successful
+# install registers each package in the fake dpkg database (a bare name as 9.9) when
+# FAKE_APT_REGISTER is set (restore cases that check dpkg after installing).
 cat > "$TMP/fake-apt" <<'FAKE'
 #!/bin/bash
 echo "fake apt: $*"
-exit "${FAKE_APT_RC:-0}"
+rc=${FAKE_APT_RC:-0}
+if [ "$rc" = 0 ] && [ -n "${FAKE_APT_REGISTER:-}" ] && [ -n "${FAKE_DPKG_DB:-}" ]; then
+  seen=0
+  for a in "$@"; do
+    if [ "$a" = install ]; then seen=1; continue; fi
+    [ $seen -eq 1 ] || continue
+    case "$a" in -*) continue ;; *=*) echo "${a%%=*}|${a#*=}" >> "$FAKE_DPKG_DB" ;; *) echo "$a|9.9" >> "$FAKE_DPKG_DB" ;; esac
+  done
+fi
+exit "$rc"
 FAKE
-# Fake dpkg-query: "name|version" lines of $FAKE_DPKG_DB, "ii |version" when present.
+# Fake dpkg-query: "name|version[|status]" lines of $FAKE_DPKG_DB; status defaults to "ii ".
 cat > "$TMP/fake-dpkg-query" <<'FAKE'
 #!/bin/bash
 name=${*: -1}
 line=$(grep -F "${name}|" "$FAKE_DPKG_DB" 2>/dev/null | head -n 1)
 [ -n "$line" ] || exit 1
-printf 'ii |%s\n' "${line#*|}"
+rest=${line#*|}; st="ii "
+case "$rest" in *"|"*) st=${rest#*|}; rest=${rest%%|*} ;; esac
+printf "%s|%s\n" "$st" "$rest"
 FAKE
-chmod +x "$TMP/fake-apt" "$TMP/fake-dpkg-query"
+cat > "$TMP/fake-dpkg" <<'FAKE'
+#!/bin/bash
+case "$1" in
+  --audit) [ -f "${FAKE_BROKEN:-}" ] && echo "half-configured: foo" ;;
+  --configure) echo "$*" > "$FAKE_BROKEN.log"; rm -f "$FAKE_BROKEN" ;;
+  --compare-versions)
+    [ "$#" -eq 4 ] && [ "$3" = ge ] || exit 2
+    [ "$(printf '%s\n' "$2" "$4" | LC_ALL=C sort -V | tail -n 1)" = "$2" ]
+    exit $? ;;
+esac
+exit 0
+FAKE
+chmod +x "$TMP/fake-apt" "$TMP/fake-dpkg-query" "$TMP/fake-dpkg"
 
 export FAKE_DPKG_DB="$TMP/dpkg.db"
 export REV4A_APT_REAL="$TMP/fake-apt"
 export REV4A_DPKG_QUERY="$TMP/fake-dpkg-query"
+export REV4A_REAL_APT_GET="$TMP/fake-apt"
+export REV4A_REAL_DPKG="$TMP/fake-dpkg"
 export REV4A_STATE_DIR="$TMP/state"
 export REV4A_APT_BASELINE="$TMP/baseline"
 export REV4A_FS_ROOT="$TMP/root"
@@ -187,11 +213,11 @@ check "restore with nothing missing exits 0" "0" "$rc"
 grep -q '"state": "nothing-to-do"' "$TMP/state/packages-status.json" && ok "status says nothing-to-do" || bad "status says nothing-to-do" "$(cat "$TMP/state/packages-status.json" 2>/dev/null)"
 
 # --- restore puts saved files back, then installs the missing package
-reset
+reset; : > "$FAKE_DPKG_DB"
 mkdir -p "$TMP/state/apt/etc/apt/sources.list.d"
 echo "deb pgdg" > "$TMP/state/apt/etc/apt/sources.list.d/pgdg.list"
 printf 'gone=2.0\n' > "$LIST"
-REV4A_REAL_APT_GET="$TMP/fake-apt" "$SRC/rev4a-packages-restore" >"$TMP/restore.log" 2>&1
+FAKE_APT_REGISTER=1 REV4A_REAL_APT_GET="$TMP/fake-apt" "$SRC/rev4a-packages-restore" >"$TMP/restore.log" 2>&1
 [ "$(cat "$TMP/root/etc/apt/sources.list.d/pgdg.list" 2>/dev/null)" = "deb pgdg" ] && ok "restore puts the saved source back" || bad "restore puts the saved source back"
 grep -q '"state": "ok"' "$TMP/state/packages-status.json" && grep -q '"restored": \["gone"\]' "$TMP/state/packages-status.json" \
   && ok "status lists the restored package" || bad "status lists the restored package" "$(cat "$TMP/state/packages-status.json" 2>/dev/null)"
@@ -298,7 +324,15 @@ check "a stale lock is taken over" "jq=1.6-2.1" "$(list)"
 cat >> "$TMP/fake-apt2" <<'FAKE'
 #!/bin/bash
 echo "$*" >> "$FAKE_APT_LOG"
-add() { printf '%s|%s\n' "$1" "$2" >> "$FAKE_DPKG_DB"; }
+add() {
+  grep -v "^$1|" "$FAKE_DPKG_DB" > "$FAKE_DPKG_DB.new"
+  printf '%s|%s\n' "$1" "$2" >> "$FAKE_DPKG_DB.new"
+  mv "$FAKE_DPKG_DB.new" "$FAKE_DPKG_DB"
+}
+downgrade_refusal() {
+  echo 'E: Packages were downgraded and -y was used without --allow-downgrades.'
+  exit 100
+}
 case "$*" in
 FAKE
 cat >> "$TMP/fake-apt2" <<'FAKE'
@@ -321,12 +355,38 @@ cat >> "$TMP/fake-apt2" <<'FAKE'
 FAKE
 cat >> "$TMP/fake-apt2" <<'FAKE'
   *"install -y bad="*|*"install -y bad") echo "E: Unable to locate package bad"; exit 100 ;;
+  *"install -y network=1.0") echo "E: Failed to fetch archive"; exit 100 ;;
+  *"install -y postgresql=19+297.pgdg12+1")
+    add postgresql 19+297.pgdg12+1
+    add postgresql-client-17 17.12-1.pgdg12+1 ;;
+FAKE
+cat >> "$TMP/fake-apt2" <<'FAKE'
+  *"install -y postgresql-client-17=17.11-1.pgdg12+2") downgrade_refusal ;;
+  *"install -y postgresql-client-17") add postgresql-client-17 17.12-1.pgdg12+1 ;;
+  *"install -y downgrade-fails=1.0") downgrade_refusal ;;
+  *"install -y downgrade-fails") echo "E: Bare-name install failed"; exit 100 ;;
+  *"install -y older=17.11") add older 17.11 ;;
+FAKE
+cat >> "$TMP/fake-apt2" <<'FAKE'
+  *"install -y recovered=1.0") add recovered 1.1; echo "E: Dependency setup failed"; exit 100 ;;
+  *"install -y still-older=2.0") add still-older 1.0; echo "E: Dependency setup failed"; exit 100 ;;
+FAKE
+cat >> "$TMP/fake-apt2" <<'FAKE'
+  *"install -y exactdep=1.0") printf " exactdep : Depends: libx (= 1.0) but 1.1 is to be installed\nE: Unable to correct problems, you have held broken packages.\n"; exit 100 ;;
+  *"install -y exactdep") add exactdep 1.1 ;;
+  *"install -y brokendep="*|*"install -y brokendep") printf " brokendep : Depends: liby but it is not going to be installed\nE: Unable to correct problems, you have held broken packages.\n"; exit 100 ;;
+FAKE
+cat >> "$TMP/fake-apt2" <<'FAKE'
 esac
 exit 0
 FAKE
 cat > "$TMP/fake-apt-cache" <<'FAKE'
 #!/bin/bash
-[ "$1" = madison ] && [ "$2" = gen ] && echo " gen | 1.5 | http://deb.example bookworm/main amd64 Packages"
+if [ "$1" = madison ]; then
+  case "$2" in
+    gen|locked|network) echo " $2 | 1.5 | http://deb.example bookworm/main amd64 Packages" ;;
+  esac
+fi
 exit 0
 FAKE
 chmod +x "$TMP/fake-apt2" "$TMP/fake-apt-cache"
@@ -338,17 +398,110 @@ jget() { # jget <file> <js expression on s>
 : > "$FAKE_DPKG_DB"
 reset; : > "$FAKE_APT_LOG"
 mkdir -p "$TMP/state"
-printf 'old=1.0\nbad=1.0\nlocked=1.0\nsame=3.0\nfine=1.0\ndrift=1.0\ngen=1.0\n' > "$LIST"
+printf 'old=1.0\nbad=1.0\nlocked=1.0\nnetwork=1.0\nsame=3.0\nfine=1.0\ndrift=1.0\ngen=1.0\n' > "$LIST"
 REV4A_REAL_APT_GET="$TMP/fake-apt2" "$SRC/rev4a-packages-restore" >"$TMP/restore.log" 2>&1
 ST="$TMP/state/packages-status.json"
 check "restore: partial when some packages fail" "partial" "$(jget "$ST" 's.state')"
 check "restore: restored lists every reinstalled package" "old,same,fine,drift,gen" "$(jget "$ST" 's.restored.join(",")')"
 check "restore: versionChanged only where the installed version differs" "old,drift,gen" "$(jget "$ST" 's.versionChanged.join(",")')"
-check "restore: failed lists the real failures" "bad,locked" "$(jget "$ST" 's.failed.map(f=>f.name).join(",")')"
+check "restore: failed lists the real failures" "bad,locked,network" "$(jget "$ST" 's.failed.map(f=>f.name).join(",")')"
 grep -q "install -y locked$" "$FAKE_APT_LOG" && bad "a lock error does not fall back to the bare name" || ok "a lock error does not fall back to the bare name"
+grep -q "install -y network$" "$FAKE_APT_LOG" && bad "a network error does not fall back to the bare name" || ok "a network error does not fall back to the bare name"
 grep -q "install -y bad$" "$FAKE_APT_LOG" && bad "an unknown package does not fall back" || ok "an unknown package does not fall back"
 grep -q "install -y gen$" "$FAKE_APT_LOG" && ok "madison saying the version is gone allows the fallback" || bad "madison saying the version is gone allows the fallback"
 [ -z "$(ls -A "$TMP/state" | grep '^\.packages-run')" ] && ok "restore leaves no work directory" || bad "restore leaves no work directory"
+
+# --- restore accepts a newer version already in the image without running apt
+reset; : > "$FAKE_APT_LOG"
+mkdir -p "$TMP/state"
+printf 'postgresql-client-17|17.12-1.pgdg12+1\n' > "$FAKE_DPKG_DB"
+printf 'postgresql-client-17=17.11-1.pgdg12+2\n' > "$LIST"
+check "the plan preview still lists only missing packages" "" "$("$SRC/rev4a-packages-restore" --plan)"
+REV4A_REAL_APT_GET="$TMP/fake-apt2" "$SRC/rev4a-packages-restore" > "$TMP/restore.log" 2>&1
+check "a newer package in the image needs nothing (a plain restart stays quiet)" "nothing-to-do||" \
+  "$(jget "$ST" '[s.state,s.restored,s.versionChanged].join("|")')"
+check "a newer package in the image does not need apt" "" "$(cat "$FAKE_APT_LOG")"
+
+# --- restore rechecks a package pulled in by an earlier install
+reset; : > "$FAKE_APT_LOG"; : > "$FAKE_DPKG_DB"
+mkdir -p "$TMP/state"
+printf 'postgresql=19+297.pgdg12+1\npostgresql-client-17=17.11-1.pgdg12+2\n' > "$LIST"
+REV4A_REAL_APT_GET="$TMP/fake-apt2" "$SRC/rev4a-packages-restore" > "$TMP/restore.log" 2>&1
+check "a newly pulled-in dependency is restored with a version change" "ok|postgresql,postgresql-client-17|postgresql-client-17" \
+  "$(jget "$ST" '[s.state,s.restored,s.versionChanged].join("|")')"
+check "a newly pulled-in dependency needs no apt install of its own" "-o DPkg::Lock::Timeout=120 update
+-o DPkg::Lock::Timeout=120 install -y postgresql=19+297.pgdg12+1" "$(cat "$FAKE_APT_LOG")"
+
+# --- downgrade refusal retries the bare name, and a failed retry keeps its error
+reset; : > "$FAKE_APT_LOG"; : > "$FAKE_DPKG_DB"
+mkdir -p "$TMP/state"
+recorded='postgresql-client-17=17.11-1.pgdg12+2
+downgrade-fails=1.0'
+printf '%s\n' "$recorded" > "$LIST"
+REV4A_REAL_APT_GET="$TMP/fake-apt2" "$SRC/rev4a-packages-restore" > "$TMP/restore.log" 2>&1; rc=$?
+check "a failed downgrade fallback keeps the restore exit code" "0" "$rc"
+check "a successful downgrade fallback is restored with a version change" "partial|postgresql-client-17|postgresql-client-17" \
+  "$(jget "$ST" '[s.state,s.restored,s.versionChanged].join("|")')"
+check "a failed downgrade fallback reports the bare-name error" "downgrade-fails: E: Bare-name install failed" \
+  "$(jget "$ST" 's.failed.map(f=>f.name+": "+f.error).join(",")')"
+check "downgrade fallback tries the recorded version and then the bare name" "-o DPkg::Lock::Timeout=120 update
+-o DPkg::Lock::Timeout=120 install -y postgresql-client-17=17.11-1.pgdg12+2
+-o DPkg::Lock::Timeout=120 install -y postgresql-client-17
+-o DPkg::Lock::Timeout=120 install -y downgrade-fails=1.0
+-o DPkg::Lock::Timeout=120 install -y downgrade-fails" "$(cat "$FAKE_APT_LOG")"
+grep -Fq 'installing postgresql-client-17 (version 17.11-1.pgdg12+2 would downgrade installed packages)' "$TMP/restore.log" \
+  && ok "the downgrade fallback reason is logged" || bad "the downgrade fallback reason is logged"
+check "restore preserves the recorded versions" "$recorded" "$(list)"
+
+# --- restore leaves an installed (older) package alone and checks versions even after apt fails
+reset; : > "$FAKE_APT_LOG"
+mkdir -p "$TMP/state"
+printf 'older|17.9\n' > "$FAKE_DPKG_DB"
+printf 'older=17.11\nrecovered=1.0\nstill-older=2.0\n' > "$LIST"
+REV4A_REAL_APT_GET="$TMP/fake-apt2" "$SRC/rev4a-packages-restore" > "$TMP/restore.log" 2>&1
+grep -q 'install -y older' "$FAKE_APT_LOG" && bad "an installed older version is left alone" || ok "an installed older version is left alone"
+check "a sufficient version found after apt fails is restored" "recovered|recovered" \
+  "$(jget "$ST" '[s.restored,s.versionChanged].join("|")')"
+check "an insufficient version found after apt fails is still failed" "still-older" \
+  "$(jget "$ST" 's.failed.map(f=>f.name).join(",")')"
+
+# --- an exact-version dependency on an older version falls back to the bare name;
+#     any other dependency problem stays a failure
+reset; : > "$FAKE_APT_LOG"; : > "$FAKE_DPKG_DB"
+mkdir -p "$TMP/state"
+printf 'exactdep=1.0\nbrokendep=1.0\n' > "$LIST"
+REV4A_REAL_APT_GET="$TMP/fake-apt2" "$SRC/rev4a-packages-restore" > "$TMP/restore.log" 2>&1
+check "an exact-version dependency conflict is restored at the available version" "partial|exactdep|exactdep|brokendep" \
+  "$(jget "$ST" '[s.state,s.restored,s.versionChanged,s.failed.map(f=>f.name)].join("|")')"
+grep -q "install -y exactdep$" "$FAKE_APT_LOG" && ok "an exact-version dependency conflict tries the bare name" || bad "an exact-version dependency conflict tries the bare name"
+grep -q "install -y brokendep$" "$FAKE_APT_LOG" && bad "another dependency problem does not fall back" || ok "another dependency problem does not fall back"
+grep -Fq 'installing exactdep (version 1.0 needs a dependency older than the installed one)' "$TMP/restore.log" \
+  && ok "the dependency fallback reason is logged" || bad "the dependency fallback reason is logged"
+
+# --- a held package ("hi") is installed: recorded, and a restart leaves it alone
+reset; : > "$FAKE_APT_LOG"
+printf 'held|1.0|hi \n' > "$FAKE_DPKG_DB"
+"$BIN/apt-get" install held >/dev/null 2>&1
+check "a held package is recorded" "held=1.0" "$(list)"
+REV4A_REAL_APT_GET="$TMP/fake-apt2" "$SRC/rev4a-packages-restore" > "$TMP/restore.log" 2>&1
+check "a held package needs nothing at restart" "nothing-to-do||" \
+  "$(jget "$ST" '[s.state,s.restored,s.failed].join("|")')"
+check "a held package does not run apt at restart" "" "$(cat "$FAKE_APT_LOG")"
+
+# --- without executable dpkg, version-aware shortcuts are disabled
+reset; : > "$FAKE_APT_LOG"
+mkdir -p "$TMP/state"
+printf 'older|17.9\n' > "$FAKE_DPKG_DB"
+printf 'older=17.11\npostgresql=19+297.pgdg12+1\npostgresql-client-17=17.11-1.pgdg12+2\n' > "$LIST"
+REV4A_REAL_DPKG="$TMP/missing-dpkg" REV4A_REAL_APT_GET="$TMP/fake-apt2" \
+  "$SRC/rev4a-packages-restore" > "$TMP/restore.log" 2>&1; rc=$?
+check "missing dpkg keeps the restore exit code" "0" "$rc"
+check "missing dpkg restores only packages absent at plan time" "ok|postgresql,postgresql-client-17|postgresql-client-17|" \
+  "$(jget "$ST" '[s.state,s.restored,s.versionChanged,s.failed].join("|")')"
+check "missing dpkg still attempts a package pulled in during restore" "-o DPkg::Lock::Timeout=120 update
+-o DPkg::Lock::Timeout=120 install -y postgresql=19+297.pgdg12+1
+-o DPkg::Lock::Timeout=120 install -y postgresql-client-17=17.11-1.pgdg12+2
+-o DPkg::Lock::Timeout=120 install -y postgresql-client-17" "$(cat "$FAKE_APT_LOG")"
 
 # --- status JSON stays valid with adversarial errors at the 300-character cut
 : > "$FAKE_DPKG_DB"
@@ -432,18 +585,16 @@ ST="$TMP/state/packages-status.json"
 check "a multibyte cut leaves valid text" "ok" "$(jget "$ST" 's.failed[0].error.length<=300 && !s.failed[0].error.includes("�") ? "ok" : "bad:"+s.failed[0].error.length')"
 
 # --- half-configured dpkg is repaired first
-printf '%s\n' '#!/bin/bash' 'case "$*" in' '  *--audit*) [ -f "$FAKE_BROKEN" ] && echo "half-configured: foo" ;;' '  *--configure*) echo "$*" > "$FAKE_BROKEN.log"; rm -f "$FAKE_BROKEN" ;;' 'esac' 'exit 0' > "$TMP/fake-dpkg"
-chmod +x "$TMP/fake-dpkg"
 reset
 mkdir -p "$TMP/state"
 printf 'fine=1.0\n' > "$LIST"
 : > "$FAKE_DPKG_DB"
 echo x > "$TMP/broken"
-FAKE_BROKEN="$TMP/broken" REV4A_REAL_DPKG="$TMP/fake-dpkg" REV4A_REAL_APT_GET="$TMP/fake-apt2" "$SRC/rev4a-packages-restore" >"$TMP/restore.log" 2>&1
+FAKE_BROKEN="$TMP/broken" REV4A_REAL_APT_GET="$TMP/fake-apt2" "$SRC/rev4a-packages-restore" >"$TMP/restore.log" 2>&1
 grep -q -- "--configure -a" "$TMP/broken.log" 2>/dev/null && [ ! -e "$TMP/broken" ] && ok "restore runs dpkg --configure -a when dpkg is half-configured" || bad "restore runs dpkg --configure -a when dpkg is half-configured"
 reset
 mkdir -p "$TMP/state"; printf 'fine=1.0\n' > "$LIST"; : > "$FAKE_DPKG_DB"; rm -f "$TMP/broken.log"
-FAKE_BROKEN="$TMP/broken" REV4A_REAL_DPKG="$TMP/fake-dpkg" REV4A_REAL_APT_GET="$TMP/fake-apt2" "$SRC/rev4a-packages-restore" >/dev/null 2>&1
+FAKE_BROKEN="$TMP/broken" REV4A_REAL_APT_GET="$TMP/fake-apt2" "$SRC/rev4a-packages-restore" >/dev/null 2>&1
 [ ! -e "$TMP/broken.log" ] && ok "restore leaves a healthy dpkg alone" || bad "restore leaves a healthy dpkg alone"
 
 # --- the deadline covers the whole run (a stand-in timeout(1) where the system has none)
@@ -465,5 +616,26 @@ check "timed-out packages are reported failed" "slow,fine" "$(jget "$ST" 's.fail
 check "timed-out state is failed" "failed" "$(jget "$ST" 's.state')"
 
 echo
+# --- apt exiting 0 without installing the package is a failure, not a restore
+reset; : > "$FAKE_DPKG_DB"
+mkdir -p "$TMP/state"
+printf 'ghost=1.0\n' > "$LIST"
+REV4A_REAL_APT_GET="$TMP/fake-apt" "$SRC/rev4a-packages-restore" > "$TMP/restore.log" 2>&1
+grep -q '"failed": \[{"name": "ghost"' "$TMP/state/packages-status.json" && ok "apt success without the package is reported failed" || bad "apt success without the package is reported failed" "$(cat "$TMP/state/packages-status.json")"
+
+# --- a dependency problem never falls back to the bare name
+reset; : > "$FAKE_APT_LOG"; : > "$FAKE_DPKG_DB"
+cat > "$TMP/fake-apt-broken" <<'FAKE'
+#!/bin/bash
+echo "$*" >> "$FAKE_APT_LOG"
+case "$*" in *update*) exit 0 ;; esac
+echo "E: Unable to correct problems, you have held broken packages."
+exit 100
+FAKE
+chmod +x "$TMP/fake-apt-broken"
+mkdir -p "$TMP/state"
+printf 'brk=1.0\n' > "$LIST"
+REV4A_REAL_APT_GET="$TMP/fake-apt-broken" "$SRC/rev4a-packages-restore" > "$TMP/restore.log" 2>&1
+grep -q 'install -y brk$' "$FAKE_APT_LOG" && bad "held broken packages does not fall back" || ok "held broken packages does not fall back"
 echo "$PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

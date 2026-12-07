@@ -5,9 +5,8 @@
 # The entrypoint starts it in the background just before the gateway, so the gateway
 # never waits for apt. It puts back the apt sources, keyrings and key files that
 # rev4a-apt saved under /root/.rev4a/apt (never overwriting a file that exists), then
-# installs every package of /root/.rev4a/packages.txt that dpkg no longer has, with the
-# real apt-get (never the recorder). A plain restart finds nothing missing and ends at
-# once.
+# checks the recorded versions in /root/.rev4a/packages.txt against dpkg and uses the
+# real apt-get (never the recorder) when a package needs installing.
 #
 # The whole run (restoring files, planning, update, installs) is bounded by one
 # `timeout`: the work happens in a child of this script, which records its progress in a
@@ -17,8 +16,8 @@
 #   { "at": <ms>, "state": "running"|"ok"|"partial"|"failed"|"nothing-to-do",
 #     "restored": [name...], "versionChanged": [name...],
 #     "failed": [{"name": ..., "error": ...}] }
-# "restored" lists every package installed again; "versionChanged" is the subset whose
-# installed version differs from the recorded one.
+# "restored" lists packages reinstalled or found at a sufficient version while restoring;
+# "versionChanged" is the subset whose installed version differs from the recorded one.
 #
 # It never fails: every error ends in the status file and exit code 0.
 #
@@ -58,10 +57,17 @@ read_list() {
 installed_version() {
   local out
   out=$("$DPKG_QUERY" -W -f='${db:Status-Abbrev}|${Version}\n' "$1" 2>/dev/null | head -n 1)
-  case "$out" in ii*) printf '%s' "${out#*|}" ;; esac
+  # Second status letter "i": installed, also when held ("hi") or marked for removal.
+  case "$out" in ?i*) printf '%s' "${out#*|}" ;; esac
 }
 
-# Recorded packages that dpkg does not have installed, as name=version lines.
+version_ge() {
+  [ -n "$1" ] && [ -x "$DPKG" ] && "$DPKG" --compare-versions "$1" ge "$2" 2>/dev/null
+}
+
+# Recorded packages that dpkg does not have installed, as name=version lines. A package
+# that is installed (at any version) is left alone: upgrading or downgrading it here could
+# remove or change other packages, and a plain restart stays "nothing-to-do".
 plan() {
   local line name
   while IFS= read -r line; do
@@ -144,16 +150,38 @@ run_apt() {
 # such as a lock or the network).
 version_unavailable() { # name version outfile
   local m
+  # A lock, network or dependency problem is a real failure, never a reason to drop the version.
+  grep -Eq 'Could not (get|open) lock|Unable to (acquire|lock|fetch)|Failed to fetch|Temporary failure|held broken packages|Unable to correct problems' "$3" && return 1
   grep -q "Version '.*' for '.*' was not found" "$3" && return 0
   [ -x "$APT_CACHE" ] || return 1
-  m=$("$APT_CACHE" madison "$1" 2>/dev/null)
+  m=$("$APT_CACHE" madison "$1" 2>/dev/null) || return 1
   [ -n "$m" ] || return 1
   printf '%s\n' "$m" | awk -F'|' -v v="$2" '{ gsub(/ /, "", $2); if ($2 == v) f = 1 } END { exit f ? 1 : 0 }'
 }
 
+install_package() {
+  local out=$1 name=$2 ver=$3 fallback_reason
+  log "installing $name=$ver"
+  if run_apt "$out" install -y "$name=$ver"; then return 0; fi
+  log "$name=$ver not installed: $(last_line "$out")"
+  if grep -Fq 'Packages were downgraded and -y was used without --allow-downgrades' "$out"; then
+    fallback_reason='would downgrade installed packages'
+  elif grep -Eq 'Depends: [^ ]+ \(= [^)]+\) but [^ ]+ is to be installed' "$out"; then
+    # It needs a dependency at exactly its own version and apt keeps the newer one
+    # already installed (apt reports "held broken packages").
+    fallback_reason='needs a dependency older than the installed one'
+  elif version_unavailable "$name" "$ver" "$out"; then
+    fallback_reason='is not available'
+  else
+    return 1
+  fi
+  log "installing $name (version $ver $fallback_reason)"
+  run_apt "$out" install -y "$name"
+}
+
 # The child: does the work and records its progress under the work directory $1.
 run_body() {
-  local W=$1 missing out update_ok=1 line name ver err aborted=0 iv installed
+  local W=$1 pending out update_ok='' line name ver err aborted=0 iv installed
   restore_files
   # A previous run that timed out mid-install can leave packages half-configured.
   if [ -n "$("$DPKG" --audit 2>/dev/null)" ]; then
@@ -165,54 +193,60 @@ run_body() {
     fi
     log "dpkg --configure -a finished with code $?: $(last_line "$W/dpkg.out")"
   fi
-  missing=$(plan)
-  printf '%s\n' "$missing" | awk NF > "$W/plan"
-  [ -n "$missing" ] || return 0
-  log "missing packages: $(printf '%s' "$missing" | tr '\n' ' ')"
+  pending=$(plan)
+  printf '%s\n' "$pending" | awk NF > "$W/plan"
+  [ -n "$pending" ] || return 0
+  log "packages to check: $(printf '%s' "$pending" | tr '\n' ' ')"
 
   out="$W/apt.out"
-  log "apt-get update"
-  if ! run_apt "$out" update; then
-    update_ok=0
-    log "apt-get update failed: $(last_line "$out")"
-  fi
-
   while IFS= read -r line; do
     [ -n "$line" ] || continue
     name=${line%%=*}
     ver=${line#*=}
-    if [ $aborted -eq 1 ]; then
+    iv=$(installed_version "$name")
+    if [ -z "$update_ok" ] && ! version_ge "$iv" "$ver"; then
+      log "apt-get update"
+      update_ok=1
+      if ! run_apt "$out" update; then
+        update_ok=0
+        log "apt-get update failed: $(last_line "$out")"
+      fi
+      iv=$(installed_version "$name")
+    fi
+
+    if version_ge "$iv" "$ver"; then
+      log "$name already present as $iv"
+    elif [ $aborted -eq 1 ]; then
       printf '%s\t%s\n' "$name" "apt-get update failed and an earlier install failed; skipped" >> "$W/failed"
       continue
-    fi
-    log "installing $name=$ver"
-    installed=0
-    if run_apt "$out" install -y "$name=$ver"; then
-      installed=1
     else
-      log "$name=$ver not installed: $(last_line "$out")"
-      # Fall back to the bare name only when that exact version is gone from the
-      # repository; a lock or a network error is a failure.
-      if version_unavailable "$name" "$ver" "$out"; then
-        log "installing $name (version $ver is not available)"
-        if run_apt "$out" install -y "$name"; then installed=1; fi
-      fi
-    fi
-    if [ $installed -eq 1 ]; then
-      echo "$name" >> "$W/restored"
+      installed=0
+      if install_package "$out" "$name" "$ver"; then installed=1; fi
       iv=$(installed_version "$name")
-      if [ -n "$iv" ] && [ "$iv" != "$ver" ]; then
-        echo "$name" >> "$W/changed"
-        log "$name came back as $iv instead of $ver"
+      if [ "$installed" -eq 1 ] && [ -z "$iv" ]; then
+        # apt reported success but dpkg does not have the package: not restored.
+        installed=0
+        echo "E: apt finished but $name is not installed" >> "$out"
       fi
-    else
-      err=$(last_line "$out")
-      log "$name failed: $err"
-      printf '%s\t%s\n' "$name" "$err" >> "$W/failed"
-      [ $update_ok -eq 1 ] || aborted=1
+      if [ "$installed" -eq 0 ]; then
+        if version_ge "$iv" "$ver"; then
+          log "$name already present as $iv"
+        else
+          err=$(last_line "$out")
+          log "$name failed: $err"
+          printf '%s\t%s\n' "$name" "$err" >> "$W/failed"
+          [ "$update_ok" -eq 1 ] || aborted=1
+          continue
+        fi
+      fi
+    fi
+    echo "$name" >> "$W/restored"
+    if [ -n "$iv" ] && [ "$iv" != "$ver" ]; then
+      echo "$name" >> "$W/changed"
+      log "$name came back as $iv instead of $ver"
     fi
   done <<EOT
-$missing
+$pending
 EOT
   return 0
 }
