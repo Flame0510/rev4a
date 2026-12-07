@@ -984,6 +984,7 @@ the container nor reaches Rev4a's logs; the parser (`lib/credentials/detect.ts`)
 profiles. The script ends each read with a marker (`store-ok` after the secret store, including an older database without the table; `digest-ok` as the last line): without them the answer for those providers is `present: null` (unknown), never "holds nothing". After a start, restart, create, recreate, update, edit, restore or rollback, `reapplyWhenReady` polls `/startupz` for up to
 10 minutes and then re-applies; a Gateway that never gets ready is recorded as `last_error` on each enabled
 assignment (only `last_error`: a row already delivered keeps `synced_at`; nothing is recorded if the container stopped while waiting).
+The Next.js server also runs a background credential retry timer (`lib/credentials/retry.ts`) for transient switch-on failures, with Gateway readiness checks and a six-attempt cap.
 
 **Planned:** encryption at rest, and the protected delivery mode.
 

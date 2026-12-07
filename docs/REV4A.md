@@ -14,6 +14,7 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 ## Unreleased
 
 - A GitHub credential on a busy agent is no longer reported as failed when OpenClaw applied it; agents that show this error clear it on the next start.
+- Credentials that failed to re-apply because an agent was slow after an update or restart are retried on their own (up to 6 times over about 80 minutes).
 
 ## 1.40.0 — OpenClaw 2026.12.3 with GPT-6.2 on ChatGPT subscriptions, CPU limits per agent, faster agent cards
 
