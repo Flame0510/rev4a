@@ -75,18 +75,22 @@ anyone keeping a list:
   retag of a pre-multi-arch `:latest` copies only amd64. On a Mac the native image arrives
   after the new 2026.9.9 build is downloaded (NEW BUILD) and the agent is recreated or updated.
 - `rev4a-packages-restore` is started by the entrypoint in the background just before
-  the gateway, which never waits for it. It puts the saved sources back, finds the
-  recorded packages dpkg no longer has, runs `apt-get update` and installs each one
-  (`name=version`; the bare `name` only when apt says that exact version is not
-  available), with the real
-  `apt-get`, the whole run (planning included) within 15 minutes. A plain restart finds
-  nothing missing and ends at once.
+  the gateway, which never waits for it. It puts the saved sources back and lists the
+  recorded packages dpkg does not have (an installed package, at any version, is left
+  alone). Before each install it checks again, accepting packages
+  already at their recorded version or newer, including dependencies pulled in earlier in
+  the run. It runs `apt-get update` once if an install is needed, then tries `name=version`
+  with the real `apt-get`. If apt cannot find the recorded version or refuses it because
+  it would downgrade installed packages, the script retries the bare `name`. After a
+  failed install, a package still counts as restored if dpkg shows the recorded version
+  or newer. The entire run is bounded to 15 minutes.
 - The restore writes back only paths under `/etc/apt/` and `/usr/share/keyrings/` plus the key files a saved source names; any other saved path is ignored with a log line. If a previous run was cut off mid-install it first runs `dpkg --configure -a`. A recording lock older than a minute is treated as stale.
 - The outcome is `/root/.rev4a/packages-status.json`:
   `{"at": <ms>, "state": "running"|"ok"|"partial"|"failed"|"nothing-to-do", "restored": [...],
-  "versionChanged": [...], "failed": [{"name", "error"}]}`. `restored` lists every
-  package installed again; `versionChanged` is the subset that came back in another
-  version.
+  "versionChanged": [...], "failed": [{"name", "error"}]}`. `restored` lists packages
+  reinstalled, or missing at the start and pulled in by an earlier install at the recorded
+  version or newer. apt exiting 0 while dpkg still lacks the package counts as failed. `versionChanged` lists
+  the subset whose installed version differs from the recorded version.
 
 Rev4a shows the outcome (phase 2): the agent panel's SYSTEM PACKAGES section lists the recorded packages and the last restore, and the daemon records a `packages_failed` alert (System page, Recent alerts) when a restore ends `failed` or `partial`. Both are read-only (`cat` of the two files in `/root/.rev4a/`); the image is unchanged.
 

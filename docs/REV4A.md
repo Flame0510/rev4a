@@ -13,6 +13,8 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
 ## Unreleased
 
+- Rebuilding an agent no longer leaves a package it installed with apt missing when the recorded version would downgrade a newer one already in the image; it is installed at the available version (shown as a version change). Takes effect for agents rebuilt on the new 2026.12.3 image build.
+
 ## 1.40.1 — Credentials on slow agents: no false GitHub errors, automatic retries
 
 - A GitHub credential switched on for a busy agent is no longer reported as failed when OpenClaw applied it: Rev4a now waits up to 60 seconds for OpenClaw, and when the answer is still lost it checks that the agent holds the saved token before calling it a success (BUG-62).
@@ -1144,21 +1146,29 @@ their existing `.last-version` matches.
   JSON, the entrypoint skips the defaults and logs why.
 - **Durable apt installs**, in the background just before the gateway (it never waits for
   apt): `rev4a-packages-restore` puts back the apt sources and keyrings saved under
-  `/root/.rev4a/apt/`, finds the packages of `/root/.rev4a/packages.txt` that dpkg no longer
-  has (a recreate, an OpenClaw update or a restore starts from a fresh container layer; a
-  plain restart keeps it and ends at once), runs `apt-get update` and installs each as
-  `name=version`, or as `name` when that version left the repository, with the real
-  `apt-get`; the whole run is bounded to 15 minutes, and the bare-name fallback happens only when apt says the exact version is not available (a lock or network error is a failure). The list is written by `rev4a-apt`, which stands in for
-  `apt-get` and `apt`: after a successful `install` it records the packages named on the
+  `/root/.rev4a/apt/` and checks `/root/.rev4a/packages.txt` against dpkg. A recreate,
+  an OpenClaw update or a restore starts from a fresh container layer. A restart keeps
+  the layer, so packages already at their recorded versions need no work. Before each
+  install, the script checks dpkg again in case an earlier install pulled in the package.
+  It counts a missing package that an earlier install pulled in, at the recorded version or
+  newer, as restored and reports any difference as a version change. An installed package
+  (at any version) is never upgraded or downgraded by the restore. For each missing package it runs `apt-get update`
+  once and tries `name=version` with the real `apt-get`. If the recorded version is
+  unavailable or apt refuses it because it would downgrade installed packages, it retries
+  with the bare `name`. Lock and network errors do not trigger the bare-name retry. If apt
+  fails and dpkg still has no installed version at or above the recorded one, the package
+  is reported as failed. The whole restore is bounded to 15 minutes.
+  `rev4a-apt` owns the recorded list and stands in for `apt-get` and `apt`. After a
+  successful `install` it records the packages named on the
   command line (not dependencies; not simulations or local `.deb` files) with their installed
   version, and saves the apt sources and keyrings that are not part of the image, plus the key files they name with `signed-by` / `Signed-By:` (absolute files outside `/root`; restored never overwriting); a
   successful `remove` or `purge` drops the entry. A recording failure is one stderr line and
   never changes the exit code. The result is `/root/.rev4a/packages-status.json`
   (`state`: `running` while it works, then `ok`, `partial`, `failed` or `nothing-to-do`; `restored`, `versionChanged`,
-  `failed`). Upgrade: an agent recreated onto this image has no list yet, so nothing happens
-  and what it installs from then on is recorded; packages installed before this image are
-  lost at that recreate, as before; offline, the packages are reported `failed` and the next
-  boot tries again; rolling back to an older image leaves the list on the volume, unused.
+  `failed`). Existing recorded lists work on the new 2026.12.3 image build. Agents from
+  images that predate `rev4a-apt` start recording after they first rebuild onto an image
+  with the recorder. A subsequent boot retries packages still missing. A rollback to a
+  build with durable apt uses the same files and the older restore behavior.
   Tools installed other than with apt (`npm -g`, `pip`, a binary) must live under `/root`
   (`/root/.local/bin` is on `PATH`); the agent rules say so.
 - **System packages (panel and alert)**: the agent panel has a SYSTEM PACKAGES section after RESOURCES: the list `rev4a-apt` recorded (name, version) and the last restore (a pill: *Restored*, *Nothing to restore*, *Restoring…*, *Partly restored* or *Failed*; how long ago; the packages reinstalled; those that came back at another version; each failed package with its error). It polls every 10 s while a restore runs, every 60 s otherwise. An agent whose image predates the recorder shows "This agent's image does not record system packages. Update the agent to get it."; a stopped one "Start the agent to see its system packages."; a paused or restarting one says so; a failed read says "Could not read the agent's packages" (never "not supported"). A `running` status older than 20 min is shown as "The last restore did not finish", and a failed entry named `*` (the restore script reporting that the run itself timed out) as "The restore did not finish: <error>", not as a package Read-only. The daemon also reads the status of every running agent 60 s after start and every 10 min, and records one `packages_failed` alert (Recent alerts on the System page, in red) per failed or partial restore run; a status older than 24 h before the daemon's start is not alerted. Recreate, update and restore jobs do not wait for the restore.
