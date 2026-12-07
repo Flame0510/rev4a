@@ -42,7 +42,9 @@ const stubs = {
   './vault': `
     const state = () => globalThis.__credentialDeliveryTest;
     export function getSecret(id) { return state().secrets?.[id] ?? { token: 'ghp_offline_test_secret' }; } // secret-ok: fixture
-    export function getProfile(id) { return { providerId: state().providers?.[id] ?? 'github-pat' }; }
+    export function getProfile(id) {
+      return { providerId: state().providers?.[id] ?? 'github-pat', label: state().labels?.[id] };
+    }
     export function markSynced(_id, status) { state().status = status; }
     export function markDesynced() { state().status = 'off'; }
   `,
@@ -70,8 +72,11 @@ const stubs = {
       else state().assignment = row;
       return true;
     }
-    export function removalRecordState(_current, _held, errors) {
-      return { enabled: false, pendingRemoval: errors.length > 0, ok: errors.length === 0, error: errors.join('; ') };
+    export function removalRecordState(existing, held, errors) {
+      if (!existing && (!held || errors.length === 0)) return null;
+      return errors.length
+        ? { enabled: false, pendingRemoval: true, ok: false, error: 'Removal failed: ' + errors.join('; ') }
+        : { enabled: false, ok: true };
     }
     export function setAssignmentError(_id, _name, error) { state().assignment.error = error; }
     export function supersedeSiblings(id, provider, name) {
@@ -153,6 +158,19 @@ const ambiguousMismatch = '[rev4a] Credentials not re-applied on agent-test: ano
 const refusedMismatch = '[rev4a] Credentials not repaired on agent-test: agent is busy, unavailable, or ownership could not be verified';
 const repairedMismatch = '[rev4a] Credentials repaired after a token mismatch: agent-test';
 const legacySupabaseCleanup = (call) => call.argv[0] === 'sh' && call.argv[2].startsWith('rm -f /root/.supabase/access-token ');
+const supabaseRemoval = (call) => call.argv.includes('rm') && call.argv.includes('SUPABASE_ACCESS_TOKEN');
+const deliveredAssignment = (id) => assignment(id, { syncedAt: 1, lastError: null });
+const replacementWarning = 'the agent holds “New Supabase credential” instead; only Rev4a’s setting was cleared';
+
+function switchOffRows(rows) {
+  reset();
+  state.providers = { old: 'supabase', replacement: 'supabase' };
+  state.labels = { replacement: 'New Supabase credential' };
+  state.status = 'active';
+  const assignments = new Map(rows.map((row) => [row.profileId, row]));
+  state.rows = new Map([['agent-test', assignments]]);
+  return assignments;
+}
 
 async function startupRepairLogs() {
   const { log, warn } = console;
@@ -328,6 +346,148 @@ try {
     assert.equal(result.status, 'error');
     assert.match(result.error, /reload could not be confirmed/);
     assert.equal(state.assignment.pendingRemoval, true);
+  });
+  await test('BUG-66 a: stale held switch-off preserves the delivered replacement (0 exec calls)', async () => {
+    const replacement = deliveredAssignment('replacement');
+    const rows = switchOffRows([replacement, assignment('old', { enabled: false, lastError: null })]);
+    const before = structuredClone(replacement);
+    const result = await d.disableAssignment('old', 'agent-test', { held: true });
+    assert.equal(state.calls.length, 0);
+    assert.deepEqual(result, { container: 'agent-test', status: 'ok', keptOther: true, warning: replacementWarning });
+    assert.equal(rows.get('old').enabled, false);
+    assert.equal(rows.get('old').ok, true);
+    assert.deepEqual(rows.get('replacement'), before);
+    assert.equal(state.status, 'active', 'no desync is recorded');
+  });
+  await test('BUG-66 b: stale held switch-off clears pending removal (0 exec calls)', async () => {
+    const rows = switchOffRows([
+      deliveredAssignment('replacement'), assignment('old', { enabled: false, pendingRemoval: true }),
+    ]);
+    const result = await d.disableAssignment('old', 'agent-test', { held: true });
+    assert.equal(state.calls.length, 0);
+    assert.equal(result.status, 'ok');
+    assert.equal(result.warning, replacementWarning);
+    assert.equal(rows.get('old').enabled, false);
+    assert.equal(rows.get('old').ok, true);
+    assert.equal(rows.get('old').pendingRemoval, false);
+    assert.equal(rows.get('old').lastError, null);
+  });
+  await test('BUG-66 c: BUG-37 held removal without a row still runs and records a failed removal', async () => {
+    for (const fail of [false, true]) {
+      const rows = switchOffRows([]);
+      const ordinary = state.onExec;
+      state.onExec = (call) => {
+        if (fail && supabaseRemoval(call)) throw new Error('fixture removal failure');
+        return ordinary(call);
+      };
+      const result = await d.disableAssignment('old', 'agent-test', { held: true });
+      assert.ok(state.calls.some(supabaseRemoval));
+      assert.equal(result.status, fail ? 'error' : 'ok');
+      if (fail) {
+        assert.equal(rows.get('old').enabled, false);
+        assert.equal(rows.get('old').pendingRemoval, true);
+      } else {
+        assert.equal(rows.has('old'), false);
+      }
+    }
+  });
+  await test('BUG-66 d: an undelivered sibling still allows held removal', async () => {
+    const rows = switchOffRows([assignment('replacement'), assignment('old', { enabled: false, lastError: null })]);
+    const result = await d.disableAssignment('old', 'agent-test', { held: true });
+    assert.equal(result.status, 'ok');
+    assert.ok(state.calls.some(supabaseRemoval));
+    assert.deepEqual(rows.get('replacement'), assignment('replacement'));
+  });
+  await test('BUG-66 e: a delivered sibling of a different provider still allows held removal', async () => {
+    switchOffRows([deliveredAssignment('replacement'), assignment('old', { enabled: false, lastError: null })]);
+    state.providers.replacement = 'notion';
+    const result = await d.disableAssignment('old', 'agent-test', { held: true });
+    assert.equal(result.status, 'ok');
+    assert.ok(state.calls.some(supabaseRemoval));
+  });
+  await test('BUG-66 f: queued held switch-off sees the replacement delivered under the lock (0 exec calls)', async () => {
+    const rows = switchOffRows([deliveredAssignment('old')]);
+    const entered = Promise.withResolvers();
+    const replace = Promise.withResolvers();
+    const holder = withAgentConfigLock('agent-test', async () => {
+      entered.resolve();
+      await replace.promise;
+      rows.set('replacement', deliveredAssignment('replacement'));
+      rows.set('old', assignment('old', { enabled: false, lastError: null }));
+    });
+    await entered.promise;
+    const change = d.disableAssignment('old', 'agent-test', { held: true });
+    let result;
+    try {
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(state.agentLists, 1, 'the switch-off reached its pre-lock check');
+      assert.equal(rows.has('replacement'), false);
+      assert.equal(state.calls.length, 0);
+    } finally {
+      replace.resolve();
+      await holder;
+      result = await change;
+    }
+    assert.equal(state.calls.length, 0);
+    assert.deepEqual(result, { container: 'agent-test', status: 'ok', keptOther: true, warning: replacementWarning });
+    assert.equal(rows.get('old').ok, true);
+    assert.deepEqual(rows.get('replacement'), deliveredAssignment('replacement'));
+  });
+  await test('BUG-66 g: ordinary switch-off of the delivered credential still removes it', async () => {
+    const rows = switchOffRows([deliveredAssignment('old')]);
+    const result = await d.disableAssignment('old', 'agent-test');
+    assert.deepEqual(result, { container: 'agent-test', status: 'ok' });
+    assert.ok(state.calls.some(supabaseRemoval));
+    assert.equal(rows.get('old').enabled, false);
+    assert.equal(rows.get('old').ok, true);
+  });
+  await test('BUG-66: a delivered sibling blocks removal without creating a row for the old credential', async () => {
+    for (const held of [true, undefined]) {
+      const rows = switchOffRows([deliveredAssignment('replacement')]);
+      state.labels = {};
+      const result = await d.disableAssignment('old', 'agent-test', { held });
+      assert.equal(state.calls.length, 0);
+      assert.equal(rows.has('old'), false);
+      assert.deepEqual(result, {
+        container: 'agent-test', status: 'ok', keptOther: true,
+        warning: 'the agent holds another credential of this service instead; only Rev4a’s setting was cleared',
+      });
+    }
+  });
+  await test('BUG-66: ordinary switch-off clears an enabled but undelivered row when a sibling is delivered', async () => {
+    const rows = switchOffRows([deliveredAssignment('replacement'), assignment('old')]);
+    const result = await d.disableAssignment('old', 'agent-test');
+    assert.equal(state.calls.length, 0);
+    assert.deepEqual(result, { container: 'agent-test', status: 'ok', keptOther: true, warning: replacementWarning });
+    assert.equal(rows.get('old').enabled, false);
+    assert.equal(rows.get('old').ok, true);
+  });
+  await test('BUG-66: a switch-off of a delivered row still removes it when a sibling also claims delivery', async () => {
+    // A lifecycle re-apply can record both as delivered; this row's token may be the one on the agent.
+    for (const held of [true, undefined]) {
+      const rows = switchOffRows([deliveredAssignment('replacement'), deliveredAssignment('old')]);
+      const result = await d.disableAssignment('old', 'agent-test', { held });
+      assert.equal(result.status, 'ok');
+      assert.equal(result.keptOther, undefined);
+      assert.ok(state.calls.some(supabaseRemoval), 'native removal runs');
+      assert.equal(rows.get('old').enabled, false);
+    }
+  });
+  await test('BUG-66: a held switch-off of an enabled but undelivered row still removes it', async () => {
+    // Its switch-on may have timed out after landing; the page saw it on the agent.
+    const rows = switchOffRows([deliveredAssignment('replacement'), assignment('old')]);
+    const result = await d.disableAssignment('old', 'agent-test', { held: true });
+    assert.equal(result.keptOther, undefined);
+    assert.ok(state.calls.some(supabaseRemoval), 'native removal runs');
+    assert.equal(rows.get('old').enabled, false);
+  });
+  await test('BUG-66: a failed write of the kept-other switch-off is an error, not ok', async () => {
+    switchOffRows([deliveredAssignment('replacement'), assignment('old', { enabled: false, pendingRemoval: true })]);
+    state.failRecord = true;
+    const result = await d.disableAssignment('old', 'agent-test', { held: true });
+    assert.equal(result.status, 'error');
+    assert.match(result.error, /fixture persistence error/);
+    assert.equal(state.calls.length, 0);
   });
   await test('queued enable and disable wait beyond the removed budget and execute only after lock release', async () => {
     for (const holdMs of [269999, 270000, 270001]) for (const disable of [false, true]) {

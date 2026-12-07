@@ -56,6 +56,8 @@ export interface SyncResult {
   skipped?: boolean;
   /** The switch worked, but a leftover of an earlier release could not be removed. */
   warning?: string;
+  /** Switch-off only: another credential of the same provider is delivered on the agent, so nothing was removed. */
+  keptOther?: boolean;
 }
 
 // ── Container discovery ────────────────────────────────────────────────────
@@ -538,18 +540,26 @@ async function deliverEnabledAssignment(
     : { container: name, status: 'ok' };
 }
 
+/** Read under the agent lock. A failed switch-on may have left the previous secret in place. */
+function findDeliveredSibling(name: string, profileId: string, providerId: string) {
+  for (const assignment of listLiveForAgent(name)) {
+    if (assignment.profileId === profileId || !assignment.enabled || assignment.syncedAt == null) continue;
+    const profile = getProfile(assignment.profileId);
+    if (profile?.providerId === providerId) return profile;
+  }
+  return null;
+}
+
 /**
- * Switch a credential off for one agent. The native removal runs only when this row is
- * enabled or still pending a removal: a sibling that another profile replaced shares the
- * same environment names, and removing them would wipe the active credential. Every step is
- * tried; if any fails the row stays in "removal pending" (kept, retried at re-apply, blocks
- * deleting the credential). Anything an earlier release wrote is removed too. Never throws.
+ * Switch a credential off for one agent. A delivered sibling owns the provider's shared
+ * entries, so only the assignment is cleared. Otherwise the native removal tries each step
+ * and leaves a pending removal on failure for the next re-apply.
  */
 export async function disableAssignment(
   profileId: string,
   container: string,
-  // `held`: the Credentials page saw this profile's token in the container (the container is the
-  // source of truth), so the removal runs even when Rev4a has no enabled row for it.
+  // `held`: the page saw this profile in the container. Allow removal without an enabled row
+  // if the latest assignments show no delivered sibling of the same provider.
   // `intentOnly`: clear only Rev4a's own setting (enabled = false), touch nothing in the container.
   // It is for a row whose agent holds ANOTHER credential of the same provider: a provider-wide
   // removal would delete that other credential.
@@ -576,16 +586,22 @@ export async function disableAssignment(
 
   return serialized(name, async (): Promise<SyncResult> => {
     const existing = getAssignment(profileId, name);
-    // Replaced by another profile of the same provider: nothing of its own is on the agent.
-    if (existing && !needsNativeRemoval(existing) && !opts.held) return { container: name, status: 'ok' };
-    // Switched on but never delivered (its enable failed) while a sibling of the same provider
-    // is delivered here: the environment names on the agent are the sibling's, leave them.
-    if (!opts.held && existing && existing.enabled && !existing.pendingRemoval && existing.syncedAt == null
-      && listLiveForAgent(name).some((o) => o.profileId !== profileId && o.enabled && o.syncedAt != null
-        && getProfile(o.profileId)?.providerId === profile.providerId)) {
-      try { recordAssignment(profileId, name, { enabled: false, ok: true }); } catch { /* keep the result */ }
-      return { container: name, status: 'ok' };
+    // A row that is itself switched on may hold the agent's entries, so it is removed as before even
+    // when a sibling also claims delivery: when it is recorded as delivered (a lifecycle re-apply can
+    // deliver both), or when the page saw it on the agent (a switch-on that timed out after landing).
+    // A switch-off must not leave its token there (e.g. revoking a leaked token). A replaced row is
+    // never enabled (supersedeSiblings), so a stale page's `held` cannot reach the removal.
+    const selfMayHold = !!existing && existing.enabled && (existing.syncedAt != null || opts.held === true);
+    const sibling = selfMayHold ? null : findDeliveredSibling(name, profileId, profile.providerId);
+    if (sibling) {
+      if (existing) {
+        try { recordAssignment(profileId, name, { enabled: false, ok: true }, { updateOnly: true }); }
+        catch (e) { return { container: name, status: 'error', error: (e as Error).message }; }
+      }
+      const label = sibling.label ? `“${sibling.label}”` : 'another credential of this service';
+      return { container: name, status: 'ok', keptOther: true, warning: `the agent holds ${label} instead; only Rev4a’s setting was cleared` };
     }
+    if (existing && !needsNativeRemoval(existing) && !opts.held) return { container: name, status: 'ok' };
 
     const exec = execFor(name);
     let errors: string[] = [];
@@ -614,11 +630,8 @@ export async function disableAssignment(
 
 /** Retry a pending removal under the agent's config lock. Returns whether it cleared. */
 async function retryPendingRemoval(name: string, profileId: string, providerId: string): Promise<boolean> {
-  // Only a delivered sibling owns the entries. A failed switch-on may have left our secret there.
-  const takenOver = listLiveForAgent(name).some((o) => o.enabled && o.syncedAt != null && o.profileId !== profileId
-    && getProfile(o.profileId)?.providerId === providerId);
   let errors: string[] = [];
-  if (!takenOver) {
+  if (!findDeliveredSibling(name, profileId, providerId)) {
     const exec = execFor(name);
     errors = await applyDisable(exec, providerId, secretValues(profileId));
     if (!errors.length) await cleanLegacy(exec, providerId);

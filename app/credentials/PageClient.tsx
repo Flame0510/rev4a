@@ -372,7 +372,7 @@ export default function CredentialsPageClient() {
           : { agent: container, enabled: false, mode: 'env', held: held ?? false, ...(intentOnly ? { intentOnly: true } : {}) }),
       });
       const json = await readMutation<{
-        results?: { container: string; status: string; error?: string; warning?: string }[];
+        results?: { container: string; status: string; error?: string; warning?: string; keptOther?: boolean }[];
         agents?: { container: string; assignment: CredentialAssignment | null }[];
       }>(res);
       const result = json.results?.[0];
@@ -382,7 +382,8 @@ export default function CredentialsPageClient() {
       if (result?.status === 'ok') {
         // The server confirmed the change: the container now holds this credential (on) or none (off).
         // An intent-only clear changed nothing in the container: detect will say what it holds.
-        if (!intentOnly) applyMatchLocally(profile, container, enable);
+        // `keptOther`: the agent holds another credential of this provider, nothing was removed.
+        if (!intentOnly && !result.keptOther) applyMatchLocally(profile, container, enable);
         const done = forget ? `Forgot ${label}` : enable ? `Switched on for ${label}` : `Switched off for ${label}`;
         showToast(result.warning ? `${done} — ${result.warning}` : done);
       } else {
