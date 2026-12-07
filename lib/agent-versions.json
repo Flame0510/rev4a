@@ -4,7 +4,7 @@
   "supported": [
     {
       "version": "2026.12.3",
-      "imageRevision": "1fc6653",
+      "imageRevision": "c9b1d01",
       "modelInput": ["text", "image", "audio", "video"]
     },
     {
