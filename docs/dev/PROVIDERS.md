@@ -344,6 +344,27 @@ skill's `neutralize-backup.mjs` already removes the provider `apiKey` and identi
 
 ---
 
+## GitHub credential delivery
+
+When switching on or re-applying a GitHub PAT, Rev4a writes a one-use secret
+handoff with `secrets.store.set` and binds it with `tools.github.configure`.
+Each RPC has a 60-second client timeout and a 90-second host exec timeout.
+The SDK receives the PAT on stdin. The compatibility path for older OpenClaw
+versions passes the same timeout to the Gateway CLI.
+
+Rev4a reads `agents.entries.main.tools.github.profileId` from `openclaw.json`
+before writing the handoff. If the configure call fails, it checks that field
+up to three times over about 10 seconds. A new profile ID confirms that OpenClaw
+applied the identity and consumed the handoff. When the first read fails, no late success is ever claimed (an existing identity would look new). Without that confirmation, Rev4a
+attempts to remove the handoff and reports the redacted error.
+
+After startup sync, Rev4a retries enabled GitHub assignments with the previous
+`failed — command output hidden` error, using the existing timeout repair's
+per-agent queue and one-candidate-per-provider rule. The repair skips busy or
+unavailable agents. A successful retry clears the stored error. A failed retry
+records the new error for the operator and ends the automatic startup repair
+for that failure.
+
 ## Subscriptions
 
 ChatGPT sign-in stays in the agent's volume. Rev4a reads OpenClaw's

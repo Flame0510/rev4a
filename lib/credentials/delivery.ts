@@ -45,6 +45,7 @@ import {
 
 /** Containers written to at once. Writes are heavier than reads, so lower. */
 const AGENT_WRITE_CONCURRENCY = 4;
+const GITHUB_STARTUP_RETRY_FAILURE_PREFIX = 'GitHub credential re-apply failed. ';
 
 export interface SyncResult {
   container: string;
@@ -348,13 +349,13 @@ const STALE_ENV_ENTRIES: Record<string, readonly string[]> = {
 };
 
 /** Deliver one provider, including the two the secret store cannot carry (see managed.ts). */
-async function applyEnable(exec: NativeExec, providerId: string, secret: Record<string, string>): Promise<void> {
+async function applyEnable(exec: NativeExec, name: string, providerId: string, secret: Record<string, string>): Promise<void> {
   if (providerId === 'github-pat') {
     const token = (secret.token ?? '').trim();
     if (!token) throw new Error('Missing token in the stored credential');
     await runEnable(exec, providerId, secret); // switch the bundled github skill on
     await removeStoreEntries(exec, STALE_ENV_ENTRIES['github-pat']);
-    await githubEnable(exec, token);
+    await githubEnable(exec, token, name);
     return;
   }
   if (providerId === 'vercel') {
@@ -477,15 +478,22 @@ export async function enableAssignment(
 }
 
 /** Deliver and record a switch-on under the agent's config lock. */
-async function deliverEnabledAssignment(name: string, profileId: string, providerId: string, mode: AssignmentMode): Promise<SyncResult> {
+async function deliverEnabledAssignment(
+  name: string,
+  profileId: string,
+  providerId: string,
+  mode: AssignmentMode,
+  opts: { retryingLegacyGithubError?: boolean } = {},
+): Promise<SyncResult> {
   const exec = execFor(name);
   try {
-    await applyEnable(exec, providerId, getSecret(profileId));
+    await applyEnable(exec, name, providerId, getSecret(profileId));
   } catch (e) {
-    const error = (e as Error).message;
+    const message = (e as Error).message;
+    const error = opts.retryingLegacyGithubError ? GITHUB_STARTUP_RETRY_FAILURE_PREFIX + message : message;
     // An unsupported version refused delivery before writing anything. Preserve any
-    // previous assignment, and do not invent an enabled row for a new one.
-    if (!(e instanceof UnsupportedNativeVersionError)) {
+    // previous assignment, except when recording the repair of an existing enabled row.
+    if (!(e instanceof UnsupportedNativeVersionError) || opts.retryingLegacyGithubError) {
       try { recordAssignment(profileId, name, { enabled: true, mode, ok: false, error }); } catch { /* keep the delivery result */ }
     }
     try { markSynced(profileId, 'error'); } catch { /* keep the delivery result */ }
@@ -623,7 +631,7 @@ export async function reapplyAssignments(container: string): Promise<void> {
         if (!profile || !nativeProvider(profile.providerId)) return;
         if (a.enabled) {
           if (a.mode !== 'env') return;
-          await applyEnable(execFor(name), profile.providerId, getSecret(a.profileId));
+          await applyEnable(execFor(name), name, profile.providerId, getSecret(a.profileId));
           recordAssignment(a.profileId, name, { enabled: true, mode: a.mode, ok: true });
           return;
         }
@@ -650,7 +658,10 @@ interface CredentialStartupRepairs {
   pendingRemovals: CredentialAssignment[];
 }
 
-/** Group only rows affected by the two known startup-repair cases. */
+const CREDENTIAL_EXEC_TIMEOUT = /timed out or was killed|exit 137/i;
+const LEGACY_GITHUB_DELIVERY_ERROR = /^(?:docker exec [^\s:]+: )?failed — command output hidden$/;
+
+/** Group only rows affected by known startup-repair cases. */
 export function selectCredentialStartupRepairs(
   assignments: readonly CredentialAssignment[],
   providerOf: (profileId: string) => string | undefined,
@@ -658,8 +669,11 @@ export function selectCredentialStartupRepairs(
   const byAgent = new Map<string, CredentialStartupRepairs>();
   for (const a of assignments) {
     const error = a.lastError ?? '';
+    // The old GitHub error gets one repair, even if its new error contains a retry marker.
+    if (error.startsWith(GITHUB_STARTUP_RETRY_FAILURE_PREFIX) && providerOf(a.profileId) === 'github-pat') continue;
     let kind: keyof CredentialStartupRepairs;
-    if (a.enabled && /timed out or was killed|exit 137/i.test(error)) kind = 'timedOut';
+    if (a.enabled && (CREDENTIAL_EXEC_TIMEOUT.test(error)
+      || (LEGACY_GITHUB_DELIVERY_ERROR.test(error) && providerOf(a.profileId) === 'github-pat'))) kind = 'timedOut';
     else {
       if (!TOKEN_MISMATCH.test(error) || !needsNativeRemoval(a)) continue;
       const provider = providerOf(a.profileId);
@@ -689,9 +703,9 @@ export function selectUnambiguousCredentialEnables(
   return rows.filter((a) => perProvider.get(providerOf(a.profileId)) === 1);
 }
 
-type MismatchRepairOutcome = 'repaired' | 'failed' | 'skipped';
+type StartupRepairOutcome = 'repaired' | 'failed' | 'skipped';
 
-async function withMismatchRepairLock(name: string, repair: () => Promise<MismatchRepairOutcome>): Promise<MismatchRepairOutcome> {
+async function withStartupRepairLock(name: string, repair: () => Promise<StartupRepairOutcome>): Promise<StartupRepairOutcome> {
   const refused = async () => {
     if (!(await agentWriteRefusal(name, { requireKnownOwnership: true }))) return false;
     console.warn(`[rev4a] Credentials not repaired on ${name}: agent is busy, unavailable, or ownership could not be verified`);
@@ -704,8 +718,8 @@ async function withMismatchRepairLock(name: string, repair: () => Promise<Mismat
   });
 }
 
-async function repairMismatchedRemoval(name: string, profileId: string): Promise<MismatchRepairOutcome> {
-  return withMismatchRepairLock(name, async () => {
+async function repairMismatchedRemoval(name: string, profileId: string): Promise<StartupRepairOutcome> {
+  return withStartupRepairLock(name, async () => {
     // A switch or lifecycle retry may have resolved this while startup waited for the lock.
     const a = getAssignment(profileId, name);
     if (!a || a.enabled || !a.pendingRemoval || !TOKEN_MISMATCH.test(a.lastError ?? '')) return 'skipped';
@@ -729,8 +743,8 @@ async function repairMismatchedRemoval(name: string, profileId: string): Promise
   });
 }
 
-async function repairMismatchedEnable(name: string, profileId: string): Promise<MismatchRepairOutcome> {
-  return withMismatchRepairLock(name, async () => {
+async function repairMismatchedEnable(name: string, profileId: string): Promise<StartupRepairOutcome> {
+  return withStartupRepairLock(name, async () => {
     const a = getAssignment(profileId, name);
     if (!a?.enabled || !TOKEN_MISMATCH.test(a.lastError ?? '')) return 'skipped';
     const profile = getProfile(profileId);
@@ -750,8 +764,29 @@ async function repairMismatchedEnable(name: string, profileId: string): Promise<
   });
 }
 
+async function repairLegacyGithubError(name: string, profileId: string): Promise<StartupRepairOutcome> {
+  return withStartupRepairLock(name, async () => {
+    const a = getAssignment(profileId, name);
+    if (!a?.enabled || !LEGACY_GITHUB_DELIVERY_ERROR.test(a.lastError ?? '')) return 'skipped';
+    if (a.mode !== 'env' || getProfile(profileId)?.providerId !== 'github-pat') return 'failed';
+    const ambiguous = listLiveForAgent(name).some((sibling) => {
+      if (!sibling.enabled || sibling.profileId === profileId) return false;
+      const error = sibling.lastError ?? '';
+      return !error.startsWith(GITHUB_STARTUP_RETRY_FAILURE_PREFIX)
+        && (CREDENTIAL_EXEC_TIMEOUT.test(error) || LEGACY_GITHUB_DELIVERY_ERROR.test(error))
+        && getProfile(sibling.profileId)?.providerId === 'github-pat';
+    });
+    if (ambiguous) {
+      console.warn(`[rev4a] Credentials not re-applied on ${name}: two credentials of the same service timed out; switch on the one to keep in Credentials`);
+      return 'skipped';
+    }
+    const result = await deliverEnabledAssignment(name, profileId, 'github-pat', a.mode, { retryingLegacyGithubError: true });
+    return result.status === 'ok' && getAssignment(profileId, name)?.lastError === null ? 'repaired' : 'failed';
+  });
+}
+
 /**
- * Repair assignments affected by the old 30-second exec kill or a rotated Gateway token.
+ * Repair assignments affected by a slow command or a rotated Gateway token.
  * Runs in the background after startup sync. Stopped agents are already retried by
  * reapplyWhenReady at their next start. Success clears last_error or the pending mark.
  */
@@ -813,17 +848,24 @@ export async function repairCredentialTimeoutsAtStartup(): Promise<void> {
 
 async function repairTimedOutCredentials(container: string, affected: readonly CredentialAssignment[]): Promise<void> {
   try {
-    // Only the switch-on that timed out, through the same path as the Switch: on success it
+    // Only the affected switch-on, through the same delivery as the Switch: on success it
     // supersedes the other credential of that provider, so the agent ends with exactly the
-    // one the user chose (a full re-apply would deliver both, in table order). A switch-off
-    // made meanwhile is respected (onlyIfEnabled).
+    // one the user chose (a full re-apply would deliver both, in table order).
     let failed = false;
+    let repaired = false;
     for (const a of affected) {
-      const r = await enableAssignment(a.profileId, container, a.mode, { onlyIfEnabled: true });
-      if (r.status === 'error') failed = true;
+      if (LEGACY_GITHUB_DELIVERY_ERROR.test(a.lastError ?? '')) {
+        const outcome = await repairLegacyGithubError(container, a.profileId);
+        if (outcome === 'failed') failed = true;
+        if (outcome === 'repaired') repaired = true;
+      } else {
+        const r = await enableAssignment(a.profileId, container, a.mode, { onlyIfEnabled: true });
+        if (r.status === 'error') failed = true;
+        else repaired = true;
+      }
     }
     if (failed) console.warn(`[rev4a] Credentials re-apply after a timeout failed: ${container}`);
-    else console.log(`[rev4a] Credentials re-applied after a timeout: ${container}`);
+    else if (repaired) console.log(`[rev4a] Credentials re-applied after a timeout: ${container}`);
   } catch {
     // No exception text: it may originate from the vault or an agent command.
     console.warn(`[rev4a] Credentials re-apply after a timeout failed: ${container}`);
