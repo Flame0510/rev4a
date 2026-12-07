@@ -40,6 +40,11 @@ function test(name, fn) {
 }
 
 const TOKEN = 'ghp_SECRETVALUE1234567890';
+const AGENT = 'agent-test';
+const CONFIG_ARGV = ['cat', '/root/.openclaw/openclaw.json'];
+const enableGithub = (exec, token = TOKEN) => m.githubEnable(exec, token, AGENT);
+const configReads = (exec) => exec.calls.filter(({ argv }) => argv[0] === 'cat');
+const rpcCalls = (exec) => exec.calls.filter(({ input }) => input !== undefined);
 
 function fakeExec(onCall = () => '') {
   const calls = [];
@@ -99,10 +104,10 @@ test('GitHub continues to managed RPCs after a timed-out skill patch is confirme
   const exec = raw;
   await n.runEnable(exec, 'github-pat', { token: TOKEN });
   await m.removeStoreEntries(exec, ['GH_TOKEN', 'GITHUB_TOKEN']);
-  await m.githubEnable(exec, TOKEN);
-  const rpcCalls = raw.calls.filter((c) => c.input?.includes('"method"'));
-  assert.deepEqual(rpcCalls.map((c) => JSON.parse(c.input).method), ['secrets.store.set', 'tools.github.configure']);
-  assert.ok(rpcCalls.every((c) => (c.opts?.timeoutMs ?? n.NATIVE_TIMEOUT_MS) === 30000), 'managed RPCs keep their existing deadline');
+  await enableGithub(exec);
+  const methods = raw.calls.filter((c) => c.input?.includes('"method"'));
+  assert.deepEqual(methods.map((c) => JSON.parse(c.input).method), ['secrets.store.set', 'tools.github.configure']);
+  assert.ok(methods.every((c) => c.opts?.timeoutMs === 90000), 'both managed RPCs have the longer deadline');
   assertNoTokenInExec(raw.calls);
   assert.equal(clock, 175000);
 });
@@ -116,30 +121,34 @@ test('an unconfirmed skill patch stops before the GitHub handoff is written', as
   });
   await assert.rejects((async () => {
     await n.runEnable(raw, 'github-pat', { token: TOKEN });
-    await m.githubEnable(raw, TOKEN);
+    await enableGithub(raw);
   })(), { message: n.CONFIG_PATCH_PENDING_ERROR });
   assert.ok(!raw.calls.some((c) => c.input?.includes('"method"')));
 });
 
 test('github enable: no argv/env carries the token; RPC payloads travel only on stdin', async () => {
   const exec = fakeExec();
-  await m.githubEnable(exec, TOKEN);
-  assert.equal(exec.calls.length, 2);
+  await enableGithub(exec);
+  assert.equal(exec.calls.length, 3);
+  assert.deepEqual(exec.calls[0].argv, CONFIG_ARGV);
+  assert.equal(exec.calls[0].opts.timeoutMs, 5000);
   assertNoTokenInExec(exec.calls);
-  const { argv, input } = exec.calls[0];
+  const [storeCall, configureCall] = rpcCalls(exec);
+  const { argv, input } = storeCall;
   assert.deepEqual(argv.slice(0, 2), ['sh', '-c']);
   assert.ok(argv[2].startsWith(gw.GATEWAY_TOKEN_SNIPPET + '; '), 'token resolved before the RPCs');
   assert.match(argv[2], /export OPENCLAW_GATEWAY_URL=ws:\/\/127\.0\.0\.1:3000/);
   assert.ok(argv[2].includes('cd "$(dirname "$(readlink -f "$(command -v openclaw)")")"'), 'resolve global package cwd');
   assert.match(argv[2], /exec node --input-type=module -e "\$1" openclaw$/);
-  assert.deepEqual(exec.calls[1].argv, argv, 'both RPCs share the stdin helper');
+  assert.deepEqual(configureCall.argv, argv, 'both RPCs share the stdin helper');
+  assert.match(argv[4], /timeout: '60000'/);
   const store = JSON.parse(input);
   assert.match(store.params.name, /^github-setup-[a-f0-9]{32}$/);
   assert.match(store.marker, /^REV4A_GITHUB_SDK_UNAVAILABLE_[a-f0-9]{32}$/);
   assert.deepEqual(store, { method: 'secrets.store.set', marker: store.marker, params: {
     name: store.params.name, value: TOKEN, kind: 'secret', allowedHosts: [],
   } });
-  const conf = JSON.parse(exec.calls[1].input);
+  const conf = JSON.parse(configureCall.input);
   assert.notEqual(conf.marker, store.marker, 'a fresh marker per call');
   assert.deepEqual(conf, { method: 'tools.github.configure', marker: conf.marker, params: {
     scope: 'agent', agentId: 'main', mode: 'managed', secretName: store.params.name,
@@ -150,7 +159,7 @@ test('github enable: no argv/env carries the token; RPC payloads travel only on 
   assert.equal(result.status, 0, result.stderr);
   const { marker: _m, ...sent } = store;
   assert.deepEqual(JSON.parse(result.stdout), { ...sent, opts: {
-    url: 'ws://127.0.0.1:3000', token: 'test-gateway-token', timeout: '15000', json: true,
+    url: 'ws://127.0.0.1:3000', token: 'test-gateway-token', timeout: '60000', json: true,
   } });
 });
 
@@ -191,34 +200,119 @@ test('vercelConfig carries currentTeam only when a team was found', () => {
 
 test('store and configure failures remove the handoff and redact even JSON-escaped tokens', async () => {
   const token = TOKEN + '"\\\n';
-  for (const failedCall of [1, 2]) {
-    const exec = fakeExec((call, n) => {
-      if (n === failedCall) throw new Error(`RPC refused ${token} ${JSON.stringify(token)}`);
+  for (const failedMethod of ['secrets.store.set', 'tools.github.configure']) {
+    const exec = fakeExec(({ argv, input }) => {
+      if (argv[0] === 'cat') return '{}'; // readable config, no identity: the re-check runs
+      if (input && JSON.parse(input).method === failedMethod) throw new Error(`RPC refused ${token} ${JSON.stringify(token)}`);
       return '';
     });
-    await assert.rejects(m.githubEnable(exec, token), (e) => {
+    await assert.rejects(enableGithub(exec, token), (e) => {
       assert.match(e.message, /RPC refused/);
       assert.ok(!e.message.includes(TOKEN), 'token leaked in the error');
       return true;
     });
     assertNoTokenInExec(exec.calls, TOKEN);
-    assert.equal(exec.calls.length, failedCall + 1);
-    const name = JSON.parse(exec.calls[0].input).params.name;
+    assert.equal(configReads(exec).length, failedMethod === 'secrets.store.set' ? 1 : 4);
+    const name = JSON.parse(rpcCalls(exec)[0].input).params.name;
     assert.deepEqual(exec.calls.at(-1).argv, gw.gatewayCliArgv(['secrets', 'store', 'rm', '--yes', name]));
   }
 });
 
 test('a failing handoff cleanup does not hide or unredact the enable error', async () => {
-  const exec = fakeExec((call) => { throw new Error(`${call.input ? 'gateway refused' : 'cleanup failed'} ${TOKEN}`); });
-  await assert.rejects(m.githubEnable(exec, TOKEN), (e) => {
+  const exec = fakeExec((call) => {
+    if (call.argv[0] === 'cat') return '{}';
+    throw new Error(`${call.input ? 'gateway refused' : 'cleanup failed'} ${TOKEN}`);
+  });
+  await assert.rejects(enableGithub(exec), (e) => {
     assert.match(e.message, /gateway refused/);
     assert.ok(!e.message.includes(TOKEN));
     assert.ok(!e.message.includes('cleanup failed'));
     return true;
   });
-  assert.equal(exec.calls.length, 2);
+  assert.equal(exec.calls.length, 3);
   assertNoTokenInExec(exec.calls);
 });
+
+const profileConfig = (profileId) => JSON.stringify({
+  agents: { entries: { main: { tools: { github: { profileId } } } } },
+});
+const OLD_PROFILE = 'ghp_' + 'a'.repeat(32);
+const NEW_PROFILE = 'ghp_' + 'b'.repeat(32);
+
+function failedConfigure(reads) {
+  let index = 0;
+  return fakeExec(({ argv, input }) => {
+    if (argv[0] === 'cat') {
+      const read = reads[index++];
+      if (read instanceof Error) throw read;
+      return read;
+    }
+    if (input && JSON.parse(input).method === 'tools.github.configure') {
+      throw new Error(`Configure client failed: ${TOKEN}`);
+    }
+    return '';
+  });
+}
+
+test('configure client failure recovers a changed profile, including when there was no previous profile', async () => {
+  const log = console.log;
+  const lines = [];
+  console.log = (line, ...args) => {
+    if (String(line).startsWith('[credentials] GitHub identity applied')) lines.push([line, ...args]);
+    else log(line, ...args);
+  };
+  try {
+    const existing = failedConfigure([profileConfig(OLD_PROFILE), profileConfig(OLD_PROFILE), '{}', profileConfig(NEW_PROFILE)]);
+    const missing = failedConfigure([profileConfig(undefined), profileConfig(NEW_PROFILE)]);
+    await Promise.all([enableGithub(existing), enableGithub(missing)]);
+    for (const [exec, count] of [[existing, 4], [missing, 2]]) {
+      assert.equal(configReads(exec).length, count);
+      assert.equal(exec.calls.length, count + 2, 'no handoff removal after a confirmed write');
+      assertNoTokenInExec(exec.calls);
+    }
+    const expected = `[credentials] GitHub identity applied on ${AGENT} after a slow Gateway answer`;
+    assert.deepEqual(lines, [[expected], [expected]]);
+    assert.ok(!JSON.stringify(lines).includes(TOKEN));
+  } finally { console.log = log; }
+});
+
+test('a profile id OpenClaw could not have written never confirms success', async () => {
+  for (const bad of [' ', '../invalid', 'x'.repeat(81)]) {
+    const exec = failedConfigure([profileConfig(OLD_PROFILE), profileConfig(bad), profileConfig(bad), profileConfig(bad)]);
+    await assert.rejects(enableGithub(exec), { message: 'Configure client failed: ***' });
+    const name = JSON.parse(rpcCalls(exec)[0].input).params.name;
+    assert.deepEqual(exec.calls.at(-1).argv, gw.gatewayCliArgv(['secrets', 'store', 'rm', '--yes', name]));
+  }
+});
+
+test('configure client failure is never recovered when the config was unreadable before the call', async () => {
+  // An existing identity would look new without a baseline: the failure must stand.
+  const exec = failedConfigure([new Error(`Read failed: ${TOKEN}`), profileConfig(NEW_PROFILE)]);
+  await assert.rejects(enableGithub(exec), { message: 'Configure client failed: ***' });
+  assert.equal(configReads(exec).length, 1, 'no re-check without a baseline');
+  const name = JSON.parse(rpcCalls(exec)[0].input).params.name;
+  assert.deepEqual(exec.calls.at(-1).argv, gw.gatewayCliArgv(['secrets', 'store', 'rm', '--yes', name]));
+  assertNoTokenInExec(exec.calls);
+});
+
+for (const [reason, after] of [
+  ['the profile is unchanged', profileConfig(OLD_PROFILE)],
+  ['the config is unreadable', new Error(`Read failed: ${TOKEN}`)],
+]) {
+  test(`configure client failure removes the handoff when ${reason}`, async () => {
+    const exec = failedConfigure([profileConfig(OLD_PROFILE), after, after, after]);
+    await assert.rejects(enableGithub(exec), { message: 'Configure client failed: ***' });
+    const reads = configReads(exec);
+    assert.equal(reads.length, 4);
+    for (const { argv, opts } of reads) {
+      assert.deepEqual(argv, CONFIG_ARGV);
+      assert.ok(opts.timeoutMs > 0 && opts.timeoutMs <= 5000);
+    }
+    const name = JSON.parse(rpcCalls(exec)[0].input).params.name;
+    assert.deepEqual(exec.calls.at(-1).argv, gw.gatewayCliArgv(['secrets', 'store', 'rm', '--yes', name]));
+    assertNoTokenInExec(exec.calls);
+  });
+}
 
 test('SDK import unavailability selects legacy fallback with one token-free warning per enable', async () => {
   const originalWarn = console.warn;
@@ -233,6 +327,7 @@ test('SDK import unavailability selects legacy fallback with one token-free warn
       const children = [];
       const before = warnings.length;
       const exec = fakeExec((call) => {
+        if (call.argv[0] === 'cat') return '{}';
         assert.ok(call.input, 'no cleanup on successful fallback');
         const legacy = call.argv[4].includes('spawnSync');
         const result = runRpcScript(call.argv[4], call.input, sdk, legacy ? `
@@ -244,36 +339,39 @@ test('SDK import unavailability selects legacy fallback with one token-free warn
         if (legacy) children.push(JSON.parse(result.stdout));
         return result.stdout;
       });
-      await m.githubEnable(exec, TOKEN);
-      assert.equal(exec.calls.length, 3, 'probe once, then two legacy calls');
+      await enableGithub(exec);
+      const calls = rpcCalls(exec);
+      assert.equal(calls.length, 3, 'probe once, then two legacy calls');
+      assert.ok(calls.every((c) => c.opts?.timeoutMs === 90000), 'SDK probe and both legacy RPCs have the longer deadline');
       assert.equal(warnings.length, before + 1);
       assert.match(warnings.at(-1), /legacy argv fallback/);
       assert.ok(!warnings.at(-1).includes(TOKEN));
       assertNoTokenInExec(exec.calls);
-      assert.equal(exec.calls[0].input, exec.calls[1].input, 'same store payload retried');
+      assert.equal(calls[0].input, calls[1].input, 'same store payload retried');
       assert.equal(children.length, 2);
       for (const [i, child] of children.entries()) {
-        const payload = JSON.parse(exec.calls[i + 1].input);
-        assert.deepEqual(child.args, ['gateway', 'call', payload.method, '--params', JSON.stringify(payload.params)]);
+        const payload = JSON.parse(calls[i + 1].input);
+        assert.deepEqual(child.args, ['gateway', 'call', payload.method, '--params', JSON.stringify(payload.params), '--timeout', '60000']);
         assert.equal(child.command, 'openclaw');
         assert.deepEqual(child.opts.stdio, ['ignore', 'ignore', 'inherit']);
         assert.ok(!JSON.stringify(child.env).includes(TOKEN), 'fallback never puts PAT in env');
       }
     }
     const exec = fakeExec((call, n) => {
-      if (n === 1) return JSON.parse(call.input).marker;
-      if (n === 3) throw new Error(`legacy configure failed ${TOKEN}`);
+      if (call.argv[0] === 'cat') return '{}'; // readable config, no identity
+      if (n === 2) return JSON.parse(call.input).marker;
+      if (n === 4) throw new Error(`legacy configure failed ${TOKEN}`);
       return '';
     });
     const before = warnings.length;
-    await assert.rejects(m.githubEnable(exec, TOKEN), (e) => {
+    await assert.rejects(enableGithub(exec), (e) => {
       assert.match(e.message, /legacy configure failed/);
       assert.ok(!e.message.includes(TOKEN));
       return true;
     });
     assert.equal(warnings.length, before + 1);
-    assert.equal(exec.calls.length, 4);
-    const name = JSON.parse(exec.calls[0].input).params.name;
+    assert.equal(exec.calls.length, 8);
+    const name = JSON.parse(rpcCalls(exec)[0].input).params.name;
     assert.deepEqual(exec.calls.at(-1).argv, gw.gatewayCliArgv(['secrets', 'store', 'rm', '--yes', name]));
     assertNoTokenInExec(exec.calls);
   } finally {
@@ -283,15 +381,15 @@ test('SDK import unavailability selects legacy fallback with one token-free warn
 
 test('output that is not this call\'s marker never selects the fallback', async () => {
   const exec = fakeExec(() => 'noise REV4A_GITHUB_GATEWAY_SDK_UNAVAILABLE REV4A_GITHUB_SDK_UNAVAILABLE_' + '0'.repeat(32));
-  await m.githubEnable(exec, TOKEN);
-  assert.equal(exec.calls.length, 2, 'no legacy calls');
-  assert.ok(exec.calls.every((c) => !c.argv[4].includes('spawnSync')));
+  await enableGithub(exec);
+  assert.equal(rpcCalls(exec).length, 2, 'no legacy calls');
+  assert.ok(rpcCalls(exec).every((c) => !c.argv[4].includes('spawnSync')));
 });
 
 test('an SDK error is masked inside the container, whole, with exit code 1', async () => {
   const exec = fakeExec();
-  await m.githubEnable(exec, TOKEN);
-  const { argv, input } = exec.calls[0];
+  await enableGithub(exec);
+  const { argv, input } = rpcCalls(exec)[0];
   const result = runRpcScript(argv[4], input, `export async function callGatewayFromCli(method, opts, params) {
     throw new Error('bad credential ' + params.value + ' ' + 'x'.repeat(200000) + ' end');
   }`);
@@ -315,8 +413,8 @@ test('SDK runtime failures and unrelated import errors never select the argv fal
       assert.notEqual(result.status, 0);
       throw new Error(result.stderr);
     });
-    await assert.rejects(m.githubEnable(exec, TOKEN), (e) => { assert.ok(!e.message.includes(TOKEN)); return true; });
-    assert.equal(exec.calls.length, 2, 'failed SDK call and handoff cleanup only');
+    await assert.rejects(enableGithub(exec), (e) => { assert.ok(!e.message.includes(TOKEN)); return true; });
+    assert.equal(exec.calls.length, 3, 'initial read, failed SDK call and handoff cleanup');
     assertNoTokenInExec(exec.calls);
   }
 });

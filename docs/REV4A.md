@@ -13,6 +13,8 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
 ## Unreleased
 
+- A GitHub credential on a busy agent is no longer reported as failed when OpenClaw applied it; agents that show this error clear it on the next start.
+
 ## 1.40.0 — OpenClaw 2026.12.3 with GPT-6.2 on ChatGPT subscriptions, CPU limits per agent, faster agent cards
 
 - **OpenClaw 2026.12.3** is offered as an update and for new agents. ChatGPT subscriptions can use GPT-6.2 Sol and GPT-6.2 Astra on it (its Codex client is 0.172). Claude's manual Compact reads the prompt cache instead of rewriting it, and failed Claude CLI processes are cleaned up at once. Each agent keeps its version until you update it from its panel; Roll back returns to the previous version from the pre-update backup.

@@ -264,6 +264,14 @@ export interface NativeExec {
   runWithInput(argv: string[], input: string, opts?: { timeoutMs?: number }): Promise<string>;
 }
 
+/** Read the agent config directly, with room for large files and a five-second limit. */
+export function readOpenClawConfig(exec: NativeExec, timeoutMs = CONFIG_READ_TIMEOUT_MS): Promise<string> {
+  return exec.run([...CONFIG_READ_ARGV], undefined, {
+    timeoutMs: Math.min(timeoutMs, CONFIG_READ_TIMEOUT_MS),
+    maxBuffer: CONFIG_READ_MAX_BUFFER,
+  });
+}
+
 const isObject = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === 'object' && !Array.isArray(value);
 
@@ -305,8 +313,7 @@ async function applyConfigPatch(exec: NativeExec, patch: object): Promise<void> 
   } catch (e) {
     if (!isTimeout(e)) throw e;
     try {
-      // A large openclaw.json (many agents, sessions or plugins) must not fail the read-back.
-      const file = await exec.run([...CONFIG_READ_ARGV], undefined, { timeoutMs: CONFIG_READ_TIMEOUT_MS, maxBuffer: CONFIG_READ_MAX_BUFFER });
+      const file = await readOpenClawConfig(exec);
       if (configPatchMatches(patch, file)) return;
     } catch { /* An unreadable file cannot confirm the patch. */ }
     throw new Error(CONFIG_PATCH_PENDING_ERROR);

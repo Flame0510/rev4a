@@ -92,7 +92,7 @@ async function probe(fleet, discoveryMs) {
       let ms = 1000;
       if (argv.includes('patch')) { assert.equal(opts.timeoutMs, 150000); ms = 123000; }
       else if (argv.includes('reload')) { assert.equal(opts.timeoutMs, 150000); ms = 122000; }
-      else if (input?.includes('"method"')) { assert.equal(opts.timeoutMs, 30000); ms = 2000; }
+      else if (input?.includes('"method"')) { assert.equal(opts.timeoutMs, 90000); ms = 2000; }
       await wait(ms);
       if (argv[1] === '--version') return 'OpenClaw 2026.10.10';
       if (argv[0] === 'sh' && argv[2].startsWith('cat ')) return '\x04';
@@ -123,7 +123,7 @@ async function probe(fleet, discoveryMs) {
   assert.equal(body.agents.length, fleet);
   assert.equal(state.assignment.ok, true);
   assert.ok(calls.every((c) => !JSON.stringify([c.argv, c.opts]).includes('ghp_offline_route_test')));
-  const expected = 254000 + 4 * discoveryMs + Math.ceil(fleet / 6) * 13000;
+  const expected = 255000 + 4 * discoveryMs + Math.ceil(fleet / 6) * 13000;
   assert.equal(clock, expected);
   console.log(JSON.stringify({ fleet, discoveryMs, elapsedMs: clock, maxDuration: route.maxDuration, httpStatus: response.status, result: body.results[0].status }));
 }

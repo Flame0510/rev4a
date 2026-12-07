@@ -28,7 +28,7 @@
 
 import { randomBytes } from 'crypto';
 import { gatewayCliArgv, gatewayShellScript } from '../gateway-cli';
-import { redact, storeRemoveArgv, type NativeExec } from './native';
+import { readOpenClawConfig, redact, storeRemoveArgv, type NativeExec } from './native';
 
 /** The single OpenClaw agent inside a Rev4a container. */
 export const OPENCLAW_AGENT_ID = 'main';
@@ -50,6 +50,13 @@ function b64(s: string): string {
 }
 
 // ── GitHub: managed identity via the Gateway RPCs ──────────────────────────
+
+/** A busy Gateway can take tens of seconds to apply a GitHub identity. */
+const GITHUB_RPC_TIMEOUT_MS = 60_000;
+/** Leave time for the container command to start and the RPC client to exit. */
+const GITHUB_EXEC_TIMEOUT_MS = 90_000;
+const GITHUB_PROFILE_CHECK_WINDOW_MS = 12_000;
+const GITHUB_PROFILE_CHECK_OFFSETS_MS = [0, 5_000, 10_000];
 
 /** One `github-setup-<32 lowercase hex>` handoff name, as OpenClaw's schema requires. */
 export function githubHandoffName(): string {
@@ -87,7 +94,7 @@ if (typeof callGatewayFromCli !== 'function') {
 } else {
   try {
     await callGatewayFromCli(method, { url: process.env.OPENCLAW_GATEWAY_URL,
-      token: process.env.OPENCLAW_GATEWAY_TOKEN, timeout: '15000', json: true }, params);
+      token: process.env.OPENCLAW_GATEWAY_TOKEN, timeout: '${GITHUB_RPC_TIMEOUT_MS}', json: true }, params);
   } catch (e) {
     // The message only, like the Gateway CLI: never a stack trace. Any secret value of
     // the params is masked here, before the text leaves the container (the host redacts again).
@@ -105,7 +112,7 @@ const GITHUB_LEGACY_RPC_SCRIPT = `
 import { spawnSync } from 'node:child_process';
 const chunks = []; for await (const c of process.stdin) chunks.push(c);
 const { method, params } = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-const result = spawnSync(process.argv[1], ['gateway', 'call', method, '--params', JSON.stringify(params)],
+const result = spawnSync(process.argv[1], ['gateway', 'call', method, '--params', JSON.stringify(params), '--timeout', '${GITHUB_RPC_TIMEOUT_MS}'],
   { stdio: ['ignore', 'ignore', 'inherit'] });
 if (result.error) throw result.error;
 process.exit(result.status ?? 1);
@@ -124,27 +131,62 @@ function githubRpc(exec: NativeExec): (method: string, params: string) => Promis
   return async (method, params) => {
     const marker = `REV4A_GITHUB_SDK_UNAVAILABLE_${randomBytes(16).toString('hex')}`;
     const input = JSON.stringify({ method, params: JSON.parse(params), marker });
+    const opts = { timeoutMs: GITHUB_EXEC_TIMEOUT_MS };
     if (!legacy) {
-      const output = await exec.runWithInput(githubRpcArgv(GITHUB_RPC_SCRIPT), input);
+      const output = await exec.runWithInput(githubRpcArgv(GITHUB_RPC_SCRIPT), input, opts);
       if (!output.includes(marker)) return;
       legacy = true;
       console.warn('[credentials] GitHub Gateway SDK unavailable; using legacy argv fallback (PAT visible in container process argv during delivery).');
     }
-    await exec.runWithInput(githubRpcArgv(GITHUB_LEGACY_RPC_SCRIPT), input);
+    await exec.runWithInput(githubRpcArgv(GITHUB_LEGACY_RPC_SCRIPT), input, opts);
   };
 }
 
+/** `null` = the config could not be read; `undefined` = read, no GitHub identity in it. */
+async function readGithubProfileId(exec: NativeExec, timeoutMs?: number): Promise<string | undefined | null> {
+  try {
+    const config = JSON.parse(await readOpenClawConfig(exec, timeoutMs));
+    const id: unknown = config?.agents?.entries?.[OPENCLAW_AGENT_ID]?.tools?.github?.profileId;
+    // Same shape the credential detector accepts: anything else is not a profile OpenClaw wrote.
+    return typeof id === 'string' && /^[A-Za-z0-9_-]{1,80}$/.test(id) ? id : undefined;
+  } catch {
+    return null;
+  }
+}
+
+/** OpenClaw writes a fresh profile on each successful configure, even if its answer is lost. */
+async function githubProfileChanged(exec: NativeExec, previous: string | undefined | null): Promise<boolean> {
+  // Without a readable baseline an existing identity would look new: never claim success then.
+  if (previous === null) return false;
+  const started = performance.now();
+  for (const offset of GITHUB_PROFILE_CHECK_OFFSETS_MS) {
+    const wait = started + offset - performance.now();
+    if (wait > 0) await new Promise<void>((resolve) => setTimeout(resolve, wait));
+    const remaining = Math.floor(started + GITHUB_PROFILE_CHECK_WINDOW_MS - performance.now());
+    if (remaining <= 0) break;
+    const current = await readGithubProfileId(exec, remaining);
+    if (current && current !== previous) return true;
+  }
+  return false;
+}
+
 /** Place the handoff and bind the managed identity. Throws a message free of the token. */
-export async function githubEnable(exec: NativeExec, token: string): Promise<void> {
+export async function githubEnable(exec: NativeExec, token: string, agent: string): Promise<void> {
   const name = githubHandoffName();
   const call = githubRpc(exec);
+  const previous = await readGithubProfileId(exec);
   try {
     await call('secrets.store.set', githubStoreParams(name, token));
-    await call('tools.github.configure', githubConfigureParams(name));
+    try {
+      await call('tools.github.configure', githubConfigureParams(name));
+    } catch (e) {
+      if (!(await githubProfileChanged(exec, previous))) throw e;
+      console.log(`[credentials] GitHub identity applied on ${agent} after a slow Gateway answer`);
+    }
   } catch (e) {
-    // The handoff holds the token and is only consumed by a successful configure: do not leave it behind.
+    // OpenClaw consumes the handoff on success. A failed enable cleans it up itself.
     try { await exec.run(handoffRmArgv(name)); } catch { /* the enable error below is the one to report */ }
-    throw new Error(redact((e as Error).message, [token]));
+    throw new Error(redact(e instanceof Error ? e.message : String(e), [token]));
   }
 }
 
