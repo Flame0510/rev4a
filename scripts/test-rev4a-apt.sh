@@ -48,13 +48,15 @@ if [ "$rc" = 0 ] && [ -n "${FAKE_APT_REGISTER:-}" ] && [ -n "${FAKE_DPKG_DB:-}" 
 fi
 exit "$rc"
 FAKE
-# Fake dpkg-query: "name|version" lines of $FAKE_DPKG_DB, "ii |version" when present.
+# Fake dpkg-query: "name|version[|status]" lines of $FAKE_DPKG_DB; status defaults to "ii ".
 cat > "$TMP/fake-dpkg-query" <<'FAKE'
 #!/bin/bash
 name=${*: -1}
 line=$(grep -F "${name}|" "$FAKE_DPKG_DB" 2>/dev/null | head -n 1)
 [ -n "$line" ] || exit 1
-printf 'ii |%s\n' "${line#*|}"
+rest=${line#*|}; st="ii "
+case "$rest" in *"|"*) st=${rest#*|}; rest=${rest%%|*} ;; esac
+printf "%s|%s\n" "$st" "$rest"
 FAKE
 cat > "$TMP/fake-dpkg" <<'FAKE'
 #!/bin/bash
@@ -368,6 +370,13 @@ FAKE
 cat >> "$TMP/fake-apt2" <<'FAKE'
   *"install -y recovered=1.0") add recovered 1.1; echo "E: Dependency setup failed"; exit 100 ;;
   *"install -y still-older=2.0") add still-older 1.0; echo "E: Dependency setup failed"; exit 100 ;;
+FAKE
+cat >> "$TMP/fake-apt2" <<'FAKE'
+  *"install -y exactdep=1.0") printf " exactdep : Depends: libx (= 1.0) but 1.1 is to be installed\nE: Unable to correct problems, you have held broken packages.\n"; exit 100 ;;
+  *"install -y exactdep") add exactdep 1.1 ;;
+  *"install -y brokendep="*|*"install -y brokendep") printf " brokendep : Depends: liby but it is not going to be installed\nE: Unable to correct problems, you have held broken packages.\n"; exit 100 ;;
+FAKE
+cat >> "$TMP/fake-apt2" <<'FAKE'
 esac
 exit 0
 FAKE
@@ -455,6 +464,29 @@ check "a sufficient version found after apt fails is restored" "recovered|recove
   "$(jget "$ST" '[s.restored,s.versionChanged].join("|")')"
 check "an insufficient version found after apt fails is still failed" "still-older" \
   "$(jget "$ST" 's.failed.map(f=>f.name).join(",")')"
+
+# --- an exact-version dependency on an older version falls back to the bare name;
+#     any other dependency problem stays a failure
+reset; : > "$FAKE_APT_LOG"; : > "$FAKE_DPKG_DB"
+mkdir -p "$TMP/state"
+printf 'exactdep=1.0\nbrokendep=1.0\n' > "$LIST"
+REV4A_REAL_APT_GET="$TMP/fake-apt2" "$SRC/rev4a-packages-restore" > "$TMP/restore.log" 2>&1
+check "an exact-version dependency conflict is restored at the available version" "partial|exactdep|exactdep|brokendep" \
+  "$(jget "$ST" '[s.state,s.restored,s.versionChanged,s.failed.map(f=>f.name)].join("|")')"
+grep -q "install -y exactdep$" "$FAKE_APT_LOG" && ok "an exact-version dependency conflict tries the bare name" || bad "an exact-version dependency conflict tries the bare name"
+grep -q "install -y brokendep$" "$FAKE_APT_LOG" && bad "another dependency problem does not fall back" || ok "another dependency problem does not fall back"
+grep -Fq 'installing exactdep (version 1.0 needs a dependency older than the installed one)' "$TMP/restore.log" \
+  && ok "the dependency fallback reason is logged" || bad "the dependency fallback reason is logged"
+
+# --- a held package ("hi") is installed: recorded, and a restart leaves it alone
+reset; : > "$FAKE_APT_LOG"
+printf 'held|1.0|hi \n' > "$FAKE_DPKG_DB"
+"$BIN/apt-get" install held >/dev/null 2>&1
+check "a held package is recorded" "held=1.0" "$(list)"
+REV4A_REAL_APT_GET="$TMP/fake-apt2" "$SRC/rev4a-packages-restore" > "$TMP/restore.log" 2>&1
+check "a held package needs nothing at restart" "nothing-to-do||" \
+  "$(jget "$ST" '[s.state,s.restored,s.failed].join("|")')"
+check "a held package does not run apt at restart" "" "$(cat "$FAKE_APT_LOG")"
 
 # --- without executable dpkg, version-aware shortcuts are disabled
 reset; : > "$FAKE_APT_LOG"

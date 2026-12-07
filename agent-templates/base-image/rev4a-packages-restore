@@ -57,7 +57,8 @@ read_list() {
 installed_version() {
   local out
   out=$("$DPKG_QUERY" -W -f='${db:Status-Abbrev}|${Version}\n' "$1" 2>/dev/null | head -n 1)
-  case "$out" in ii*) printf '%s' "${out#*|}" ;; esac
+  # Second status letter "i": installed, also when held ("hi") or marked for removal.
+  case "$out" in ?i*) printf '%s' "${out#*|}" ;; esac
 }
 
 version_ge() {
@@ -165,6 +166,10 @@ install_package() {
   log "$name=$ver not installed: $(last_line "$out")"
   if grep -Fq 'Packages were downgraded and -y was used without --allow-downgrades' "$out"; then
     fallback_reason='would downgrade installed packages'
+  elif grep -Eq 'Depends: [^ ]+ \(= [^)]+\) but [^ ]+ is to be installed' "$out"; then
+    # It needs a dependency at exactly its own version and apt keeps the newer one
+    # already installed (apt reports "held broken packages").
+    fallback_reason='needs a dependency older than the installed one'
   elif version_unavailable "$name" "$ver" "$out"; then
     fallback_reason='is not available'
   else
@@ -188,7 +193,7 @@ run_body() {
     fi
     log "dpkg --configure -a finished with code $?: $(last_line "$W/dpkg.out")"
   fi
-  pending=$(plan restore)
+  pending=$(plan)
   printf '%s\n' "$pending" | awk NF > "$W/plan"
   [ -n "$pending" ] || return 0
   log "packages to check: $(printf '%s' "$pending" | tr '\n' ' ')"

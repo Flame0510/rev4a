@@ -81,7 +81,10 @@ anyone keeping a list:
   already at their recorded version or newer, including dependencies pulled in earlier in
   the run. It runs `apt-get update` once if an install is needed, then tries `name=version`
   with the real `apt-get`. If apt cannot find the recorded version or refuses it because
-  it would downgrade installed packages, the script retries the bare `name`. After a
+  it would downgrade installed packages, or the package needs a dependency at exactly its own
+  version older than the one installed, the script retries the bare `name`. Lock, network
+  and other dependency errors are failures. A held package (`apt-mark hold`, dpkg status
+  `hi`) counts as installed. After a
   failed install, a package still counts as restored if dpkg shows the recorded version
   or newer. The entire run is bounded to 15 minutes.
 - The restore writes back only paths under `/etc/apt/` and `/usr/share/keyrings/` plus the key files a saved source names; any other saved path is ignored with a log line. If a previous run was cut off mid-install it first runs `dpkg --configure -a`. A recording lock older than a minute is treated as stale.

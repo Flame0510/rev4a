@@ -125,7 +125,8 @@ installed_version() {
   local out status
   out=$("$DPKG_QUERY" -W -f='${db:Status-Abbrev}|${Version}\n' "$1" 2>/dev/null | head -n 1)
   status=${out%%|*}
-  case "$status" in ii*) printf '%s' "${out#*|}" ;; esac
+  # Second status letter "i": installed, also when held ("hi") or marked for removal.
+  case "$status" in ?i*) printf '%s' "${out#*|}" ;; esac
 }
 
 # The valid name=version lines of packages.txt; other lines are ignored with one note.
