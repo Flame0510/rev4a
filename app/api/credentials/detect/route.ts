@@ -7,6 +7,7 @@ import {
   vercelCurrentTeam,
   supabaseProjectRef,
   detectHoldings,
+  detectCloudflareCredential,
   resolveCredentials,
   type ContainerProbe,
   type DetectedCredential,
@@ -14,11 +15,14 @@ import {
 import { agentUsesCodex } from '@/lib/credentials/runtime';
 import { mapWithConcurrency } from '@/lib/docker-exec';
 import { requireAuthJWT } from '@/lib/rev4a-auth';
+import { listAllAssignments } from '@/lib/credentials/assignments';
+import { CLOUDFLARE_PROVIDER_ID, type CloudflareOAuthState } from '@/lib/credentials/cloudflare-profile';
+import { detectCloudflareForAgent } from '@/lib/credentials/delivery';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 300;
 
-/** Containers probed at once. Each is a single `docker exec`. */
+/** Limits the number of agents probed at once. */
 const AGENT_QUERY_CONCURRENCY = 6;
 
 interface DetectedStatus {
@@ -42,6 +46,7 @@ interface DetectedStatus {
   notionLoggedIn: boolean;
   /** Installed mongosh version in the agent ('' when none); shown on the MongoDB rows. */
   mongoshVersion: string;
+  cloudflareState: CloudflareOAuthState | null;
   /** The default model runs on the ChatGPT (Codex) runtime: env entries reach only OpenClaw-run commands. */
   codex: boolean;
   toolsMdHasMarkers: boolean;
@@ -87,8 +92,8 @@ interface HashedProfile {
   tokenHash: string;
 }
 
-function loadHashedProfiles(): HashedProfile[] {
-  return listProfiles()
+function loadHashedProfiles(profiles: ReturnType<typeof listProfiles>): HashedProfile[] {
+  return profiles.filter((p) => p.providerId !== CLOUDFLARE_PROVIDER_ID)
     .map((p) => ({
       profileId: p.id,
       providerId: p.providerId,
@@ -98,8 +103,11 @@ function loadHashedProfiles(): HashedProfile[] {
     .filter((p) => p.tokenHash);
 }
 
-function shape(container: string, agentId: string, probe: ContainerProbe, profiles: HashedProfile[], codex: boolean): DetectedStatus {
-  const credentials = resolveCredentials(detectHoldings(probe), profiles, probe.digests);
+function shape(
+  container: string, agentId: string, probe: ContainerProbe, profiles: HashedProfile[], codex: boolean,
+  cloudflare: DetectedCredential, cloudflareState: CloudflareOAuthState | null,
+): DetectedStatus {
+  const credentials = [...resolveCredentials(detectHoldings(probe), profiles, probe.digests), cloudflare];
   const held = (providerId: string) => credentials.find((c) => c.providerId === providerId);
   // `gh` changed the wording: 2.97 prints "…github.com account <user>", older
   // builds print "…as <user>". The image installs it unpinned from apt, so both
@@ -140,6 +148,7 @@ function shape(container: string, agentId: string, probe: ContainerProbe, profil
     trelloCliInstalled: probe.cli.trello,
     notionLoggedIn: !!held('notion')?.present,
     mongoshVersion: probe.digests.mongoshVersion,
+    cloudflareState,
     codex,
     toolsMdHasMarkers: probe.toolsMdMarkers > 0,
     matchedProfiles: profiles
@@ -164,7 +173,18 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
       }
     }
 
-    const profiles = loadHashedProfiles();
+    const stored = listProfiles();
+    const profiles = loadHashedProfiles(stored);
+    const oauthProfiles = new Set(stored.filter((p) => p.providerId === CLOUDFLARE_PROVIDER_ID).map((p) => p.id));
+    const oauthAssignments = new Map<string, string[]>();
+    if (oauthProfiles.size) {
+      for (const a of listAllAssignments()) {
+        if (!oauthProfiles.has(a.profileId) || (!a.enabled && !a.pendingRemoval)) continue;
+        const rows = oauthAssignments.get(a.agentId) ?? [];
+        rows.push(a.profileId);
+        oauthAssignments.set(a.agentId, rows);
+      }
+    }
 
     // The callback swallows its own failures: mapWithConcurrency is fail-fast,
     // so letting one unreachable container reject would discard the results
@@ -174,11 +194,14 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
       AGENT_QUERY_CONCURRENCY,
       async ({ name, agentId }) => {
         try {
-          const [probe, codex] = await Promise.all([probeContainer(name), agentUsesCodex(name)]);
+          const [probe, codex, oauth] = await Promise.all([
+            probeContainer(name), agentUsesCodex(name), detectCloudflareForAgent(name, request.signal).catch(() => null),
+          ]);
           if (!probe.ok) {
             return { container: name, agentId, error: 'Container did not respond' };
           }
-          return shape(name, agentId, probe, profiles, codex);
+          const cloudflare = detectCloudflareCredential(oauth?.server ?? null, oauthAssignments.get(name) ?? []);
+          return shape(name, agentId, probe, profiles, codex, cloudflare, oauth?.state ?? null);
         } catch (e: unknown) {
           return { container: name, agentId, error: (e as Error).message };
         }

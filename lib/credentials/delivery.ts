@@ -35,6 +35,13 @@ import {
 } from './native';
 import { enableMongodb } from './mongodb';
 import { ensureRev4aSkill } from '@/lib/rev4a-skills';
+import { CLOUDFLARE_PROVIDER_ID, type CloudflareOAuthState, type CloudflareSignIn } from './cloudflare-profile';
+import {
+  assertCloudflareServerOwnership, assertCloudflareVersion, chooseCloudflareOrigin,
+  CLOUDFLARE_CHANGED_NOTICE, CLOUDFLARE_REVOKE_NOTICE, CLOUDFLARE_SKILL, finishCloudflareLogin, setCloudflareSkill,
+  readCloudflarePublicOrigin, readCloudflareServer, readCloudflareStatus, removeCloudflareServer,
+  setCloudflarePublicOrigin, setCloudflareServer, startCloudflareLogin, validateCloudflareCallback,
+} from './cloudflare';
 import {
   discoverVercelTeam,
   githubDisable,
@@ -58,6 +65,9 @@ export interface SyncResult {
   warning?: string;
   /** Switch-off only: another credential of the same provider is delivered on the agent, so nothing was removed. */
   keptOther?: boolean;
+  authorizeUrl?: string;
+  pasteBack?: boolean;
+  oauthState?: CloudflareOAuthState;
 }
 
 // ── Container discovery ────────────────────────────────────────────────────
@@ -450,6 +460,124 @@ function secretValues(profileId: string): string[] {
   try { return Object.values(getSecret(profileId)); } catch { return []; }
 }
 
+/** Profile changes and new connections must not race each other across different agents. */
+export function withCloudflareProfileLock<T>(id: string, run: () => Promise<T>): Promise<T> {
+  return serialized(`credentials:cloudflare:${id}`, run);
+}
+
+async function enableCloudflareAssignment(profileId: string, name: string): Promise<SyncResult> {
+  return withCloudflareProfileLock(profileId, () => serialized(name, async () => {
+    const exec = execFor(name);
+    let reserved = false;
+    try {
+      const profile = getProfile(profileId);
+      if (!profile?.oauth) throw new Error('The saved Cloudflare permissions are unavailable.');
+      const refusal = await agentWriteRefusal(name);
+      if (refusal) throw new Error(refusal);
+      await assertCloudflareVersion(exec);
+      const assignment = getAssignment(profileId, name);
+      if (assignment?.pendingRemoval) throw new Error('Finish removing Cloudflare from this agent before connecting again.');
+      if (listLiveForAgent(name).some((a) => a.profileId !== profileId && getProfile(a.profileId)?.providerId === CLOUDFLARE_PROVIDER_ID)) {
+        throw new Error('Switch off the other Cloudflare profile on this agent before connecting.');
+      }
+      const config = await readCloudflareServer(exec);
+      const { scope } = profile.oauth;
+      assertCloudflareServerOwnership(config, !!assignment?.enabled);
+      const { agentPublicUrl } = await import('../domain-urls');
+      const publicOrigin = await readCloudflarePublicOrigin(exec);
+      const origin = chooseCloudflareOrigin(await agentPublicUrl(name, 3000), publicOrigin);
+      await ensureRev4aSkill(CLOUDFLARE_SKILL);
+
+      // Record ownership before the first write. This also makes a set that outlives
+      // the request recoverable through the normal Connect and switch-off actions.
+      if (!assignment?.enabled) {
+        recordAssignment(profileId, name, { enabled: true, ok: false, error: 'Cloudflare setup was interrupted. Try connecting again.' });
+      }
+      reserved = true;
+      if (config.server === 'missing') await setCloudflareServer(exec, scope);
+      if (origin.patch) await setCloudflarePublicOrigin(exec, origin.patch);
+      await setCloudflareSkill(exec, true);
+
+      const isAuthorized = async () => await readCloudflareStatus(exec).catch(() => null) === 'authorized';
+      let signIn: CloudflareSignIn | undefined;
+      if (!(await isAuthorized())) {
+        try { signIn = await startCloudflareLogin(exec, origin); }
+        catch (e) {
+          // A browser may finish a previous consent while Connect is reissuing its link.
+          if (!(await isAuthorized())) throw e;
+        }
+      }
+      recordAssignment(profileId, name, { enabled: true, ok: true });
+      markSynced(profileId, 'active');
+      return { container: name, status: 'ok', ...signIn, oauthState: signIn ? 'pending-authorization' : 'authorized' };
+    } catch (e) {
+      const error = (e as Error).message;
+      if (reserved) {
+        try { setAssignmentError(profileId, name, error); } catch { /* Keep the delivery result. */ }
+      }
+      return { container: name, status: 'error', error };
+    }
+  }));
+}
+
+async function disableCloudflareAssignment(profileId: string, name: string, intentOnly = false): Promise<SyncResult> {
+  return serialized(name, async () => {
+    const assignment = getAssignment(profileId, name);
+    if (!needsNativeRemoval(assignment)) return { container: name, status: 'ok' };
+    try {
+      // intentOnly is honoured only when the agent no longer holds Rev4a's entry: a request that
+      // says "changed outside Rev4a" while the official OAuth server is still there would leave a
+      // live connection behind (and let the profile be deleted). An unreadable agent (gone,
+      // stopped) keeps the intent-only behaviour.
+      let removeForReal = !intentOnly;
+      if (intentOnly) {
+        const current = await readCloudflareServer(execFor(name)).catch(() => null);
+        removeForReal = current?.server === 'official';
+      }
+      if (removeForReal) {
+        const refusal = await agentWriteRefusal(name);
+        if (refusal) throw new Error(refusal);
+      }
+      const result = removeForReal ? await removeCloudflareServer(execFor(name)) : 'foreign';
+      recordAssignment(profileId, name, { enabled: false, ok: true }, { updateOnly: true });
+      markDesynced(profileId);
+      if (result === 'foreign') return { container: name, status: 'ok', keptOther: true, warning: CLOUDFLARE_CHANGED_NOTICE };
+      return { container: name, status: 'ok', ...(result === 'removed' ? { warning: CLOUDFLARE_REVOKE_NOTICE } : {}) };
+    } catch (e) {
+      const error = (e as Error).message;
+      recordAssignment(profileId, name, { enabled: false, pendingRemoval: true, ok: false, error }, { updateOnly: true });
+      return { container: name, status: 'error', error };
+    }
+  });
+}
+
+export function detectCloudflareForAgent(name: string, signal?: AbortSignal) {
+  return readCloudflareServer(execFor(name), { withStatus: true, signal });
+}
+
+export async function cloudflareAssignmentStatus(profileId: string, name: string, signal?: AbortSignal): Promise<CloudflareOAuthState> {
+  const profile = getProfile(profileId);
+  if (!profile?.oauth || !getAssignment(profileId, name)?.enabled) return 'unauthenticated';
+  const { server, state } = await detectCloudflareForAgent(name, signal);
+  if (server !== 'official') return 'unauthenticated';
+  if (!state) throw new Error('Could not read Cloudflare sign-in status.');
+  return state;
+}
+
+export async function completeCloudflareAssignment(profileId: string, name: string, url: unknown): Promise<CloudflareOAuthState | null> {
+  return serialized(name, async () => {
+    const profile = getProfile(profileId);
+    if (!profile?.oauth || !getAssignment(profileId, name)?.enabled) return null;
+    if (await agentWriteRefusal(name)) return null;
+    const exec = execFor(name);
+    if ((await readCloudflareServer(exec)).server !== 'official') return null;
+    const callback = validateCloudflareCallback(url, await readCloudflarePublicOrigin(exec));
+    if (!callback) return null;
+    await finishCloudflareLogin(exec, callback);
+    return 'authorized';
+  });
+}
+
 /**
  * Switch a credential on for one agent: the provider's delivery (the secret store and skill
  * config, the GitHub identity, or the Vercel CLI files). Only once that worked are the files
@@ -473,6 +601,10 @@ export async function enableAssignment(
   if (!profile) return { container: name, status: 'error', error: 'Credential not found' };
   if (mode !== 'env') {
     return { container: name, status: 'error', error: 'Protected mode is not available yet' };
+  }
+  if (profile.providerId === CLOUDFLARE_PROVIDER_ID) {
+    if (opts.stillEligible || opts.updateOnly || opts.onlyIfEnabled) return { container: name, status: 'ok', skipped: true };
+    return enableCloudflareAssignment(profileId, name);
   }
   if (!nativeProvider(profile.providerId)) {
     return { container: name, status: 'error', error: `No native delivery for ${profile.providerId}` };
@@ -569,6 +701,7 @@ export async function disableAssignment(
   if (!name) return { container, status: 'error', error: 'Invalid agent name' };
   const profile = getProfile(profileId);
   if (!profile) return { container: name, status: 'error', error: 'Credential not found' };
+  if (profile.providerId === CLOUDFLARE_PROVIDER_ID) return disableCloudflareAssignment(profileId, name, opts.intentOnly);
   if (opts.intentOnly) {
     return serialized(name, async (): Promise<SyncResult> => {
       const cur = getAssignment(profileId, name);
@@ -666,6 +799,7 @@ export async function reapplyAssignments(container: string): Promise<void> {
       if (!a || !needsNativeRemoval(a)) return;
       try {
         const profile = getProfile(a.profileId);
+        // OAuth MCP entries and authorization already live on the agent volume.
         if (!profile || !nativeProvider(profile.providerId)) return;
         if (a.enabled) {
           if (a.mode !== 'env') return;
@@ -708,15 +842,18 @@ export function selectCredentialStartupRepairs(
   const byAgent = new Map<string, CredentialStartupRepairs>();
   for (const a of assignments) {
     const error = a.lastError ?? '';
+    const timedOut = a.enabled && CREDENTIAL_EXEC_TIMEOUT.test(error);
+    const legacyGithub = a.enabled && LEGACY_GITHUB_DELIVERY_ERROR.test(error);
+    const mismatch = TOKEN_MISMATCH.test(error) && needsNativeRemoval(a);
+    if (!timedOut && !legacyGithub && !mismatch) continue;
+    const provider = providerOf(a.profileId);
+    if (provider === CLOUDFLARE_PROVIDER_ID) continue;
     // The old GitHub error gets one repair, even if its new error contains a retry marker.
-    if (error.startsWith(GITHUB_STARTUP_RETRY_FAILURE_PREFIX) && providerOf(a.profileId) === 'github-pat') continue;
+    if (error.startsWith(GITHUB_STARTUP_RETRY_FAILURE_PREFIX) && provider === 'github-pat') continue;
     let kind: keyof CredentialStartupRepairs;
-    if (a.enabled && (CREDENTIAL_EXEC_TIMEOUT.test(error)
-      || (LEGACY_GITHUB_DELIVERY_ERROR.test(error) && providerOf(a.profileId) === 'github-pat'))) kind = 'timedOut';
+    if (timedOut || (legacyGithub && provider === 'github-pat')) kind = 'timedOut';
     else {
-      if (!TOKEN_MISMATCH.test(error) || !needsNativeRemoval(a)) continue;
-      const provider = providerOf(a.profileId);
-      if (!provider || !nativeProvider(provider)) continue;
+      if (!mismatch || !provider || !nativeProvider(provider)) continue;
       kind = a.enabled ? 'mismatchedEnables' : 'pendingRemovals';
     }
     let repairs = byAgent.get(a.agentId);
@@ -948,12 +1085,14 @@ export async function reapplyWhenReady(container: string, timeoutMs = REAPPLY_RE
     }
     // Nothing to say about an agent that was stopped while we waited: its start re-applies.
     if (!(await agentIsRunning(name))) return;
+    let affected = false;
     for (const a of listLiveForAgent(name)) {
-      if (!a.enabled) continue;
+      if (!a.enabled || getProfile(a.profileId)?.providerId === CLOUDFLARE_PROVIDER_ID) continue;
+      affected = true;
       // Only the message: a row already delivered stays delivered (synced_at is kept).
       try { setAssignmentError(a.profileId, name, GATEWAY_NOT_READY_ERROR); } catch { /* logged below */ }
     }
-    console.warn(`[credentials] ${name}: ${GATEWAY_NOT_READY_ERROR}`);
+    if (affected) console.warn(`[credentials] ${name}: ${GATEWAY_NOT_READY_ERROR}`);
   } catch (e) {
     console.warn(`[credentials] re-apply after start failed on ${name}:`, (e as Error).message);
   }

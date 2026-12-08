@@ -1,3 +1,5 @@
+import type { CloudflareServer } from './cloudflare';
+import { CLOUDFLARE_PROVIDER_ID } from './cloudflare-profile';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { dockerExecShellNoFail } from '@/lib/docker-exec';
@@ -374,7 +376,7 @@ export function supabaseProjectRef(probe: ContainerProbe): string {
 // ── What each container really holds, by every delivery method ─────────────
 
 /** How a credential reached the agent. `store` and `github-identity`/`vercel-files` are current; `legacy-files` is an older release's. */
-export type DetectMethod = 'store' | 'github-identity' | 'vercel-files' | 'legacy-files';
+export type DetectMethod = 'store' | 'github-identity' | 'vercel-files' | 'legacy-files' | 'oauth-mcp';
 
 /** The secret-store entry whose value identifies each provider's credential (same field as {@link TOKEN_FIELD}). */
 const STORE_ENTRY: Record<string, string> = {
@@ -436,6 +438,15 @@ export interface DetectedCredential {
   profileIds: string[];
   method: DetectMethod | null;
   login?: string;
+}
+
+/** Token matching cannot identify an OAuth profile. Only its recorded assignment can own the config. */
+export function detectCloudflareCredential(
+  server: CloudflareServer['server'] | null, assignments: readonly string[],
+): DetectedCredential {
+  const present = server === null ? null : server === 'official';
+  const profileId = present && assignments.length === 1 ? assignments[0] : null;
+  return { providerId: CLOUDFLARE_PROVIDER_ID, present, profileId, profileIds: profileId ? [profileId] : [], method: present ? 'oauth-mcp' : null };
 }
 
 /** One entry for every provider, `present: false` where the agent holds nothing, null where it could not be read. */

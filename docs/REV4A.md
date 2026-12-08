@@ -14,6 +14,8 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 ## Unreleased
 
 - The mobile bottom bar now has a Credentials entry, between Gateway and Subscriptions, and spaces its six entries the same way on phones and small tablets (below 768 px) instead of bunching them in the middle from 576 px up.
+- Cloudflare on the Credentials page: Connect signs each agent in to Cloudflare's official MCP server; Rev4a never sees the token; agents need OpenClaw 2026.12.3.
+- Before rolling back to 1.40.x, disconnect Cloudflare from every agent: older versions cannot switch it off.
 
 ## 1.40.3 — Safer credential switch-off, runtime config survives a slow Gateway
 
@@ -539,7 +541,7 @@ back also restores the older setup and loader security behaviour.
 | `/memory` | Context: per agent, read-only, what OpenClaw injects into the prompt (size, truncation against the caps), the `memory/` files and the Rev4a rules file; file names open in Workspace |
 | `/gateway` (model rows) | Each model has a **Details** (`⋯`) action opening a modal with what is known about it: description, price and the provider it comes from, architecture and parameters (mixture of experts, layers, hidden size, attention heads, vision encoder, precision, weights on disk), reasoning modes, capabilities, benchmarks with their sources, licence and popularity. The facts come from the model's card on Hugging Face and — for the vendor's own size claim and benchmarks — from hand-curated entries that always cite a source and a date; nothing is estimated. |
 | `/crons` | Scheduled cron jobs — auto-discovered from every running agent container (Docker containers with `AGENT_ID` label), on/off toggle, run history per job; agents are shown by display name |
-| `/credentials` | Third-party tool credentials (GitHub, Trello, Vercel, Supabase, Notion, MongoDB) — SQLite vault; each credential has a switch per agent that delivers it through OpenClaw (environment entries and skill config for Trello, Notion and Supabase, a connection string plus `mongosh` and a shared skill for MongoDB, the managed GitHub identity, the Vercel CLI's own files) |
+| `/credentials` | Third-party tool credentials (GitHub, Trello, Vercel, Supabase, Notion, MongoDB, Cloudflare) — per-agent delivery through OpenClaw, including OAuth sign-in for Cloudflare's official MCP server |
 | `/subscriptions` | Subscription accounts per agent, one accordion per provider: connect an agent by device code (ChatGPT: Rev4a shows a link and a code, you enter the code on OpenAI) or by a guided sign-in (Claude, Experimental: Rev4a installs Claude Code, opens Anthropic's page and takes the code you paste), see until when each agent is connected, see the account's usage limits (5 hours and weekly, with reset times, for ChatGPT and for Claude), see the model each agent uses (read-only, with a link to the agent panel where it is chosen), disconnect. Sign-in tokens stay in the agent's volume |
 | `/setup` | First-run password setup — sets `REV4A_PASSWORD` and the JWT secret before the dashboard is reachable |
 | `/plugins` | Plugins of each agent, read from its container (read-only; agent selector, search, enabled filter) |
@@ -806,7 +808,7 @@ Store third-party service credentials and install them into agent containers.
   **unencrypted**; anything that can read the file has them in the clear.
 - **Provider keys** are a separate store at `<REV4A_DATA_DIR>/data/provider-keys.json`, managed from the
   Gateway UI.
-- **Six providers.** GitHub, Trello, Vercel, Supabase, Notion and MongoDB. A credential reaches an
+- **Seven providers.** GitHub, Trello, Vercel, Supabase, Notion, MongoDB and Cloudflare. A stored token reaches an
   agent the native OpenClaw way: the token is written to the agent's OpenClaw **secret
   store** as environment entries (`SUPABASE_ACCESS_TOKEN`, `TRELLO_API_KEY` and
   `TRELLO_TOKEN`, `NOTION_API_TOKEN`) and the matching bundled skill is configured
@@ -814,6 +816,9 @@ Store third-party service credentials and install them into agent containers.
   switch-on for GitHub) so it turns eligible by itself. Rev4a writes no TOOLS.md row; the
   agent finds the service available from its environment and its skills. `supabase` reads
   its variable natively.
+- **Cloudflare uses OAuth.** Configure a profile with a label and the **Read**, **Edit** or **Custom** preset. Read includes DNS, Workers, Pages, R2, D1, KV, zones and analytics. Edit adds the corresponding write scopes for DNS, Workers, Pages, R2, D1 and KV, plus cache purge. Custom takes space- or comma-separated scope names. Every preset requests refresh and account/user identity scopes.
+  On each agent, select **Connect**, open **Open Cloudflare** and approve the request. With a ready Domain mode HTTPS route, the agent receives the callback directly. Without one, copy the full browser address after approving, paste it into the agent row and select **Finish sign-in**. A different Gateway public origin that you configured stays in place. If that callback cannot reach the agent, use the same paste-back step. The status shows **Connected** once OpenClaw authorizes the agent. If you leave the page before finishing, **Connect** can retrieve the consent link again.
+  Cloudflare requires OpenClaw **2026.12.3** or later. Each agent signs in once and keeps its OAuth tokens on its own volume. Switch off to clear OpenClaw's authorization and remove the server entry. Delete disconnects each assigned agent before removing the profile. If the agent's server was replaced with a different URL or auth type, Rev4a clears its assignment and leaves the replacement in place. Revoke the grant in your Cloudflare account if you also want to remove the provider-side authorization. To change presets or use a different Cloudflare profile, switch off the previous connection first.
 - **MongoDB is a connection string plus a CLI.** The string (`mongodb://` or `mongodb+srv://`, checked when it is saved) goes into the secret store as `REV4A_MONGODB_URI`: the usual name `MONGODB_URI` is dropped by OpenClaw's exec tool on purpose, so it would never reach a command. Switching it on, in this order: installs `mongosh` 2.13.0 under `/root/.local` in the agent (about 200 MB, so the first switch-on can take a few minutes; skipped when that version is already there; another version or a missing launcher is reinstalled; the install allows up to 5 minutes; on failure nothing else is written), puts Rev4a's shared skill `rev4a-mongodb` in the host's shared skills directory, writes the store entry and the skill entry (SecretRef `apiKey`), reloads, and asks `openclaw skills info rev4a-mongodb --json` whether the skill is eligible. If it is not (or the answer cannot be read) the switch-on fails and the store and skill entries are removed again. If the check times out, the switch-on also fails but nothing is rolled back (the state is unknown); switch it on again to retry. The skill is hidden from the model on agents where the credential is off. Switching off removes the store entry and the skill entry; `mongosh` stays installed. Rev4a never tests the connection: the variable exists only inside commands run by OpenClaw's exec tool. Read-only access comes from the database user's built-in read role, not from Rev4a; the Credentials page says so. An agent row shows `mongosh <version>`, or "mongosh missing — switch MongoDB off and on" when the credential is held and no mongosh was found.
 - **GitHub and Vercel are special.** OpenClaw drops `GH_TOKEN` and `GITHUB_TOKEN` (they are
   reserved environment overrides), and the Vercel CLI ignores a token-only environment (for a
@@ -822,7 +827,7 @@ Store third-party service credentials and install them into agent containers.
   only a `tools.github.profileId` in config — and Vercel through the CLI's own `auth.json` +
   `config.json {currentTeam}`, with an accessible team discovered from the Vercel API. `config.json` is always rewritten, without `currentTeam` when no accessible team is found, so a team left by an earlier delivery never survives. A failed GitHub enable, and a switch-off, remove any `github-setup-*` handoff left in the secret store. Vercel and GitHub are held to the same OpenClaw version floor as the others. Gateway CLI calls use the token from `/root/.agent-token` when present, so they keep working after a token rotation.
 - **Per-agent switch.** Each credential lists the agents with a **Switch**, with Rev4a's intent stored in `credential_assignments`. One credential per provider is active
-  on an agent: switching on another profile of the same provider replaces the first.
+  on an agent. For stored-token providers, switching on another profile of the same provider replaces the first.
   Each row shows the switch and, when needed, **Redeliver**, **Remove** or **Retry removal**. A credential enabled in Rev4a but missing from the agent says "Not found in the agent"; an unreadable provider shows an unknown state (`?`) and Rev4a's setting. A stopped or busy agent shows a disabled switch with the reason.
   When the page cannot read the assignments (network or session error) it says so with a
   **Retry** and shows no switches, rather than showing every credential as off.
@@ -832,10 +837,10 @@ Store third-party service credentials and install them into agent containers.
   A `Protected` mode (secret kept out of the agent) is reserved and shown disabled,
   "coming later".
 - **Requirements.** OpenClaw 2026.9.0 or newer for delivery; an older agent is refused with a message and no new enabled assignment. Trello and MongoDB need **2026.9.9** or newer: Trello's bundled skill runs through `jq`, which entered the image with that release, and 2026.9.9 is the only release MongoDB was verified on, so on an older agent the switch is refused and says to update the agent.
-  The assignments are re-applied whenever Rev4a creates, recreates, updates, edits, restores, rolls back, starts or restarts the
+  Stored-token assignments are re-applied whenever Rev4a creates, recreates, updates, edits, restores, rolls back, starts or restarts the
   agent; a failure is logged and kept as the assignment's error, and never blocks the
   operation. Editing a credential's secret re-delivers it to the agents it is on, two agents at a time (the declared 300 s maximum is for serverless platforms; self-hosted Rev4a does not enforce it). A
-  credential switched on anywhere cannot be deleted until it is switched off. A failed delivery changes the card's status without changing its last successful delivery time; a credential never delivered shows "Never delivered".
+  stored-token credential switched on anywhere must be switched off before deletion. A failed delivery changes the card's status without changing its last successful delivery time; a credential never delivered shows "Never delivered".
 - **Slow reloads (release note, bug16).** Config patches and secrets reloads now allow up to
   150 seconds each instead of 30, including switch-off and re-apply. If a patch times out
   but its values are already in the agent's config file, delivery continues. Otherwise the

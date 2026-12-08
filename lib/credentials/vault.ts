@@ -1,6 +1,7 @@
 import Database from 'better-sqlite3';
 import { openCredentialsDb as openDb } from './db';
 import { getProvider } from './providers';
+import { CLOUDFLARE_PROVIDER_ID, storedCloudflareProfile, type CloudflareProfile } from './cloudflare-profile';
 
 export interface CredentialProfile {
   id: string;
@@ -11,6 +12,7 @@ export interface CredentialProfile {
   createdAt: number;
   updatedAt: number;
   lastSyncedAt: number | null;
+  oauth?: CloudflareProfile;
 }
 
 export type CredentialSecret = Record<string, string>;
@@ -40,15 +42,28 @@ export function appendAudit(db: Database.Database, action: string, profileId: st
   }
 }
 
+const PROFILE_COLUMNS = `id, provider_id AS providerId, label, status,
+  secret_masked AS secretMasked, created_at AS createdAt, updated_at AS updatedAt, last_synced_at AS lastSyncedAt`;
+
+function readPayload(db: Database.Database, profileId: string): string | undefined {
+  const row = db.prepare('SELECT payload FROM credential_secrets WHERE profile_id = ?')
+    .get(profileId) as { payload: string } | undefined;
+  return row?.payload;
+}
+
+function shapeProfile(db: Database.Database, profile: CredentialProfile): CredentialProfile {
+  if (profile.providerId !== CLOUDFLARE_PROVIDER_ID) return profile;
+  const payload = readPayload(db, profile.id);
+  if (!payload) return profile;
+  try { return { ...profile, oauth: storedCloudflareProfile(JSON.parse(payload)) }; }
+  catch { return profile; }
+}
+
 export function listProfiles(): CredentialProfile[] {
   const db = openDb(true);
   try {
-    return db.prepare(
-      `SELECT id, provider_id AS providerId, label, status,
-              secret_masked AS secretMasked, created_at AS createdAt,
-              updated_at AS updatedAt, last_synced_at AS lastSyncedAt
-       FROM credential_profiles ORDER BY created_at DESC`,
-    ).all() as CredentialProfile[];
+    return (db.prepare(`SELECT ${PROFILE_COLUMNS} FROM credential_profiles ORDER BY created_at DESC`)
+      .all() as CredentialProfile[]).map((profile) => shapeProfile(db, profile));
   } finally {
     db.close();
   }
@@ -57,12 +72,8 @@ export function listProfiles(): CredentialProfile[] {
 export function getProfile(id: string): CredentialProfile | null {
   const db = openDb(true);
   try {
-    return db.prepare(
-      `SELECT id, provider_id AS providerId, label, status,
-              secret_masked AS secretMasked, created_at AS createdAt,
-              updated_at AS updatedAt, last_synced_at AS lastSyncedAt
-       FROM credential_profiles WHERE id = ?`,
-    ).get(id) as CredentialProfile | null;
+    const row = db.prepare(`SELECT ${PROFILE_COLUMNS} FROM credential_profiles WHERE id = ?`).get(id) as CredentialProfile | undefined;
+    return row ? shapeProfile(db, row) : null;
   } finally {
     db.close();
   }
@@ -71,11 +82,8 @@ export function getProfile(id: string): CredentialProfile | null {
 export function getSecret(profileId: string): CredentialSecret {
   const db = openDb(true);
   try {
-    const row = db.prepare(
-      'SELECT payload FROM credential_secrets WHERE profile_id = ?',
-    ).get(profileId) as { payload: string } | null;
-    if (!row) return {};
-    return JSON.parse(row.payload) as CredentialSecret;
+    const payload = readPayload(db, profileId);
+    return payload === undefined ? {} : JSON.parse(payload) as CredentialSecret;
   } finally {
     db.close();
   }
@@ -92,20 +100,21 @@ export function createProfile(
   const id = `cred_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
   const now = Date.now();
   const maskKey = firstPasswordField(provider);
-  const secretMasked = mask(maskKey ? (secret[maskKey] ?? '') : '');
-  const payload = JSON.stringify(secret);
+  const oauth = provider.authType === 'oauth-mcp' ? storedCloudflareProfile(secret) : undefined;
+  const secretMasked = oauth?.preset ?? mask(maskKey ? (secret[maskKey] ?? '') : '');
+  const payload = JSON.stringify(oauth ?? secret);
 
   const db = openDb(false);
   try {
-    db.prepare(
-      `INSERT INTO credential_profiles
-         (id, provider_id, label, status, secret_masked, created_at, updated_at, last_synced_at)
-       VALUES (?, ?, ?, 'active', ?, ?, ?, NULL)`,
-    ).run(id, providerId, label, secretMasked, now, now);
+    db.transaction(() => {
+      db.prepare(
+        `INSERT INTO credential_profiles
+           (id, provider_id, label, status, secret_masked, created_at, updated_at, last_synced_at)
+         VALUES (?, ?, ?, 'active', ?, ?, ?, NULL)`,
+      ).run(id, providerId, label, secretMasked, now, now);
 
-    db.prepare(
-      'INSERT INTO credential_secrets (profile_id, payload) VALUES (?, ?)',
-    ).run(id, payload);
+      db.prepare('INSERT INTO credential_secrets (profile_id, payload) VALUES (?, ?)').run(id, payload);
+    })();
 
     appendAudit(db, 'create', id, 'ok');
     return id;
@@ -136,13 +145,11 @@ export function updateProfile(
       const provider = getProvider(profile.providerId);
       if (!provider) throw new Error(`Unknown provider: ${profile.providerId}`);
 
-      const row = db.prepare(
-        'SELECT payload FROM credential_secrets WHERE profile_id = ?',
-      ).get(id) as { payload: string } | undefined;
+      const previousPayload = readPayload(db, id);
 
       let existing: CredentialSecret = {};
       try {
-        existing = row ? (JSON.parse(row.payload) as CredentialSecret) : {};
+        existing = previousPayload ? (JSON.parse(previousPayload) as CredentialSecret) : {};
       } catch {
         existing = {};
       }
@@ -152,25 +159,26 @@ export function updateProfile(
       // `apiKey` — and every later sync then failed with "Missing Trello API key
       // or token". Trello is the only two-field provider, and the move to the
       // REST endpoint made both fields load-bearing.
-      const merged: CredentialSecret = { ...existing, ...provided };
-      const payload = JSON.stringify(merged);
-      const secretChanged = payload !== (row?.payload ?? '');
+      const oauth = provider.authType === 'oauth-mcp' ? storedCloudflareProfile(provided) : undefined;
+      const merged = { ...existing, ...provided };
+      const payload = JSON.stringify(oauth ?? merged);
+      const secretChanged = payload !== (previousPayload ?? '');
 
       const maskKey = firstPasswordField(provider);
-      const secretMasked = mask(maskKey ? (merged[maskKey] ?? '') : '');
+      const secretMasked = oauth?.preset ?? mask(maskKey ? (merged[maskKey] ?? '') : '');
 
-      db.prepare(
-        secretChanged
-          // A stored secret the agents no longer hold has not been delivered, so
-          // the row must stop reading "synced 2d ago" the moment it changes.
-          // detect flags those same agents ◆ on its next pass.
-          ? 'UPDATE credential_profiles SET label = ?, secret_masked = ?, updated_at = ?, last_synced_at = NULL WHERE id = ?'
-          : 'UPDATE credential_profiles SET label = ?, secret_masked = ?, updated_at = ? WHERE id = ?',
-      ).run(label, secretMasked, now, id);
+      db.transaction(() => {
+        db.prepare(
+          secretChanged
+            // A stored secret the agents no longer hold has not been delivered, so
+            // the row must stop reading "synced 2d ago" the moment it changes.
+            // detect flags those same agents ◆ on its next pass.
+            ? 'UPDATE credential_profiles SET label = ?, secret_masked = ?, updated_at = ?, last_synced_at = NULL WHERE id = ?'
+            : 'UPDATE credential_profiles SET label = ?, secret_masked = ?, updated_at = ? WHERE id = ?',
+        ).run(label, secretMasked, now, id);
 
-      db.prepare(
-        'UPDATE credential_secrets SET payload = ? WHERE profile_id = ?',
-      ).run(payload, id);
+        db.prepare('UPDATE credential_secrets SET payload = ? WHERE profile_id = ?').run(payload, id);
+      })();
     } else {
       // Only update label, keep existing secret and secret_masked
       db.prepare(

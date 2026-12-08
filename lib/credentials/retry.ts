@@ -3,6 +3,7 @@ import { listFailedEnabledAssignments, listLiveForAgent, type CredentialAssignme
 import { enableAssignment, GATEWAY_NOT_READY_ERROR } from './delivery';
 import { CONFIG_PATCH_PENDING_ERROR, hasUnresolvedCredentialSibling } from './native';
 import { getProfile } from './vault';
+import { CLOUDFLARE_PROVIDER_ID } from './cloudflare-profile';
 
 const MINUTE_MS = 60_000;
 const BACKOFF_MINUTES = [2, 5, 10, 20, 40, 60];
@@ -90,6 +91,7 @@ export function startCredentialRetry(deps: RetryDeps = {
         if (stopped) break;
         // One agent's failure never stops the pass for the others.
         try {
+          if (deps.providerOf(profileId) === CLOUDFLARE_PROVIDER_ID) continue;
           if (await deps.probeGateway(agentId).catch(() => 'error') !== 'ready') continue;
           if (stopped) break;
 

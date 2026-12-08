@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { getProfile, revealSecret } from '@/lib/credentials/vault';
+import { CLOUDFLARE_PROVIDER_ID } from '@/lib/credentials/cloudflare-profile';
 import { requireAuthJWT } from '@/lib/rev4a-auth';
 
 export const dynamic = 'force-dynamic';
@@ -12,6 +13,9 @@ export async function POST(request: Request,
     const { id } = await params;
     const profile = getProfile(id);
     if (!profile) return NextResponse.json({ error: 'Not found' }, { status: 404 });
+    if (profile.providerId === CLOUDFLARE_PROVIDER_ID) {
+      return NextResponse.json({ error: 'Cloudflare credentials live in the agent.' }, { status: 404 });
+    }
 
     const secret = revealSecret(id);
     return NextResponse.json({ secret });
