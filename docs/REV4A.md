@@ -1,6 +1,6 @@
 # Rev4a — VPS Dashboard
 
-> **Last updated:** 2026-12-07
+> **Last updated:** 2026-12-08
 
 A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
@@ -14,6 +14,7 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 ## Unreleased
 
 - Switching a credential off from a Credentials page opened before another credential of the same service replaced it no longer removes that newer credential from the agent; only Rev4a's setting is cleared. An agent that already lost a credential this way is not repaired automatically: it gets the credential back at its next start, restart, update or recreate, or with Redeliver on the Credentials page.
+- After a create, recreate, update or edit, Rev4a now writes its required agent settings only when they are missing, and retries them once the Gateway is ready instead of leaving them unapplied when a slow Gateway times out.
 
 ## 1.40.2 — System packages come back after a rebuild
 

@@ -88,3 +88,61 @@ assert.deepEqual(messages, [
   ['warn', '[agent-setup] credentials not re-applied on agent_fixture: TypeError'],
 ]);
 console.log('ok   runtime config patch, JSON parse and credential re-apply logs contain no config text');
+
+messages.length = 0;
+const timeoutError = new Error(`docker exec agent_fixture: timed out or was killed (exit 137) — ${rawConfig}`);
+let retryReads = 0;
+let gatewayReady = true;
+let busyReason = null;
+const retrySetup = load('lib/agent-setup.ts', {
+  fs: {},
+  '@/lib/rev4a-paths': {},
+  '@/lib/docker-exec': {
+    async dockerExec(_container, args) {
+      if (args[0] === 'true') return '';
+      // The final verification read can fail with a config excerpt in its error.
+      if (++retryReads === 5) throw new SyntaxError(rawConfig);
+      return JSON.stringify({
+        skills: { load: { extraDirs: ['/data/.openclaw/shared-skills'] } },
+        gateway: { controlUi: { dangerouslyAllowHostHeaderOriginFallback: true } },
+        apiKey: fixtureCredential,
+      });
+    },
+    async dockerExecWithInput() { throw timeoutError; },
+  },
+  '@/lib/gateway-cli': { gatewayCliArgv: (args) => args },
+  '@/lib/credentials/delivery': { async reapplyWhenReady() {} },
+  '@/lib/agent-config-lock': { withAgentConfigLock: (_container, run) => run() },
+  '@/lib/redact-secret': redactor,
+  '@/lib/agent-readiness': { async waitForGatewayReady() { return gatewayReady; } },
+  '@/lib/agent-busy': {
+    async agentBusyReason() { return busyReason; },
+    currentBusyReason() { return busyReason; },
+  },
+}, capturedConsole);
+retrySetup.__setRuntimeRetryTimingForTests(async () => {});
+
+await retrySetup.applyRuntimeConfig('agent_fixture');
+await new Promise(setImmediate);
+assert.ok(messages.every(([, line]) => !line.includes(fixtureCredential) && !line.includes('fixtureTail')));
+assert.deepEqual(messages, [
+  ['warn', '[agent-setup] config patch failed on agent_fixture: Error (timed out)'],
+  ['warn', '[agent-setup] agent_fixture: runtime config still missing system-rules after 3 attempts'],
+]);
+console.log('ok   runtime config retry logs contain only the safe timeout summary and step name after an unreadable final read');
+
+messages.length = 0;
+busyReason = rawConfig;
+await retrySetup.applyRuntimeConfig('agent_fixture');
+await new Promise(setImmediate);
+gatewayReady = false;
+await retrySetup.applyRuntimeConfig('agent_fixture');
+await new Promise(setImmediate);
+assert.ok(messages.every(([, line]) => !line.includes(fixtureCredential) && !line.includes('fixtureTail')));
+assert.deepEqual(messages, [
+  ['warn', '[agent-setup] config patch failed on agent_fixture: Error (timed out)'],
+  ['warn', '[agent-setup] runtime config retry gave up on agent_fixture: busy (system-rules)'],
+  ['warn', '[agent-setup] config patch failed on agent_fixture: Error (timed out)'],
+  ['warn', '[agent-setup] runtime config retry skipped on agent_fixture: Gateway not ready'],
+]);
+console.log('ok   busy and Gateway readiness warnings contain no config text');

@@ -1,6 +1,6 @@
 # Gateway Page
 
-> **Last updated:** 2026-11-28
+> **Last updated:** 2026-12-08
 
 The Gateway page (`/gateway`) is the control panel for provider configuration:
 API keys and the model catalogue offered to every agent container. It does not
@@ -581,8 +581,15 @@ The wizard uses this authenticated endpoint at Finish; Setup restart retains its
    See [REV4A.md](../REV4A.md#agent-templates).
 
 6. **Model setup after gateway readiness** — Create waits for the gateway to finish
-   starting (`waitForGatewayReady`) and writes the Control UI origin policy
-   (`gateway.controlUi`). A create with a model writes its primary and fallbacks.
+   starting and writes the Control UI origin policy (`gateway.controlUi`). The
+   runtime config pass after create, recreate, update or edit checks the saved
+   policy, rules hook and shared skills directory before patching. Timed-out
+   runtime config steps are retried in the background once the Gateway is ready.
+   Retries wait for active lifecycle jobs, including update verification, for
+   up to 10 minutes of busy waiting. Success requires a config read that confirms
+   all three settings. Otherwise the logs identify the last known missing settings
+   or report that readiness or lifecycle ownership prevented the retry.
+   A create with a model writes its primary and fallbacks.
    A create with `noModel: true` leaves `agents.defaults.model` absent. When the
    shared Rev4a key exists, create also writes the provider block from
    `buildRev4aProviderConfig()` with `openclaw config patch --stdin`. If the key
