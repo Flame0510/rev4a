@@ -16,6 +16,9 @@ import { reapplyWhenReady } from '@/lib/credentials/delivery';
 import { withAgentConfigLock } from '@/lib/agent-config-lock';
 import { configErrorSummary } from '@/lib/redact-secret';
 
+const SHARED_SKILLS_TARGET = '/data/.openclaw/shared-skills';
+const SYSTEM_RULES_GLOB = '.rev4a/*.md';
+
 // ── Volumes ──────────────────────────────────────────────────────────────────
 
 export interface Rev4aVolume {
@@ -34,7 +37,7 @@ export interface Rev4aVolume {
 export const REV4A_VOLUMES: Rev4aVolume[] = [
   {
     source: SHARED_SKILLS_DIR,
-    target: '/data/.openclaw/shared-skills',
+    target: SHARED_SKILLS_TARGET,
     mode: 'ro',
   },
   {
@@ -80,9 +83,7 @@ export function ensureHostDirs(): void {
 /**
  * JSON patch payloads that MUST be present in every agent's openclaw.json.
  * Each entry is a deep-merge patch applied via `openclaw config patch --stdin`.
- *
- * Ordered intentionally: provider config (which can vary per host) goes last
- * so it can reference earlier-merged keys if needed.
+ * OpenClaw replaces the arrays in these patches.
  */
 const GUARANTEED_CONFIG_PATCHES = {
   // Rev4a system rules hook — loads .rev4a/*.md into every session
@@ -92,7 +93,7 @@ const GUARANTEED_CONFIG_PATCHES = {
         entries: {
           'bootstrap-extra-files': {
             enabled: true,
-            paths: ['.rev4a/*.md'],
+            paths: [SYSTEM_RULES_GLOB],
           },
         },
       },
@@ -102,17 +103,71 @@ const GUARANTEED_CONFIG_PATCHES = {
   'shared-skills': {
     skills: {
       load: {
-        extraDirs: ['/data/.openclaw/shared-skills'],
+        extraDirs: [SHARED_SKILLS_TARGET],
       },
     },
   },
 };
 
+const CONFIG_PATH = '/root/.openclaw/openclaw.json';
 const CONFIG_PATCH_TIMEOUT_MS = 15_000;
+const RUNTIME_STEPS = ['system-rules', 'shared-skills', 'control-ui'] as const;
+type RuntimeStep = (typeof RUNTIME_STEPS)[number];
+
+const TIMEOUT_SUMMARY = 'Error (timed out)';
+const RUNTIME_RETRY_DELAYS_MS = [0, 30_000, 60_000];
+const RUNTIME_BUSY_POLL_MS = 15_000;
+const RUNTIME_BUSY_LIMIT_MS = 10 * 60_000;
+const RETRY_BUSY = Symbol('runtime config retry is busy');
+
+// Every Next.js route bundle in this process shares the same retry guard.
+const retryState = globalThis as typeof globalThis & {
+  __rev4aRuntimeConfigRetries?: { active: Set<string>; queued: Map<string, Set<RuntimeStep>> };
+};
+const runtimeConfigRetries = (retryState.__rev4aRuntimeConfigRetries ??= { active: new Set(), queued: new Map() });
+
+let sleepBeforeRetry = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+let retryNow = () => performance.now();
+
+export function __setRuntimeRetryTimingForTests(sleep: typeof sleepBeforeRetry, now?: () => number): void {
+  let elapsed = 0;
+  sleepBeforeRetry = async (ms) => {
+    await sleep(ms);
+    elapsed += ms;
+  };
+  retryNow = now ?? (() => elapsed);
+}
 
 /** Exactly `["*"]`: the allow-all list earlier Rev4a versions wrote. */
 function isWildcardOnly(value: unknown): boolean {
   return Array.isArray(value) && value.length === 1 && value[0] === '*';
+}
+
+/** Returns the missing settings in patch order. */
+export function missingRuntimeSteps(config: unknown): RuntimeStep[] {
+  const current = config as {
+    hooks?: { internal?: { entries?: { 'bootstrap-extra-files'?: { enabled?: unknown; paths?: unknown } } } };
+    skills?: { load?: { extraDirs?: unknown } };
+    gateway?: { controlUi?: Record<string, unknown> };
+  } | null | undefined;
+  const hook = current?.hooks?.internal?.entries?.['bootstrap-extra-files'];
+  const extraDirs = current?.skills?.load?.extraDirs;
+  const controlUi = current?.gateway?.controlUi;
+  const missing: RuntimeStep[] = [];
+  if (hook?.enabled !== true || !Array.isArray(hook.paths) || !hook.paths.includes(SYSTEM_RULES_GLOB)) missing.push('system-rules');
+  if (!Array.isArray(extraDirs) || !extraDirs.includes(SHARED_SKILLS_TARGET)) missing.push('shared-skills');
+  if (controlUi?.dangerouslyAllowHostHeaderOriginFallback !== true || isWildcardOnly(controlUi.allowedOrigins)
+    || Object.hasOwn(controlUi, 'dangerouslyDisableDeviceAuth')) missing.push('control-ui');
+  return missing;
+}
+
+async function readMissingRuntimeStepsLocked(containerName: string): Promise<RuntimeStep[]> {
+  const raw = await dockerExec(containerName, ['cat', CONFIG_PATH], { timeoutMs: CONFIG_PATCH_TIMEOUT_MS });
+  return missingRuntimeSteps(JSON.parse(raw));
+}
+
+function readMissingRuntimeSteps(containerName: string): Promise<RuntimeStep[] | undefined> {
+  return withAgentConfigLock(containerName, () => readMissingRuntimeStepsLocked(containerName).catch(() => undefined));
 }
 
 /**
@@ -142,54 +197,201 @@ async function patchConfig(containerName: string, patch: object): Promise<void> 
   });
 }
 
-/**
- * Apply the origin policy to a running container through merge patches.
- *
- * The fallback and the removal of `["*"]` go in one patch, so the Gateway reloads
- * both together. The retired `dangerouslyDisableDeviceAuth` goes in a second patch:
- * if the Gateway refuses it, the policy the Control UI needs is already in place.
- */
-async function applyControlUiPolicy(containerName: string): Promise<void> {
-  // Read and patches under one hold: the policy is decided from what the read returned.
-  await withAgentConfigLock(containerName, () => applyControlUiPolicyLocked(containerName));
+interface RuntimePatchGuard {
+  checkBusy(): Promise<void>;
+  checkOwner(): void;
 }
 
-async function applyControlUiPolicyLocked(containerName: string): Promise<void> {
-  const raw = await dockerExec(containerName, ['cat', '/root/.openclaw/openclaw.json'], { timeoutMs: CONFIG_PATCH_TIMEOUT_MS });
+/** Read and apply the origin-dependent patch within one hold. Return whether to remove the retired auth key. */
+async function applyControlUiPolicyLocked(containerName: string, guard?: RuntimePatchGuard): Promise<boolean> {
+  const raw = await dockerExec(containerName, ['cat', CONFIG_PATH], { timeoutMs: CONFIG_PATCH_TIMEOUT_MS });
+  if (guard) await guard.checkBusy();
   const current = (JSON.parse(raw) as { gateway?: { controlUi?: Record<string, unknown> } })?.gateway?.controlUi ?? {};
 
   const policy: Record<string, unknown> = { dangerouslyAllowHostHeaderOriginFallback: true };
   if (isWildcardOnly(current.allowedOrigins)) policy.allowedOrigins = null;
+  guard?.checkOwner();
   await patchConfig(containerName, { gateway: { controlUi: policy } });
+  return 'dangerouslyDisableDeviceAuth' in current;
+}
 
-  if ('dangerouslyDisableDeviceAuth' in current) {
-    await patchConfig(containerName, { gateway: { controlUi: { dangerouslyDisableDeviceAuth: null } } });
+async function patchRuntimeStep(containerName: string, step: RuntimeStep, guard?: RuntimePatchGuard): Promise<void> {
+  const patchLocked = (patch: object) => withAgentConfigLock(containerName, () => {
+    guard?.checkOwner();
+    return patchConfig(containerName, patch);
+  });
+  if (step !== 'control-ui') {
+    await patchLocked(GUARANTEED_CONFIG_PATCHES[step]);
+    return;
+  }
+  const removeDeviceAuth = await withAgentConfigLock(containerName, () => applyControlUiPolicyLocked(containerName, guard));
+  // Keep the origin policy in place even if the Gateway refuses the separate auth cleanup.
+  if (removeDeviceAuth) await patchLocked({ gateway: { controlUi: { dangerouslyDisableDeviceAuth: null } } });
+}
+
+async function runtimeAgentIsRunning(containerName: string): Promise<boolean> {
+  try {
+    await dockerExec(containerName, ['true'], { timeoutMs: CONFIG_PATCH_TIMEOUT_MS });
+    return true;
+  } catch {
+    return false;
   }
 }
 
-/**
- * Apply all guaranteed config patches to a running container, then the origin policy.
- * Uses `openclaw config patch --stdin` (deep-merge) so existing user customizations are kept,
- * except what the origin policy enforces (Host-header fallback, no wildcard origins, no retired
- * dangerouslyDisableDeviceAuth). Reports each failed step while logging
- * it and continuing with the others. Credential assignments are reapplied in the background.
- */
+async function retryRuntimeConfig(
+  containerName: string,
+  timedOut: RuntimeStep[],
+  lastMissing: RuntimeStep[] | undefined,
+): Promise<void> {
+  if (timedOut.length === 0) return;
+  const { active, queued } = runtimeConfigRetries;
+  if (active.has(containerName)) {
+    const additional = queued.get(containerName) ?? new Set<RuntimeStep>();
+    for (const step of timedOut) additional.add(step);
+    queued.set(containerName, additional);
+    return;
+  }
+  active.add(containerName);
+  const pending = new Set(timedOut);
+  // A later call's step becomes this loop's responsibility once it is checked or patched.
+  const unprocessed = new Set<RuntimeStep>();
+  const remaining = () => lastMissing ?? RUNTIME_STEPS.filter((step) =>
+    pending.has(step) || queued.get(containerName)?.has(step));
+  let attempts = 0;
+  const reportOutcome = async () => {
+    if (!(await runtimeAgentIsRunning(containerName))) return;
+    if (lastMissing?.length === 0) {
+      console.log(`[agent-setup] ${containerName}: runtime config applied after retry`);
+    } else {
+      console.warn(`[agent-setup] ${containerName}: runtime config still missing ${remaining().join(', ')} after ${attempts} ${attempts === 1 ? 'attempt' : 'attempts'}`);
+    }
+  };
+  try {
+    // Load these on the retry path so first-pass callers and their offline loaders need no new dependencies.
+    const { waitForGatewayReady } = await import('@/lib/agent-readiness');
+    if (!(await waitForGatewayReady(containerName, 120_000))) {
+      if (await runtimeAgentIsRunning(containerName)) {
+        console.warn(`[agent-setup] runtime config retry skipped on ${containerName}: Gateway not ready`);
+      }
+      return;
+    }
+    const { agentBusyReason, currentBusyReason } = await import('@/lib/agent-busy');
+    const guard: RuntimePatchGuard = {
+      async checkBusy() {
+        if (await agentBusyReason(containerName) !== null) throw RETRY_BUSY;
+      },
+      checkOwner() {
+        // The next writer may have waited for the config lock while a lifecycle job claimed the agent.
+        if (currentBusyReason(containerName) !== null) throw RETRY_BUSY;
+      },
+    };
+
+    let busySince: number | undefined;
+    let busyWaitMs = 0;
+    // A lifecycle claim between two writes can pause an attempt that has already started.
+    const attempted = new Set<RuntimeStep>();
+    while (attempts < RUNTIME_RETRY_DELAYS_MS.length) {
+      if (!(await runtimeAgentIsRunning(containerName))) return;
+      try {
+        await guard.checkBusy();
+        const missing = await withAgentConfigLock(containerName, async () => {
+          const saved = await readMissingRuntimeStepsLocked(containerName).catch(() => undefined);
+          lastMissing = saved ?? lastMissing;
+          await guard.checkBusy();
+          return saved;
+        });
+        if (busySince !== undefined) {
+          busyWaitMs += retryNow() - busySince;
+          busySince = undefined;
+        }
+
+        // A timed-out patch may have landed. Leave the file alone until it can be read.
+        if (missing) {
+          const additional = queued.get(containerName);
+          if (additional) {
+            for (const step of additional) {
+              if (attempted.has(step)) continue;
+              additional.delete(step);
+              pending.add(step);
+              unprocessed.add(step);
+            }
+            if (additional.size === 0) queued.delete(containerName);
+          }
+          for (const step of pending) {
+            if (missing.includes(step)) continue;
+            pending.delete(step);
+            unprocessed.delete(step);
+          }
+          for (const step of missing) {
+            if (!pending.has(step) || attempted.has(step)) continue;
+            try {
+              await patchRuntimeStep(containerName, step, guard);
+              pending.delete(step);
+            } catch (e) {
+              if (e === RETRY_BUSY) throw e;
+              if (configErrorSummary(e) !== TIMEOUT_SUMMARY) pending.delete(step);
+            }
+            attempted.add(step);
+            unprocessed.delete(step);
+          }
+        }
+      } catch (e) {
+        if (e !== RETRY_BUSY) throw e;
+        const now = retryNow();
+        busySince ??= now;
+        const budget = RUNTIME_BUSY_LIMIT_MS - busyWaitMs - (now - busySince);
+        if (budget <= 0) {
+          if (await runtimeAgentIsRunning(containerName)) {
+            const missing = remaining();
+            const details = missing.length ? ` (${missing.join(', ')})` : '';
+            console.warn(`[agent-setup] runtime config retry gave up on ${containerName}: busy${details}`);
+          }
+          return;
+        }
+        await sleepBeforeRetry(Math.min(RUNTIME_BUSY_POLL_MS, budget));
+        continue;
+      }
+
+      attempts++;
+      if (pending.size === 0 || attempts === RUNTIME_RETRY_DELAYS_MS.length) {
+        if (attempted.size > 0) lastMissing = await readMissingRuntimeSteps(containerName) ?? lastMissing;
+        break;
+      }
+      attempted.clear();
+      await sleepBeforeRetry(RUNTIME_RETRY_DELAYS_MS[attempts]);
+    }
+
+    await reportOutcome();
+  } catch {
+    // Report the last snapshot without including errors that might contain config text.
+    await reportOutcome();
+  } finally {
+    active.delete(containerName);
+    const next = new Set([...unprocessed, ...(queued.get(containerName) ?? [])]);
+    queued.delete(containerName);
+    if (next.size > 0) void retryRuntimeConfig(containerName, [...next], undefined);
+  }
+}
+
+/** Apply only missing settings and return the first-pass failures. Retries and credential delivery run in the background. */
 export async function applyRuntimeConfig(containerName: string): Promise<{ failed: string[] }> {
-  const failed: string[] = [];
-  for (const [step, patch] of Object.entries(GUARANTEED_CONFIG_PATCHES)) {
+  // Missing or unreadable config falls back to the original first-pass patch sequence.
+  const missing = await readMissingRuntimeSteps(containerName);
+  const failed: RuntimeStep[] = [];
+  const timedOut: RuntimeStep[] = [];
+  for (const step of missing ?? RUNTIME_STEPS) {
     try {
-      await withAgentConfigLock(containerName, () => patchConfig(containerName, patch));
+      await patchRuntimeStep(containerName, step);
     } catch (e) {
+      const summary = configErrorSummary(e);
+      const warning = step === 'control-ui' ? 'Control UI origin policy not applied' : 'config patch failed';
+      console.warn(`[agent-setup] ${warning} on ${containerName}:`, summary);
       failed.push(step);
-      console.warn(`[agent-setup] config patch failed on ${containerName}:`, configErrorSummary(e));
+      if (summary === TIMEOUT_SUMMARY) timedOut.push(step);
     }
   }
-  try {
-    await applyControlUiPolicy(containerName);
-  } catch (e) {
-    failed.push('control-ui');
-    console.warn(`[agent-setup] Control UI origin policy not applied on ${containerName}:`, configErrorSummary(e));
-  }
+  // What is still missing as far as this pass knows: the steps it could not patch.
+  void retryRuntimeConfig(containerName, timedOut, [...failed]);
   // Credentials switched on for this agent (secret store + skill config). Not awaited: the
   // calls take seconds and create, recreate, update and edit must not wait for them. The
   // assignments are the source of truth; each outcome is kept on its own assignment.

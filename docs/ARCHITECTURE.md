@@ -1,7 +1,7 @@
 # Rev4a Architecture — Design & Vision
 
 > **Status:** Active — `main` branch
-> **Last updated:** 2026-12-06
+> **Last updated:** 2026-12-08
 > **Goal:** Transform Rev4a from a monitoring dashboard into a central orchestrator for a distributed multi-container agency.
 
 ---
@@ -769,10 +769,30 @@ agent-{name}-data (named vol)         → /root                             (rw,
 
 All shared volumes are defined centrally in `lib/agent-setup.ts`
 (`REV4A_VOLUMES`) and used by both the create and recreate API routes.
-The `bootstrap-extra-files` hook is pre-wired in the base image Dockerfile
-and guaranteed at runtime by `applyRuntimeConfig()`, which also applies the Control
-UI browser-origin policy (`withControlUiPolicy()`): the Host-header fallback on, an
-`allowedOrigins: ["*"]` list and the retired `dangerouslyDisableDeviceAuth` removed.
+The base image seeds the `bootstrap-extra-files` hook and the shared skills directory.
+After create, recreate, update or edit, `applyRuntimeConfig()` reads `openclaw.json`
+under the agent's config lock and patches only missing settings. The hook must be
+enabled and include `.rev4a/*.md`, and `skills.load.extraDirs` must include
+`/data/.openclaw/shared-skills`. A satisfied step preserves any additional list
+entries. If a patch writes either list, OpenClaw replaces the array with the patch value.
+The Control UI policy requires the Host-header fallback and removes an allowlist
+of exactly `["*"]` and any `dangerouslyDisableDeviceAuth` key.
+
+A step that times out can get up to three background attempts after `/startupz`
+answers, with pauses of 30 and 60 seconds between attempts. The loop checks that
+the agent is running and waits for lifecycle work in 15-second intervals, up to
+10 minutes of busy waiting without spending an attempt. It checks ownership again
+after reading the config and before writing. The first pass and each retry use a
+separate config-lock hold for the snapshot and each patch. The origin policy
+keeps its own read and origin-dependent patch in one hold.
+
+An unreadable file triggers the original patch sequence on the first pass. A
+background attempt needs a readable snapshot before it patches a timed-out step.
+A successful read must confirm all required settings before the loop logs success.
+If verification fails, the warning uses the last readable snapshot or the timed-out
+steps. Each agent has one retry loop at a time. Unprocessed work queued by a later
+call starts a new loop after the current one ends. The lifecycle caller receives
+the first-pass failures immediately.
 
 **Injected environment variables:**
 ```
@@ -1107,7 +1127,7 @@ This keeps the layout simple and avoids hierarchy debates at this stage.
 
 **Auto-configuration:**
 - The agent base image (`openclaw-agent-base`) pre-configures `skills.load.extraDirs: ["/data/.openclaw/shared-skills"]` so every new agent discovers shared skills automatically.
-- Both create and recreate routes guarantee this via `applyRuntimeConfig()` from `lib/agent-setup.ts`.
+- `applyRuntimeConfig()` from `lib/agent-setup.ts` checks for this directory after create, recreate, update and edit.
 - Rev4a's own shared skills live in the package under `rev4a-skills/<name>/SKILL.md` (names start with `rev4a-`; today `rev4a-mongodb`). `rev4a serve` copies each one into this directory at start when its text differs (`ensureRev4aSkills()` in `bin/rev4a.js`), and a MongoDB switch-on does the same through `ensureRev4aSkill()` in `lib/rev4a-skills.ts`. Other skills in the directory are never touched; nothing is copied into a container.
 - No manual setup: `rev4a serve` creates both shared directories during
   preflight (`ensureRev4aRules()` in `bin/rev4a.js`). They live under
