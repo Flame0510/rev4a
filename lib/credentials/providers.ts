@@ -1,3 +1,5 @@
+import { CLOUDFLARE_PROVIDER_ID } from './cloudflare-profile';
+
 export interface CredentialField {
   key: string;
   label: string;
@@ -20,7 +22,7 @@ export interface CredentialProviderDef {
   label: string;
   category: 'vcs' | 'pm' | 'cloud' | 'db';
   description: string;
-  authType: 'static-token' | 'api-key-pair';
+  authType: 'static-token' | 'api-key-pair' | 'oauth-mcp';
   fields: CredentialField[];
   deliveryMethod: string;
   docsUrl?: string;
@@ -100,6 +102,16 @@ export const CREDENTIAL_PROVIDERS: CredentialProviderDef[] = [
     ],
     deliveryMethod: "the Vercel CLI's own auth.json and config.json",
     docsUrl: 'https://vercel.com/account/tokens',
+  },
+  {
+    id: CLOUDFLARE_PROVIDER_ID,
+    label: 'Cloudflare',
+    category: 'cloud',
+    description: 'Use Cloudflare’s official MCP server through Rev4a.',
+    authType: 'oauth-mcp',
+    fields: [],
+    deliveryMethod: 'Rev4a connects once (OAuth); agents use Cloudflare through Rev4a',
+    note: 'Connect once; then switch Cloudflare on for any agent. Cloudflare asks you which permissions to grant.',
   },
   {
     id: 'supabase',

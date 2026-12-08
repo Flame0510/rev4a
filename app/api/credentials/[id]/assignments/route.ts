@@ -3,6 +3,7 @@ import { getProfile } from '@/lib/credentials/vault';
 import { listAssignments, deleteAssignment, parseMode, type CredentialAssignment } from '@/lib/credentials/assignments';
 import { enableAssignment, disableAssignment, agentWriteRefusal, type SyncResult } from '@/lib/credentials/delivery';
 import { nativeProvider } from '@/lib/credentials/native';
+import { CLOUDFLARE_PROVIDER_ID } from '@/lib/credentials/cloudflare-profile';
 import { agentUsesCodex } from '@/lib/credentials/runtime';
 import { listAgentContainers } from '@/lib/subscriptions';
 import { mapWithConcurrency } from '@/lib/docker-exec';
@@ -24,7 +25,7 @@ interface AgentRow {
   assignment: CredentialAssignment | null;
 }
 
-async function buildRows(profileId: string): Promise<AgentRow[]> {
+async function buildRows(profileId: string, cloudflare: boolean): Promise<AgentRow[]> {
   const agents = await listAgentContainers();
   const assignments = listAssignments(profileId);
   const byAgent = new Map(assignments.map((a) => [a.agentId, a]));
@@ -33,7 +34,7 @@ async function buildRows(profileId: string): Promise<AgentRow[]> {
     agentId: a.agentId,
     displayName: a.displayName,
     running: a.running,
-    codex: a.running ? await agentUsesCodex(a.container) : false,
+    codex: a.running && !cloudflare ? await agentUsesCodex(a.container) : false,
     assignment: byAgent.get(a.container) ?? null,
   }));
   // Assignments whose container is gone stay visible, so they can be switched off.
@@ -57,7 +58,8 @@ export async function GET(request: Request,
     const { id } = await params;
     const profile = getProfile(id);
     if (!profile) return NextResponse.json({ error: 'Not found' }, { status: 404 });
-    return NextResponse.json({ native: !!nativeProvider(profile.providerId), agents: await buildRows(id) });
+    const cloudflare = profile.providerId === CLOUDFLARE_PROVIDER_ID;
+    return NextResponse.json({ native: !!nativeProvider(profile.providerId) || cloudflare, agents: await buildRows(id, cloudflare) });
   } catch (e: unknown) {
     return NextResponse.json({ error: (e as Error).message }, { status: 500 });
   }
@@ -97,7 +99,9 @@ export async function PUT(request: Request,
       return NextResponse.json({ error: 'assignments must hold 1 to 100 items' }, { status: 400 });
     }
 
-    const known = new Set((await listAgentContainers({ fresh: true })).map((a) => a.container));
+    const cloudflare = profile.providerId === CLOUDFLARE_PROVIDER_ID;
+    const known = new Set((!cloudflare || items.some((it) => it.forget === true || it.enabled === true)
+      ? await listAgentContainers({ fresh: true }) : []).map((a) => a.container));
     const parsed: { agent: string; enabled: boolean; mode: 'env' | 'protected'; forget: boolean; held: boolean; intentOnly: boolean }[] = [];
     for (const it of items) {
       const forget = it.forget === true;
@@ -120,7 +124,7 @@ export async function PUT(request: Request,
 
     // Intent-only and forget operations run nothing in the container.
     for (const p of parsed) {
-      if (!requiresContainerWrite(p)) continue;
+      if (!requiresContainerWrite(p) || (profile.providerId === CLOUDFLARE_PROVIDER_ID && !p.enabled)) continue;
       const refusal = await agentWriteRefusal(p.agent);
       if (refusal) return NextResponse.json({ error: `${p.agent}: ${refusal}` }, { status: 409 });
     }
@@ -136,10 +140,10 @@ export async function PUT(request: Request,
     // that must not turn a committed switch into a 500: answer with the results and let the
     // page re-read.
     try {
-      return NextResponse.json({ results, agents: await buildRows(id) });
+      return NextResponse.json({ results, agents: await buildRows(id, profile.providerId === CLOUDFLARE_PROVIDER_ID) }, { headers: { 'Cache-Control': 'no-store' } });
     } catch (e: unknown) {
       console.warn('[credentials] assignments saved, but the refreshed rows could not be built:', (e as Error).message);
-      return NextResponse.json({ results, refreshFailed: true });
+      return NextResponse.json({ results, refreshFailed: true }, { headers: { 'Cache-Control': 'no-store' } });
     }
   } catch (e: unknown) {
     return NextResponse.json({ error: (e as Error).message }, { status: 500 });

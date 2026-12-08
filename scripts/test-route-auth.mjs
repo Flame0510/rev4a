@@ -15,6 +15,10 @@ const allowlist = {
   'app/api/auth/status/route.ts GET': 'Reports only whether a password is configured so the browser can choose setup or login.',
   'app/api/domain/ask/route.ts GET': 'Caddy certificate authorization uses a supervised loopback check and returns only an allow or deny status.',
   'app/api/provider/v1/chat/completions/route.ts POST': 'Requires a derived agent proxy token, shared provider gateway key, or REV4A_API_KEY before processing a completion.',
+  'app/api/credentials/cloudflare/callback/route.ts GET': 'Cloudflare redirects the browser here without the SameSite=Strict session cookie; a single-use OAuth state bound to a pending sign-in authorizes it.',
+  'app/api/provider/mcp/cloudflare/[profileId]/route.ts POST': 'Agents call it with a per-assignment Cloudflare proxy secret, checked before anything is forwarded.',
+  'app/api/provider/mcp/cloudflare/[profileId]/route.ts GET': 'Same per-assignment Cloudflare proxy secret as POST.',
+  'app/api/provider/mcp/cloudflare/[profileId]/route.ts DELETE': 'Same per-assignment Cloudflare proxy secret as POST.',
   'app/api/provider/v1/models/route.ts GET': 'Uses the same provider gateway credentials as completions and returns an empty catalogue without them.',
 };
 

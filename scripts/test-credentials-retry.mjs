@@ -28,6 +28,7 @@ function loadRetry(logs = []) {
     require(id) {
       if (id === './delivery') return { GATEWAY_NOT_READY_ERROR: gatewayNotReady };
       if (id === './native') return native;
+      if (id === './cloudflare-profile') return { CLOUDFLARE_PROVIDER_ID: 'cloudflare' };
       assert.ok(['../agent-readiness', './assignments', './vault'].includes(id), `Unexpected dependency: ${id}`);
       return {};
     },
@@ -109,6 +110,18 @@ function retryLoop(t, rows, overrides = {}) {
     },
   };
 }
+
+test('OAuth MCP rows are skipped before probing the Gateway', async (t) => {
+  let probes = 0;
+  const loop = retryLoop(t, [assignment()], {
+    providerOf: () => 'cloudflare',
+    probeGateway: async () => { probes++; return 'ready'; },
+    enableAssignment: async () => assert.fail('Unexpected retry for an OAuth assignment'),
+  });
+  await loop.advance(3);
+  assert.equal(probes, 0);
+  assert.deepEqual(loop.logs, []);
+});
 
 test('runs delayed retries to the cap, then clears the budget when delivery is healthy', async (t) => {
   const row = assignment();

@@ -1,6 +1,9 @@
 import Database from 'better-sqlite3';
 import { openCredentialsDb as openDb } from './db';
 import { getProvider } from './providers';
+import { CLOUDFLARE_PROVIDER_ID, cloudflareStatus, type CloudflarePayload, type CloudflareProfile } from './cloudflare-profile';
+import { CLOUDFLARE_KEY_ERROR, CloudflareVaultKeyError, decryptCloudflarePayload, encryptCloudflarePayload } from './cloudflare-encryption';
+import { cutCloudflareAccess } from './cloudflare-proxy';
 
 export interface CredentialProfile {
   id: string;
@@ -11,6 +14,7 @@ export interface CredentialProfile {
   createdAt: number;
   updatedAt: number;
   lastSyncedAt: number | null;
+  oauth?: CloudflareProfile;
 }
 
 export type CredentialSecret = Record<string, string>;
@@ -40,15 +44,34 @@ export function appendAudit(db: Database.Database, action: string, profileId: st
   }
 }
 
+const PROFILE_COLUMNS = `id, provider_id AS providerId, label, status,
+  secret_masked AS secretMasked, created_at AS createdAt, updated_at AS updatedAt, last_synced_at AS lastSyncedAt`;
+
+function readPayload(db: Database.Database, profileId: string): string | undefined {
+  const row = db.prepare('SELECT payload FROM credential_secrets WHERE profile_id = ?')
+    .get(profileId) as { payload: string } | undefined;
+  return row?.payload;
+}
+
+function shapeProfile(db: Database.Database, profile: CredentialProfile): CredentialProfile {
+  if (profile.providerId !== CLOUDFLARE_PROVIDER_ID) return profile;
+  try {
+    const value = readCloudflarePayload(db, profile.id);
+    if (!value) return profile;
+    return { ...profile, oauth: { ...cloudflareStatus(value), connectedAt: value.connectedAt } };
+  } catch {
+    cutCloudflareAccess(profile.id);
+    return { ...profile, secretMasked: 'Reconnect needed', oauth: {
+      state: 'needs-reconnect', summary: 'Reconnect needed', scopes: [], pending: false, message: CLOUDFLARE_KEY_ERROR,
+    } };
+  }
+}
+
 export function listProfiles(): CredentialProfile[] {
   const db = openDb(true);
   try {
-    return db.prepare(
-      `SELECT id, provider_id AS providerId, label, status,
-              secret_masked AS secretMasked, created_at AS createdAt,
-              updated_at AS updatedAt, last_synced_at AS lastSyncedAt
-       FROM credential_profiles ORDER BY created_at DESC`,
-    ).all() as CredentialProfile[];
+    return (db.prepare(`SELECT ${PROFILE_COLUMNS} FROM credential_profiles ORDER BY created_at DESC`)
+      .all() as CredentialProfile[]).map((profile) => shapeProfile(db, profile));
   } finally {
     db.close();
   }
@@ -57,12 +80,8 @@ export function listProfiles(): CredentialProfile[] {
 export function getProfile(id: string): CredentialProfile | null {
   const db = openDb(true);
   try {
-    return db.prepare(
-      `SELECT id, provider_id AS providerId, label, status,
-              secret_masked AS secretMasked, created_at AS createdAt,
-              updated_at AS updatedAt, last_synced_at AS lastSyncedAt
-       FROM credential_profiles WHERE id = ?`,
-    ).get(id) as CredentialProfile | null;
+    const row = db.prepare(`SELECT ${PROFILE_COLUMNS} FROM credential_profiles WHERE id = ?`).get(id) as CredentialProfile | undefined;
+    return row ? shapeProfile(db, row) : null;
   } finally {
     db.close();
   }
@@ -71,14 +90,98 @@ export function getProfile(id: string): CredentialProfile | null {
 export function getSecret(profileId: string): CredentialSecret {
   const db = openDb(true);
   try {
-    const row = db.prepare(
-      'SELECT payload FROM credential_secrets WHERE profile_id = ?',
-    ).get(profileId) as { payload: string } | null;
-    if (!row) return {};
-    return JSON.parse(row.payload) as CredentialSecret;
+    const payload = readPayload(db, profileId);
+    return payload === undefined ? {} : JSON.parse(payload) as CredentialSecret;
   } finally {
     db.close();
   }
+}
+
+function readCloudflarePayload(db: Database.Database, id: string): CloudflarePayload | null {
+  const row = db.prepare(`SELECT s.payload FROM credential_profiles p LEFT JOIN credential_secrets s ON p.id = s.profile_id
+    WHERE p.id = ? AND p.provider_id = ?`).get(id, CLOUDFLARE_PROVIDER_ID) as { payload: string | null } | undefined;
+  if (!row) return null;
+  if (row.payload === null) throw new CloudflareVaultKeyError();
+  return decryptCloudflarePayload(id, row.payload);
+}
+
+export function getCloudflarePayload(id: string): CloudflarePayload | null {
+  const db = openDb(true);
+  try { return readCloudflarePayload(db, id); }
+  finally { db.close(); }
+}
+
+/** Update only the intended keys, including when a switch-off ran during an OAuth request. */
+export function changeCloudflarePayload(id: string, change: (value: CloudflarePayload) => CloudflarePayload): void {
+  const db = openDb(false);
+  try {
+    db.transaction(() => {
+      const current = readCloudflarePayload(db, id);
+      if (!current) throw new Error('Cloudflare profile not found.');
+      const next = change(current);
+      db.prepare('UPDATE credential_secrets SET payload = ? WHERE profile_id = ?')
+        .run(encryptCloudflarePayload(id, next, true), id);
+      db.prepare('UPDATE credential_profiles SET secret_masked = ?, updated_at = ? WHERE id = ?')
+        .run(cloudflareStatus(next).summary, Date.now(), id);
+    }).immediate();
+  } finally {
+    db.close();
+  }
+}
+
+/** Exclude a revoked digest even if a temporarily unavailable key is restored later. */
+export function excludeUnreadableCloudflareHash(id: string, agentId: string): void {
+  const db = openDb(false);
+  try {
+    db.transaction(() => {
+      const stored = readPayload(db, id);
+      if (!stored) return;
+      let envelope;
+      try { envelope = JSON.parse(stored); } catch { return; }
+      if (!envelope || !Object.hasOwn(envelope, 'cloudflareV1')) return;
+      const excluded = Array.isArray(envelope.revokedAgents) ? envelope.revokedAgents : [];
+      envelope.revokedAgents = [...new Set([...excluded, agentId])];
+      db.prepare('UPDATE credential_secrets SET payload = ? WHERE profile_id = ?').run(JSON.stringify(envelope), id);
+    }).immediate();
+  } finally { db.close(); }
+}
+
+/** Clear the grant and hashes without needing the key, even when the envelope is unreadable. */
+/** Plain marker kept after a wipe: the grant could not be revoked on Cloudflare. Holds no secret. */
+export function markCloudflareRevokeFailed(id: string): void {
+  const db = openDb(false);
+  try {
+    db.prepare("UPDATE credential_secrets SET payload = '{\"revokeFailed\":true}' WHERE profile_id = ? AND payload = '{}'").run(id);
+  } finally { db.close(); }
+}
+
+export function cloudflareRevokeFailed(id: string): boolean {
+  const db = openDb(true);
+  try {
+    const row = db.prepare("SELECT payload FROM credential_secrets WHERE profile_id = ?").get(id) as { payload: string } | undefined;
+    try { return JSON.parse(row?.payload ?? '{}')?.revokeFailed === true; } catch { return false; }
+  } finally { db.close(); }
+}
+
+export function wipeCloudflarePayload(id: string): void {
+  const db = openDb(false);
+  try {
+    db.transaction(() => {
+      db.prepare(`INSERT INTO credential_secrets (profile_id, payload) VALUES (?, '{}')
+        ON CONFLICT(profile_id) DO UPDATE SET payload = excluded.payload`).run(id);
+      db.prepare("UPDATE credential_profiles SET secret_masked = 'Not connected', updated_at = ? WHERE id = ?").run(Date.now(), id);
+      db.prepare(`UPDATE credential_assignments SET enabled = 0, pending_removal = 1, synced_at = NULL, last_error = NULL
+        WHERE profile_id = ? AND enabled = 1`).run(id);
+    }).immediate();
+  } finally { db.close(); }
+}
+
+export function cloudflareAudit(id: string, action: string, result: string): void {
+  try {
+    const db = openDb(false);
+    try { appendAudit(db, action, id, result); }
+    finally { db.close(); }
+  } catch { /* Audit failures do not change the result of an OAuth operation. */ }
 }
 
 export function createProfile(
@@ -92,20 +195,23 @@ export function createProfile(
   const id = `cred_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
   const now = Date.now();
   const maskKey = firstPasswordField(provider);
-  const secretMasked = mask(maskKey ? (secret[maskKey] ?? '') : '');
-  const payload = JSON.stringify(secret);
+  const cloudflare = providerId === CLOUDFLARE_PROVIDER_ID;
+  const secretMasked = cloudflare ? 'Not connected' : mask(maskKey ? (secret[maskKey] ?? '') : '');
 
   const db = openDb(false);
   try {
-    db.prepare(
-      `INSERT INTO credential_profiles
-         (id, provider_id, label, status, secret_masked, created_at, updated_at, last_synced_at)
-       VALUES (?, ?, ?, 'active', ?, ?, ?, NULL)`,
-    ).run(id, providerId, label, secretMasked, now, now);
+    db.transaction(() => {
+      db.prepare(
+        `INSERT INTO credential_profiles
+           (id, provider_id, label, status, secret_masked, created_at, updated_at, last_synced_at)
+         VALUES (?, ?, ?, 'active', ?, ?, ?, NULL)`,
+      ).run(id, providerId, label, secretMasked, now, now);
 
-    db.prepare(
-      'INSERT INTO credential_secrets (profile_id, payload) VALUES (?, ?)',
-    ).run(id, payload);
+      const payload = cloudflare
+        ? encryptCloudflarePayload(id, { state: 'not-connected', agents: {} }, true)
+        : JSON.stringify(secret);
+      db.prepare('INSERT INTO credential_secrets (profile_id, payload) VALUES (?, ?)').run(id, payload);
+    }).immediate();
 
     appendAudit(db, 'create', id, 'ok');
     return id;
@@ -132,17 +238,15 @@ export function updateProfile(
       .filter(([, v]) => v && v.trim().length > 0)
       .reduce<CredentialSecret>((acc, [k, v]) => { acc[k] = v; return acc; }, {});
 
-    if (Object.keys(provided).length > 0) {
+    if (profile.providerId !== CLOUDFLARE_PROVIDER_ID && Object.keys(provided).length > 0) {
       const provider = getProvider(profile.providerId);
       if (!provider) throw new Error(`Unknown provider: ${profile.providerId}`);
 
-      const row = db.prepare(
-        'SELECT payload FROM credential_secrets WHERE profile_id = ?',
-      ).get(id) as { payload: string } | undefined;
+      const previousPayload = readPayload(db, id);
 
       let existing: CredentialSecret = {};
       try {
-        existing = row ? (JSON.parse(row.payload) as CredentialSecret) : {};
+        existing = previousPayload ? (JSON.parse(previousPayload) as CredentialSecret) : {};
       } catch {
         existing = {};
       }
@@ -152,25 +256,25 @@ export function updateProfile(
       // `apiKey` — and every later sync then failed with "Missing Trello API key
       // or token". Trello is the only two-field provider, and the move to the
       // REST endpoint made both fields load-bearing.
-      const merged: CredentialSecret = { ...existing, ...provided };
+      const merged = { ...existing, ...provided };
       const payload = JSON.stringify(merged);
-      const secretChanged = payload !== (row?.payload ?? '');
+      const secretChanged = payload !== (previousPayload ?? '');
 
       const maskKey = firstPasswordField(provider);
       const secretMasked = mask(maskKey ? (merged[maskKey] ?? '') : '');
 
-      db.prepare(
-        secretChanged
-          // A stored secret the agents no longer hold has not been delivered, so
-          // the row must stop reading "synced 2d ago" the moment it changes.
-          // detect flags those same agents ◆ on its next pass.
-          ? 'UPDATE credential_profiles SET label = ?, secret_masked = ?, updated_at = ?, last_synced_at = NULL WHERE id = ?'
-          : 'UPDATE credential_profiles SET label = ?, secret_masked = ?, updated_at = ? WHERE id = ?',
-      ).run(label, secretMasked, now, id);
+      db.transaction(() => {
+        db.prepare(
+          secretChanged
+            // A stored secret the agents no longer hold has not been delivered, so
+            // the row must stop reading "synced 2d ago" the moment it changes.
+            // detect flags those same agents ◆ on its next pass.
+            ? 'UPDATE credential_profiles SET label = ?, secret_masked = ?, updated_at = ?, last_synced_at = NULL WHERE id = ?'
+            : 'UPDATE credential_profiles SET label = ?, secret_masked = ?, updated_at = ? WHERE id = ?',
+        ).run(label, secretMasked, now, id);
 
-      db.prepare(
-        'UPDATE credential_secrets SET payload = ? WHERE profile_id = ?',
-      ).run(payload, id);
+        db.prepare('UPDATE credential_secrets SET payload = ? WHERE profile_id = ?').run(payload, id);
+      })();
     } else {
       // Only update label, keep existing secret and secret_masked
       db.prepare(
@@ -243,6 +347,7 @@ export function markSynced(id: string, status: 'active' | 'error'): void {
  * Use sparingly — every call is logged.
  */
 export function revealSecret(profileId: string): CredentialSecret {
+  if (getProfile(profileId)?.providerId === CLOUDFLARE_PROVIDER_ID) return {};
   const secret = getSecret(profileId);
 
   // The audit handle must be writable: this used to open the database readonly

@@ -1,5 +1,6 @@
+import { randomBytes } from 'node:crypto';
 import { dockerExec, dockerExecWithInput, mapWithConcurrency } from '@/lib/docker-exec';
-import { withAgentConfigLock } from '@/lib/agent-config-lock';
+import { isAgentConfigLocked, withAgentConfigLock } from '@/lib/agent-config-lock';
 import { agentBusyReason, currentBusyReason } from '@/lib/agent-busy';
 import { listAgentContainers as listAgentRows } from '@/lib/subscriptions';
 import { waitForGatewayReady } from '@/lib/agent-readiness';
@@ -35,6 +36,11 @@ import {
 } from './native';
 import { enableMongodb } from './mongodb';
 import { ensureRev4aSkill } from '@/lib/rev4a-skills';
+import { CLOUDFLARE_PROVIDER_ID } from './cloudflare-profile';
+import {
+  CLOUDFLARE_CHANGED_NOTICE, CLOUDFLARE_SKILL, cloudflareProxyUrl,
+  readCloudflareServer, removeCloudflareServer, setCloudflareServer, setCloudflareSkill,
+} from './cloudflare';
 import {
   discoverVercelTeam,
   githubDisable,
@@ -450,6 +456,153 @@ function secretValues(profileId: string): string[] {
   try { return Object.values(getSecret(profileId)); } catch { return []; }
 }
 
+async function enableCloudflareAssignment(profileId: string, name: string, reapply = false): Promise<SyncResult> {
+  const { cloudflareProfileStatus, setCloudflareAssignmentHash, withCloudflareProfileLock } = await import('./cloudflare-oauth');
+  return serialized(name, async () => {
+    const exec = execFor(name);
+    let reserved = false;
+    const failure = (error: string): SyncResult => ({ container: name, status: 'error', error });
+    try {
+      const assignment = getAssignment(profileId, name);
+      const skipped: SyncResult = { container: name, status: 'ok', skipped: true };
+      if (reapply && !assignment?.enabled) return skipped;
+      if (assignment?.pendingRemoval) return failure('Finish removing Cloudflare from this agent before switching it on.');
+      if (cloudflareProfileStatus(profileId).state !== 'connected') {
+        return reapply ? skipped : failure('Connect this Cloudflare profile first.');
+      }
+      if (listLiveForAgent(name).some((a) => a.profileId !== profileId && getProfile(a.profileId)?.providerId === CLOUDFLARE_PROVIDER_ID)) {
+        return failure('Switch off the other Cloudflare profile on this agent first.');
+      }
+      const refusal = reapply ? null : await agentWriteRefusal(name);
+      if (refusal) return failure(refusal);
+      const config = await readCloudflareServer(exec);
+      if (config.exists && config.url !== cloudflareProxyUrl(profileId)) return failure(CLOUDFLARE_CHANGED_NOTICE);
+      await ensureRev4aSkill(CLOUDFLARE_SKILL);
+      // A start or restart keeps a bearer that still matches the vault; only a restored or
+      // missing one is replaced, so a failed write cannot break a working assignment.
+      if (reapply && config.url === cloudflareProxyUrl(profileId) && config.bearerHash) {
+        let stored: string | undefined;
+        try { stored = (await import('./vault')).getCloudflarePayload(profileId)?.agents[name]; } catch { stored = undefined; }
+        if (stored === config.bearerHash) {
+          if (!await setCloudflareSkill(exec, true)) throw new Error();
+          recordAssignment(profileId, name, { enabled: true, ok: true }, { updateOnly: true });
+          return { container: name, status: 'ok' };
+        }
+      }
+
+      const secret = randomBytes(32).toString('base64url');
+      // Protect only the vault reservation with the profile lock. Revocation
+      // can proceed while an agent waits for its config write to finish.
+      const reservation = await withCloudflareProfileLock(profileId, async () => {
+        const current = getAssignment(profileId, name);
+        if (current?.pendingRemoval || ((reapply || assignment?.enabled) && !current?.enabled)) return skipped;
+        if (getProfile(profileId)?.oauth?.state !== 'connected') {
+          return reapply ? skipped : failure('Connect this Cloudflare profile first.');
+        }
+        recordAssignment(profileId, name, { enabled: true, ok: false, error: 'Cloudflare setup was interrupted. Try switching it on again.' });
+        reserved = true;
+        setCloudflareAssignmentHash(profileId, name, secret);
+        return null;
+      });
+      if (reservation) return reservation;
+      if (!getAssignment(profileId, name)?.enabled) return skipped;
+      await setCloudflareServer(exec, profileId, name, secret);
+      if (!await setCloudflareSkill(exec, true)) throw new Error();
+      if (!getAssignment(profileId, name)?.enabled) return skipped;
+      recordAssignment(profileId, name, { enabled: true, ok: true }, { updateOnly: true });
+    } catch {
+      const error = 'Could not switch on Cloudflare for this agent. Try again.';
+      if (reserved && getAssignment(profileId, name)?.enabled) {
+        try {
+          setCloudflareAssignmentHash(profileId, name);
+          setAssignmentError(profileId, name, error);
+        } catch { /* The failed setup stays recorded for removal or retry. */ }
+      }
+      return failure(error);
+    }
+    try { markSynced(profileId, 'active'); } catch { /* The assignment is already enabled. */ }
+    return { container: name, status: 'ok' };
+  });
+}
+
+async function disableCloudflareAssignment(
+  profileId: string, name: string, { held = false, intentOnly = false } = {},
+): Promise<SyncResult> {
+  const { CLOUDFLARE_REVOKE_WARNING, setCloudflareAssignmentHash } = await import('./cloudflare-oauth');
+  const [{ CloudflareVaultKeyError }, { cutCloudflareAccess }] = await Promise.all([
+    import('./cloudflare-encryption'), import('./cloudflare-proxy'),
+  ]);
+  const assignment = getAssignment(profileId, name);
+  if (!needsNativeRemoval(assignment) && !held) return { container: name, status: 'ok' };
+  let warning: string | undefined;
+  try {
+    setCloudflareAssignmentHash(profileId, name);
+  } catch (error) {
+    if (!(error instanceof CloudflareVaultKeyError)) throw error;
+    // Keep the opaque grant recoverable while excluding this agent's old digest.
+    const { excludeUnreadableCloudflareHash } = await import('./vault');
+    excludeUnreadableCloudflareHash(profileId, name);
+    warning = CLOUDFLARE_REVOKE_WARNING;
+  }
+  recordAssignment(profileId, name, { enabled: false, pendingRemoval: true, ok: true });
+  cutCloudflareAccess(profileId, name);
+  const result = await cleanCloudflareAssignment(profileId, name, { intentOnly });
+  return warning ? { ...result, warning: [warning, result.warning].filter(Boolean).join(' ') } : result;
+}
+
+function cleanCloudflareAssignment(
+  profileId: string, name: string, { intentOnly = false, reapply = false, deferBusy = false } = {},
+): Promise<SyncResult> {
+  if (deferBusy && isAgentConfigLocked(name)) return Promise.resolve({ container: name, status: 'ok', skipped: true });
+  return serialized(name, async () => {
+    const assignment = getAssignment(profileId, name);
+    if (!assignment?.pendingRemoval) return { container: name, status: 'ok', skipped: true };
+    let error = 'Could not switch off Cloudflare for this agent. Retry removal.';
+    let keptOther = false;
+    try {
+      const refusal = reapply ? null : await agentWriteRefusal(name, { requireKnownOwnership: deferBusy });
+      if (refusal) {
+        error = refusal;
+        throw new Error();
+      }
+      const current = intentOnly ? await readCloudflareServer(execFor(name)) : null;
+      if (intentOnly && current?.url !== cloudflareProxyUrl(profileId)) {
+        keptOther = true;
+      } else {
+        keptOther = await removeCloudflareServer(execFor(name), profileId) === 'foreign';
+      }
+      recordAssignment(profileId, name, { enabled: false, ok: true }, { updateOnly: true });
+    } catch {
+      try { recordAssignment(profileId, name, { enabled: false, pendingRemoval: true, ok: false, error }, { updateOnly: true }); }
+      catch { /* Return the removal failure to the caller. */ }
+      return { container: name, status: 'error', error };
+    }
+    try { markDesynced(profileId); } catch { /* The assignment is already disabled. */ }
+    return keptOther ? { container: name, status: 'ok', keptOther, warning: CLOUDFLARE_CHANGED_NOTICE }
+      : { container: name, status: 'ok' };
+  });
+}
+
+/** The caller holds the profile lock. Revoke the grant before trying any agent writes. */
+export async function disconnectCloudflareAssignments(profileId: string): Promise<{ warning?: string; pending: boolean }> {
+  const [{ disconnectCloudflareLocked }, { listAssignments }] = await Promise.all([
+    import('./cloudflare-oauth'), import('./assignments'),
+  ]);
+  const revocationWarning = await disconnectCloudflareLocked(profileId);
+  const results = await mapWithConcurrency(listAssignments(profileId).filter((a) => a.pendingRemoval),
+    AGENT_WRITE_CONCURRENCY, (a) => cleanCloudflareAssignment(profileId, a.agentId, { deferBusy: true }));
+  const pending = listAssignments(profileId).filter((a) => a.pendingRemoval).map((a) => a.agentId);
+  const removalWarning = pending.length
+    ? `Cloudflare access is revoked. Rev4a removes it from ${pending.join(', ')} when they are running.`
+    : undefined;
+  const warning = [...new Set([revocationWarning, removalWarning, ...results.map((r) => r.warning)].filter(Boolean))].join(' ');
+  return { warning: warning || undefined, pending: pending.length > 0 };
+}
+
+export function detectCloudflareForAgent(name: string, signal?: AbortSignal) {
+  return readCloudflareServer(execFor(name), signal);
+}
+
 /**
  * Switch a credential on for one agent: the provider's delivery (the secret store and skill
  * config, the GitHub identity, or the Vercel CLI files). Only once that worked are the files
@@ -473,6 +626,10 @@ export async function enableAssignment(
   if (!profile) return { container: name, status: 'error', error: 'Credential not found' };
   if (mode !== 'env') {
     return { container: name, status: 'error', error: 'Protected mode is not available yet' };
+  }
+  if (profile.providerId === CLOUDFLARE_PROVIDER_ID) {
+    if (opts.stillEligible || opts.updateOnly || opts.onlyIfEnabled) return { container: name, status: 'ok', skipped: true };
+    return enableCloudflareAssignment(profileId, name);
   }
   if (!nativeProvider(profile.providerId)) {
     return { container: name, status: 'error', error: `No native delivery for ${profile.providerId}` };
@@ -569,6 +726,7 @@ export async function disableAssignment(
   if (!name) return { container, status: 'error', error: 'Invalid agent name' };
   const profile = getProfile(profileId);
   if (!profile) return { container: name, status: 'error', error: 'Credential not found' };
+  if (profile.providerId === CLOUDFLARE_PROVIDER_ID) return disableCloudflareAssignment(profileId, name, opts);
   if (opts.intentOnly) {
     return serialized(name, async (): Promise<SyncResult> => {
       const cur = getAssignment(profileId, name);
@@ -659,6 +817,20 @@ export async function reapplyAssignments(container: string): Promise<void> {
     return;
   }
   for (const listed of assignments) {
+    try {
+      if (getProfile(listed.profileId)?.providerId === CLOUDFLARE_PROVIDER_ID) {
+        // A restored openclaw.json can carry an older bearer for the same URL.
+        // Re-read intent under the agent lock before issuing a replacement.
+        const result = listed.pendingRemoval
+          ? await cleanCloudflareAssignment(listed.profileId, name, { reapply: true })
+          : await enableCloudflareAssignment(listed.profileId, name, true);
+        if (result.status === 'error') setAssignmentError(listed.profileId, name, result.error ?? 'Cloudflare re-apply failed.');
+        continue;
+      }
+    } catch {
+      console.warn(`[credentials] re-apply failed on ${name} (${listed.profileId})`);
+      continue;
+    }
     // Decided inside the per-agent queue from a fresh read: a switch-off (or a re-enable)
     // made while this pass waited must win over the snapshot taken above.
     await serialized(name, async () => {
@@ -708,15 +880,18 @@ export function selectCredentialStartupRepairs(
   const byAgent = new Map<string, CredentialStartupRepairs>();
   for (const a of assignments) {
     const error = a.lastError ?? '';
+    const timedOut = a.enabled && CREDENTIAL_EXEC_TIMEOUT.test(error);
+    const legacyGithub = a.enabled && LEGACY_GITHUB_DELIVERY_ERROR.test(error);
+    const mismatch = TOKEN_MISMATCH.test(error) && needsNativeRemoval(a);
+    if (!timedOut && !legacyGithub && !mismatch) continue;
+    const provider = providerOf(a.profileId);
+    if (provider === CLOUDFLARE_PROVIDER_ID) continue;
     // The old GitHub error gets one repair, even if its new error contains a retry marker.
-    if (error.startsWith(GITHUB_STARTUP_RETRY_FAILURE_PREFIX) && providerOf(a.profileId) === 'github-pat') continue;
+    if (error.startsWith(GITHUB_STARTUP_RETRY_FAILURE_PREFIX) && provider === 'github-pat') continue;
     let kind: keyof CredentialStartupRepairs;
-    if (a.enabled && (CREDENTIAL_EXEC_TIMEOUT.test(error)
-      || (LEGACY_GITHUB_DELIVERY_ERROR.test(error) && providerOf(a.profileId) === 'github-pat'))) kind = 'timedOut';
+    if (timedOut || (legacyGithub && provider === 'github-pat')) kind = 'timedOut';
     else {
-      if (!TOKEN_MISMATCH.test(error) || !needsNativeRemoval(a)) continue;
-      const provider = providerOf(a.profileId);
-      if (!provider || !nativeProvider(provider)) continue;
+      if (!mismatch || !provider || !nativeProvider(provider)) continue;
       kind = a.enabled ? 'mismatchedEnables' : 'pendingRemovals';
     }
     let repairs = byAgent.get(a.agentId);
@@ -948,12 +1123,14 @@ export async function reapplyWhenReady(container: string, timeoutMs = REAPPLY_RE
     }
     // Nothing to say about an agent that was stopped while we waited: its start re-applies.
     if (!(await agentIsRunning(name))) return;
+    let affected = false;
     for (const a of listLiveForAgent(name)) {
       if (!a.enabled) continue;
+      affected = true;
       // Only the message: a row already delivered stays delivered (synced_at is kept).
       try { setAssignmentError(a.profileId, name, GATEWAY_NOT_READY_ERROR); } catch { /* logged below */ }
     }
-    console.warn(`[credentials] ${name}: ${GATEWAY_NOT_READY_ERROR}`);
+    if (affected) console.warn(`[credentials] ${name}: ${GATEWAY_NOT_READY_ERROR}`);
   } catch (e) {
     console.warn(`[credentials] re-apply after start failed on ${name}:`, (e as Error).message);
   }

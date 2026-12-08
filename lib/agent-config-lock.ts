@@ -27,6 +27,11 @@ interface LockState {
 const g = globalThis as unknown as { __rev4aAgentConfigLock?: LockState };
 const state: LockState = (g.__rev4aAgentConfigLock ??= { chains: new Map() });
 
+/** Best-effort cleanup can defer an agent with any writer already in its queue. */
+export function isAgentConfigLocked(container: string): boolean {
+  return state.chains.has(container);
+}
+
 /**
  * Run `fn` once every earlier writer on `container` has finished. A failure of an
  * earlier writer never blocks this one, and this one's result or error is returned

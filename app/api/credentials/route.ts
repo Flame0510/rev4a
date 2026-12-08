@@ -2,6 +2,7 @@ import { type NextRequest } from "next/server";
 import { NextResponse } from 'next/server';
 import { listProfiles, createProfile } from '@/lib/credentials/vault';
 import { CREDENTIAL_PROVIDERS, validateSecret } from '@/lib/credentials/providers';
+import { CLOUDFLARE_PROVIDER_ID } from '@/lib/credentials/cloudflare-profile';
 import { requireAuthJWT } from '@/lib/rev4a-auth';
 
 export const dynamic = 'force-dynamic';
@@ -21,8 +22,17 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
 export async function POST(request: Request): Promise<NextResponse> {
   const denied = await requireAuthJWT(request); if (denied) return denied as any;
   try {
-    const body = await request.json() as { providerId?: string; label?: string; secret?: Record<string, string> };
-    const { providerId, label, secret } = body;
+    const body = await request.json().catch(() => null) as {
+      providerId?: string; label?: string; secret?: Record<string, string>; oauth?: unknown;
+    } | null;
+    const { providerId, label, secret, oauth } = body ?? {};
+
+    if (providerId === CLOUDFLARE_PROVIDER_ID) {
+      if (typeof label !== 'string' || !label.trim() || secret !== undefined || oauth !== undefined) {
+        return NextResponse.json({ error: 'Cloudflare requires a label only.' }, { status: 400 });
+      }
+      return NextResponse.json({ id: createProfile(providerId, label.trim(), {}) }, { status: 201 });
+    }
 
     if (!providerId || !label || !secret) {
       return NextResponse.json({ error: 'providerId, label, and secret are required' }, { status: 400 });

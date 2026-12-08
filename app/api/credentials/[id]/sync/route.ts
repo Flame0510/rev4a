@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import { getProfile } from '@/lib/credentials/vault';
 import { syncProfileToAgents, disableAssignment } from '@/lib/credentials/delivery';
 import { requireAuthJWT } from '@/lib/rev4a-auth';
+import { CLOUDFLARE_PROVIDER_ID } from '@/lib/credentials/cloudflare-profile';
 
 export const dynamic = 'force-dynamic';
 
@@ -18,6 +19,9 @@ export async function POST(request: Request,
     const { id } = await params;
     const profile = getProfile(id);
     if (!profile) return NextResponse.json({ error: 'Not found' }, { status: 404 });
+    if (profile.providerId === CLOUDFLARE_PROVIDER_ID) {
+      return NextResponse.json({ error: 'Use the agent’s Switch on the Cloudflare profile in Credentials.' }, { status: 400 });
+    }
 
     const body = await request.json().catch(() => ({})) as { containers?: string[] };
     const selectedContainers = body.containers;

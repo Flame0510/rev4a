@@ -657,7 +657,7 @@ on, per agent, and delivered through OpenClaw (see `credential_assignments`).
 **Custom path:** Set `REV4A_CREDENTIALS_DB` env var to override.
 **WAL mode:** Enabled.
 **File mode:** `credentials.db` and its `-wal` and `-shm` companions are `0600`, readable
-by their owner only — like `.env`, `provider-keys.json` and `agents-token.json`. A new file
+by their owner only, like `.env`, `provider-keys.json` and `agents-token.json`. A new file
 is created that way instead of inheriting the process umask; an install from an earlier
 release with `0644` files is tightened at every server start (`instrumentation.ts` calls
 `secureDbFiles` from `lib/credentials/file-mode.ts`), and again by `bootstrap()` in
@@ -695,9 +695,23 @@ CREATE TABLE credential_secrets (
 );
 ```
 
-`payload` holds the secret as raw JSON — **not encrypted**. Anything that can read
-this file, or reach `POST /api/credentials/[id]/reveal` with a valid session, has
-the secrets in the clear.
+Most providers store raw JSON in `payload`. An operator with a valid session can
+reveal those credentials. Cloudflare uses the same columns and stores a versioned
+AES-256-GCM envelope. The owner-only `credentials.db.cloudflare-key` file sits
+beside the database and is created when the first Cloudflare profile is added.
+Keep it with database backups. The envelope is bound to the profile ID.
+If an encrypted envelope exists and the key is missing, Rev4a requires recovery
+of the original key before creating a new one. An unreadable envelope shows key
+recovery instructions. Cloudflare switch-off can record an excluded agent ID
+alongside the opaque envelope so its old hash stays revoked after key recovery.
+Disconnect and Delete can clear an unreadable envelope without the key.
+
+The encrypted Cloudflare payload holds state, client ID, redirect URI, access
+and refresh tokens, expiry, granted scopes, connection time, and per-agent
+assignment digests. A pending sign-in adds the state hash, PKCE verifier,
+client ID, redirect URI and expiry. Rev4a saves no raw OAuth state and exposes
+only the summary, scope names and connection status. The profile row's
+`secret_masked` stores the grant summary. There is no schema change.
 
 ### `credential_assignments` — which agent gets which credential
 

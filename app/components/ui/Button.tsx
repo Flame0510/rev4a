@@ -53,3 +53,13 @@ export function Button({
     </button>
   );
 }
+
+/** External navigation using the same visual treatment as a Button. */
+export function ExternalButtonLink({ href, children, disabled }: { href: string; children: ReactNode; disabled?: boolean }) {
+  if (disabled) return <Button type="button" size="sm" disabled>{children}</Button>;
+  return (
+    <a className="ui-btn ui-btn--secondary ui-btn--sm" href={href} target="_blank" rel="noopener noreferrer">
+      {children}
+    </a>
+  );
+}

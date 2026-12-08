@@ -23,7 +23,7 @@ const wrappers = new Set(['gatewayCliArgv', 'gatewayShellScript', 'gatewayCliScr
 const gatewayCommands = [
   'config patch', 'config set', 'config unset', 'secrets store set', 'secrets store rm',
   'secrets store delete', 'secrets reload', 'pairing', 'devices', 'gateway call', 'channels',
-  'cron', 'sessions', 'approvals', 'nodes', 'agent', 'models list', 'status --usage', 'dashboard',
+  'cron', 'sessions', 'approvals', 'nodes', 'agent', 'models list', 'status --usage', 'dashboard', 'mcp',
 ];
 
 // A shell template can hide the executable in an interpolation. Match the command at a
@@ -119,6 +119,7 @@ const rejected = [
   'dockerExecShell(container, `${cliName} config unset k`);',
   'dockerExecShell(container, `${cliName} agent --message hello`);',
   'dockerExecShell(container, \'${cliName} config patch\');',
+  'dockerExec(container, [...base, "mcp", "list"]);',
 ];
 const accepted = [
   "dockerExec(container, gatewayCliArgv(['config', 'patch', '--stdin']));",
@@ -126,6 +127,7 @@ const accepted = [
   'dockerExecShell(container, gatewayShellScript(script));',
   'dockerExecShell(container, gatewayShellScript(`${cliName} config patch`));',
   'dockerExec(container, gatewayCliArgv([...flags, "config", "patch"]));',
+  'dockerExec(container, gatewayCliArgv(["mcp", "list"]));',
   "// Example of a bare call: ['openclaw', 'config', 'patch']",
 ];
 

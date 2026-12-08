@@ -163,6 +163,17 @@ test('rev4a-mongodb SKILL.md: the frontmatter OpenClaw needs, and never the bloc
   assert.match(text, /not authorized/);
 });
 
+test('rev4a-cloudflare SKILL.md requires the MCP server and uses deferred tools', () => {
+  const text = fs.readFileSync(path.join(import.meta.dirname, '..', 'rev4a-skills', 'rev4a-cloudflare', 'SKILL.md'), 'utf8');
+  const metadata = JSON.parse(/^metadata: (.+)$/m.exec(text)[1]);
+  assert.deepEqual(metadata.openclaw.requires, { config: ['mcp.servers.cloudflare'] });
+  assert.match(text, /tool_search/);
+  assert.match(text, /dispatch_action/);
+  assert.match(text, /Reconnect the profile in Rev4a/);
+  assert.match(text, /Authorization header/);
+  assert.match(text, /wait for a yes/);
+});
+
 test('isRev4aOwnedSkill: rev4a-* only', () => {
   for (const n of ['rev4a-mongodb', 'rev4a-x/y', 'rev4a-']) assert.equal(isRev4aOwnedSkill(n), true, n);
   for (const n of ['Rev4a-x', 'REV4A-mongodb']) assert.equal(isRev4aOwnedSkill(n), true, n);

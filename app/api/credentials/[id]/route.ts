@@ -2,7 +2,10 @@ import { NextResponse } from 'next/server';
 import { getProfile, updateProfile, deleteProfile } from '@/lib/credentials/vault';
 import { validateSecret } from '@/lib/credentials/providers';
 import { listAssignments, deleteAssignments } from '@/lib/credentials/assignments';
-import { enableAssignment } from '@/lib/credentials/delivery';
+import { disconnectCloudflareAssignments, enableAssignment } from '@/lib/credentials/delivery';
+import { CLOUDFLARE_PROVIDER_ID } from '@/lib/credentials/cloudflare-profile';
+import { withCloudflareProfileLock } from '@/lib/credentials/cloudflare-oauth';
+import { withCloudflareProfileClosed } from '@/lib/credentials/cloudflare-proxy';
 import { mapWithConcurrency } from '@/lib/docker-exec';
 import { requireAuthJWT } from '@/lib/rev4a-auth';
 
@@ -34,8 +37,10 @@ export async function PATCH(request: Request,
   const denied = await requireAuthJWT(request); if (denied) return denied as any;
   try {
     const { id } = await params;
-    const body = await request.json() as { label?: string; secret?: Record<string, string> };
-    const { label, secret } = body;
+    const body = await request.json().catch(() => null) as {
+      label?: string; secret?: Record<string, string>; oauth?: unknown;
+    } | null;
+    const { label, secret, oauth } = body ?? {};
 
     if (!label) {
       return NextResponse.json({ error: 'label is required' }, { status: 400 });
@@ -43,6 +48,17 @@ export async function PATCH(request: Request,
 
     // A blank field means "keep the stored value", so only what was filled in is checked.
     const existing = getProfile(id);
+    if (existing?.providerId === CLOUDFLARE_PROVIDER_ID) {
+      if (typeof label !== 'string' || !label.trim() || secret !== undefined || oauth !== undefined) {
+        return NextResponse.json({ error: 'Cloudflare requires a label only.' }, { status: 400 });
+      }
+      return await withCloudflareProfileLock(id, async () => {
+        const current = getProfile(id);
+        if (!current) return NextResponse.json({ error: 'Not found' }, { status: 404 });
+        updateProfile(id, label.trim(), {});
+        return NextResponse.json({ ok: true });
+      });
+    }
     const invalid = existing ? validateSecret(existing.providerId, secret ?? {}, true) : null;
     if (invalid) return NextResponse.json({ error: invalid }, { status: 400 });
 
@@ -71,6 +87,19 @@ export async function DELETE(request: Request,
   const denied = await requireAuthJWT(request); if (denied) return denied as any;
   try {
     const { id } = await params;
+    if (getProfile(id)?.providerId === CLOUDFLARE_PROVIDER_ID) {
+      return await withCloudflareProfileClosed(id, () => withCloudflareProfileLock(id, async () => {
+        if (!getProfile(id)) return NextResponse.json({ ok: true });
+        const { warning, pending } = await disconnectCloudflareAssignments(id);
+        // Re-apply uses the profile to identify the provider and safely remove only
+        // its own server. Retain the disconnected row until cleanup, then Delete can finish.
+        if (!pending) {
+          deleteAssignments(id);
+          deleteProfile(id);
+        }
+        return NextResponse.json({ ok: true, warning });
+      }));
+    }
     // Switch it off on the agents first: deleting the vault record would leave the
     // token in their secret store with nothing in Rev4a accounting for it.
     const live = listAssignments(id).filter((a) => a.enabled || a.pendingRemoval);

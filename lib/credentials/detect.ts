@@ -1,3 +1,5 @@
+import { cloudflareProxyUrl, type CloudflareServer } from './cloudflare';
+import { CLOUDFLARE_PROVIDER_ID } from './cloudflare-profile';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { dockerExecShellNoFail } from '@/lib/docker-exec';
@@ -374,7 +376,7 @@ export function supabaseProjectRef(probe: ContainerProbe): string {
 // ── What each container really holds, by every delivery method ─────────────
 
 /** How a credential reached the agent. `store` and `github-identity`/`vercel-files` are current; `legacy-files` is an older release's. */
-export type DetectMethod = 'store' | 'github-identity' | 'vercel-files' | 'legacy-files';
+export type DetectMethod = 'store' | 'github-identity' | 'vercel-files' | 'legacy-files' | 'oauth-mcp';
 
 /** The secret-store entry whose value identifies each provider's credential (same field as {@link TOKEN_FIELD}). */
 const STORE_ENTRY: Record<string, string> = {
@@ -436,6 +438,15 @@ export interface DetectedCredential {
   profileIds: string[];
   method: DetectMethod | null;
   login?: string;
+}
+
+/** Cloudflare matching uses the proxy URL. The Authorization header stays in the agent. */
+export function detectCloudflareCredential(
+  server: CloudflareServer | null, profileIds: readonly string[],
+): DetectedCredential {
+  const profileId = server?.url ? profileIds.find((id) => server.url === cloudflareProxyUrl(id)) ?? null : null;
+  const present = server === null ? null : !!profileId;
+  return { providerId: CLOUDFLARE_PROVIDER_ID, present, profileId, profileIds: profileId ? [profileId] : [], method: present ? 'oauth-mcp' : null };
 }
 
 /** One entry for every provider, `present: false` where the agent holds nothing, null where it could not be read. */
