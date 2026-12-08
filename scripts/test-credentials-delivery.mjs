@@ -160,7 +160,7 @@ const repairedMismatch = '[rev4a] Credentials repaired after a token mismatch: a
 const legacySupabaseCleanup = (call) => call.argv[0] === 'sh' && call.argv[2].startsWith('rm -f /root/.supabase/access-token ');
 const supabaseRemoval = (call) => call.argv.includes('rm') && call.argv.includes('SUPABASE_ACCESS_TOKEN');
 const deliveredAssignment = (id) => assignment(id, { syncedAt: 1, lastError: null });
-const replacementWarning = 'the agent holds “New Supabase credential” instead; only Rev4a’s setting was cleared';
+const replacementWarning = '“New Supabase credential” is recorded as delivered to this agent, so nothing was removed; only Rev4a’s setting was cleared';
 
 function switchOffRows(rows) {
   reset();
@@ -450,7 +450,7 @@ try {
       assert.equal(rows.has('old'), false);
       assert.deepEqual(result, {
         container: 'agent-test', status: 'ok', keptOther: true,
-        warning: 'the agent holds another credential of this service instead; only Rev4a’s setting was cleared',
+        warning: 'another credential of this service is recorded as delivered to this agent, so nothing was removed; only Rev4a’s setting was cleared',
       });
     }
   });
