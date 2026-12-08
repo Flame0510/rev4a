@@ -195,9 +195,9 @@ Rules:
   - one shared render (`navItems` in `Sidebar.tsx`) lists the pages in three titled groups, each with a small uppercase title and a thin line above every group but the first: Monitor (Dashboard, Lineage, Costs, System, Containers), Agents (Agents, Workspace, Context, Crons, Skills, Plugins) and Setup (Gateway, Credentials, Subscriptions, Config, Wizard)
   - titles are plain text hidden from screen readers (the `role="group"` wrapper carries the name in `aria-label`); the desktop nav scrolls instead of pushing Logout off screen; the Wizard link is hidden on mobile
 - **Mobile bottom nav**
-  - five entries: Home, Agents, Workspace, Gateway, Subscriptions (Containers moved to the menu only)
+  - six entries: Home, Agents, Workspace, Gateway, Credentials, Subscriptions (Containers moved to the menu only)
   - active below `md`
-  - item row centers from `sm` upward within the mobile range
+  - items grow from their label width and share the spare space equally, the same on phones and small tablets (no separate centering from `sm` upward)
 - **PDF preview in Agents**
   - rendered in-page for mobile browsers instead of relying on the native iframe PDF viewer
 

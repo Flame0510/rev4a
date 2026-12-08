@@ -12,7 +12,7 @@ Centralized in `app/design-system.ts` as `Breakpoint` object and exposed via the
 
 | Token | Value | Used by |
 |-------|-------|---------|
-| `Breakpoint.sm` | 576px | Mobile bottom nav centering |
+| `Breakpoint.sm` | 576px | Reserved |
 | `Breakpoint.md` | 768px | Dashboard, Lineage, SessionDrawer, Providers |
 | `Breakpoint.lg` | 992px | Agents (dense/fold devices), Crons, Skills |
 | `Breakpoint.xl` | 1200px | Reserved |

@@ -13,6 +13,8 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
 ## Unreleased
 
+- The mobile bottom bar now has a Credentials entry, between Gateway and Subscriptions, and spaces its six entries the same way on phones and small tablets (below 768 px) instead of bunching them in the middle from 576 px up.
+
 ## 1.40.3 — Safer credential switch-off, runtime config survives a slow Gateway
 
 - Switching a credential off from a Credentials page opened before another credential of the same service replaced it no longer removes that newer credential from the agent; only Rev4a's setting is cleared. An agent that already lost a credential this way is not repaired automatically: it gets the credential back at its next start, restart, update or recreate, or with Redeliver on the Credentials page.

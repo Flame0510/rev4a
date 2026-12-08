@@ -1639,13 +1639,13 @@ body > .section-loader { min-height: 100%; }
   .mobile-bottom-nav__scroll {
     display: flex;
     width: 100%;
-    justify-content: space-evenly;
+    /* Every width below md spreads the six entries the same way: each item
+       starts at its own label width and the spare space is shared equally,
+       so long labels (Subscriptions, Credentials) never crowd their neighbours. */
+    justify-content: space-between;
     padding: 0 4px;
     align-items: center;
     height: 100%;
-  }
-  @media (min-width: 576px) {
-    .mobile-bottom-nav__scroll { justify-content: center; }
   }
 
   .mobile-bottom-nav__item {
@@ -1654,14 +1654,14 @@ body > .section-loader { min-height: 100%; }
     align-items: center;
     justify-content: center;
     gap: 6px;
+    flex: 1 1 auto;
     min-width: 44px;
     text-decoration: none;
     color: #666;
     font-family: var(--font-mono-stack, monospace);
     transition: color 0.2s;
-    padding: 6px 10px;
+    padding: 6px 2px;
     border-radius: 0;
-    flex-shrink: 0;
     touch-action: manipulation;
   }
 

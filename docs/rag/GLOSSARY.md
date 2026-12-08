@@ -64,7 +64,7 @@ Files that store an agent's persistent knowledge and personality. OpenClaw injec
 The AI model used by an agent or session. Examples: GPT-5.4, Claude Sonnet 5, DeepSeek Flash. Models are linked to specific providers. The Gateway page controls which models are enabled for the whole deployment; the agent detail panel sets which one a given agent runs, plus its fallbacks. A model whose name the provider has retired is tagged `deprecated` on the agent card and in that panel. The Gateway page does not show it.
 
 ## First-run wizard
-First-time setup wizard at `/wizard`. Steps: Welcome → Access → Providers → First Agent → Ready (1.29.0). Completion is recorded in `wizard.json` under the data directory. Always accessible from the sidebar. The mobile bottom navigation has five entries — Home, Agents, Workspace, Gateway, Subscriptions — and the wizard is not one of them (Containers is reached from the menu).
+First-time setup wizard at `/wizard`. Steps: Welcome → Access → Providers → First Agent → Ready (1.29.0). Completion is recorded in `wizard.json` under the data directory. Always accessible from the sidebar. The mobile bottom navigation has six entries — Home, Agents, Workspace, Gateway, Credentials, Subscriptions — and the wizard is not one of them (Containers is reached from the menu).
 
 Before choosing a password at `/setup`, enter the setup code from the terminal or
 service journal where `rev4a serve` runs. It changes on each unconfigured start;
