@@ -13,6 +13,8 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
 ## Unreleased
 
+## 1.41.0 — Cloudflare on the Credentials page, Credentials in the mobile bar
+
 - The mobile bottom bar now has a Credentials entry, between Gateway and Subscriptions, and spaces its six entries the same way on phones and small tablets (below 768 px) instead of bunching them in the middle from 576 px up.
 - Cloudflare on the Credentials page connects once per profile. Choose permissions on Cloudflare, review the grant in Rev4a, and switch access on for each agent. Disconnect and Delete revoke Rev4a's grant and cut agent access immediately. Unavailable agents keep pending config cleanup. Cloudflare keeps its shared "Cloudflare MCP Server" dashboard entry. The card keeps pending sign-in controls through temporary status failures and shows manual revocation instructions when Cloudflare cannot confirm a revocation. Reapply reconciles restored entries and uses the configured Rev4a port.
 - Before rolling back to a version without Cloudflare support, switch it off on assigned agents and disconnect the profile in Credentials. Any remaining agent MCP entries will receive HTTP 404 from the older Rev4a.
