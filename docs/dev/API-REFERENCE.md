@@ -3402,7 +3402,7 @@ List all stored credential profiles and the provider registry.
 
 **Response:** `{ profiles: CredentialProfile[], providers: CredentialProviderDef[] }`
 
-Secrets are never returned here. Cloudflare profiles also carry public metadata `oauth: { preset, scope }`, with `secretMasked` set to the preset name.
+Secrets are never returned here. Cloudflare profiles include `oauth: { state, summary, scopes, pending, connectedAt?, message? }` and a grant summary in `secretMasked`. A profile with an unreadable vault payload reports `needs-reconnect` and includes key recovery instructions in `message`.
 
 Each entry in a provider's `fields` may carry `docsUrl` and `docsLabel`, pointing at the page where that specific value is created. The provider-level `docsUrl` is the general one shown on the card; the field-level pair is what the add/edit form renders next to the input it is asking you to fill.
 
@@ -3415,7 +3415,7 @@ Create a new credential profile.
 
 **Response:** `{ id: string }` (201)
 
-For `cloudflare`, send `{ providerId: "cloudflare", label, oauth: { preset, customScopes? } }`. `preset` is `Read`, `Edit` or `Custom`. Custom takes a space- or comma-separated string. Rev4a validates scope names, adds base scopes and removes duplicates. A custom list over 16,384 characters returns **400**, including when the required scopes push the final list over the limit. Cloudflare profiles have no `secret` input.
+For `cloudflare`, send `{ providerId: "cloudflare", label }`. Permissions are chosen on Cloudflare during sign-in.
 
 A provider can check its fields on save: for `mongodb` the `uri` (trimmed) must start with `mongodb://` or `mongodb+srv://`, else **400** `{ error }` and nothing is stored (`validateSecret()` in `lib/credentials/providers.ts`). A missing or blank `uri` is **400** `Connection string is required`; a `uri` that is not a string (a number, an object, `null`) is the same 400 as a bad value, never a server error.
 
@@ -3450,12 +3450,12 @@ agent the credential is switched on for is delivered again (same path as `PUT
 Agents the credential is not switched on for, and anything an earlier release delivered,
 keep the previous value until switched on.
 
-For Cloudflare, send `{ label, oauth?: { preset, customScopes? } }`. Label-only changes are allowed while connected. Permission changes return **409** while any assignment is enabled or pending removal.
+For Cloudflare, send `{ label }`. To change granted permissions, reconnect the profile.
 
 ### `DELETE /api/credentials/[id]`
-Delete a credential and its secret permanently. Answers 409 while it is switched on for any agent or a switch-off is still pending.
+Delete a credential and its secret permanently. For providers other than Cloudflare, returns **409** while the credential is switched on for any agent or a switch-off is still pending.
 
-Cloudflare deletion first disconnects every assigned agent. A stopped or busy agent, or a failed removal, returns **409** and keeps the profile. The successful result includes a revocation reminder when agent authorizations were removed.
+Cloudflare deletion clears local tokens and assignment hashes, ends open streams and revokes Rev4a's grant before agent config cleanup. It returns `{ ok: true, warning? }`. If cleanup is pending for an unavailable agent, the profile remains `not-connected` so credential re-apply can clean up later. Retry Delete after cleanup. A revocation failure still clears the vault and adds recovery instructions to the warning.
 
 **Auth:** browser cookie or bearer token
 
@@ -3566,21 +3566,45 @@ Before removing anything on an ordinary switch-off, Rev4a re-reads assignments u
 
 When native removal runs, Rev4a tries every supported step (each `rm`, the skill entry, the reload) even when one fails. Any failure leaves a row in `pendingRemoval` with `lastError`, including a failed `held: true` removal with no previous row. The removal is retried when Rev4a re-applies the agent's config, and the credential cannot be deleted meanwhile. A successful removal writes a `desync` audit entry. When the last TOOLS.md integration row is removed, its entire marker block is removed.
 
-For `cloudflare`, enable through the same route. A successful pending connection returns `authorizeUrl`, `pasteBack` and `oauthState: "pending-authorization"` in its per-agent result. An already authorized assignment returns `oauthState: "authorized"`. Connect requires OpenClaw 2026.12.3 or later and refuses to replace a different profile or an existing server outside its recorded assignment. The OpenClaw Gateway owns the pending sign-in and the tokens. Disable runs logout before unset, preserves `gateway.publicOrigin` and returns a Cloudflare grant revocation reminder. Retry a failed removal explicitly from Credentials.
+For `cloudflare`, Enable requires a connected profile and refuses another Cloudflare profile on the same agent or a foreign server named `cloudflare`. The assignment writes the Rev4a proxy URL and its own bearer to OpenClaw. Disable removes the assignment digest and cuts open streams before waiting for the agent config queue. It leaves foreign servers in place with `keptOther: true` and a warning. Failed cleanup stays pending for credential re-apply or manual retry.
 
-If an operator disables the MCP server or configures it for per-requester OAuth or a separate auth profile, OpenClaw refuses operator logout and clears the server's own credentials on unset. Disabling a Cloudflare assignment whose server was replaced with a different URL or auth type clears only Rev4a's assignment and returns `keptOther: true` and a warning. `intentOnly: true` also clears only the assignment. Profile deletion reports the warning once if any assigned agent keeps a replacement.
+### `POST /api/credentials/[id]/cloudflare/connect`
 
-### `GET /api/credentials/[id]/assignments/oauth-status?agentId=<container>`
-
-Read a Cloudflare assignment's status from the agent. Returns `{ state }` with `authorized`, `pending-authorization` or `unauthenticated`. An unreadable agent returns **502**. The browser polls this route while sign-in is pending.
+Start or replace a ten-minute OAuth sign-in. Returns `{ authorizeUrl, pasteBack }`. HTTPS and loopback HTTP use a direct redirect to this Rev4a. Other HTTP origins use `http://127.0.0.1:3740/api/credentials/cloudflare/callback` for paste-back.
 
 **Auth:** browser cookie or bearer token
 
-### `POST /api/credentials/[id]/assignments/oauth-callback`
+### `GET /api/credentials/cloudflare/callback`
 
-Finish a Cloudflare sign-in by pasting the browser callback. Send `{ agentId, url }` with `agentId` set to the agent's container name. The URL must be at most 4 KB, use `/oauth/mcp/callback` on `http://127.0.0.1:3000` or the agent's configured public origin, and contain one non-empty `code` and `state`. The Gateway validates state and PKCE. Returns `{ state: "authorized" }`, **400** for invalid input or an inactive assignment, or **502** if OpenClaw cannot confirm sign-in. Responses and logs omit the callback address and code.
+Complete sign-in with `code`, `state` and optional `iss`. The single-use state authenticates the request. The route checks it against the saved hash and verifies the issuer when supplied. Returns a no-store HTML result without reflecting query parameters. If a replacement grant is saved, Rev4a attempts to revoke the previous grant.
+
+### `POST /api/credentials/[id]/cloudflare/finish`
+
+Complete paste-back with `{ url }`. The full address must be at most 4 KB and match the pending redirect origin and path. Returns `{ state, summary, scopes, pending }` on success, **400** for invalid or expired input, or **502** if the exchange fails.
 
 **Auth:** browser cookie or bearer token
+
+### `POST /api/credentials/[id]/cloudflare/cancel`
+
+**Auth:** browser cookie or bearer token
+
+Cancels an open Cloudflare sign-in: the pending state is cleared, so its link and a pasted callback stop working. A grant that is already saved (Reconnect in progress) is kept. Returns the same body as `GET .../cloudflare/status`.
+
+### `GET /api/credentials/[id]/cloudflare/status`
+
+Returns `{ state, summary, scopes, pending, connectedAt?, message? }`. State is `not-connected`, `connected` or `needs-reconnect`. An unreadable vault payload includes key recovery instructions in `message`. The dashboard polls every three seconds while a sign-in is pending.
+
+**Auth:** browser cookie or bearer token
+
+### `POST /api/credentials/[id]/cloudflare/disconnect`
+
+Revoke Rev4a's grant, clear the local OAuth tokens and pending sign-in, and switch off all assigned agents. Unavailable agents keep pending config cleanup. Returns `{ ok: true, warning? }` with any pending cleanup or revocation failure. Cloudflare retains the shared Cloudflare MCP Server entry in Connected Applications.
+
+**Auth:** browser cookie or bearer token
+
+### `POST | GET | DELETE /api/provider/mcp/cloudflare/[profileId]`
+
+Agent-only streamable HTTP proxy for the fixed Cloudflare MCP endpoint. A request that did not come straight from the agent network returns **403**: the socket peer recorded by `server.js` must be loopback or private, not relayed by a trusted proxy, and the `Host` must be `host.docker.internal` (see PROVIDERS.md, Cloudflare MCP proxy). Disconnect and Delete close the profile to the proxy before they wait for its lock. Direct requests authenticate with the assignment bearer. An invalid bearer or a bearer revoked by switch-off returns **401**. Only a recognized bearer can receive the disabled assignment **403** or disconnected profile **409**. An upstream **401** after one refresh and retry also returns **409**. Request bodies larger than 4 MB return **413**. Cloudflare's **403** passes through unchanged. Rev4a forwards MCP session and protocol headers and streams the response.
 
 ### `GET /api/credentials/assignments?agent=<container>`
 Every assignment (enabled, switched off, removal pending, failed; optionally of one agent) with the credential `label` and `providerId`, plus `knownAgents`: the containers that exist, running or stopped, and `agents`: per known agent `{ container, displayName, running, busy }` (`displayName` is the `AGENT_NAME` env or null; `busy` is the reason from `agentBusyReason` while an update, recreate, restore, edit, backup or memory-limit change owns the agent, else null). Reads the vault database and one `docker ps`/`inspect`; never execs into an agent.
@@ -3589,7 +3613,7 @@ Every assignment (enabled, switched off, removal pending, failed; optionally of 
 
 ### `POST /api/credentials/[id]/sync`
 Kept for older clients: enables the credential on agent containers.
-Cloudflare requires the assignment Connect route.
+Cloudflare uses the profile Connect and assignment Switch routes.
 
 **Auth:** browser cookie or bearer token
 
@@ -3677,7 +3701,7 @@ is the stored credential whose token hash equals the one the agent holds (`profi
 null with `present: true` means the agent holds a token no stored credential accounts for. `login` is
 the GitHub login when known. The response never contains a token or a hash.
 
-For Cloudflare (`method: "oauth-mcp"`), `present` indicates the official URL and OAuth auth in the effective `mcp.servers.cloudflare` entry, including entries loaded through OpenClaw's `$include`. `profileId` identifies the recorded assignment regardless of agent-local settings such as the tool filter. `cloudflareState` comes from `mcp status --verbose` for registered Cloudflare servers and is `null` when unavailable. Only `authorized` means connected.
+For Cloudflare (`method: "oauth-mcp"`), `present` indicates that the effective `mcp.servers.cloudflare.url` matches a profile’s Rev4a proxy URL. Detection reads the URL and reports the matching profile ID. It omits the Authorization header.
 
 An agent whose probe failed is returned in its place as
 `{ "container", "agentId", "error" }` — none of the fields above are present, so
@@ -3725,13 +3749,11 @@ installed by hand, or the remains of a deleted profile.
 Return the raw secret payload. Every call is written to `credential_audit_log`, which no route or view reads.
 Use sparingly.
 
-Cloudflare has no Rev4a secret to reveal and returns **404**.
+Cloudflare returns **404** from Reveal. The card and profile status endpoint expose only the grant summary and scope names.
 
 **Auth:** browser cookie or bearer token
 
-Secrets are stored **unencrypted** in `credentials.db` — `credential_secrets.payload`
-holds the raw JSON. Anything that can read that file, or reach this endpoint with a
-valid session, has the secrets in the clear.
+For providers that support Reveal, `credential_secrets.payload` in `credentials.db` holds raw JSON.
 
 **Response:** `{ secret: Record<string, string> }`
 

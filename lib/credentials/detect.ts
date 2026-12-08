@@ -1,4 +1,4 @@
-import type { CloudflareServer } from './cloudflare';
+import { cloudflareProxyUrl, type CloudflareServer } from './cloudflare';
 import { CLOUDFLARE_PROVIDER_ID } from './cloudflare-profile';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
@@ -440,12 +440,12 @@ export interface DetectedCredential {
   login?: string;
 }
 
-/** Token matching cannot identify an OAuth profile. Only its recorded assignment can own the config. */
+/** Cloudflare matching uses the proxy URL. The Authorization header stays in the agent. */
 export function detectCloudflareCredential(
-  server: CloudflareServer['server'] | null, assignments: readonly string[],
+  server: CloudflareServer | null, profileIds: readonly string[],
 ): DetectedCredential {
-  const present = server === null ? null : server === 'official';
-  const profileId = present && assignments.length === 1 ? assignments[0] : null;
+  const profileId = server?.url ? profileIds.find((id) => server.url === cloudflareProxyUrl(id)) ?? null : null;
+  const present = server === null ? null : !!profileId;
   return { providerId: CLOUDFLARE_PROVIDER_ID, present, profileId, profileIds: profileId ? [profileId] : [], method: present ? 'oauth-mcp' : null };
 }
 

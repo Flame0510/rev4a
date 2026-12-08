@@ -15,8 +15,7 @@ import {
 import { agentUsesCodex } from '@/lib/credentials/runtime';
 import { mapWithConcurrency } from '@/lib/docker-exec';
 import { requireAuthJWT } from '@/lib/rev4a-auth';
-import { listAllAssignments } from '@/lib/credentials/assignments';
-import { CLOUDFLARE_PROVIDER_ID, type CloudflareOAuthState } from '@/lib/credentials/cloudflare-profile';
+import { CLOUDFLARE_PROVIDER_ID } from '@/lib/credentials/cloudflare-profile';
 import { detectCloudflareForAgent } from '@/lib/credentials/delivery';
 
 export const dynamic = 'force-dynamic';
@@ -46,7 +45,6 @@ interface DetectedStatus {
   notionLoggedIn: boolean;
   /** Installed mongosh version in the agent ('' when none); shown on the MongoDB rows. */
   mongoshVersion: string;
-  cloudflareState: CloudflareOAuthState | null;
   /** The default model runs on the ChatGPT (Codex) runtime: env entries reach only OpenClaw-run commands. */
   codex: boolean;
   toolsMdHasMarkers: boolean;
@@ -85,12 +83,13 @@ function extractUsername(raw: string): string {
  * `getSecret()` per profile, each opening its own SQLite connection, repeated
  * for every agent. Nothing in it depends on the container, so it is hoisted.
  */
-interface HashedProfile {
+interface ProfileMatch {
   profileId: string;
   providerId: string;
   label: string;
-  tokenHash: string;
 }
+
+type HashedProfile = ProfileMatch & { tokenHash: string };
 
 function loadHashedProfiles(profiles: ReturnType<typeof listProfiles>): HashedProfile[] {
   return profiles.filter((p) => p.providerId !== CLOUDFLARE_PROVIDER_ID)
@@ -105,7 +104,7 @@ function loadHashedProfiles(profiles: ReturnType<typeof listProfiles>): HashedPr
 
 function shape(
   container: string, agentId: string, probe: ContainerProbe, profiles: HashedProfile[], codex: boolean,
-  cloudflare: DetectedCredential, cloudflareState: CloudflareOAuthState | null,
+  cloudflare: DetectedCredential, cloudflareProfiles: ProfileMatch[],
 ): DetectedStatus {
   const credentials = [...resolveCredentials(detectHoldings(probe), profiles, probe.digests), cloudflare];
   const held = (providerId: string) => credentials.find((c) => c.providerId === providerId);
@@ -148,10 +147,9 @@ function shape(
     trelloCliInstalled: probe.cli.trello,
     notionLoggedIn: !!held('notion')?.present,
     mongoshVersion: probe.digests.mongoshVersion,
-    cloudflareState,
     codex,
     toolsMdHasMarkers: probe.toolsMdMarkers > 0,
-    matchedProfiles: profiles
+    matchedProfiles: [...profiles, ...cloudflareProfiles]
       .filter((p) => credentials.some((c) => c.profileIds.includes(p.profileId)))
       .map(({ profileId, providerId, label }) => ({ profileId, providerId, label })),
     installedProviders: credentials.filter((c) => c.present === true).map((c) => c.providerId),
@@ -175,16 +173,9 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
 
     const stored = listProfiles();
     const profiles = loadHashedProfiles(stored);
-    const oauthProfiles = new Set(stored.filter((p) => p.providerId === CLOUDFLARE_PROVIDER_ID).map((p) => p.id));
-    const oauthAssignments = new Map<string, string[]>();
-    if (oauthProfiles.size) {
-      for (const a of listAllAssignments()) {
-        if (!oauthProfiles.has(a.profileId) || (!a.enabled && !a.pendingRemoval)) continue;
-        const rows = oauthAssignments.get(a.agentId) ?? [];
-        rows.push(a.profileId);
-        oauthAssignments.set(a.agentId, rows);
-      }
-    }
+    const cloudflareProfiles = stored.filter((p) => p.providerId === CLOUDFLARE_PROVIDER_ID)
+      .map(({ id: profileId, providerId, label }) => ({ profileId, providerId, label }));
+    const cloudflareProfileIds = cloudflareProfiles.map((p) => p.profileId);
 
     // The callback swallows its own failures: mapWithConcurrency is fail-fast,
     // so letting one unreachable container reject would discard the results
@@ -195,13 +186,13 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
       async ({ name, agentId }) => {
         try {
           const [probe, codex, oauth] = await Promise.all([
-            probeContainer(name), agentUsesCodex(name), detectCloudflareForAgent(name, request.signal).catch(() => null),
+            probeContainer(name), agentUsesCodex(name), cloudflareProfiles.length ? detectCloudflareForAgent(name, request.signal).catch(() => null) : null,
           ]);
           if (!probe.ok) {
             return { container: name, agentId, error: 'Container did not respond' };
           }
-          const cloudflare = detectCloudflareCredential(oauth?.server ?? null, oauthAssignments.get(name) ?? []);
-          return shape(name, agentId, probe, profiles, codex, cloudflare, oauth?.state ?? null);
+          const cloudflare = detectCloudflareCredential(oauth, cloudflareProfileIds);
+          return shape(name, agentId, probe, profiles, codex, cloudflare, cloudflareProfiles);
         } catch (e: unknown) {
           return { container: name, agentId, error: (e as Error).message };
         }

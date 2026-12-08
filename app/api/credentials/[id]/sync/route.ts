@@ -20,7 +20,7 @@ export async function POST(request: Request,
     const profile = getProfile(id);
     if (!profile) return NextResponse.json({ error: 'Not found' }, { status: 404 });
     if (profile.providerId === CLOUDFLARE_PROVIDER_ID) {
-      return NextResponse.json({ error: 'Use Connect on the agent’s Cloudflare assignment.' }, { status: 400 });
+      return NextResponse.json({ error: 'Use the agent’s Switch on the Cloudflare profile in Credentials.' }, { status: 400 });
     }
 
     const body = await request.json().catch(() => ({})) as { containers?: string[] };

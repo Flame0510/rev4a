@@ -873,10 +873,9 @@ Two separate stores:
   managed from the Credentials page. Seven providers: `github-pat`, `trello`,
   `vercel`, `supabase`, `notion`, `mongodb`, `cloudflare` (`lib/credentials/providers.ts`).
 
-**Secrets are stored unencrypted.** `credential_secrets.payload` holds raw JSON.
-Anything able to read that file, or to reach `POST /api/credentials/[id]/reveal`
-with a valid session, obtains them in the clear. Encryption (AES-256-GCM, or an
-external vault) is not implemented.
+Most provider secrets in `credential_secrets.payload` are raw JSON and can be revealed
+by an authenticated operator. Cloudflare's payload is authenticated and encrypted
+with AES-256-GCM and its OAuth tokens are excluded from Reveal.
 
 **Delivery is explicit and per agent.** Creating an agent installs nothing. The table
 `credential_assignments(profile_id, agent_id, enabled, mode, synced_at, last_error, pending_removal)`
@@ -1012,11 +1011,12 @@ The Next.js server also runs a background credential retry timer (`lib/credentia
 
 ### OAuth MCP credentials
 
-Cloudflare stores its preset and scopes in the existing profile payload. The `cloudflare` server entry in `mcp.servers` points to `https://mcp.cloudflare.com/mcp` with streamable HTTP and OAuth. Under the per-agent config lock, Rev4a checks OpenClaw 2026.12.3 or later and refuses to change a pre-existing server it cannot match to its assignment. Ownership and redirect decisions read OpenClaw's effective config, including `$include` files. A ready Domain mode route supplies a bare HTTPS `gateway.publicOrigin` when the setting is absent. OpenClaw chooses the configured origin or loopback for the callback. A detached agent CLI writes the consent link to a private 0600 file that Rev4a polls and removes. The next login clears temporary link files older than ten minutes. The callback request is sent on stdin to a shell that makes it an argument of the CLI inside the agent. The Gateway verifies state and PKCE. The responses expose only the consent link and status.
+Rev4a is the OAuth client for Cloudflare. Credentials starts a profile-level sign-in with dynamic client registration and PKCE. The pending sign-in expires after ten minutes, and only the hash of its state is saved. The callback authenticates with that state. It works without a dashboard cookie, including when a cross-site redirect omits the Strict cookie. A plain HTTP dashboard on a non-loopback address uses a loopback redirect and lets the operator paste the callback address into the same profile.
 
-Cloudflare access and refresh tokens stay in the agent's OpenClaw SQLite state (`mcp_oauth_stores` in `/root/.openclaw/state/openclaw.sqlite`). The config and state persist on the agent volume. Detection and sign-in polling read the effective server and OAuth status in a single container exec. Re-apply and startup repair skip this provider, including pending removals, which can be retried from Credentials. Switch-off keeps the Gateway origin and clears the authorization through logout and unset. When an operator setting prevents Gateway logout, OpenClaw clears the server's credentials on unset. The shared `rev4a-cloudflare` skill uses the truthiness of `mcp.servers.cloudflare` as its eligibility condition.
+Cloudflare access and rotating refresh tokens live in the encrypted vault payload. A process-wide queue per profile serializes refresh, reconnect, and revocation. A reconnect saves the replacement grant before it attempts to revoke the previous one. Disconnect and Delete clear the grant and assignment hashes, then revoke the grant before agent config cleanup. Delete retains a disconnected profile when re-apply still needs it for pending cleanup.
 
----
+The assigned OpenClaw server calls Rev4a's streamable HTTP MCP proxy directly through the Docker host gateway. The agent holds an independent per-assignment bearer in its static headers. Rev4a validates its stored hash before checking the assignment row and the profile connection. The proxy uses the Cloudflare access token upstream, passes through MCP session headers, and streams responses. Switching off removes the hash and ends open streams before waiting for the agent config queue. Rev4a checks the effective server URL for ownership and detection. Lifecycle re-apply issues a fresh bearer for each enabled assignment on a connected profile, including when a restore brought back an older agent config. It also retries pending removal. The shared `rev4a-cloudflare` skill requires `mcp.servers.cloudflare`.
+
 
 ### Subscriptions (ChatGPT / Codex, Claude / Claude Code)
 
@@ -1134,7 +1134,7 @@ This keeps the layout simple and avoids hierarchy debates at this stage.
 **Auto-configuration:**
 - The agent base image (`openclaw-agent-base`) pre-configures `skills.load.extraDirs: ["/data/.openclaw/shared-skills"]` so every new agent discovers shared skills automatically.
 - `applyRuntimeConfig()` from `lib/agent-setup.ts` checks for this directory after create, recreate, update and edit.
-- Rev4a's own shared skills live in the package under `rev4a-skills/<name>/SKILL.md` (including `rev4a-mongodb` and `rev4a-cloudflare`). `rev4a serve` copies each one into this directory at start when its text differs (`ensureRev4aSkills()` in `bin/rev4a.js`). MongoDB switch-on and Cloudflare Connect also deploy their skill through `ensureRev4aSkill()` in `lib/rev4a-skills.ts`. Other skills in the directory are never touched; nothing is copied into a container.
+- Rev4a's own shared skills live in the package under `rev4a-skills/<name>/SKILL.md` (including `rev4a-mongodb` and `rev4a-cloudflare`). `rev4a serve` copies each one into this directory at start when its text differs (`ensureRev4aSkills()` in `bin/rev4a.js`). MongoDB and Cloudflare switch-on also deploy their skill through `ensureRev4aSkill()` in `lib/rev4a-skills.ts`. Other skills in the directory are never touched; nothing is copied into a container.
 - No manual setup: `rev4a serve` creates both shared directories during
   preflight (`ensureRev4aRules()` in `bin/rev4a.js`). They live under
   `REV4A_DATA`, so a plain `mkdir` suffices — no `sudo`, no permission

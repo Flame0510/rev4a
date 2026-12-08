@@ -119,7 +119,7 @@ const rejected = [
   'dockerExecShell(container, `${cliName} config unset k`);',
   'dockerExecShell(container, `${cliName} agent --message hello`);',
   'dockerExecShell(container, \'${cliName} config patch\');',
-  'dockerExec(container, [...base, "mcp", "login", "cloudflare"]);',
+  'dockerExec(container, [...base, "mcp", "list"]);',
 ];
 const accepted = [
   "dockerExec(container, gatewayCliArgv(['config', 'patch', '--stdin']));",
@@ -127,7 +127,7 @@ const accepted = [
   'dockerExecShell(container, gatewayShellScript(script));',
   'dockerExecShell(container, gatewayShellScript(`${cliName} config patch`));',
   'dockerExec(container, gatewayCliArgv([...flags, "config", "patch"]));',
-  'dockerExec(container, gatewayCliArgv(["mcp", "login", "cloudflare"]));',
+  'dockerExec(container, gatewayCliArgv(["mcp", "list"]));',
   "// Example of a bare call: ['openclaw', 'config', 'patch']",
 ];
 

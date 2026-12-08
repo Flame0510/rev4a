@@ -37,7 +37,7 @@ What an agent spent in USD. Each agent's OpenClaw prices every model call itself
 DeepSeek bills half price outside its peak hours (peak: 01:00–04:00 and 06:00–10:00 UTC, Monday–Friday). Rev4a writes the lower prices into the agents when off-peak starts and the full ones when it ends, so each call is priced at the rate in force when it ran. The Costs page header and the agent panel's COSTS section (Rates now) show the current band.
 
 ## Credential
-A third-party service connection managed from the Credentials page. The Rev4a vault stores GitHub, Trello, Vercel, Supabase, Notion and MongoDB secrets. Cloudflare stores a permissions preset in Rev4a and uses a separate OAuth sign-in per agent. OpenClaw keeps Cloudflare's tokens on the agent volume. Switching off a credential removes it from the agent. Revealing a stored secret writes an audit entry.
+A third-party service connection managed from the Credentials page. Rev4a signs in to Cloudflare once per profile and keeps the OAuth tokens encrypted in its vault. Agents use the Cloudflare MCP server through Rev4a according to their assignment Switch. Revoking Rev4a's grant leaves the shared Cloudflare MCP Server entry in Cloudflare's Connected Applications.
 
 ## Cron / Cron Job
 A scheduled task that runs an agent automatically at a fixed time (e.g. every night at 3:15 AM). Configured with standard cron syntax. Jobs can be enabled/disabled per entry.
@@ -147,7 +147,7 @@ Optional reverse proxy an operator can configure in front of the Rev4a dashboard
 Move one agent to a newer OpenClaw version downloaded on the Agents page, from its OPENCLAW VERSION section. The agent goes offline for a few minutes: it is backed up while stopped, started on the new version (which converts its data), and checked for missing conversation history or cron jobs. A slow start is waited for, not treated as a failure. Undone with Rollback.
 
 ## Vault
-Rev4a's store for third-party credential profiles. It holds secrets for GitHub, Trello, Vercel, Supabase, Notion and MongoDB, and permissions settings for Cloudflare. Stored secrets are unencrypted. Provider API keys live in `provider-keys.json` and are managed from the Gateway page.
+Rev4a's store for third-party credential profiles. It holds secrets for GitHub, Trello, Vercel, Supabase, Notion and MongoDB, and an encrypted OAuth payload for each Cloudflare profile. Provider API keys live in `provider-keys.json` and are managed from the Gateway page.
 
 ## Workspace
 The directory where an agent's operational files live (config, memory files, skills, plugins, scripts). The Workspace page lets you browse, preview (Markdown, highlighted code, JSON, YAML, CSV tables, .env with hidden values), and edit text files in each agent container (running or stopped agents are listed; a stopped one must be started to open its files). The tree loads one folder at a time, dot-files are behind a "Show hidden files" switch, read-only places show a lock, and a banner tells you when the agent changed the file you have open. Every file can be downloaded; logs over 256 KB and files over 2 MB open on their last 256 KB, read-only; a save asks before it overwrites a version the agent wrote in the meantime. There is no host workspace.

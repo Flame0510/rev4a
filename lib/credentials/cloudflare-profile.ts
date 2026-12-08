@@ -1,52 +1,59 @@
 export const CLOUDFLARE_PROVIDER_ID = 'cloudflare';
-export const CLOUDFLARE_SCOPE_LIMIT = 16_384;
 
-const BASE_SCOPES = ['offline_access', 'user:read', 'account:read'] as const;
-const READ_SCOPES = [
-  ...BASE_SCOPES, 'zone.read', 'dns.read', 'workers-scripts.read', 'workers-routes.read', 'page.read',
-  'workers-r2.read', 'd1.read', 'workers-kv-storage.read', 'analytics.read',
-] as const;
-// Scope names advertised by https://mcp.cloudflare.com/.well-known/oauth-authorization-server.
-export const CLOUDFLARE_SCOPE_PRESETS = {
-  Read: READ_SCOPES,
-  Edit: [
-    ...READ_SCOPES, 'dns.write', 'workers-scripts.write', 'workers-routes.write', 'page.write',
-    'workers-r2.write', 'd1.write', 'workers-kv-storage.write', 'cache.purge',
-  ],
-  Custom: BASE_SCOPES,
+// https://mcp.cloudflare.com/.well-known/oauth-authorization-server, verified 2026-12-08.
+export const CLOUDFLARE_ENDPOINTS = {
+  issuer: 'https://mcp.cloudflare.com',
+  authorize: 'https://mcp.cloudflare.com/authorize',
+  register: 'https://mcp.cloudflare.com/register',
+  token: 'https://mcp.cloudflare.com/token',
+  revoke: 'https://mcp.cloudflare.com/token',
+  mcp: 'https://mcp.cloudflare.com/mcp',
 } as const;
 
-export type CloudflarePreset = keyof typeof CLOUDFLARE_SCOPE_PRESETS;
-export type CloudflareProfile = { preset: CloudflarePreset; scope: string };
-export type CloudflareOAuthState = 'authorized' | 'pending-authorization' | 'unauthenticated';
+export const CLOUDFLARE_BASE_SCOPES = ['offline_access', 'user:read', 'account:read'];
+export const CLOUDFLARE_PENDING_MS = 10 * 60_000;
+export const CLOUDFLARE_REMOVED_NOTICE = 'Rev4a removed its access to Cloudflare. Cloudflare still lists "Cloudflare MCP Server" under My Profile → Access Management → Connected Applications; revoke it there if no other tool of yours uses Cloudflare\'s MCP server.';
+export const CLOUDFLARE_REVOKE_WARNING = 'Rev4a could not reach Cloudflare to revoke its access. Revoke "Cloudflare MCP Server" under My Profile → Access Management → Connected Applications in Cloudflare.';
+
+export type CloudflareState = 'not-connected' | 'connected' | 'needs-reconnect';
+export type CloudflareStatus = { state: CloudflareState; summary: string; scopes: string[]; pending: boolean; message?: string };
+export type CloudflareProfile = CloudflareStatus & { connectedAt?: number };
 export type CloudflareSignIn = { authorizeUrl: string; pasteBack: boolean };
 
-export function cloudflareProfile(preset: unknown, customScopes?: unknown): CloudflareProfile {
-  if (preset !== 'Read' && preset !== 'Edit' && preset !== 'Custom') {
-    throw new Error('Choose a Cloudflare permissions preset.');
-  }
-  const scopes = new Set<string>(CLOUDFLARE_SCOPE_PRESETS[preset]);
-  if (preset === 'Custom') {
-    if (typeof customScopes !== 'string' || customScopes.length > CLOUDFLARE_SCOPE_LIMIT) {
-      throw new Error('Enter a Cloudflare scope list of at most 16,384 characters.');
-    }
-    for (const name of customScopes.split(/[\s,]+/).filter(Boolean)) {
-      if (!/^[a-z0-9_.:-]+$/.test(name)) {
-        throw new Error('Use lowercase letters, digits, periods, underscores, colons or hyphens in scope names.');
-      }
-      scopes.add(name);
-    }
-  }
-  const scope = [...scopes].join(' ');
-  if (scope.length > CLOUDFLARE_SCOPE_LIMIT) {
-    throw new Error('Use at most 16,384 characters after adding the required Cloudflare scopes.');
-  }
-  return { preset, scope };
+export interface CloudflarePending {
+  stateHash: string;
+  verifier: string;
+  clientId: string;
+  redirectUri: string;
+  expiresAt: number;
 }
 
-/** Read only the OAuth metadata the vault writes, and reject malformed stored options. */
-export function storedCloudflareProfile(payload: Record<string, unknown>): CloudflareProfile {
-  const options = cloudflareProfile(payload.preset, payload.scope);
-  if (options.scope !== payload.scope) throw new Error('The saved Cloudflare permissions are invalid.');
-  return options;
+export interface CloudflarePayload {
+  state: CloudflareState;
+  agents: Record<string, string>;
+  pending?: CloudflarePending;
+  clientId?: string;
+  redirectUri?: string;
+  accessToken?: string;
+  refreshToken?: string;
+  expiresAt?: number;
+  grantedScope?: string;
+  connectedAt?: number;
+}
+
+export function cloudflareGrantSummary(scopes: string[]): string {
+  const permissions = scopes.filter((scope) => !CLOUDFLARE_BASE_SCOPES.includes(scope));
+  if (permissions.length === 0) return 'Minimal (identity only)';
+  if (permissions.every((scope) => /\.(?:read|metadata_read|report|monitoring)$/.test(scope))) return 'Read only';
+  return `Can make changes (${permissions.length} ${permissions.length === 1 ? 'permission' : 'permissions'})`;
+}
+
+export function cloudflareStatus(payload: CloudflarePayload, now = Date.now()): CloudflareStatus {
+  const scopes = [...new Set((payload.grantedScope ?? '').split(/\s+/).filter(Boolean))];
+  return {
+    state: payload.state,
+    summary: payload.grantedScope === undefined ? 'Not connected' : cloudflareGrantSummary(scopes),
+    scopes,
+    pending: !!payload.pending && payload.pending.expiresAt > now,
+  };
 }

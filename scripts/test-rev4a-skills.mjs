@@ -169,6 +169,8 @@ test('rev4a-cloudflare SKILL.md requires the MCP server and uses deferred tools'
   assert.deepEqual(metadata.openclaw.requires, { config: ['mcp.servers.cloudflare'] });
   assert.match(text, /tool_search/);
   assert.match(text, /dispatch_action/);
+  assert.match(text, /Reconnect the profile in Rev4a/);
+  assert.match(text, /Authorization header/);
   assert.match(text, /wait for a yes/);
 });
 

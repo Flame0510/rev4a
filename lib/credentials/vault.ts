@@ -1,7 +1,9 @@
 import Database from 'better-sqlite3';
 import { openCredentialsDb as openDb } from './db';
 import { getProvider } from './providers';
-import { CLOUDFLARE_PROVIDER_ID, storedCloudflareProfile, type CloudflareProfile } from './cloudflare-profile';
+import { CLOUDFLARE_PROVIDER_ID, cloudflareStatus, type CloudflarePayload, type CloudflareProfile } from './cloudflare-profile';
+import { CLOUDFLARE_KEY_ERROR, CloudflareVaultKeyError, decryptCloudflarePayload, encryptCloudflarePayload } from './cloudflare-encryption';
+import { cutCloudflareAccess } from './cloudflare-proxy';
 
 export interface CredentialProfile {
   id: string;
@@ -53,10 +55,16 @@ function readPayload(db: Database.Database, profileId: string): string | undefin
 
 function shapeProfile(db: Database.Database, profile: CredentialProfile): CredentialProfile {
   if (profile.providerId !== CLOUDFLARE_PROVIDER_ID) return profile;
-  const payload = readPayload(db, profile.id);
-  if (!payload) return profile;
-  try { return { ...profile, oauth: storedCloudflareProfile(JSON.parse(payload)) }; }
-  catch { return profile; }
+  try {
+    const value = readCloudflarePayload(db, profile.id);
+    if (!value) return profile;
+    return { ...profile, oauth: { ...cloudflareStatus(value), connectedAt: value.connectedAt } };
+  } catch {
+    cutCloudflareAccess(profile.id);
+    return { ...profile, secretMasked: 'Reconnect needed', oauth: {
+      state: 'needs-reconnect', summary: 'Reconnect needed', scopes: [], pending: false, message: CLOUDFLARE_KEY_ERROR,
+    } };
+  }
 }
 
 export function listProfiles(): CredentialProfile[] {
@@ -89,6 +97,93 @@ export function getSecret(profileId: string): CredentialSecret {
   }
 }
 
+function readCloudflarePayload(db: Database.Database, id: string): CloudflarePayload | null {
+  const row = db.prepare(`SELECT s.payload FROM credential_profiles p LEFT JOIN credential_secrets s ON p.id = s.profile_id
+    WHERE p.id = ? AND p.provider_id = ?`).get(id, CLOUDFLARE_PROVIDER_ID) as { payload: string | null } | undefined;
+  if (!row) return null;
+  if (row.payload === null) throw new CloudflareVaultKeyError();
+  return decryptCloudflarePayload(id, row.payload);
+}
+
+export function getCloudflarePayload(id: string): CloudflarePayload | null {
+  const db = openDb(true);
+  try { return readCloudflarePayload(db, id); }
+  finally { db.close(); }
+}
+
+/** Update only the intended keys, including when a switch-off ran during an OAuth request. */
+export function changeCloudflarePayload(id: string, change: (value: CloudflarePayload) => CloudflarePayload): void {
+  const db = openDb(false);
+  try {
+    db.transaction(() => {
+      const current = readCloudflarePayload(db, id);
+      if (!current) throw new Error('Cloudflare profile not found.');
+      const next = change(current);
+      db.prepare('UPDATE credential_secrets SET payload = ? WHERE profile_id = ?')
+        .run(encryptCloudflarePayload(id, next, true), id);
+      db.prepare('UPDATE credential_profiles SET secret_masked = ?, updated_at = ? WHERE id = ?')
+        .run(cloudflareStatus(next).summary, Date.now(), id);
+    }).immediate();
+  } finally {
+    db.close();
+  }
+}
+
+/** Exclude a revoked digest even if a temporarily unavailable key is restored later. */
+export function excludeUnreadableCloudflareHash(id: string, agentId: string): void {
+  const db = openDb(false);
+  try {
+    db.transaction(() => {
+      const stored = readPayload(db, id);
+      if (!stored) return;
+      let envelope;
+      try { envelope = JSON.parse(stored); } catch { return; }
+      if (!envelope || !Object.hasOwn(envelope, 'cloudflareV1')) return;
+      const excluded = Array.isArray(envelope.revokedAgents) ? envelope.revokedAgents : [];
+      envelope.revokedAgents = [...new Set([...excluded, agentId])];
+      db.prepare('UPDATE credential_secrets SET payload = ? WHERE profile_id = ?').run(JSON.stringify(envelope), id);
+    }).immediate();
+  } finally { db.close(); }
+}
+
+/** Clear the grant and hashes without needing the key, even when the envelope is unreadable. */
+/** Plain marker kept after a wipe: the grant could not be revoked on Cloudflare. Holds no secret. */
+export function markCloudflareRevokeFailed(id: string): void {
+  const db = openDb(false);
+  try {
+    db.prepare("UPDATE credential_secrets SET payload = '{\"revokeFailed\":true}' WHERE profile_id = ? AND payload = '{}'").run(id);
+  } finally { db.close(); }
+}
+
+export function cloudflareRevokeFailed(id: string): boolean {
+  const db = openDb(true);
+  try {
+    const row = db.prepare("SELECT payload FROM credential_secrets WHERE profile_id = ?").get(id) as { payload: string } | undefined;
+    try { return JSON.parse(row?.payload ?? '{}')?.revokeFailed === true; } catch { return false; }
+  } finally { db.close(); }
+}
+
+export function wipeCloudflarePayload(id: string): void {
+  const db = openDb(false);
+  try {
+    db.transaction(() => {
+      db.prepare(`INSERT INTO credential_secrets (profile_id, payload) VALUES (?, '{}')
+        ON CONFLICT(profile_id) DO UPDATE SET payload = excluded.payload`).run(id);
+      db.prepare("UPDATE credential_profiles SET secret_masked = 'Not connected', updated_at = ? WHERE id = ?").run(Date.now(), id);
+      db.prepare(`UPDATE credential_assignments SET enabled = 0, pending_removal = 1, synced_at = NULL, last_error = NULL
+        WHERE profile_id = ? AND enabled = 1`).run(id);
+    }).immediate();
+  } finally { db.close(); }
+}
+
+export function cloudflareAudit(id: string, action: string, result: string): void {
+  try {
+    const db = openDb(false);
+    try { appendAudit(db, action, id, result); }
+    finally { db.close(); }
+  } catch { /* Audit failures do not change the result of an OAuth operation. */ }
+}
+
 export function createProfile(
   providerId: string,
   label: string,
@@ -100,9 +195,8 @@ export function createProfile(
   const id = `cred_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
   const now = Date.now();
   const maskKey = firstPasswordField(provider);
-  const oauth = provider.authType === 'oauth-mcp' ? storedCloudflareProfile(secret) : undefined;
-  const secretMasked = oauth?.preset ?? mask(maskKey ? (secret[maskKey] ?? '') : '');
-  const payload = JSON.stringify(oauth ?? secret);
+  const cloudflare = providerId === CLOUDFLARE_PROVIDER_ID;
+  const secretMasked = cloudflare ? 'Not connected' : mask(maskKey ? (secret[maskKey] ?? '') : '');
 
   const db = openDb(false);
   try {
@@ -113,8 +207,11 @@ export function createProfile(
          VALUES (?, ?, ?, 'active', ?, ?, ?, NULL)`,
       ).run(id, providerId, label, secretMasked, now, now);
 
+      const payload = cloudflare
+        ? encryptCloudflarePayload(id, { state: 'not-connected', agents: {} }, true)
+        : JSON.stringify(secret);
       db.prepare('INSERT INTO credential_secrets (profile_id, payload) VALUES (?, ?)').run(id, payload);
-    })();
+    }).immediate();
 
     appendAudit(db, 'create', id, 'ok');
     return id;
@@ -141,7 +238,7 @@ export function updateProfile(
       .filter(([, v]) => v && v.trim().length > 0)
       .reduce<CredentialSecret>((acc, [k, v]) => { acc[k] = v; return acc; }, {});
 
-    if (Object.keys(provided).length > 0) {
+    if (profile.providerId !== CLOUDFLARE_PROVIDER_ID && Object.keys(provided).length > 0) {
       const provider = getProvider(profile.providerId);
       if (!provider) throw new Error(`Unknown provider: ${profile.providerId}`);
 
@@ -159,13 +256,12 @@ export function updateProfile(
       // `apiKey` — and every later sync then failed with "Missing Trello API key
       // or token". Trello is the only two-field provider, and the move to the
       // REST endpoint made both fields load-bearing.
-      const oauth = provider.authType === 'oauth-mcp' ? storedCloudflareProfile(provided) : undefined;
       const merged = { ...existing, ...provided };
-      const payload = JSON.stringify(oauth ?? merged);
+      const payload = JSON.stringify(merged);
       const secretChanged = payload !== (previousPayload ?? '');
 
       const maskKey = firstPasswordField(provider);
-      const secretMasked = oauth?.preset ?? mask(maskKey ? (merged[maskKey] ?? '') : '');
+      const secretMasked = mask(maskKey ? (merged[maskKey] ?? '') : '');
 
       db.transaction(() => {
         db.prepare(
@@ -251,6 +347,7 @@ export function markSynced(id: string, status: 'active' | 'error'): void {
  * Use sparingly — every call is logged.
  */
 export function revealSecret(profileId: string): CredentialSecret {
+  if (getProfile(profileId)?.providerId === CLOUDFLARE_PROVIDER_ID) return {};
   const secret = getSecret(profileId);
 
   // The audit handle must be writable: this used to open the database readonly

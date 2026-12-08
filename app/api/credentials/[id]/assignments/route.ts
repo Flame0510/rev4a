@@ -99,7 +99,9 @@ export async function PUT(request: Request,
       return NextResponse.json({ error: 'assignments must hold 1 to 100 items' }, { status: 400 });
     }
 
-    const known = new Set((await listAgentContainers({ fresh: true })).map((a) => a.container));
+    const cloudflare = profile.providerId === CLOUDFLARE_PROVIDER_ID;
+    const known = new Set((!cloudflare || items.some((it) => it.forget === true || it.enabled === true)
+      ? await listAgentContainers({ fresh: true }) : []).map((a) => a.container));
     const parsed: { agent: string; enabled: boolean; mode: 'env' | 'protected'; forget: boolean; held: boolean; intentOnly: boolean }[] = [];
     for (const it of items) {
       const forget = it.forget === true;
@@ -122,7 +124,7 @@ export async function PUT(request: Request,
 
     // Intent-only and forget operations run nothing in the container.
     for (const p of parsed) {
-      if (!requiresContainerWrite(p)) continue;
+      if (!requiresContainerWrite(p) || (profile.providerId === CLOUDFLARE_PROVIDER_ID && !p.enabled)) continue;
       const refusal = await agentWriteRefusal(p.agent);
       if (refusal) return NextResponse.json({ error: `${p.agent}: ${refusal}` }, { status: 409 });
     }

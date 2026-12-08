@@ -219,6 +219,32 @@ a key through the Gateway page. The existing vault is not rewritten by this chec
 
 ---
 
+## Cloudflare MCP proxy
+
+Agents call `/api/provider/mcp/cloudflare/[profileId]` directly on Rev4a's Docker
+host gateway (`http://host.docker.internal:3740`). The endpoint answers **403** unless the socket
+peer that `server.js` records is a loopback or private address, no trusted proxy relayed the request
+(the client key equals the peer's own key), and the `Host` is `host.docker.internal`; a request
+through the public reverse proxy names the public host and is refused. Without `server.js`
+(`next dev`) only the bearer decides. A reapply after a start or restart keeps a bearer that still
+matches its stored hash (only the hash leaves the agent) and issues a new one only for a missing or
+restored older config.
+The static OpenClaw bearer identifies the agent and contains a random
+per-assignment secret. Rev4a keeps only the hash, requires an enabled
+assignment and a connected profile, and replaces the bearer with the
+Cloudflare OAuth access token before sending requests to Cloudflare's fixed MCP
+URL. The assignment bearer is independent of the model gateway key and is
+removed from service immediately on switch-off. Switch-off also closes that
+agent's open streams. Disconnect, Delete and a profile needing reconnect close
+every open stream for the profile.
+
+The proxy forwards only the MCP and content-negotiation request headers,
+buffers request bodies up to 4 MB so it can retry once after an upstream 401, and
+streams responses including SSE. It passes through MCP session and protocol
+headers without sending Cloudflare's authentication challenges to agents.
+OAuth tokens are stored in the credential vault. The proxy omits headers and
+bodies from logs.
+
 ## Vault & Provider Key Endpoints
 
 ### `GET /api/gateway/provider`

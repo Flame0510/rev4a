@@ -14,7 +14,7 @@ export async function POST(request: Request,
     const profile = getProfile(id);
     if (!profile) return NextResponse.json({ error: 'Not found' }, { status: 404 });
     if (profile.providerId === CLOUDFLARE_PROVIDER_ID) {
-      return NextResponse.json({ error: 'Cloudflare credentials live in the agent.' }, { status: 404 });
+      return NextResponse.json({ error: 'Cloudflare OAuth tokens cannot be revealed.' }, { status: 404 });
     }
 
     const secret = revealSecret(id);

@@ -1,17 +1,16 @@
 'use client';
 
 import { useState, useEffect, useCallback, useRef } from 'react';
-import { Page, PageHeader, Button, ExternalButtonLink, Modal, Input, Pill, RemoveButton, Select, Switch } from '@/app/components/ui';
+import { Page, PageHeader, Button, Modal, Input, Pill, RemoveButton, Switch, showToast } from '@/app/components/ui';
 import { CredentialCardsSkeleton, AgentSyncRowsSkeleton } from '@/app/components/Skeleton';
 import type { CredentialProfile } from '@/lib/credentials/vault';
 import type { CredentialProviderDef } from '@/lib/credentials/providers';
 import type { CredentialAssignment } from '@/lib/credentials/assignments';
 import { CODEX_NOTE } from '@/lib/credentials/native';
 import {
-  CLOUDFLARE_PROVIDER_ID, CLOUDFLARE_SCOPE_LIMIT, CLOUDFLARE_SCOPE_PRESETS, cloudflareProfile,
-  type CloudflareOAuthState, type CloudflarePreset,
+  CLOUDFLARE_PROVIDER_ID, CLOUDFLARE_REMOVED_NOTICE, CLOUDFLARE_REVOKE_WARNING, type CloudflareProfile,
 } from '@/lib/credentials/cloudflare-profile';
-import { useCloudflarePolling } from './useCloudflarePolling';
+import { CloudflareProfileControls } from './CloudflareProfileControls';
 
 interface ApiData {
   profiles: CredentialProfile[];
@@ -95,7 +94,6 @@ export default function CredentialsPageClient() {
     notionLoggedIn: boolean;
     /** Installed mongosh version in the agent ('' when none). */
     mongoshVersion?: string;
-    cloudflareState?: CloudflareOAuthState | null;
     /** The agent's default model runs on the ChatGPT (Codex) runtime. */
     codex?: boolean;
     matchedProfiles?: { profileId: string; providerId: string; label: string }[];
@@ -110,14 +108,10 @@ export default function CredentialsPageClient() {
   const [configureProviderId, setConfigureProviderId] = useState<string | null>(null);
   const [editProfile, setEditProfile] = useState<CredentialProfile | null>(null);
   const [deleteId, setDeleteId] = useState<string | null>(null);
-  const [toast, setToast] = useState<string | null>(null);
   const [detectRefreshing, setDetectRefreshing] = useState(false);
-  const { connections, poll: pollCloudflare, complete: setCloudflareConnection, settledAfter: cloudflareSettledAfter } = useCloudflarePolling();
   const toggleAbortRef = useRef<AbortController | null>(null);
-  const finishAbortRef = useRef<AbortController | null>(null);
   useEffect(() => () => {
     toggleAbortRef.current?.abort();
-    finishAbortRef.current?.abort();
   }, []);
 
   // Whether detect has ever answered, success or failure. A one-way latch, and
@@ -162,17 +156,11 @@ export default function CredentialsPageClient() {
     setBusy(null);
   };
 
-  // Held so a second message cannot be cleared by the first one's timer: two
-  // syncs 2.5s apart left the later toast on screen for half a second before an
-  // older, unowned timeout fired and wiped it.
-  const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const showToast = (msg: string) => {
-    setToast(msg);
-    if (toastTimer.current) clearTimeout(toastTimer.current);
-    toastTimer.current = setTimeout(() => setToast(null), 3000);
-  };
-  useEffect(() => () => {
-    if (toastTimer.current) clearTimeout(toastTimer.current);
+  const updateCloudflareProfile = useCallback((id: string, oauth: CloudflareProfile) => {
+    setData((current) => current && ({
+      ...current,
+      profiles: current.profiles.map((profile) => profile.id === id ? { ...profile, oauth, secretMasked: oauth.summary } : profile),
+    }));
   }, []);
 
   /**
@@ -189,7 +177,6 @@ export default function CredentialsPageClient() {
     profile: CredentialProfile,
     container: string,
     matched: boolean,
-    oauthState?: CloudflareOAuthState,
   ) => {
     setDetectData((prev) => prev.map((d) => {
       if (d.container !== container) return d;
@@ -223,7 +210,6 @@ export default function CredentialsPageClient() {
       return {
         ...d,
         credentials,
-        ...(profile.providerId === CLOUDFLARE_PROVIDER_ID ? { cloudflareState: oauthState ?? null } : {}),
         matchedProfiles: matched
           ? [...without, { profileId: profile.id, providerId: profile.providerId, label: profile.label }]
           : without,
@@ -296,7 +282,6 @@ export default function CredentialsPageClient() {
     signal?.addEventListener('abort', () => controller.abort(), { once: true });
 
     const seq = ++detectSeq.current;
-    const startedAt = Date.now();
     setDetectRefreshing(true);
     try {
       const res = await fetch('/api/credentials/detect', { signal: controller.signal });
@@ -309,15 +294,6 @@ export default function CredentialsPageClient() {
       if (seq === detectSeq.current && !controller.signal.aborted) {
         const agents = json.agents ?? [];
         setDetectData(agents);
-        for (const agent of agents) {
-          const state = agent.cloudflareState;
-          const credential = agent.credentials?.find((c) => c.providerId === CLOUDFLARE_PROVIDER_ID);
-          if (!state || !credential?.profileId) continue;
-          // A sign-in confirmed by polling or Finish while this detect was in flight is newer.
-          if (cloudflareSettledAfter(credential.profileId, agent.container, startedAt)) continue;
-          if (state === 'pending-authorization') pollCloudflare(credential.profileId, agent.container);
-          else setCloudflareConnection(credential.profileId, agent.container, { state });
-        }
         setDetectFailed(false);
       }
     } catch {
@@ -333,7 +309,12 @@ export default function CredentialsPageClient() {
       // running, and the rows it feeds are still stale.
       if (seq === detectSeq.current && !controller.signal.aborted) setDetectRefreshing(false);
     }
-  }, [pollCloudflare, setCloudflareConnection, cloudflareSettledAfter]);
+  }, []);
+
+  const refreshCloudflareAgents = useCallback(async (signal: AbortSignal) => {
+    await loadAssignments(signal);
+    if (!signal.aborted) void loadDetect(signal);
+  }, [loadAssignments, loadDetect]);
 
   /**
    * Only the cheap call gates the first paint. Detect shells into every agent
@@ -403,8 +384,7 @@ export default function CredentialsPageClient() {
           : { agent: container, enabled: false, mode: 'env', held: held ?? false, ...(intentOnly ? { intentOnly: true } : {}) }),
       });
       const json = await readMutation<{
-        results?: { container: string; status: string; error?: string; warning?: string; keptOther?: boolean;
-          authorizeUrl?: string; pasteBack?: boolean; oauthState?: CloudflareOAuthState }[];
+        results?: { container: string; status: string; error?: string; warning?: string; keptOther?: boolean }[];
         agents?: { container: string; assignment: CredentialAssignment | null }[];
       }>(res);
       const result = json.results?.[0];
@@ -413,23 +393,12 @@ export default function CredentialsPageClient() {
       await loadAssignments(controller.signal);
       if (controller.signal.aborted) return;
       if (result?.status === 'ok') {
-        const cloudflare = profile.providerId === CLOUDFLARE_PROVIDER_ID;
-        if (cloudflare) detectAbortRef.current?.abort();
         // The server confirmed the change: the container now holds this credential (on) or none (off).
         // An intent-only clear changed nothing in the container: detect will say what it holds.
         // `keptOther`: the agent holds another credential of this provider, nothing was removed.
-        if (!intentOnly && !result.keptOther) applyMatchLocally(profile, container, enable, result.oauthState);
-        if (cloudflare) {
-          if (enable && result.authorizeUrl) {
-            pollCloudflare(profile.id, container, { authorizeUrl: result.authorizeUrl, pasteBack: !!result.pasteBack });
-          } else {
-            setCloudflareConnection(profile.id, container, result.oauthState ? { state: result.oauthState } : null);
-          }
-        }
-        const done = forget ? `Forgot ${label}` : enable
-          ? cloudflare ? result.authorizeUrl ? `Cloudflare sign-in started for ${label}` : `Cloudflare connected for ${label}` : `Switched on for ${label}`
-          : `Switched off for ${label}`;
-        showToast(result.warning ? (cloudflare ? result.warning : `${done} — ${result.warning}`) : done);
+        if (!intentOnly && !result.keptOther) applyMatchLocally(profile, container, enable);
+        const done = forget ? `Forgot ${label}` : enable ? `Switched on for ${label}` : `Switched off for ${label}`;
+        showToast(result.warning ? `${done} — ${result.warning}` : done);
       } else {
         showToast(result?.error ?? 'Failed');
       }
@@ -439,33 +408,6 @@ export default function CredentialsPageClient() {
       releaseBusy();
     }
     // Outside the busy window, as before: detect takes seconds.
-    if (!controller.signal.aborted) void loadDetect();
-  };
-
-  const finishCloudflare = async (profileId: string, container: string, input: HTMLInputElement | null) => {
-    if (!input) return;
-    const url = input.value.trim();
-    if (!url || !claimBusy(`finish:${profileId}:${container}`)) return;
-    input.value = '';
-    finishAbortRef.current?.abort();
-    const controller = new AbortController();
-    finishAbortRef.current = controller;
-    try {
-      const response = await fetch(`/api/credentials/${profileId}/assignments/oauth-callback`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ agentId: container, url }), signal: controller.signal,
-      });
-      const { state } = await readMutation<{ state: CloudflareOAuthState }>(response);
-      if (!controller.signal.aborted && state === 'authorized') {
-        detectAbortRef.current?.abort();
-        setCloudflareConnection(profileId, container, { state });
-        showToast('Cloudflare connected');
-      }
-    } catch (e) {
-      if ((e as Error)?.name !== 'AbortError') showToast('Could not finish Cloudflare sign-in. Check the address and try again.');
-    } finally {
-      releaseBusy();
-    }
     if (!controller.signal.aborted) void loadDetect();
   };
 
@@ -479,7 +421,12 @@ export default function CredentialsPageClient() {
       const res = await fetch(`/api/credentials/${id}`, { method: 'DELETE' });
       const result = await readMutation<{ warning?: string }>(res);
       setDeleteId(null);
-      showToast(result.warning ?? 'Credential deleted');
+      if (data?.profiles.find((p) => p.id === id)?.providerId === CLOUDFLARE_PROVIDER_ID) {
+        if (!result.warning?.startsWith(CLOUDFLARE_REVOKE_WARNING)) showToast(CLOUDFLARE_REMOVED_NOTICE, 'info');
+        if (result.warning) showToast(result.warning, 'error');
+      } else {
+        showToast(result.warning ?? 'Credential deleted', result.warning ? 'error' : 'success');
+      }
       await refreshAfterChange();
     } catch (e: unknown) {
       showToast((e as Error).message);
@@ -604,17 +551,18 @@ export default function CredentialsPageClient() {
                     const isTrello = providerType === 'trello';
                     const isNotion = providerType === 'notion';
                     const isCloudflare = providerType === CLOUDFLARE_PROVIDER_ID;
+                    const connectFirst = isCloudflare && p.oauth?.state !== 'connected';
 
                     return (
                     <div key={p.id} style={{ padding: '10px 14px', borderBottom: '1px solid var(--border)' }}>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                         <div style={{ flex: 1, minWidth: 0 }}>
                           <div style={{ fontSize: 12, color: 'var(--text)', fontWeight: 500, marginBottom: 2 }}>{p.label}</div>
-                          <div style={{ display: 'flex', gap: 10, fontSize: 11, color: 'var(--text-dim)', fontFamily: 'var(--font-mono)' }}>
+                          {!isCloudflare && <div style={{ display: 'flex', gap: 10, fontSize: 11, color: 'var(--text-dim)', fontFamily: 'var(--font-mono)' }}>
                             <span>{p.secretMasked ?? '••••••••'}</span>
                             <span style={{ color: p.status === 'active' ? 'var(--green)' : 'var(--red)' }}>●</span>
                             <span>{p.lastSyncedAt ? `delivered ${formatRelative(p.lastSyncedAt)}` : 'Never delivered'}</span>
-                          </div>
+                          </div>}
                         </div>
                         <div style={{ display: 'flex', gap: 4, flexShrink: 0 }}>
                           <Button type="button" variant="ghost" size="sm" disabled={!!busy} onClick={() => setEditProfile(p)}>Edit</Button>
@@ -639,6 +587,11 @@ export default function CredentialsPageClient() {
                           )}
                         </div>
                       </div>
+                      {isCloudflare && (
+                        <CloudflareProfileControls id={p.id} profile={p.oauth} busy={busy}
+                          claimBusy={claimBusy} releaseBusy={releaseBusy} updateProfile={updateCloudflareProfile}
+                          refreshAgents={refreshCloudflareAgents} />
+                      )}
                       {/* Protected mode (secret kept out of the agent, egress proxy) is a separate decision. */}
                       {!isCloudflare && <div style={{ marginTop: 8, display: 'flex', alignItems: 'center', gap: 8, fontSize: 11, color: 'var(--text-dim)' }}>
                         <span>Mode: environment variable</span>
@@ -677,11 +630,12 @@ export default function CredentialsPageClient() {
                       {detectLoaded && detectData.length > 0 && (
                         <div style={{ marginTop: 8, display: 'flex', flexDirection: 'column', gap: 3 }}>
                           {detectData.map((d) => {
+                              const assignment = assignments.find((a) => a.profileId === p.id && a.agentId === d.container);
                               // Checked before anything else: on an error entry every other field is
                               // undefined, which made `cliOk` falsy and had the row announce "CLI not
                               // installed" — sending the user to rebuild a base image over what is
                               // really a container that did not answer.
-                              if (d.error) {
+                              if (d.error && !(isCloudflare && (assignment?.enabled || assignment?.pendingRemoval))) {
                                 return (
                                   <div key={d.container || d.agentId} style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11, fontFamily: 'var(--font-mono)' }}>
                                     <span style={{ color: 'var(--red)', fontSize: 12, fontWeight: 700 }}>!</span>
@@ -696,7 +650,6 @@ export default function CredentialsPageClient() {
                               // The container is the source of truth: the switch shows what detect found in it.
                               // The assignment is only Rev4a's intent (what it re-applies after a restart).
                               const cred = d.credentials?.find((c) => c.providerId === p.providerId);
-                              const assignment = assignments.find((a) => a.profileId === p.id && a.agentId === d.container);
                               const intentOn = !!assignment?.enabled;
                               // null (or no answer for this provider): the container could not be read. Never
                               // guessed as "holds nothing": the switch shows Rev4a's setting, with a note.
@@ -712,9 +665,9 @@ export default function CredentialsPageClient() {
                                 : undefined;
                               // Switched on in Rev4a, yet this agent does not hold it (an error from the last
                               // delivery, or another Rev4a / the agent itself changed it): say so, offer Redeliver.
-                              const missing = intentOn && !inContainer && !pending && !unknown;
+                              const missing = intentOn && !pending && ((!inContainer && !unknown) || (isCloudflare && !!assignment?.lastError));
                               const failed = missing && !!assignment?.lastError;
-                              const native = inContainer && !pending;
+                              const native = inContainer && !pending && (!isCloudflare || (intentOn && !missing));
                               const heldByOther = otherHeld ? { label: otherLabel as string } : undefined;
                               // Only gh, vercel and supabase have a CLI that could be missing from the
                               // image. The token still reaches the agent as an environment variable, so
@@ -724,15 +677,9 @@ export default function CredentialsPageClient() {
                                 || (isVercel && !d.vercelCliInstalled)
                                 || (isSupabase && !d.supabaseCliInstalled);
                               const key = `${p.id}:${d.container}`;
-                              const cloudflareConnection = isCloudflare && !pending ? connections[key] : undefined;
-                              const cloudflareState = (inContainer || (unknown && intentOn))
-                                ? cloudflareConnection?.state ?? d.cloudflareState : undefined;
-                              const cloudflareLink = cloudflareState === 'pending-authorization' ? cloudflareConnection?.link : undefined;
-                              const loopbackCallback = cloudflareLink?.pasteBack && new URL(cloudflareLink.authorizeUrl)
-                                .searchParams.get('redirect_uri')?.startsWith('http://127.0.0.1:3000/');
-                              const callbackInputId = `cloudflare-callback-${key}`;
                               // The switch spins only when no button beside it already carries this action's spinner.
-                              const switchLoading = (busy === `on:${key}` && !missing && !isCloudflare) || (busy === `off:${key}` && (native || (unknown && intentOn)) && !pending);
+                              const switchLoading = (busy === `on:${key}` && !missing) ||
+                                (busy === `off:${key}` && (native || ((isCloudflare || unknown) && intentOn)) && !pending);
                               const label = d.displayName || d.agentId;
                               // An update, recreate, edit or backup owns this agent: its switch waits for the job.
                               const jobBusy = agentInfo[d.container]?.busy ?? null;
@@ -757,15 +704,8 @@ export default function CredentialsPageClient() {
                                       {cliMissing && (
                                         <span style={{ marginLeft: 6, color: 'var(--text-dim)', fontSize: 10 }}>CLI not in this image</span>
                                       )}
-                                      {isCloudflare && !pending && (
-                                        <span style={{ marginLeft: 6 }}>
-                                          <Pill tone={cloudflareState === 'authorized' ? 'success' : cloudflareState === 'pending-authorization' ? 'warning' : 'neutral'}>
-                                            {cloudflareState === 'authorized' ? 'Connected'
-                                              : cloudflareState === 'pending-authorization' ? 'Waiting for sign-in'
-                                              : inContainer && cloudflareState == null ? 'Sign-in status unavailable' : 'Not signed in'}
-                                          </Pill>
-                                        </span>
-                                      )}
+                                      {d.error && <span style={{ marginLeft: 6, color: 'var(--red)', fontSize: 10 }}>unreachable</span>}
+
                                     </span>
                                     <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
                                       {switchLoading && (
@@ -784,25 +724,19 @@ export default function CredentialsPageClient() {
                                           {busy === `off:${key}` ? 'Retrying…' : 'Retry removal'}
                                         </Button>
                                       )}
-                                      {isCloudflare && !pending && !cloudflareLink && cloudflareState !== 'authorized' && !assignmentsFailed && (
-                                        <Button type="button" variant="primary" size="sm" loading={busy === `on:${key}`}
-                                          disabled={!!busy || !!jobBusy}
-                                          onClick={() => handleToggle(p, d.container, label, true)}>
-                                          {busy === `on:${key}` ? 'Connecting…' : 'Connect'}
-                                        </Button>
-                                      )}
-                                      {missing && !isCloudflare && (
+
+                                      {missing && (
                                         <Button
                                           variant='primary'
                                           size='sm'
                                           loading={busy === `on:${key}`}
-                                          disabled={!!busy || !!jobBusy}
+                                          disabled={!!busy || !!jobBusy || !!d.error || connectFirst}
                                           onClick={() => handleToggle(p, d.container, label, true)}
                                         >
                                           {busy === `on:${key}` ? 'Redelivering…' : 'Redeliver'}
                                         </Button>
                                       )}
-                                      {missing && (
+                                      {missing && !isCloudflare && (
                                         <Button
                                           variant='danger'
                                           size='sm'
@@ -818,15 +752,19 @@ export default function CredentialsPageClient() {
                                       )}
                                       {!assignmentsFailed && (
                                       <Switch
-                                        checked={native || pending || (unknown && intentOn)}
+                                        checked={isCloudflare ? intentOn : native || pending || (unknown && intentOn)}
                                         tone={pending ? 'danger' : 'default'}
                                         loading={switchLoading}
-                                        disabled={!!busy || !!jobBusy}
+                                        disabled={!!busy || (isCloudflare
+                                          ? !intentOn && (!!jobBusy || connectFirst || pending || !!heldByOther || !!d.error)
+                                          : !!jobBusy)}
                                         ariaLabel={`${p.label ?? p.id} delivered to ${label}`}
-                                        title={jobBusy
+                                        title={isCloudflare && intentOn
+                                          ? 'Switch off to stop Cloudflare access immediately'
+                                          : connectFirst ? 'Connect the profile first' : jobBusy
                                           ? `Busy: ${jobBusy} — try again when it finishes`
                                           : heldByOther
-                                          ? isCloudflare ? 'Disconnect the other Cloudflare profile before connecting.'
+                                          ? isCloudflare ? 'Switch off the other Cloudflare profile first.'
                                             : `Replaces the credential from “${heldByOther.label}” on this agent`
                                           : undefined}
                                         onChange={(next) => handleToggle(p, d.container, label, next, false, native)}
@@ -834,25 +772,8 @@ export default function CredentialsPageClient() {
                                       )}
                                     </div>
                                   </div>
-                                  {cloudflareLink && (
-                                    <div style={{ marginLeft: 18, display: 'grid', gap: 6, justifyItems: 'start' }}>
-                                      <ExternalButtonLink href={cloudflareLink.authorizeUrl} disabled={!!busy || !!jobBusy}>Open Cloudflare</ExternalButtonLink>
-                                      {cloudflareLink.pasteBack && (
-                                        <>
-                                          <span style={{ color: 'var(--text-dim)' }}>
-                                            {loopbackCallback ? 'After approving, the page will not load.' : 'After approving, the callback page may fail to load.'}
-                                            {' Copy its full address from the address bar and paste it here.'}
-                                          </span>
-                                          <Input id={callbackInputId} label="Cloudflare callback address" type="password"
-                                            maxLength={4096} autoComplete="new-password" spellCheck={false} disabled={!!busy || !!jobBusy} />
-                                          <Button type="button" variant="primary" size="sm" loading={busy === `finish:${key}`}
-                                            disabled={!!busy || !!jobBusy}
-                                            onClick={() => finishCloudflare(p.id, d.container, document.getElementById(callbackInputId) as HTMLInputElement | null)}>
-                                            {busy === `finish:${key}` ? 'Finishing…' : 'Finish sign-in'}
-                                          </Button>
-                                        </>
-                                      )}
-                                    </div>
+                                  {connectFirst && !intentOn && !pending && (
+                                    <div style={{ marginLeft: 18, color: 'var(--text-dim)' }}>Connect the profile first</div>
                                   )}
                                   {provider.switchOnNote && busy === `on:${key}` && (
                                     <div style={{ marginLeft: 18, color: 'var(--text-dim)', fontSize: 10 }}>{provider.switchOnNote}</div>
@@ -868,9 +789,7 @@ export default function CredentialsPageClient() {
                                       {otherHeld ? ` — the agent holds ${otherLabel} instead` : ''}
                                     </div>
                                   )}
-                                  {isCloudflare && !missing && intentOn && assignment?.lastError && cloudflareState !== 'authorized' && (
-                                    <div style={{ marginLeft: 18, color: 'var(--red)', fontSize: 10 }}>{assignment.lastError}</div>
-                                  )}
+
                                   {unknown && (
                                     <div style={{ marginLeft: 18, color: 'var(--text-dim)', fontSize: 10 }}>
                                       Could not read the agent's credentials — showing Rev4a's setting
@@ -878,7 +797,7 @@ export default function CredentialsPageClient() {
                                   )}
                                   {pending && assignment?.lastError && (
                                     <div style={{ marginLeft: 18, color: 'var(--red)', fontSize: 10 }}>
-                                      Removal failed — the token may still be on this agent. {assignment.lastError}
+                                      {isCloudflare ? 'Config cleanup failed.' : 'Removal failed — the token may still be on this agent.'} {assignment.lastError}
                                     </div>
                                   )}
                                   {inContainer && !intentOn && !pending && (
@@ -896,7 +815,7 @@ export default function CredentialsPageClient() {
                         )}
                       {/* Assignments whose agent detect did not list: stopped (switch off is
                           disabled until start) or deleted (the row can only be forgotten). */}
-                      {detectLoaded && assignments
+                      {(detectLoaded || isCloudflare) && assignments
                         .filter((a) => a.profileId === p.id && (a.enabled || a.pendingRemoval || a.lastError)
                           && !detectData.some((d) => d.container === a.agentId))
                         .map((a) => {
@@ -909,6 +828,7 @@ export default function CredentialsPageClient() {
                             ? `Busy: ${jobBusy} — try again when it finishes`
                             : stopped ? 'Not running — start the agent to change its credentials' : undefined;
                           const locked = !!why;
+                          const cloudflareCanSwitchOff = isCloudflare && a.enabled && !a.pendingRemoval;
                           const k = `${p.id}:${a.agentId}`;
                           return (
                             <div key={a.agentId} style={{ marginTop: 6, display: 'flex', flexDirection: 'column', gap: 2, fontSize: 11, fontFamily: 'var(--font-mono)' }}>
@@ -921,23 +841,24 @@ export default function CredentialsPageClient() {
                                     {!exists ? 'no longer exists' : jobBusy ? 'busy' : 'not running'}
                                   </span>
                                 </span>
-                                {exists && (a.enabled || a.pendingRemoval) ? (
+                                {(exists || cloudflareCanSwitchOff) && (a.enabled || a.pendingRemoval) ? (
                                   <>
-                                    {busy === `off:${k}` && (
+                                    {busy === `off:${k}` && !a.pendingRemoval && (
                                       <span style={{ color: 'var(--text-dim)', fontSize: 10 }}>Switching off…</span>
                                     )}
                                     {a.pendingRemoval && (
-                                      <Button variant='danger' size='sm' disabled={!!busy || locked}
+                                      <Button variant='danger' size='sm' loading={busy === `off:${k}`} disabled={!!busy || locked}
                                         onClick={() => handleToggle(p, a.agentId, name, false)}>
-                                        Retry removal
+                                        {busy === `off:${k}` ? 'Retrying…' : 'Retry removal'}
                                       </Button>
                                     )}
                                     <Switch
-                                      checked
+                                      checked={!isCloudflare || a.enabled}
                                       tone={a.pendingRemoval ? 'danger' : 'default'}
-                                      loading={busy === `off:${k}`}
-                                      disabled={!!busy || locked}
-                                      title={why}
+                                      loading={busy === `off:${k}` && !a.pendingRemoval}
+                                      disabled={!!busy || (isCloudflare ? !cloudflareCanSwitchOff : locked)}
+                                      title={cloudflareCanSwitchOff && locked
+                                        ? 'Proxy access stops immediately. Retry config cleanup when the agent is available.' : why}
                                       ariaLabel={`${p.label ?? p.id} delivered to ${name}`}
                                       onChange={() => handleToggle(p, a.agentId, name, false)}
                                     />
@@ -959,7 +880,7 @@ export default function CredentialsPageClient() {
                               )}
                               {a.lastError && (
                                 <div style={{ marginLeft: 18, color: 'var(--red)', fontSize: 10 }}>
-                                  {a.pendingRemoval ? 'Removal failed — the token may still be on this agent. ' : ''}{a.lastError}
+                                  {a.pendingRemoval && (isCloudflare ? 'Config cleanup failed. ' : 'Removal failed — the token may still be on this agent. ')}{a.lastError}
                                 </div>
                               )}
                             </div>
@@ -1003,7 +924,6 @@ export default function CredentialsPageClient() {
           open
           providers={providers}
           editProfile={editProfile}
-          lockPermissions={assignmentsFailed || assignments.some((a) => a.profileId === editProfile.id && (a.enabled || a.pendingRemoval))}
           onClose={() => setEditProfile(null)}
           onSaved={async (failed) => {
             await refreshAfterChange();
@@ -1017,7 +937,7 @@ export default function CredentialsPageClient() {
       <Modal open={!!deleteId} onClose={() => { if (!busy) setDeleteId(null); }} title="Delete Credential" maxWidth={440}>
         <p style={{ fontSize: 13, color: 'var(--text)', marginBottom: 20 }}>
           {profiles.find((p) => p.id === deleteId)?.providerId === CLOUDFLARE_PROVIDER_ID
-            ? 'This will disconnect Cloudflare from every agent using this profile and delete the profile.'
+            ? `Rev4a revokes its access to Cloudflare and switches Cloudflare off on ${assignments.filter((a) => a.profileId === deleteId && (a.enabled || a.pendingRemoval)).length} agents.`
             : 'This will permanently delete the credential and its secret. This cannot be undone.'}
         </p>
         <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
@@ -1035,15 +955,6 @@ export default function CredentialsPageClient() {
         </div>
       </Modal>
 
-      {toast && (
-        <div style={{
-          position: 'fixed', bottom: 24, right: 24, padding: '10px 16px',
-          background: 'var(--bg2)', border: '1px solid var(--border)',
-          fontSize: 13, color: 'var(--text)', zIndex: 9999,
-        }}>
-          {toast}
-        </div>
-      )}
     </Page>
   );
 }
@@ -1053,14 +964,13 @@ interface AddEditModalProps {
   providers: CredentialProviderDef[];
   initialProviderId?: string;
   editProfile?: CredentialProfile | null;
-  lockPermissions?: boolean;
   onClose: () => void;
   /** May be async: the modal keeps its Save button spinning until it settles,
    *  so the dialog closes once the new data is on screen, not before. */
   onSaved: (redeliveryFailed?: string[]) => void | Promise<void>;
 }
 
-function AddEditModal({ open, providers, initialProviderId, editProfile, lockPermissions, onClose, onSaved }: AddEditModalProps) {
+function AddEditModal({ open, providers, initialProviderId, editProfile, onClose, onSaved }: AddEditModalProps) {
   const isEdit = !!editProfile;
   const [label, setLabel] = useState(editProfile?.label ?? '');
   const [fields, setFields] = useState<FieldValues>({});
@@ -1070,10 +980,6 @@ function AddEditModal({ open, providers, initialProviderId, editProfile, lockPer
   // both POST — and `createProfile` mints a fresh id each time, so both persist.
   const savingRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
-  const [preset, setPreset] = useState<CloudflarePreset>('Read');
-  const [customScopes, setCustomScopes] = useState('');
-  const [scopeError, setScopeError] = useState<string>();
-
   const providerId = editProfile?.providerId ?? initialProviderId ?? providers[0]?.id ?? '';
   const provider = providers.find((p) => p.id === providerId);
 
@@ -1082,9 +988,6 @@ function AddEditModal({ open, providers, initialProviderId, editProfile, lockPer
       setLabel(editProfile?.label ?? '');
       setFields({});
       setError(null);
-      setPreset(editProfile?.oauth?.preset ?? 'Read');
-      setCustomScopes(editProfile?.oauth?.preset === 'Custom' ? editProfile.oauth.scope : '');
-      setScopeError(undefined);
     }
   }, [open, editProfile]);
 
@@ -1093,12 +996,7 @@ function AddEditModal({ open, providers, initialProviderId, editProfile, lockPer
   const handleSave = async () => {
     if (!provider) return;
     if (!label.trim()) { setError('Label is required'); return; }
-    const isOAuth = provider.authType === 'oauth-mcp';
-    if (isOAuth && !lockPermissions) {
-      try { cloudflareProfile(preset, customScopes); }
-      catch (e) { setScopeError((e as Error).message); return; }
-    }
-    const credential = isOAuth ? (lockPermissions ? {} : { oauth: { preset, customScopes } }) : { secret: fields };
+    const credential = provider.authType === 'oauth-mcp' ? {} : { secret: fields };
     if (!isEdit) {
       const missingField = provider.fields.find((f) => !fields[f.key]?.trim());
       if (missingField) { setError(`${missingField.label} is required`); return; }
@@ -1154,21 +1052,6 @@ function AddEditModal({ open, providers, initialProviderId, editProfile, lockPer
           onChange={(e) => setLabel(e.target.value)}
           placeholder={`e.g. Production ${provider?.label ?? ''}`}
         />
-
-        {provider?.authType === 'oauth-mcp' && (
-          <>
-            <Select label="Permissions preset" value={preset}
-              options={Object.keys(CLOUDFLARE_SCOPE_PRESETS).map((value) => ({ value, label: value }))}
-              disabled={saving || lockPermissions}
-              onChange={(e) => { setPreset(e.target.value as CloudflarePreset); setScopeError(undefined); }} />
-            {preset === 'Custom' && (
-              <Input label="Cloudflare scopes" value={customScopes} error={scopeError} maxLength={CLOUDFLARE_SCOPE_LIMIT}
-                placeholder="Scope names separated by spaces or commas" disabled={saving || lockPermissions}
-                onChange={(e) => { setCustomScopes(e.target.value); setScopeError(undefined); }} />
-            )}
-            {lockPermissions && <span>Switch this profile off on every agent to change its permissions.</span>}
-          </>
-        )}
 
         {provider?.fields.map((field) => {
           // Trello is the only provider whose second value is minted rather than
