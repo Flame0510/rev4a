@@ -9,6 +9,7 @@ import ts from 'typescript';
 const profileId = 'cloudflare-profile';
 const agentId = 'agent_cloudflare';
 const authorizeUrl = 'https://mcp.cloudflare.com/authorize?state=fixture';
+const attempt = '0123456789abcdef';
 const base = '/api/credentials';
 const row = { container: agentId, agentId };
 const notConnected = { state: 'not-connected', summary: 'Not connected', scopes: [], pending: false };
@@ -28,6 +29,8 @@ function harness(fetch, file = 'app/credentials/PageClient.tsx', exportName = 'd
   let now = 0;
   const toasts = [];
   const input = { value: 'fixture' };
+  const window = new EventTarget();
+  const document = Object.assign(new EventTarget(), { visibilityState: 'visible' });
   const nextSlot = (initial) => slots[cursor++] ?? (slots[cursor - 1] = initial());
   const memo = (callback, deps, schedule) => {
     const slot = nextSlot(() => ({}));
@@ -70,7 +73,7 @@ function harness(fetch, file = 'app/credentials/PageClient.tsx', exportName = 'd
     const exports = {};
     runInNewContext(compiled, {
       exports, require: (name) => cache[name] ?? (cache[name] = load(paths[name])),
-      fetch, AbortController, URL, Date: class extends Date { static now() { return now; } },
+      fetch, AbortController, URL, window, document, Date: class extends Date { static now() { return now; } },
       setTimeout: (callback, delay) => {
         timers.set(++timerId, { callback, at: now + delay });
         return timerId;
@@ -82,6 +85,11 @@ function harness(fetch, file = 'app/credentials/PageClient.tsx', exportName = 'd
   const Page = load(file)[exportName];
   return {
     input, toasts,
+    focus() { window.dispatchEvent(new Event('focus')); },
+    visible(value) {
+      document.visibilityState = value ? 'visible' : 'hidden';
+      document.dispatchEvent(new Event('visibilitychange'));
+    },
     render(props) {
       cursor = 0;
       const page = Page(props);
@@ -143,7 +151,7 @@ test('direct consent opens in a new tab and the profile polls every three second
   const click = find(ui.render(), 'Button', 'Connect').onClick();
   assert.equal(find(ui.render(), 'Button', 'Connecting…').loading, true);
   assert.equal(find(ui.render(), 'Button', 'Connecting…').disabled, true);
-  resolveConnect(response({ authorizeUrl, pasteBack: false }));
+  resolveConnect(response({ authorizeUrl, pasteBack: false, attempt }));
   await click;
   const pending = ui.render();
   assert.ok(find(pending, 'Pill', 'Waiting for Cloudflare…'));
@@ -155,7 +163,7 @@ test('direct consent opens in a new tab and the profile polls every three second
   assert.equal(polls.length, 1);
   ui.advance(6000);
   assert.equal(polls.length, 1, 'never overlaps an in-flight status request');
-  polls[0].resolve(response({ ...notConnected, pending: true }));
+  polls[0].resolve(response({ ...notConnected, pending: true, attempt }));
   await flush();
   ui.advance(3000);
   assert.equal(polls.length, 2);
@@ -178,7 +186,7 @@ test('paste-back clears the address, aborts the earlier poll and locks sibling a
   let finish;
   const url = 'http://127.0.0.1:3740/api/credentials/cloudflare/callback?code=fixture&state=fixture';
   const ui = fixture((path, opts) => {
-    if (path === endpoint('connect')) return response({ authorizeUrl, pasteBack: true });
+    if (path === endpoint('connect')) return response({ authorizeUrl, pasteBack: true, attempt });
     if (path === endpoint('status')) return new Promise((resolve) => { poll = { signal: opts.signal, resolve }; });
     if (path === endpoint('finish')) {
       assert.deepEqual(JSON.parse(opts.body), { url });
@@ -197,7 +205,7 @@ test('paste-back clears the address, aborts the earlier poll and locks sibling a
   assert.equal(poll.signal.aborted, true);
   const finishing = ui.render();
   assert.equal(find(finishing, 'Button', 'Finishing…').loading, true);
-  // While a sign-in is open the card offers only Open Cloudflare and Cancel.
+  // Pending controls are Open Cloudflare or Start again, Cancel, and Finish in paste-back mode.
   assert.equal(find(finishing, 'Button', 'Connect'), undefined);
   assert.equal(find(finishing, 'Button', 'Disconnect'), undefined);
   assert.equal(find(finishing, 'Button', 'Cancel').disabled, true);
@@ -211,8 +219,8 @@ test('paste-back clears the address, aborts the earlier poll and locks sibling a
   assert.deepEqual(ui.toasts.at(-1), ['Cloudflare connected: Read only', 'success']);
 });
 
-test('poll stops on status error, ten-minute deadline, or unmount', async () => {
-  for (const reason of ['error', 'deadline', 'unmount']) {
+test('poll stops at the deadline or on unmount', async () => {
+  for (const reason of ['deadline', 'unmount']) {
     const polls = [];
     const ui = fixture((url, opts) => {
       if (url === endpoint('status')) return new Promise((resolve) => polls.push({ signal: opts.signal, resolve }));
@@ -220,11 +228,7 @@ test('poll stops on status error, ten-minute deadline, or unmount', async () => 
     }, { ...notConnected, pending: true });
     ui.render();
     ui.advance(3000);
-    if (reason === 'error') {
-      polls[0].resolve(response({ error: 'failed' }, false));
-      await flush();
-      assert.match(ui.toasts.at(-1)[0], /Could not read/);
-    } else if (reason === 'deadline') {
+    if (reason === 'deadline') {
       ui.advance(600000);
       assert.match(ui.toasts.at(-1)[0], /expired/);
     } else ui.unmount();
@@ -249,6 +253,7 @@ test('Reconnect and Disconnect use separate loading states and revocation warnin
   resolveDisconnect(response({ ok: true, warning }));
   await click;
   assert.ok(find(ui.render(), 'Pill', 'Not connected'));
+  assert.ok(find(ui.render(), 'span', revokeWarning));
   assert.deepEqual(ui.toasts, [[warning, 'error']]);
 });
 
@@ -306,8 +311,8 @@ test('a reloaded pending sign-in shows Waiting and Start again opens a replaceme
   const ui = fixture((url, opts) => {
     assert.equal(url, endpoint('connect'));
     assert.equal(opts.method, 'POST');
-    return response({ authorizeUrl, pasteBack: false });
-  }, { ...notConnected, pending: true });
+    return response({ authorizeUrl, pasteBack: false, attempt });
+  }, { ...notConnected, pending: true, attempt });
   const reloaded = ui.render();
   assert.ok(find(reloaded, 'Pill', 'Waiting for Cloudflare…'));
   assert.equal(find(reloaded, 'ExternalButtonLink', 'Open Cloudflare'), undefined);
@@ -373,7 +378,7 @@ test('assigned Cloudflare agents can switch off while disconnected, busy, stoppe
 });
 
 test('successful Disconnect and Delete show the shared Cloudflare notice once', async () => {
-  const pendingWarning = `Cloudflare access is revoked. Rev4a removes it from ${agentId} when they are running.`;
+  const pendingWarning = `Rev4a has cut agent access to Cloudflare. It removes the config from ${agentId} when they are running.`;
   const controls = fixture((url) => {
     assert.equal(url, endpoint('disconnect'));
     return response({ ok: true, warning: pendingWarning });
@@ -404,4 +409,106 @@ test('successful Disconnect and Delete show the shared Cloudflare notice once', 
   await flush();
   assert.equal(deleted, true);
   assert.deepEqual(page.toasts, [[removedNotice, 'info']]);
+});
+
+test('temporary status failures keep paste-back controls and retry quietly every three seconds', async () => {
+  const polls = [];
+  const ui = fixture((url, opts) => {
+    if (url === endpoint('connect')) return response({ authorizeUrl, pasteBack: true, attempt });
+    if (url === endpoint('status')) return new Promise((resolve) => polls.push({ signal: opts.signal, resolve }));
+    if (url === details) return response({ oauth: connected });
+    assert.fail('Unexpected fixture request');
+  });
+  await find(ui.render(), 'Button', 'Connect').onClick();
+  ui.render();
+  ui.input.value = 'fixture-callback';
+  for (let index = 0; index < 3; index++) {
+    ui.advance(2999);
+    assert.equal(polls.length, index);
+    ui.advance(1);
+    polls[index].resolve(response({ error: 'Temporary read failure' }, false));
+    await flush();
+    const card = ui.render();
+    assert.ok(find(card, 'Pill', 'Waiting for Cloudflare…'));
+    assert.ok(find(card, 'ExternalButtonLink', 'Open Cloudflare'));
+    assert.equal(find(card, 'Button', 'Cancel').disabled, false);
+    assert.ok(find(card, 'Button', 'Finish'));
+    assert.equal(ui.input.value, 'fixture-callback');
+    assert.deepEqual(ui.toasts, []);
+  }
+  ui.advance(3000);
+  polls[3].resolve(response(connected));
+  await flush();
+  assert.ok(find(ui.render(), 'Pill', 'Connected'));
+});
+
+test('focus and visibility reconcile settled Cloudflare status and cancel stale reads', async () => {
+  const reads = [];
+  const ui = fixture((url, opts) => {
+    assert.equal(url, endpoint('status'));
+    return new Promise((resolve) => reads.push({ signal: opts.signal, resolve }));
+  }, connected);
+  assert.ok(find(ui.render(), 'Pill', 'Connected'));
+  ui.visible(false);
+  assert.equal(reads.length, 0);
+  ui.focus();
+  ui.visible(true);
+  assert.equal(reads.length, 2);
+  assert.equal(reads[0].signal.aborted, true);
+  reads[1].resolve(response({ ...notConnected, revokeWarning }));
+  await flush();
+  reads[0].resolve(response(connected));
+  await flush();
+  const card = ui.render();
+  assert.ok(find(card, 'Pill', 'Not connected'));
+  assert.ok(find(card, 'span', revokeWarning));
+  assert.deepEqual(ui.toasts, []);
+  ui.focus();
+  ui.unmount();
+  assert.equal(reads[2].signal.aborted, true);
+});
+
+test('Cancel submits the attempt the card shows and reports an already completed sign-in', async () => {
+  const newerAttempt = 'abcdef0123456789';
+  let cancelReply;
+  const ui = fixture((url, opts) => {
+    if (url === endpoint('connect')) return response({ authorizeUrl, pasteBack: false, attempt });
+    if (url === endpoint('status')) return response({ ...notConnected, pending: true, attempt: newerAttempt });
+    if (url === endpoint('cancel')) {
+      // After a refresh shows a newer sign-in (another tab), Cancel acts on what the card now shows.
+      assert.deepEqual(JSON.parse(opts.body), { attempt: newerAttempt });
+      return new Promise((resolve) => { cancelReply = resolve; });
+    }
+    assert.fail('Unexpected fixture request');
+  });
+  await find(ui.render(), 'Button', 'Connect').onClick();
+  ui.render();
+  ui.focus();
+  await flush();
+  // The stale local link gives way to the newer server attempt.
+  assert.equal(find(ui.render(), 'ExternalButtonLink', 'Open Cloudflare'), undefined);
+  assert.ok(find(ui.render(), 'Button', 'Start again'));
+  const click = find(ui.render(), 'Button', 'Cancel').onClick();
+  assert.equal(find(ui.render(), 'Button', 'Cancelling…').loading, true);
+  cancelReply(response({ ...connected, alreadyConnected: true }));
+  await click;
+  assert.ok(find(ui.render(), 'Pill', 'Connected'));
+  assert.deepEqual(ui.toasts, [['Cloudflare was already connected.', 'info']]);
+});
+
+test('a reloaded pending paste-back attempt keeps Finish and uses its server deadline', async () => {
+  const ui = fixture((url) => {
+    assert.equal(url, endpoint('status'));
+    return response(null, false);
+  }, { ...notConnected, pending: true, attempt, pasteBack: true, pendingUntil: 5000 });
+  const card = ui.render();
+  assert.ok(find(card, 'Button', 'Start again'));
+  assert.ok(find(card, 'Button', 'Finish'));
+  assert.equal(find(card, 'Button', 'Cancel').disabled, false);
+  ui.advance(3000);
+  await flush();
+  assert.ok(find(ui.render(), 'Button', 'Finish'));
+  ui.advance(2000);
+  assert.ok(find(ui.render(), 'Button', 'Connect'));
+  assert.match(ui.toasts[0][0], /expired/);
 });

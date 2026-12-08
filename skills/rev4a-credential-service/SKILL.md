@@ -55,7 +55,9 @@ checkout. The shared cache lives under `$REV4A_UPGRADE_WORK/releases` when set. 
 versions as gaps. Reports go side by side under `--work` or the shared `run` directory, outside Git.
 Exit codes are 0 for a report, 1 for a usage or environment error, and 2 for an untrustworthy result.
 Use the published paths from a successful run. Two writers for the same service and work
-directory cannot publish at once. Use a separate `--work` directory for independent runs.
+directory cannot publish at once. Use a separate `--work` directory for independent runs. Incomplete cache entries are moved aside with a timestamp before replacement.
+
+**Known limits.** A model-provider match ends tool evaluation early, and simultaneous writers sharing a package cache can displace an entry.
 
 `--vendor-mcp` accepts comma-separated URLs. Use `--vendor-mcp-auth token|oauth|both` and
 `--api-hosts host1,host2` for the vendor evidence from step 0. OpenClaw documentation describes
@@ -78,11 +80,11 @@ unchecked in offline mode.
    each release's `bins` and `anyBins` requirements. Check historical image contents and live eligibility.
 3. **Official remote MCP.** Prefer it when the vendor offers one: the vendor maintains the tools and
    the token's permissions decide what the agent can do.
-   - **OAuth sign-in** (`auth: "oauth"`, `openclaw mcp login <name>`, documented since at least
-     2026.10.10): OpenClaw keeps the tokens in its owner-only state database. Rev4a needs a Connect
-     flow (consent link, then the user pastes back the failed `127.0.0.1:3000/oauth/mcp/callback`
-     address, or `gateway.publicOrigin` routed to the agent) and must request scopes with
-     `oauth.scope`: Cloudflare's default is read-only (`user:read account:read offline_access`).
+   - **OAuth sign-in.** Cloudflare (CONN-9, Rev4a 1.41.0) is the existing pattern. Rev4a registers
+     a client and connects once per profile, stores the grant encrypted in its vault, and proxies
+     the vendor MCP server to assigned agents. OpenClaw uses a streamable HTTP MCP server with a
+     Rev4a assignment bearer. Test vendor registration, permission choices, token rotation, and
+     revocation. Test both direct callbacks and paste-back to the profile.
    - **Static token**: only when the checked version lists `mcp.servers.*.headers` as a SecretRef
      surface. Verified live on 2026.12.3 (2026-12-08): `Bearer ${VAR}` in an MCP header is NOT
      resolved from a secret-store env entry (the Gateway sent the placeholder literally) and a
@@ -123,19 +125,16 @@ applies. Record the version, status and eligibility.
 For MCP, `mcp probe` and `mcp doctor --probe` are offline-only: they refuse while the Gateway runs.
 The Gateway connects MCP servers only during an agent turn, so test with a turn. Without a real
 model, point a throwaway container at a local fake OpenAI-compatible model and a local fake MCP
-server that logs the `Authorization` header it receives (the 2026-12-08 run did this with a fake
-token; never a real one in a log). Run CLI calls against the running Gateway with its token from
-the environment, never in argv. For OAuth, save the server with `auth: "oauth"` and run
-`openclaw mcp login <name>`: the link must appear (the vendor accepts dynamic client registration);
-the owner completes the consent, never the evaluator. Publish the test agent's port 3000 on the
-host's loopback only (`-p 127.0.0.1:3000:3000`): the provider's redirect then reaches the agent
-and the sign-in completes without a paste-back. Then check tool discovery in a turn and run one
-harmless read. MCP tools are deferred on 2026.12.3: the model gets `tool_search`, `tool_describe`
+server. Check its `Authorization` header against a fixture inside the server and report only
+whether it matched. Run CLI calls against the running Gateway with its token from
+the environment, never in argv. For the Rev4a OAuth pattern, start sign-in from a test profile and
+ask the owner to complete consent. Assign the test agent, check tool discovery in a turn, and run
+one harmless read. Then switch off the agent, disconnect the profile and verify revocation. The
+[Cloudflare evaluation](references/services.md#cloudflare--2026-12-08-conn-9) records the dated direct OpenClaw experiment. MCP tools are deferred on 2026.12.3: the model gets `tool_search`, `tool_describe`
 and `dispatch_action`, and calls a found tool with `dispatch_action` and its search id (for
 example `mcp:cloudflare:cloudflare__whoami`); a direct call by name is refused. Script the fake
 model to do exactly that, count tool results only after the last user message (the session keeps
-history), and redact identities in what you print. Delete the test container afterwards: it holds
-the OAuth tokens; the owner revokes the grant on the vendor's side.
+history), and redact identities in what you print.
 For protected mode, check that exec receives a sentinel, a harmless request to a bound host works,
 and a request to an unbound test host is refused. Record sanitized outcomes only.
 

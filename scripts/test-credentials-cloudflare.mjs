@@ -93,7 +93,7 @@ const { POST: reveal } = await import('../app/api/credentials/[id]/reveal/route.
 const proxyRoute = await import('../app/api/provider/mcp/cloudflare/[profileId]/route.ts');
 const { proxyCloudflare } = await import('../lib/credentials/cloudflare-proxy.ts');
 const { withAgentConfigLock } = await import('../lib/agent-config-lock.ts');
-const { CLOUDFLARE_KEY_ERROR } = await import('../lib/credentials/cloudflare-encryption.ts');
+const { CLOUDFLARE_KEY_ERROR, CLOUDFLARE_KEY_PERMISSIONS_ERROR } = await import('../lib/credentials/cloudflare-encryption.ts');
 
 const agent = 'agent_cloudflare';
 const loopback = 'http://127.0.0.1:3740';
@@ -138,8 +138,11 @@ const registerClient = (url, opts, clientId = 'client-test') => {
 };
 
 let config;
+let rawConfig;
+let rawReads;
 let calls;
 let inputHook;
+let readHook;
 let upstream;
 beforeEach(() => {
   if (fs.existsSync(process.env.REV4A_CREDENTIALS_DB)) {
@@ -149,23 +152,36 @@ beforeEach(() => {
     } finally { db.close(); }
   }
   config = null;
+  rawConfig = () => JSON.stringify({ mcp: { servers: { cloudflare: config } } });
+  rawReads = 0;
   calls = [];
   inputHook = undefined;
+  readHook = undefined;
   upstream = () => { throw new Error('Unexpected upstream request'); };
   globalThis.fetch = mockFetch((...args) => upstream(...args));
   globalThis.cloudflareTest = {
     skill: 0,
     running: true,
-    exec(_container, argv) {
+    async exec(_container, argv) {
       calls.push({ argv });
+      await readHook?.();
       const [runner, flag, script, key] = argv;
       assert.deepEqual([runner, flag, key], ['node', '-e', 'mcp.servers.cloudflare']);
       let output;
       const proc = { argv: ['node', ...argv.slice(3)], stdout: { write: (value) => { output = value; } } };
-      const require = (name) => name === 'node:crypto' ? crypto : ({
+      const require = (name) => name === 'node:crypto' ? crypto : name === 'node:fs' ? {
+        readFileSync(file, encoding) {
+          assert.equal(file, '/root/.openclaw/openclaw.json');
+          assert.equal(encoding, 'utf8');
+          rawReads++;
+          return rawConfig();
+        },
+      } : ({
         spawnSync(_cmd, args) {
           assert.deepEqual(Array.from(args).slice(-4), ['config', 'get', key, '--json']);
-          return config ? { status: 0, stdout: JSON.stringify(config) } : {
+          return config ? { status: 0, stdout: JSON.stringify({
+            ...config, headers: { Authorization: '__OPENCLAW_REDACTED__' },
+          }) } : {
             status: 1, stdout: JSON.stringify({ ok: false, error: {
               type: 'cli_error',
               message: `Config path is valid but unset: ${key}. The runtime default applies until you set an authored value with openclaw config set ${key} <value>.`,
@@ -178,14 +194,14 @@ beforeEach(() => {
       assert.ok(!output.includes('Bearer'));
       return Promise.resolve(output);
     },
-    input(_container, argv, input) {
+    async input(_container, argv, input) {
       calls.push({ argv, input });
       assert.deepEqual(argv, CONFIG_PATCH_ARGV);
       assert.ok(argv.every((arg) => !arg.includes('r4cf.')));
       const patch = JSON.parse(input);
-      inputHook?.(patch);
-      if (patch.mcp) config = patch.mcp.servers.cloudflare;
-      return Promise.resolve('');
+      const apply = await inputHook?.(patch);
+      if (patch.mcp && apply !== false) config = patch.mcp.servers.cloudflare;
+      return '';
     },
   };
 });
@@ -717,7 +733,7 @@ test('both reconnect failure paths cut open streams for every agent of the profi
   }
 });
 
-test('proxy accepts only callers on the agent network', async () => {
+test('proxy checks the private peer, client key and Host when server.js supplies a peer', async () => {
   const id = profile();
   seedProxy(id);
   let forwards = 0;
@@ -737,6 +753,7 @@ test('proxy accepts only callers on the agent network', async () => {
   assert.equal(forwards, 0);
   const accepted = [
     { 'x-rev4a-socket-peer': '172.18.0.2', 'x-rev4a-client-ip': '172.18.0.2', host: agentHost },
+    { 'x-rev4a-socket-peer': '192.168.1.25', 'x-rev4a-client-ip': '192.168.1.25', host: agentHost },
     { 'x-rev4a-socket-peer': '::1', 'x-rev4a-client-ip': '::/64', host: 'HOST.docker.internal' },
     {},
   ];
@@ -744,7 +761,8 @@ test('proxy accepts only callers on the agent network', async () => {
     const direct = await proxyCloudflare(proxyRequest(id, 'GET', bearer(), { headers }), id);
     assert.equal(direct.status, 204);
   }
-  assert.equal(forwards, 3);
+  assert.equal(forwards, 4);
+  assert.equal((await proxyCloudflare(proxyRequest(id, 'GET', null, { headers: accepted[1] }), id)).status, 401);
   assert.equal(proxyRequests().has(id), false);
 });
 
@@ -777,7 +795,7 @@ test('Delete and Disconnect cut every stream before revocation completes and def
       const response = await mutation;
       assert.equal(response.status, 200);
       assert.deepEqual(await response.json(), {
-        ok: true, warning: 'Cloudflare access is revoked. Rev4a removes it from agent_cloudflare, another-agent when they are running.',
+        ok: true, warning: 'Rev4a has cut agent access to Cloudflare. It removes the config from agent_cloudflare, another-agent when they are running.',
       });
       assert.equal(vault.getProfile(id).oauth.state, 'not-connected');
       assert.equal(getAssignment(id, agent).enabled, false);
@@ -947,7 +965,7 @@ test('token lifetime is clamped and a failed refresh save is retried once', asyn
         await stream.reader.cancel();
       } else {
         await assert.rejects(oauth.getCloudflareAccessToken(id, { fetcher }), { status: 409 });
-        assert.equal(writes, 3, 'two save attempts and one state update');
+        assert.equal(writes, 4, 'two save attempts, one state update and confirmation');
         assert.equal(revocations, 1);
         assert.equal(payload(id).state, 'needs-reconnect');
         assert.equal(payload(id).refreshToken, undefined);
@@ -1024,11 +1042,396 @@ test('Cancel clears an open sign-in and keeps a saved grant', async () => {
   upstream = registerClient;
   const started = await (await connect(req('POST'), params(id))).json();
   assert.equal(payload(id).pending !== undefined, true);
-  const body = await (await cancel(req('POST'), params(id))).json();
+  const body = await (await cancel(req('POST', { attempt: started.attempt }), params(id))).json();
   assert.equal(body.pending, false);
   assert.equal(body.state, 'connected');
+  assert.equal(body.connectedAt, payload(id).connectedAt);
   assert.equal(payload(id).pending, undefined);
   assert.equal(payload(id).refreshToken, refresh);
   const reply = await callback(new Request(cb(started.authorizeUrl)));
   assert.equal(reply.status, 400);
+});
+
+test('the effective URL survives header redaction, but malformed or included config cannot prove the bearer hash', async () => {
+  const id = profile();
+  seedConnected(id);
+  assert.equal((await delivery.enableAssignment(id, agent)).status, 'ok');
+  const exec = { run: (_argv, _env, _opts) => globalThis.cloudflareTest.exec(agent, _argv) };
+  const expected = payload(id).agents[agent];
+  const known = await c.readCloudflareServer(exec);
+  assert.equal(known.bearerAgentId, agent);
+  assert.equal(known.bearerHash === expected, true);
+  const reads = rawReads;
+  assert.equal((await delivery.detectCloudflareForAgent(agent)).url, c.cloudflareProxyUrl(id));
+  assert.equal(rawReads, reads, 'detection reads the effective URL only');
+  for (const raw of ['{ // JSON5\n}', '{"mcp":{"$include":"mcp.json"}}']) {
+    rawConfig = () => raw;
+    const unknown = await c.readCloudflareServer(exec);
+    assert.equal(unknown.url, known.url);
+    assert.equal(unknown.bearerHash, null);
+  }
+  rawConfig = () => JSON.stringify({ mcp: { $include: 'mcp.json' } });
+  const old = config;
+  inputHook = (patch) => {
+    if (patch.mcp?.servers.cloudflare) {
+      assert.equal(payload(id).agents[agent] === expected, true);
+      rawConfig = () => JSON.stringify({ mcp: { servers: { cloudflare: config } } });
+    }
+  };
+  await delivery.reapplyAssignments(agent);
+  assert.notEqual(config, old, 'an unknown digest triggers a replacement');
+  assert.equal(getAssignment(id, agent).lastError, null);
+});
+
+test('reapply replaces a matching digest with the wrong agent ID, and verifies the patched bearer and transport', async () => {
+  const id = profile();
+  seedConnected(id);
+  assert.equal((await delivery.enableAssignment(id, agent)).status, 'ok');
+  const expected = payload(id).agents[agent];
+  config.headers.Authorization = config.headers.Authorization.replace(agent, 'another-agent');
+  inputHook = (patch) => {
+    if (patch.mcp?.servers.cloudflare) return false;
+  };
+  await delivery.reapplyAssignments(agent);
+  assert.equal(payload(id).agents[agent] === expected, true);
+  assert.match(getAssignment(id, agent).lastError, /Could not switch on/);
+  inputHook = (patch) => {
+    if (patch.mcp?.servers.cloudflare) patch.mcp.servers.cloudflare.transport = 'sse';
+  };
+  await delivery.reapplyAssignments(agent);
+  assert.equal(payload(id).agents[agent] === expected, true);
+  assert.match(getAssignment(id, agent).lastError, /Could not switch on/);
+  inputHook = undefined;
+  await delivery.reapplyAssignments(agent);
+  assert.equal(payload(id).agents[agent] !== expected, true);
+  assert.equal(getAssignment(id, agent).lastError, null);
+});
+
+test('reapply recognizes the former port and keeps the old digest until a verified write to the new port', async () => {
+  const id = profile();
+  seedConnected(id);
+  assert.equal((await delivery.enableAssignment(id, agent)).status, 'ok');
+  const originalPort = process.env.PORT;
+  const oldUrl = config.url;
+  const previous = payload(id).agents[agent];
+  process.env.PORT = originalPort === '8740' ? '9740' : '8740';
+  try {
+    assert.equal(detectCloudflareCredential({ exists: true, url: oldUrl }, [id]).profileId, id);
+    inputHook = (patch) => {
+      if (!patch.mcp) return;
+      assert.equal(payload(id).agents[agent] === previous, true);
+      assert.equal(patch.mcp.servers.cloudflare.url, c.cloudflareProxyUrl(id));
+      throw new Error('Fixture write failure');
+    };
+    await delivery.reapplyAssignments(agent);
+    assert.equal(config.url, oldUrl);
+    assert.equal(payload(id).agents[agent] === previous, true);
+    assert.match(getAssignment(id, agent).lastError, /Could not switch on/);
+    inputHook = (patch) => {
+      if (patch.mcp) assert.equal(payload(id).agents[agent] === previous, true);
+    };
+    await delivery.reapplyAssignments(agent);
+    assert.match(config.url, new RegExp(':' + process.env.PORT + '/api/'));
+    assert.equal(payload(id).agents[agent] !== previous, true);
+    assert.equal(getAssignment(id, agent).lastError, null);
+  } finally {
+    if (originalPort === undefined) delete process.env.PORT;
+    else process.env.PORT = originalPort;
+  }
+});
+
+test('switch-off wins while reapply is matching, replacing or enabling the skill for a new bearer', async () => {
+  for (const stage of ['matching', 'patch', 'new-switch']) {
+    const id = profile(stage);
+    seedConnected(id);
+    inputHook = undefined;
+    config = null;
+    globalThis.cloudflareTest.running = true;
+    if (stage !== 'new-switch') assert.equal((await delivery.enableAssignment(id, agent)).status, 'ok');
+    if (stage === 'patch') config = null;
+    let release;
+    inputHook = (patch) => {
+      if (stage === 'patch' ? patch.mcp?.servers.cloudflare : patch.skills?.entries['rev4a-cloudflare']?.enabled) {
+        return new Promise((resolve) => { release = resolve; });
+      }
+    };
+    const deliveryInFlight = stage === 'new-switch' ? delivery.enableAssignment(id, agent) : delivery.reapplyAssignments(agent);
+    let off;
+    try {
+      await waitFor(() => release);
+      globalThis.cloudflareTest.running = false;
+      off = delivery.disableAssignment(id, agent);
+      await waitFor(() => getAssignment(id, agent)?.pendingRemoval);
+    } finally { release?.(); }
+    const result = await deliveryInFlight;
+    if (stage === 'new-switch') assert.equal(result.skipped, true);
+    assert.equal((await off).status, 'error');
+    const assignment = getAssignment(id, agent);
+    assert.deepEqual([assignment.enabled, assignment.pendingRemoval, payload(id).agents[agent]], [false, true, undefined]);
+    assert.match(assignment.lastError, /Not running/);
+    globalThis.cloudflareTest.running = true;
+    await delivery.reapplyAssignments(agent);
+    assert.equal(config, null);
+  }
+});
+
+test('switch-off also supersedes a first switch-on before it reserves an assignment', async () => {
+  const id = profile();
+  seedConnected(id);
+  let release;
+  readHook = () => new Promise((resolve) => { release = resolve; });
+  const deliveryInFlight = delivery.enableAssignment(id, agent);
+  try {
+    await waitFor(() => release);
+    assert.equal((await delivery.disableAssignment(id, agent)).status, 'ok');
+  } finally { release?.(); }
+  assert.equal((await deliveryInFlight).skipped, true);
+  assert.equal(getAssignment(id, agent), null);
+  assert.equal(config, null);
+});
+
+test('a different vault digest prevents a late success write even when the assignment stays enabled', async () => {
+  const id = profile();
+  seedConnected(id);
+  assert.equal((await delivery.enableAssignment(id, agent)).status, 'ok');
+  let release;
+  inputHook = (patch) => {
+    if (patch.skills?.entries['rev4a-cloudflare']?.enabled) return new Promise((resolve) => { release = resolve; });
+  };
+  const reapply = delivery.reapplyAssignments(agent);
+  try {
+    await waitFor(() => release);
+    const sentinel = 'Fixture delivery error';
+    recordAssignment(id, agent, { enabled: true, ok: false, error: sentinel });
+    oauth.setCloudflareAssignmentHash(id, agent, crypto.randomBytes(32).toString('base64url'));
+  } finally { release?.(); }
+  await reapply;
+  assert.equal(getAssignment(id, agent).lastError, 'Fixture delivery error');
+});
+
+test('lifecycle cleanup and switch-on safely reconcile restored entries for deleted or switched-off profiles', async () => {
+  const id = profile();
+  const next = profile();
+  seedConnected(id);
+  seedConnected(next);
+  assert.equal((await delivery.enableAssignment(id, agent)).status, 'ok');
+  const restored = config;
+  upstream = () => new Response(null);
+  assert.equal((await profileRoute.DELETE(req('DELETE'), params(id))).status, 200);
+  assert.equal(config, null);
+  config = restored;
+  await delivery.reapplyAssignments(agent);
+  assert.equal(config, null);
+  assert.ok(calls.some(({ input }) => {
+    const patch = input && JSON.parse(input);
+    return patch?.mcp?.servers.cloudflare === null && patch.skills?.entries['rev4a-cloudflare'] === null;
+  }));
+  config = restored;
+  assert.equal((await delivery.enableAssignment(next, agent)).status, 'ok');
+  assert.equal(config.url, c.cloudflareProxyUrl(next));
+  const nextRestored = config;
+  await delivery.disableAssignment(next, agent);
+  config = nextRestored;
+  await delivery.reapplyAssignments(agent);
+  assert.equal(config, null);
+  const foreign = { url: endpoints.mcp };
+  config = foreign;
+  calls = [];
+  await delivery.reapplyAssignments(agent);
+  assert.equal(config, foreign);
+  assert.ok(calls.every(({ input }) => input === undefined));
+});
+
+test('switch-on can replace a switched-off sibling while that sibling still needs cleanup', async () => {
+  const id = profile();
+  const replacement = profile();
+  seedConnected(id);
+  seedConnected(replacement);
+  assert.equal((await delivery.enableAssignment(id, agent)).status, 'ok');
+  globalThis.cloudflareTest.running = false;
+  assert.equal((await delivery.disableAssignment(id, agent)).status, 'error');
+  assert.equal(getAssignment(id, agent).pendingRemoval, true);
+  globalThis.cloudflareTest.running = true;
+  assert.equal((await delivery.enableAssignment(replacement, agent)).status, 'ok');
+  await delivery.reapplyAssignments(agent);
+  assert.equal(config.url, c.cloudflareProxyUrl(replacement));
+  assert.equal(getAssignment(id, agent).pendingRemoval, false);
+  assert.equal(getAssignment(replacement, agent).enabled, true);
+});
+
+test('Cancel rejects missing attempts, leaves a newer attempt pending, and reports a completed attempt', async () => {
+  const { POST: cancel } = await import('../app/api/credentials/[id]/cloudflare/cancel/route.ts');
+  const id = profile();
+  const submitCancel = (attempt) => cancel(req('POST', { attempt }), params(id));
+  upstream = registerClient;
+  const older = await (await connect(req('POST'), params(id))).json();
+  const newer = await (await connect(req('POST'), params(id))).json();
+  assert.match(newer.attempt, /^[a-f0-9]{16}$/);
+  assert.notEqual(older.attempt, newer.attempt);
+  assert.equal((await submitCancel()).status, 400);
+  const stale = await (await submitCancel(older.attempt)).json();
+  assert.equal(stale.attempt, newer.attempt);
+  assert.equal(stale.pending, true);
+  assert.equal(stale.alreadyConnected, undefined);
+  const waiting = await (await status(req('GET'), params(id))).json();
+  assert.equal(waiting.attempt, newer.attempt);
+  assert.equal(waiting.pasteBack, true);
+  assert.ok(waiting.pendingUntil > Date.now());
+  let complete;
+  upstream = () => new Promise((resolve) => { complete = resolve; });
+  const exchange = callback(new Request(cb(newer.authorizeUrl)));
+  await waitFor(() => complete);
+  const racingCancel = submitCancel(newer.attempt);
+  complete(pair());
+  assert.equal((await exchange).status, 200);
+  const connected = await (await racingCancel).json();
+  assert.equal(connected.alreadyConnected, true);
+  assert.equal(connected.pending, false);
+  assert.equal(connected.state, 'connected');
+  assert.ok(connected.connectedAt);
+});
+
+test('Disconnect persists its warning before revocation, through cleanup and Connect then Cancel, and on Delete', async () => {
+  const { POST: cancel } = await import('../app/api/credentials/[id]/cloudflare/cancel/route.ts');
+  const id = profile();
+  seedConnected(id);
+  assert.equal((await delivery.enableAssignment(id, agent)).status, 'ok');
+  let revoke;
+  upstream = () => new Promise((resolve) => { revoke = resolve; });
+  const disconnecting = disconnect(req('POST'), params(id));
+  try {
+    await waitFor(() => revoke);
+    assert.equal(vault.getSecret(id).revokePending, true);
+    assert.equal(payload(id).refreshToken, undefined);
+    await delivery.disableAssignment(id, agent);
+    assert.equal(typeof vault.getSecret(id).cloudflareV1, 'string', 'cleanup can re-encrypt the wiped payload');
+    assert.equal(vault.getSecret(id).revokePending, true);
+  } finally { revoke?.(new Response(null, { status: 503 })); }
+  assert.equal((await (await disconnecting).json()).warning, oauth.CLOUDFLARE_REVOKE_WARNING);
+  upstream = registerClient;
+  const started = await (await connect(req('POST'), params(id))).json();
+  assert.equal(vault.getSecret(id).revokePending, true);
+  const cancelled = await (await cancel(req('POST', { attempt: started.attempt }), params(id))).json();
+  assert.equal(cancelled.revokeWarning, oauth.CLOUDFLARE_REVOKE_WARNING);
+  const deleted = await profileRoute.DELETE(req('DELETE'), params(id));
+  assert.equal((await deleted.json()).warning, oauth.CLOUDFLARE_REVOKE_WARNING);
+});
+
+test('Reconnect flags the previous grant before revocation and preserves the warning through later refreshes', async () => {
+  const id = profile();
+  seedConnected(id);
+  upstream = registerClient;
+  const started = await (await connect(req('POST'), params(id))).json();
+  upstream = (_url, opts) => {
+    if (form(opts).grant_type === 'authorization_code') return pair(rotated, 'replacement-refresh', 5);
+    assert.equal(vault.getSecret(id).revokePending, true);
+    assert.equal(payload(id).state, 'connected');
+    return new Response(null, { status: 503 });
+  };
+  const reply = await callback(new Request(cb(started.authorizeUrl)));
+  assert.equal(reply.status, 200);
+  const html = await reply.text();
+  assert.match(html, /could not revoke the previous Cloudflare grant/);
+  assert.ok(!html.includes(rotated) && !html.includes(code));
+  assert.equal(oauth.cloudflareProfileStatus(id).revokeWarning, oauth.CLOUDFLARE_REVOKE_WARNING);
+  upstream = () => pair();
+  await oauth.getCloudflareAccessToken(id);
+  assert.equal(vault.getSecret(id).revokePending, true);
+  upstream = () => new Response(null);
+  assert.equal(await oauth.disconnectCloudflareLocked(id), oauth.CLOUDFLARE_REVOKE_WARNING, 'an OK for the newer grant does not confirm the earlier revocation');
+});
+
+test('unsaved refresh grants require reconnect and keep any unconfirmed revocation visible', async () => {
+  for (const allWritesFail of [false, true]) {
+    const id = profile();
+    seedConnected(id, { expiresAt: 0 });
+    let saves = 0;
+    let revoking = false;
+    const prepare = Database.prototype.prepare;
+    Database.prototype.prepare = function (sql) {
+      const statement = prepare.call(this, sql);
+      if (sql === 'UPDATE credential_secrets SET payload = ? WHERE profile_id = ?' && (++saves <= 2 || allWritesFail)) {
+        return { run() { throw new Error('Fixture write failure'); } };
+      }
+      return statement;
+    };
+    try {
+      const fetcher = mockFetch((_url, opts) => {
+        if (form(opts).grant_type) return pair(rotated, 'replacement-refresh');
+        revoking = true;
+        if (!allWritesFail) assert.equal(vault.getSecret(id).revokePending, true);
+        return new Response(null, { status: 503 });
+      });
+      await assert.rejects(oauth.getCloudflareAccessToken(id, { fetcher }), { status: allWritesFail ? 502 : 409 });
+      assert.equal(revoking, true);
+      const result = await (await status(req('GET'), params(id))).json();
+      assert.equal(result.state, 'needs-reconnect');
+      assert.equal(result.revokeWarning, oauth.CLOUDFLARE_REVOKE_WARNING);
+      if (!allWritesFail) assert.equal(vault.getSecret(id).revokePending, true);
+      await assert.rejects(oauth.getCloudflareAccessToken(id), { status: 409 });
+    } finally { Database.prototype.prepare = prepare; }
+  }
+});
+
+test('a different 32-byte key cannot split the vault and a readable broad mode is tightened', () => {
+  const id = profile();
+  const original = fs.readFileSync(keyPath);
+  fs.chmodSync(keyPath, 0o644);
+  assert.equal(payload(id).state, 'not-connected');
+  assert.equal(fs.statSync(keyPath).mode & 0o777, 0o600);
+  try {
+    fs.writeFileSync(keyPath, crypto.randomBytes(32));
+    assert.throws(() => profile(), { message: CLOUDFLARE_KEY_ERROR });
+    assert.equal(vault.listProfiles().length, 1);
+  } finally { fs.writeFileSync(keyPath, original); }
+  assert.equal(payload(id).state, 'not-connected');
+  assert.ok(profile());
+});
+
+test('a key read denied by the filesystem reports the distinct permissions error', async () => {
+  const id = profile();
+  const open = fs.openSync;
+  fs.openSync = (file, ...args) => {
+    if (file === keyPath) throw Object.assign(new Error('Fixture key read denied'), { code: 'EACCES' });
+    return open(file, ...args);
+  };
+  syncBuiltinESMExports();
+  try {
+    assert.throws(() => profile(), { message: CLOUDFLARE_KEY_PERMISSIONS_ERROR });
+    const result = await (await status(req('GET'), params(id))).json();
+    assert.equal(result.message, CLOUDFLARE_KEY_PERMISSIONS_ERROR);
+    const signIn = await connect(req('POST'), params(id));
+    assert.equal(signIn.status, 409);
+    assert.equal((await signIn.json()).error, CLOUDFLARE_KEY_PERMISSIONS_ERROR);
+  } finally {
+    fs.openSync = open;
+    syncBuiltinESMExports();
+  }
+});
+
+test('a switch-off wins over a switch-on request that started before it', async () => {
+  const id = profile();
+  seedConnected(id);
+  const requestedAt = Date.now() - 1000;
+  recordAssignment(id, agent, { enabled: true, ok: true });
+  await delivery.disableAssignment(id, agent);
+  const late = await delivery.enableAssignment(id, agent, 'env', { requestedAt });
+  assert.equal(late.skipped, true);
+  assert.equal(getAssignment(id, agent).enabled, false);
+  assert.deepEqual(payload(id).agents, {});
+  await sleep(2);
+  const fresh = await delivery.enableAssignment(id, agent, 'env', { requestedAt: Date.now() });
+  assert.equal(fresh.status, 'ok');
+  assert.equal(getAssignment(id, agent).enabled, true);
+});
+
+test('a first switch-on whose skill patch fails leaves no authorized bearer', async () => {
+  const id = profile();
+  seedConnected(id);
+  inputHook = (patch) => { if (patch.skills) throw new Error('skill patch failed'); };
+  const result = await delivery.enableAssignment(id, agent);
+  assert.equal(result.status, 'error');
+  assert.equal(payload(id).agents[agent], undefined);
+  upstream = () => new Response(null, { status: 204 });
+  if (config?.headers?.Authorization) assert.equal((await getProxy(id, config.headers.Authorization)).status, 401);
 });

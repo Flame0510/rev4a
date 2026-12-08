@@ -700,17 +700,22 @@ reveal those credentials. Cloudflare uses the same columns and stores a versione
 AES-256-GCM envelope. The owner-only `credentials.db.cloudflare-key` file sits
 beside the database and is created when the first Cloudflare profile is added.
 Keep it with database backups. The envelope is bound to the profile ID.
-If an encrypted envelope exists and the key is missing, Rev4a requires recovery
-of the original key before creating a new one. An unreadable envelope shows key
-recovery instructions. Cloudflare switch-off can record an excluded agent ID
+If an encrypted envelope exists, writes require a key that can decrypt at least one
+existing Cloudflare envelope. On read, Rev4a tries to tighten group or other
+permissions to 0600. A missing, damaged or mismatched key has separate recovery
+instructions from a permissions error. Fix the file owner or mode on a permissions error. Cloudflare switch-off can record an excluded agent ID
 alongside the opaque envelope so its old hash stays revoked after key recovery.
 Disconnect and Delete can clear an unreadable envelope without the key.
 
 The encrypted Cloudflare payload holds state, client ID, redirect URI, access
 and refresh tokens, expiry, granted scopes, connection time, and per-agent
 assignment digests. A pending sign-in adds the state hash, PKCE verifier,
-client ID, redirect URI and expiry. Rev4a saves no raw OAuth state and exposes
-only the summary, scope names and connection status. The profile row's
+client ID, redirect URI, callback mode and expiry. A completed sign-in keeps its
+opaque attempt ID for Cancel. Rev4a saves only the OAuth state hash and exposes
+the grant summary, scope names, connection status and pending attempt metadata.
+The optional plain `revokePending: true` field sits beside `cloudflareV1`. Every
+encrypted write preserves it until Rev4a confirms revocation. An envelope without
+the flag has no pending revocation. The profile row's
 `secret_masked` stores the grant summary. There is no schema change.
 
 ### `credential_assignments` — which agent gets which credential

@@ -119,7 +119,9 @@ function fetchPackage(version, packages, offline) {
     if (!regularFile(path.join(extracted, 'package.json'))) throw new Untrustworthy(`${spec} has no package manifest`);
     if (regularFile(marker) && regularFile(path.join(pkg, 'package.json'))) return { dir: pkg };
     assertOutsideGit(dir);
-    if (fs.existsSync(dir)) fs.renameSync(dir, path.join(temp, 'incomplete'));
+    if (fs.lstatSync(dir, { throwIfNoEntry: false })) {
+      fs.renameSync(dir, `${dir}.incomplete-${Date.now()}-${path.basename(temp)}`);
+    }
     if (fs.lstatSync(marker, { throwIfNoEntry: false })) fs.unlinkSync(marker);
     fs.mkdirSync(dir);
     fs.renameSync(extracted, pkg);
@@ -297,6 +299,39 @@ function scanRelease({ pkg, version, matches, requestedEnv, requestedBins, tools
   };
 }
 
+function scanProviderIds(repo, service) {
+  const file = path.join(repo, PROVIDERS);
+  const source = fs.readFileSync(file, 'utf8');
+  const imports = new Map();
+  for (const [, bindings, , specifier] of source.matchAll(/\bimport\s*\{([^}]*)\}\s*from\s*(['"])(\.[^'"]+)\2/g)) {
+    const modulePath = path.resolve(path.dirname(file), specifier);
+    if (!modulePath.startsWith(repo + path.sep)) continue;
+    const moduleFile = [modulePath, modulePath + '.ts', modulePath + '.js'].find(regularFile);
+    if (!moduleFile) continue;
+    for (const binding of bindings.split(',')) {
+      const [name, alias = name] = binding.trim().split(/\s+as\s+/);
+      imports.set(alias, { name, file: moduleFile });
+    }
+  }
+  const providers = [];
+  const undetermined = [];
+  for (const match of source.matchAll(/^\s*id:\s*([^,\r\n]+)/gm)) {
+    const expression = match[1].trim();
+    const line = lineAt(source, match.index + match[0].indexOf('id:'));
+    let id = expression.match(/^(['"])([\w-]+)\1$/)?.[2];
+    if (!id && /^[A-Za-z_$][\w$]*$/.test(expression)) {
+      const binding = imports.get(expression);
+      const declaration = binding ? fs.readFileSync(binding.file, 'utf8') : source;
+      const constant = [...declaration.matchAll(/^\s*(?:export\s+)?const\s+([\w$]+)\s*=\s*(['"])([\w-]+)\2(?:\s+as const)?[ \t]*;?[ \t]*(?:\/\/[^\r\n]*)?$/gm)]
+        .find(([, name]) => name === (binding?.name ?? expression));
+      id = constant?.[3];
+    }
+    if (!id) undetermined.push({ line });
+    else if (slug(id) === service) providers.push({ id, line });
+  }
+  return { providerIds: providers, undeterminedProviderIds: undetermined };
+}
+
 await main(USAGE, SPEC, (args) => {
   // main validates the declared flags through the shared parseArgs helper.
   if (args._.length) throw new UsageError('Unexpected positional arguments. Use --help for options.');
@@ -325,10 +360,7 @@ await main(USAGE, SPEC, (args) => {
   const report = path.join(work, `service-check-${service}`);
   const packages = path.resolve(args.packages ?? baseDir('releases'));
   const tools = parseDockerTools(fs.readFileSync(path.join(repo, DOCKERFILE), 'utf8'));
-  const providerSource = fs.readFileSync(path.join(repo, PROVIDERS), 'utf8');
-  const providerIds = [...providerSource.matchAll(/^\s*id:\s*['"]([\w-]+)['"]/gm)]
-    .filter(([, id]) => slug(id) === service)
-    .map((match) => ({ id: match[1], line: lineAt(providerSource, match.index) }));
+  const providerFacts = scanProviderIds(repo, service);
   const sharedSkills = entries(path.join(repo, SKILLS))
     .filter((entry) => entry.isDirectory() && regularFile(path.join(repo, SKILLS, entry.name, 'SKILL.md')))
     .map(({ name }) => `${SKILLS}/${name}/SKILL.md`);
@@ -346,7 +378,7 @@ await main(USAGE, SPEC, (args) => {
   const facts = {
     service, offline: !!args.offline, repo, supported, requested, requestedEnv, requestedBins, releases, skipped,
     image: { path: DOCKERFILE, tools, jqMinVersion: JQ_MIN_VERSION },
-    cli, rev4a: { providerSource: PROVIDERS, providerIds, sharedSkills }, vendorMcp, apiHosts,
+    cli, rev4a: { providerSource: PROVIDERS, ...providerFacts, sharedSkills }, vendorMcp, apiHosts,
     ...suggestion,
   };
   publishReport(report, renderReport(facts), facts);

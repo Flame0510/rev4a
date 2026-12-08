@@ -17,8 +17,14 @@ export const CLOUDFLARE_REVOKE_WARNING = 'Rev4a could not reach Cloudflare to re
 
 export type CloudflareState = 'not-connected' | 'connected' | 'needs-reconnect';
 export type CloudflareStatus = { state: CloudflareState; summary: string; scopes: string[]; pending: boolean; message?: string };
-export type CloudflareProfile = CloudflareStatus & { connectedAt?: number };
-export type CloudflareSignIn = { authorizeUrl: string; pasteBack: boolean };
+export type CloudflareProfile = CloudflareStatus & {
+  connectedAt?: number;
+  attempt?: string;
+  pendingUntil?: number;
+  pasteBack?: boolean;
+  revokeWarning?: string;
+};
+export type CloudflareSignIn = { authorizeUrl: string; pasteBack: boolean; attempt: string };
 
 export interface CloudflarePending {
   stateHash: string;
@@ -26,6 +32,7 @@ export interface CloudflarePending {
   clientId: string;
   redirectUri: string;
   expiresAt: number;
+  pasteBack?: boolean;
 }
 
 export interface CloudflarePayload {
@@ -39,6 +46,11 @@ export interface CloudflarePayload {
   expiresAt?: number;
   grantedScope?: string;
   connectedAt?: number;
+  completedAttempt?: string;
+}
+
+export function cloudflareAttempt(pending: CloudflarePending): string {
+  return pending.stateHash.slice(0, 16);
 }
 
 export function cloudflareGrantSummary(scopes: string[]): string {

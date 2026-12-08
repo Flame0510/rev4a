@@ -199,7 +199,12 @@ export function renderReport(facts) {
   lines.push('', '## Rev4a today', '');
   if (rev4a.providerIds.length) {
     lines.push(...rev4a.providerIds.map(({ id, line }) => `- Provider ID ${code(id)}. ${evidence({ path: rev4a.providerSource, line })}`));
-  } else lines.push(`- No Credentials provider ID matches ${code(service)} in ${code(rev4a.providerSource)}.`);
+  } else if (!rev4a.undeterminedProviderIds?.length) {
+    lines.push(`- No Credentials provider ID matches ${code(service)} in ${code(rev4a.providerSource)}.`);
+  }
+  for (const { line } of rev4a.undeterminedProviderIds ?? []) {
+    lines.push(`- Provider ID could not be determined. ${evidence({ path: rev4a.providerSource, line })}`);
+  }
   lines.push(`- Shared skills ${listed(rev4a.sharedSkills)}.`, '', '## Suggested delivery candidates', '',
     vendorMcp.urls.length
       ? `Vendor MCP server — ${listed(vendorMcp.urls)}. Auth recorded by the evaluator: ${vendorMcp.auth ?? 'unspecified'}. Verify against vendor docs and live.`

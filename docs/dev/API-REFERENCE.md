@@ -3402,7 +3402,7 @@ List all stored credential profiles and the provider registry.
 
 **Response:** `{ profiles: CredentialProfile[], providers: CredentialProviderDef[] }`
 
-Secrets are never returned here. Cloudflare profiles include `oauth: { state, summary, scopes, pending, connectedAt?, message? }` and a grant summary in `secretMasked`. A profile with an unreadable vault payload reports `needs-reconnect` and includes key recovery instructions in `message`.
+Secrets are never returned here. Cloudflare profiles include the profile status object documented below and a grant summary in `secretMasked`.
 
 Each entry in a provider's `fields` may carry `docsUrl` and `docsLabel`, pointing at the page where that specific value is created. The provider-level `docsUrl` is the general one shown on the card; the field-level pair is what the add/edit form renders next to the input it is asking you to fill.
 
@@ -3471,16 +3471,16 @@ Switch the credential on or off for agents.
 
 **Auth:** browser cookie or bearer token
 
-**Body:** `{ agent: string, enabled: boolean, mode?: 'env'|'protected', held?: boolean, intentOnly?: boolean }` or `{ assignments: [...] }` (1 to 100). `held` and `intentOnly` must be booleans when supplied, else 400. On switch-off, `held: true` is a hint that the page saw this credential in the container. It allows removal without an enabled row unless another credential of the same provider is recorded as delivered on that agent. `intentOnly: true` with `enabled: false` only clears Rev4a's own setting and runs nothing in the container. Use it when the agent holds another credential of the same provider. A row with a removal pending refuses `intentOnly`. `protected` is reserved and returns a per-agent error. `{ agent, forget: true }` drops the row of an agent that no longer exists (409 while the container still exists). A container write answers **409 with nothing written** when the agent is stopped or busy with a job (`Not running — start the agent to change its credentials` / `Busy: <reason> — try again when it finishes`); `intentOnly` and `forget` run no container command and bypass this check. `enableAssignment`/`disableAssignment` apply the same refusal as a per-container error (so the legacy sync routes report it in `results`). Background re-apply after create, recreate, update, edit, restore, rollback, start and restart does not go through this check. The route declares `maxDuration = 300` for serverless platforms; self-hosted Rev4a does not enforce it.
+**Body:** `{ agent: string, enabled: boolean, mode?: 'env'|'protected', held?: boolean, intentOnly?: boolean }` or `{ assignments: [...] }` (1 to 100). `held` and `intentOnly` must be booleans when supplied, else 400. On switch-off, `held: true` is a hint that the page saw this credential in the container. It allows removal without an enabled row unless another credential of the same provider is recorded as delivered on that agent. `intentOnly: true` with `enabled: false` only clears Rev4a's own setting and runs nothing in the container. Use it when the agent holds another credential of the same provider. A row with a removal pending refuses `intentOnly`. `protected` is reserved and returns a per-agent error. `{ agent, forget: true }` drops the row of an agent that no longer exists (409 while the container still exists). Except for Cloudflare switch-off, a container write answers **409 with nothing written** when the agent is stopped or busy with a job (`Not running — start the agent to change its credentials` / `Busy: <reason> — try again when it finishes`); `intentOnly` and `forget` run no container command and bypass this check. `enableAssignment`/`disableAssignment` apply the same refusal as a per-container error (so the legacy sync routes report it in `results`). Background re-apply after create, recreate, update, edit, restore, rollback, start and restart does not go through this check. The route declares `maxDuration = 300` for serverless platforms; self-hosted Rev4a does not enforce it.
 
-**Response:** `{ results: { container, status: 'ok'|'error', error?: string, warning?: string, keptOther?: boolean }[], agents: [...] }` (same `agents` as GET). When the changes were made but only the final read of the rows failed, the answer is still 200 with `{ results, refreshFailed: true }` and no `agents`; the caller re-reads with GET. A delivery failure is a per-agent result and the assignment's `lastError`, not an HTTP error. 404 for an unknown credential or, when enabling, an unknown agent. Errors never contain secret values.
+**Response:** `{ results: { container, status: 'ok'|'error', error?: string, warning?: string, keptOther?: boolean, skipped?: boolean }[], agents: [...] }` (same `agents` as GET). When the changes were made but only the final read of the rows failed, the answer is still 200 with `{ results, refreshFailed: true }` and no `agents`; the caller re-reads with GET. A delivery failure is a per-agent result and the assignment's `lastError`, not an HTTP error. 404 for an unknown credential or, when enabling, an unknown agent. Errors never contain secret values.
 
 Delivery and removal errors omit CLI stderr from both the per-agent result and
 `lastError`. A token mismatch is reported with the fixed text
 `gateway token mismatch`, a timeout the CLI reports itself with `command timed out`, and any
 other output with `command output hidden`.
 
-Enabling needs OpenClaw 2026.9.0 or newer on the agent (Trello and MongoDB need 2026.9.9: Trello's image ships the `jq` its skill requires, MongoDB is the only release it was verified on); an older agent returns a per-agent version refusal without creating an enabled assignment or changing a prior assignment. A success updates `last_synced_at` and the profile status and writes a `sync` audit entry. A failed delivery sets the error status without changing `last_synced_at`, which records the last successful delivery. A result may carry `warning` when the switch worked but something an earlier release wrote (old CLI files, the TOOLS.md row) could not be removed.
+Stored-token providers need OpenClaw 2026.9.0 or newer to switch on (Trello and MongoDB need 2026.9.9: Trello's image ships the `jq` its skill requires, MongoDB is the only release it was verified on); an older agent returns a per-agent version refusal without creating an enabled assignment or changing a prior assignment. A success updates `last_synced_at` and the profile status and writes a `sync` audit entry. A failed delivery sets the error status without changing `last_synced_at`, which records the last successful delivery. A result may carry `warning` when the switch worked but something an earlier release wrote (old CLI files, the TOOLS.md row) could not be removed.
 
 **Slow OpenClaw reloads.** Credential config patches and secrets reloads each request a
 150-second deadline (`OPENCLAW_RELOAD_TIMEOUT_MS`), on enable, disable, MongoDB rollback
@@ -3489,7 +3489,7 @@ Gateway RPC timeout and a 90-second exec timeout. If GitHub configure reports a
 failure, Rev4a checks for a new profile whose on-disk PAT matches the saved credential.
 Other native steps default to 30 seconds. MongoDB retains its five-minute install and
 60-second skill-check ceilings.
-After a config-patch timeout, Rev4a reads `/root/.openclaw/openclaw.json` directly with
+After a stored-token config-patch timeout, Rev4a reads `/root/.openclaw/openclaw.json` directly with
 `cat` (up to 5 seconds, no Gateway call). If every patched value matches, it continues
 with the remaining delivery steps; unrelated config keys are ignored and a `null` patch
 requires that key to be absent. An absent, unreadable, incomplete or mismatching file
@@ -3566,21 +3566,21 @@ Before removing anything on an ordinary switch-off, Rev4a re-reads assignments u
 
 When native removal runs, Rev4a tries every supported step (each `rm`, the skill entry, the reload) even when one fails. Any failure leaves a row in `pendingRemoval` with `lastError`, including a failed `held: true` removal with no previous row. The removal is retried when Rev4a re-applies the agent's config, and the credential cannot be deleted meanwhile. A successful removal writes a `desync` audit entry. When the last TOOLS.md integration row is removed, its entire marker block is removed.
 
-For `cloudflare`, Enable requires a connected profile and refuses another Cloudflare profile on the same agent or a foreign server named `cloudflare`. The assignment writes the Rev4a proxy URL and its own bearer to OpenClaw. Disable removes the assignment digest and cuts open streams before waiting for the agent config queue. It leaves foreign servers in place with `keptOther: true` and a warning. Failed cleanup stays pending for credential re-apply or manual retry.
+For `cloudflare`, Enable requires a connected profile and has no additional OpenClaw version floor. It refuses another enabled Cloudflare assignment or a foreign server named `cloudflare`. It can replace a Rev4a entry whose profile has no enabled assignment, including one with pending removal. The assignment writes the current Rev4a proxy URL and its own bearer to OpenClaw. A stale delivery returns `skipped: true` if switch-off supersedes it. Cloudflare switch-off bypasses the stopped or busy **409** preflight. It removes the assignment digest and cuts open streams before waiting for the agent config queue. It leaves foreign servers in place with `keptOther: true` and a warning. Failed cleanup is reported in the HTTP **200** per-agent results and stays pending for lifecycle reapply or manual retry. Reapply also removes restored Rev4a entries that have no enabled assignment.
 
 ### `POST /api/credentials/[id]/cloudflare/connect`
 
-Start or replace a ten-minute OAuth sign-in. Returns `{ authorizeUrl, pasteBack }`. HTTPS and loopback HTTP use a direct redirect to this Rev4a. Other HTTP origins use `http://127.0.0.1:3740/api/credentials/cloudflare/callback` for paste-back.
+Start or replace a ten-minute OAuth sign-in. Returns `{ authorizeUrl, pasteBack, attempt }`. The opaque attempt ID binds Cancel to this sign-in. HTTPS and loopback HTTP use a direct redirect to this Rev4a. Other HTTP origins use `http://127.0.0.1:3740/api/credentials/cloudflare/callback` for paste-back.
 
 **Auth:** browser cookie or bearer token
 
 ### `GET /api/credentials/cloudflare/callback`
 
-Complete sign-in with `code`, `state` and optional `iss`. The single-use state authenticates the request. The route checks it against the saved hash and verifies the issuer when supplied. Returns a no-store HTML result without reflecting query parameters. If a replacement grant is saved, Rev4a attempts to revoke the previous grant.
+Complete sign-in with `code`, `state` and optional `iss`. The single-use state authenticates the request. The route checks it against the saved hash and verifies the issuer when supplied. Returns a no-store HTML result without reflecting query parameters. If a replacement grant is saved, Rev4a attempts to revoke the previous grant and adds a line to the HTML if that revocation fails.
 
 ### `POST /api/credentials/[id]/cloudflare/finish`
 
-Complete paste-back with `{ url }`. The full address must be at most 4 KB and match the pending redirect origin and path. Returns `{ state, summary, scopes, pending }` on success, **400** for invalid or expired input, or **502** if the exchange fails.
+Complete paste-back with `{ url }`. The full address must be at most 4 KB and match the pending redirect origin and path. Returns the profile status body on success, with `previousRevokeFailed: true` if revocation of the previous grant failed. Returns **400** for invalid or expired input or **502** if the exchange fails.
 
 **Auth:** browser cookie or bearer token
 
@@ -3588,11 +3588,11 @@ Complete paste-back with `{ url }`. The full address must be at most 4 KB and ma
 
 **Auth:** browser cookie or bearer token
 
-Cancels an open Cloudflare sign-in: the pending state is cleared, so its link and a pasted callback stop working. A grant that is already saved (Reconnect in progress) is kept. Returns the same body as `GET .../cloudflare/status`.
+**Body:** `{ attempt: string }` using the opaque ID returned by Connect or pending Status. Rev4a clears pending sign-in only when the attempt matches. A stale Cancel leaves a newer attempt alone. Returns the profile status body with `alreadyConnected: true` if the submitted attempt already saved the current grant. Missing or malformed attempt IDs return **400**. An unreadable vault key returns **409** with key recovery instructions.
 
 ### `GET /api/credentials/[id]/cloudflare/status`
 
-Returns `{ state, summary, scopes, pending, connectedAt?, message? }`. State is `not-connected`, `connected` or `needs-reconnect`. An unreadable vault payload includes key recovery instructions in `message`. The dashboard polls every three seconds while a sign-in is pending.
+Returns `{ state, summary, scopes, pending, connectedAt?, attempt?, pendingUntil?, pasteBack?, message?, revokeWarning? }`. State is `not-connected`, `connected` or `needs-reconnect`. An unsaved rotated grant reports `needs-reconnect`. A pending sign-in includes the attempt ID and deadline in Unix milliseconds. An unreadable vault payload includes key recovery instructions in `message`. An unconfirmed revocation includes manual instructions in `revokeWarning`. The dashboard polls every three seconds until the sign-in deadline, retries transient failures and rereads status on focus or when the page becomes visible.
 
 **Auth:** browser cookie or bearer token
 
@@ -3604,7 +3604,7 @@ Revoke Rev4a's grant, clear the local OAuth tokens and pending sign-in, and swit
 
 ### `POST | GET | DELETE /api/provider/mcp/cloudflare/[profileId]`
 
-Agent-only streamable HTTP proxy for the fixed Cloudflare MCP endpoint. A request that did not come straight from the agent network returns **403**: the socket peer recorded by `server.js` must be loopback or private, not relayed by a trusted proxy, and the `Host` must be `host.docker.internal` (see PROVIDERS.md, Cloudflare MCP proxy). Disconnect and Delete close the profile to the proxy before they wait for its lock. Direct requests authenticate with the assignment bearer. An invalid bearer or a bearer revoked by switch-off returns **401**. Only a recognized bearer can receive the disabled assignment **403** or disconnected profile **409**. An upstream **401** after one refresh and retry also returns **409**. Request bodies larger than 4 MB return **413**. Cloudflare's **403** passes through unchanged. Rev4a forwards MCP session and protocol headers and streams the response.
+Streamable HTTP proxy for the fixed Cloudflare MCP endpoint. The assignment bearer gates access. For defense in depth, the proxy requires a loopback or private socket peer, a client key equal to the peer's key, and `Host: host.docker.internal` when `server.js` supplies the peer header. A network check failure returns **403**. If the peer header is absent (without `server.js`, as in `next dev`), authentication uses the bearer alone. A LAN client that knows a valid bearer can pass the check. Disconnect and Delete close the profile to the proxy before they wait for its lock. An invalid bearer or a bearer revoked by switch-off returns **401**. Only a recognized bearer can receive the disabled assignment **403** or disconnected profile **409**. An upstream **401** after one refresh and retry also returns **409**. Request bodies larger than 4 MB return **413**. Cloudflare's **403** passes through unchanged. Rev4a forwards MCP session and protocol headers and streams the response.
 
 ### `GET /api/credentials/assignments?agent=<container>`
 Every assignment (enabled, switched off, removal pending, failed; optionally of one agent) with the credential `label` and `providerId`, plus `knownAgents`: the containers that exist, running or stopped, and `agents`: per known agent `{ container, displayName, running, busy }` (`displayName` is the `AGENT_NAME` env or null; `busy` is the reason from `agentBusyReason` while an update, recreate, restore, edit, backup or memory-limit change owns the agent, else null). Reads the vault database and one `docker ps`/`inspect`; never execs into an agent.
@@ -3613,7 +3613,7 @@ Every assignment (enabled, switched off, removal pending, failed; optionally of 
 
 ### `POST /api/credentials/[id]/sync`
 Kept for older clients: enables the credential on agent containers.
-Cloudflare uses the profile Connect and assignment Switch routes.
+Cloudflare returns **400** here. Use the profile Connect and assignment Switch routes.
 
 **Auth:** browser cookie or bearer token
 
@@ -3644,11 +3644,11 @@ Live-detect which credentials are actually present inside agent containers.
 
 **Query params (optional):** `?agent=prometheus` — filter to a single container.
 
-Costly: one `docker exec` per container, measured at ~6.5s each. Almost all of
+The stored-token probe uses one `docker exec` per container, measured at ~6.5s each. Almost all of
 that is the three CLI calls reaching the network from inside the container, so
 the figure is largely platform-independent — the `docker exec` itself is ~90ms,
-and the local file reads another ~100ms. Callers should treat it as a background
-refresh, not something to block a page render on.
+and the local file reads another ~100ms. When Cloudflare profiles exist, a separate
+effective-config URL probe runs per container. Callers should run detection in the background.
 
 **Response:**
 ```json
@@ -3688,8 +3688,8 @@ refresh, not something to block a page render on.
 }
 ```
 
-`credentials` has one entry per provider and is what the Credentials page's switches show (the container
-is the source of truth; the assignments table is only Rev4a's intent). `present` is true when the agent
+`credentials` has one entry per provider. Stored-token switches use detection when available, with
+the assignments table as a fallback. `present` is true when the agent
 holds a credential of that provider by any method, `false` when the container was read and holds none,
 and `null` when it could not be read for that provider: the secret store failed to open (Trello, Notion, Supabase, MongoDB
 only: a locked or corrupt database or a read error) or the in-container script did not finish (every provider). An older database without `secret_store_entries` is a successful empty store read.
@@ -3701,7 +3701,7 @@ is the stored credential whose token hash equals the one the agent holds (`profi
 null with `present: true` means the agent holds a token no stored credential accounts for. `login` is
 the GitHub login when known. The response never contains a token or a hash.
 
-For Cloudflare (`method: "oauth-mcp"`), `present` indicates that the effective `mcp.servers.cloudflare.url` matches a profile’s Rev4a proxy URL. Detection reads the URL and reports the matching profile ID. It omits the Authorization header.
+For Cloudflare (`method: "oauth-mcp"`), `present` indicates that the effective `mcp.servers.cloudflare.url` matches a profile's Rev4a proxy URL on any port. Detection uses the URL to find the profile ID and populate `matchedProfiles` alongside stored-token matches. The Cloudflare switch uses assignment intent, so a stale configured entry can be detected while its switch is off.
 
 An agent whose probe failed is returned in its place as
 `{ "container", "agentId", "error" }` — none of the fields above are present, so
@@ -3749,7 +3749,7 @@ installed by hand, or the remains of a deleted profile.
 Return the raw secret payload. Every call is written to `credential_audit_log`, which no route or view reads.
 Use sparingly.
 
-Cloudflare returns **404** from Reveal. The card and profile status endpoint expose only the grant summary and scope names.
+Cloudflare returns **404** from Reveal. The card and profile status endpoint describe the grant through the summary and scope names.
 
 **Auth:** browser cookie or bearer token
 

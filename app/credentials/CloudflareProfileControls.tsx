@@ -44,12 +44,17 @@ export function CloudflareProfileControls({
   const base = `/api/credentials/${id}`;
   const ownAction = busy?.startsWith(`cloudflare:${id}:`) ?? false;
   const connectedAt = profile.connectedAt;
+  // Another tab may have replaced this sign-in: the server attempt wins over the link kept here.
+  const shownLink = link && (!profile.attempt || link.attempt === profile.attempt) ? link : null;
+  const attempt = profile.attempt ?? shownLink?.attempt;
+  const pasteBack = shownLink?.pasteBack ?? profile.pasteBack;
 
   useEffect(() => () => actionAbortRef.current?.abort(), []);
   useEffect(() => {
-    if (!profile.pending || ownAction) return;
+    if (ownAction) return;
     let stopped = false;
-    let nextPoll: ReturnType<typeof setTimeout>;
+    let nextPoll: ReturnType<typeof setTimeout> | undefined;
+    let deadline: ReturnType<typeof setTimeout> | undefined;
     const stop = () => {
       stopped = true;
       clearTimeout(nextPoll);
@@ -60,43 +65,63 @@ export function CloudflareProfileControls({
       setLink(null);
       deadlineRef.current = null;
     };
-    const deadline = setTimeout(() => {
-      stop();
-      closeSignIn();
-      updateProfile(id, { ...profile, pending: false });
-      showToast('Cloudflare sign-in expired. Start again from Rev4a.', 'error');
-    }, Math.max(0, (deadlineRef.current ??= Date.now() + CLOUDFLARE_PENDING_MS) - Date.now()));
-
     const readStatus = async () => {
+      clearTimeout(nextPoll);
       pollAbortRef.current?.abort();
       const controller = new AbortController();
       pollAbortRef.current = controller;
+      let keepPolling = profile.pending;
       try {
         const response = await fetch(`${base}/cloudflare/status`, { signal: controller.signal, cache: 'no-store' });
         const status = await readJson<CloudflareProfile>(response);
         if (stopped || controller.signal.aborted) return;
         if (status.pending) {
-          nextPoll = setTimeout(readStatus, POLL_INTERVAL_MS);
+          if (!profile.pending || status.attempt !== profile.attempt || status.revokeWarning !== profile.revokeWarning) {
+            if (!link || link.attempt !== status.attempt) {
+              setLink(null);
+              deadlineRef.current = null;
+            }
+            updateProfile(id, status);
+          }
           return;
         }
+        keepPolling = false;
         closeSignIn();
         updateProfile(id, status);
-        if (status.state === 'connected' && (profile.state !== 'connected' || status.connectedAt !== connectedAt)) {
+        if (!profile.pending) {
+          setRefreshNeeded(false);
+        } else if (status.state === 'connected' && (profile.state !== 'connected' || status.connectedAt !== connectedAt)) {
           setRefreshNeeded(true);
           showToast(`Cloudflare connected: ${status.summary}`, 'success');
         } else {
           showToast('Cloudflare sign-in ended. Start again from Rev4a.', 'error');
         }
       } catch {
-        if (stopped || controller.signal.aborted) return;
-        closeSignIn();
-        updateProfile(id, { ...profile, pending: false });
-        showToast('Could not read Cloudflare sign-in status. Check the profile and try again.', 'error');
+        // Keep the link and paste-back input available during a temporary read failure.
+      } finally {
+        if (keepPolling && !stopped && !controller.signal.aborted) {
+          nextPoll = setTimeout(readStatus, POLL_INTERVAL_MS);
+        }
       }
     };
-    nextPoll = setTimeout(readStatus, POLL_INTERVAL_MS);
-    return stop;
-  }, [base, connectedAt, id, ownAction, profile, updateProfile]);
+    if (profile.pending) {
+      deadline = setTimeout(() => {
+        stop();
+        closeSignIn();
+        updateProfile(id, { ...profile, pending: false });
+        showToast('Cloudflare sign-in expired. Start again from Rev4a.', 'error');
+      }, Math.max(0, (deadlineRef.current ??= profile.pendingUntil ?? Date.now() + CLOUDFLARE_PENDING_MS) - Date.now()));
+      nextPoll = setTimeout(readStatus, POLL_INTERVAL_MS);
+    }
+    const onVisible = () => { if (document.visibilityState === 'visible') void readStatus(); };
+    window.addEventListener('focus', readStatus);
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      stop();
+      window.removeEventListener('focus', readStatus);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, [base, connectedAt, id, link, ownAction, profile, updateProfile]);
 
   useEffect(() => {
     if (!refreshNeeded || ownAction) return;
@@ -125,7 +150,8 @@ export function CloudflareProfileControls({
   const run = async (action: Action) => {
     const input = callbackRef.current;
     const url = action === 'finish' ? input?.value.trim() : undefined;
-    if (action === 'finish' && !url) return;
+    const body = url ? { url } : action === 'cancel' && attempt ? { attempt } : undefined;
+    if ((action === 'finish' || action === 'cancel') && !body) return;
     if (!claimBusy(`cloudflare:${id}:${action}`)) return;
     setRefreshNeeded(false);
     if (input) input.value = '';
@@ -136,24 +162,26 @@ export function CloudflareProfileControls({
     try {
       const response = await fetch(`${base}/cloudflare/${action}`, {
         method: 'POST', signal: controller.signal,
-        ...(url ? { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ url }) } : {}),
+        ...(body ? { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {}),
       });
       if (action === 'connect') {
         const signIn = await readJson<CloudflareSignIn>(response);
         if (controller.signal.aborted) return;
         deadlineRef.current = Date.now() + CLOUDFLARE_PENDING_MS;
         setLink(signIn);
-        updateProfile(id, { ...profile, pending: true });
+        updateProfile(id, { ...profile, pending: true, attempt: signIn.attempt, pasteBack: signIn.pasteBack });
         return;
       }
-      const result = await readJson<CloudflareProfile & { warning?: string }>(response);
+      const result = await readJson<CloudflareProfile & { warning?: string; alreadyConnected?: boolean }>(response);
       if (controller.signal.aborted) return;
       deadlineRef.current = null;
       setLink(null);
       if (action === 'cancel') {
         updateProfile(id, result);
+        if (result.alreadyConnected) showToast('Cloudflare was already connected.', 'info');
       } else if (action === 'disconnect') {
-        updateProfile(id, NOT_CONNECTED);
+        updateProfile(id, result.warning?.startsWith(CLOUDFLARE_REVOKE_WARNING)
+          ? { ...NOT_CONNECTED, revokeWarning: CLOUDFLARE_REVOKE_WARNING } : NOT_CONNECTED);
         if (!result.warning?.startsWith(CLOUDFLARE_REVOKE_WARNING)) showToast(CLOUDFLARE_REMOVED_NOTICE, 'info');
         if (result.warning) showToast(result.warning, 'error');
         await refreshAgents(controller.signal);
@@ -187,14 +215,14 @@ export function CloudflareProfileControls({
       <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
         {profile.pending ? (
           <>
-            {link ? (
-              <ExternalButtonLink href={link.authorizeUrl} disabled={!!busy}>Open Cloudflare</ExternalButtonLink>
+            {shownLink ? (
+              <ExternalButtonLink href={shownLink.authorizeUrl} disabled={!!busy}>Open Cloudflare</ExternalButtonLink>
             ) : (
               <Button type="button" size="sm" loading={isBusy('connect')} disabled={!!busy} onClick={() => run('connect')}>
                 {isBusy('connect') ? 'Connecting…' : 'Start again'}
               </Button>
             )}
-            <Button type="button" size="sm" variant="secondary" loading={isBusy('cancel')} disabled={!!busy} onClick={() => run('cancel')}>
+            <Button type="button" size="sm" variant="secondary" loading={isBusy('cancel')} disabled={!!busy || !attempt} onClick={() => run('cancel')}>
               {isBusy('cancel') ? 'Cancelling…' : 'Cancel'}
             </Button>
           </>
@@ -212,6 +240,7 @@ export function CloudflareProfileControls({
         )}
       </div>
       {profile.message && <span>{profile.message}</span>}
+      {profile.revokeWarning && <span>{profile.revokeWarning}</span>}
       {profile.scopes.length > 0 && (
         <Accordion title={`Permissions granted (${profile.scopes.length})`} open={permissionsOpen}
           onToggle={() => setPermissionsOpen(!permissionsOpen)}>
@@ -220,10 +249,10 @@ export function CloudflareProfileControls({
           </ul>
         </Accordion>
       )}
-      {link && profile.pending && (
+      {(shownLink || pasteBack) && profile.pending && (
         <div style={{ display: 'grid', gap: 6, justifyItems: 'start', color: 'var(--text-dim)' }}>
-          <span>Cloudflare will show &quot;Unverified client&quot; and the name Rev4a: that is expected. Choose the permissions there.</span>
-          {link.pasteBack && (
+          {shownLink && <span>Cloudflare will show &quot;Unverified client&quot; and the name Rev4a: that is expected. Choose the permissions there.</span>}
+          {pasteBack && (
             <>
               <span>After you approve, the page will not load. Copy its full address from the address bar and paste it here.</span>
               <Input ref={callbackRef} label="Cloudflare callback address" type="password" maxLength={4096}

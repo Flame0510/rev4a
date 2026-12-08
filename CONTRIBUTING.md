@@ -138,7 +138,7 @@ and the per-agent `openclaw.json` write queue (`npm run test:agent-config-lock`)
 agent's `openclaw.json` must go through `withAgentConfigLock` (`lib/agent-config-lock.ts`).
 These gates do not replace a running-instance check for behavior changes.
 
-New API handlers must start with `requireAuthJWT` and return its denial before doing any work (`scripts/test-route-auth.mjs`, run by `npm test`, enforces it; `requireAuthIfConfigured` is allowed only in the first-run `setup` and `wizard` routes).
+New API handlers must start with `requireAuthJWT` and return its denial before doing any work (`scripts/test-route-auth.mjs`, run by `npm test`, enforces it; `requireAuthIfConfigured` is allowed only in the first-run `setup` and `wizard` routes). Routes that authenticate directly with OAuth state or an assignment bearer belong on the explicit allowlist in `scripts/test-route-auth.mjs`. For example, the Cloudflare callback checks the single-use state and the MCP proxy checks the assignment bearer.
 
 `npm-shrinkwrap.json` is the published dependency lock for the globally installed app.
 `package-lock.json` cannot be published by npm, even if named in `package.json`'s

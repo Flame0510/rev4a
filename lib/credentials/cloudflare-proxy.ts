@@ -18,12 +18,11 @@ const processState = globalThis as typeof globalThis & { [PROXY_REQUESTS]?: Prox
 const proxyRequests = (processState[PROXY_REQUESTS] ??= new Map());
 
 /**
- * Agents call http://host.docker.internal:3740 directly. server.js overwrites
- * x-rev4a-socket-peer and x-rev4a-client-ip on every request, so a caller cannot forge them.
- * An agent request comes from a loopback or private socket, was not relayed by a trusted proxy
- * (the client key is the peer's own key), and names host.docker.internal as its host. A request
- * through the public reverse proxy carries the public host name instead. Without server.js
- * (next dev) the peer header is absent and the bearer alone decides.
+ * The bearer gates access. For defense in depth, require a loopback or private
+ * socket peer, a client key equal to the peer's key, and Host host.docker.internal.
+ * server.js supplies the peer and client keys. When the peer header is absent
+ * (without server.js, as in next dev), authentication uses the bearer alone.
+ * A LAN client that knows a valid bearer can pass the check.
  */
 export function fromAgentNetwork(headers: Headers): boolean {
   const peer = headers.get(SOCKET_PEER_HEADER);
