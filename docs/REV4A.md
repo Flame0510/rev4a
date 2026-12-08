@@ -13,6 +13,8 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
 ## Unreleased
 
+- Switching a credential off from a Credentials page opened before another credential of the same service replaced it no longer removes that newer credential from the agent; only Rev4a's setting is cleared. An agent that already lost a credential this way is not repaired automatically: it gets the credential back at its next start, restart, update or recreate, or with Redeliver on the Credentials page.
+
 ## 1.40.2 — System packages come back after a rebuild
 
 - Rebuilding an agent no longer leaves a package it installed with apt missing, or reports it as failed, when its recorded version is older than what the image or an earlier package already installed (the version itself, or a dependency it needs at exactly that version): it is installed at the available version and shown as a version change. A package held with `apt-mark hold` is now recorded and no longer reinstalled at every restart. Takes effect for agents recreated, updated or restored on OpenClaw 2026.12.3 (image build c9b1d01); agents on older OpenClaw images keep the previous restore. Rollback: 1.40.1 pins the previous 2026.12.3 build again; the package list and status files are unchanged.
