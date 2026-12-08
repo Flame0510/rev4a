@@ -10,7 +10,7 @@
  ],
  "configKeys": [
   { "id": "KW1", "mode": "write", "paths": ["hooks.internal.entries.bootstrap-extra-files.enabled", "hooks.internal.entries.bootstrap-extra-files.paths[]"], "evidence": { "file": "lib/agent-setup.ts", "text": "'bootstrap-extra-files'" } },
-  { "id": "KW2", "mode": "write", "paths": ["skills.load.extraDirs[]"], "evidence": { "file": "lib/agent-setup.ts", "text": "extraDirs: ['/data/.openclaw/shared-skills']" } },
+  { "id": "KW2", "mode": "write", "paths": ["skills.load.extraDirs[]"], "evidence": { "file": "lib/agent-setup.ts", "text": "extraDirs: [SHARED_SKILLS_TARGET]" } },
   { "id": "KW3", "mode": "write", "paths": ["gateway.controlUi.dangerouslyAllowHostHeaderOriginFallback", "gateway.controlUi.allowedOrigins"], "evidence": { "file": "lib/agent-setup.ts", "text": "next.dangerouslyAllowHostHeaderOriginFallback = true" } },
   { "id": "KR6", "mode": "read", "paths": ["gateway.controlUi.dangerouslyDisableDeviceAuth"], "retiredOk": true, "evidence": { "file": "lib/agent-setup.ts", "text": "dangerouslyDisableDeviceAuth" } },
   { "id": "KW4", "mode": "write", "paths": ["gateway.mode"], "values": ["local"], "evidence": { "file": "agent-templates/base-image/Dockerfile", "text": "\"gateway\":{\"mode\":\"local\"" } },
