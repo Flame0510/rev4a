@@ -12,6 +12,7 @@ The provider definitions are in `lib/credentials/providers.ts:36` and the skill 
 | `vercel` | Vercel CLI's own `auth.json` and `config.json` | The image includes the Vercel CLI. | Yes, in the agent's CLI auth file (`lib/credentials/managed.ts:325`). |
 | `supabase` | Env only, `SUPABASE_ACCESS_TOKEN` | The image includes the Supabase CLI. | Yes, in env. |
 | `notion` | `NOTION_API_TOKEN` | Bundled `notion` via `apiKey`. | Yes, in env. |
+| `cloudflare` | Rev4a OAuth client and MCP proxy, one grant per profile. | CONN-9 (1.41.0). Shared `rev4a-cloudflare` skill and HTTP MCP. | The agent gets a Rev4a assignment bearer. Cloudflare tokens stay encrypted in the vault. |
 | `mongodb` | `REV4A_MONGODB_URI`. `MONGODB_URI` is in `blockedOverrideOnlyKeys`. | Shared `rev4a-mongodb` via `apiKey`. Minimum `2026.9.9`. First switch-on installs `mongosh` under `/root/.local`. | Yes, in env. |
 
 Use `rev4a-skills/rev4a-mongodb/SKILL.md:1` for the shared skill's
@@ -40,13 +41,14 @@ Use `rev4a-skills/rev4a-mongodb/SKILL.md:1` for the shared skill's
 | Candidate | Coverage and exposure |
 |---|---|
 | A. Env + shared `rev4a-cloudflare` skill | Curl and jq from `2026.9.9`. The agent can read the env token. Scope write access to the resources the agent must manage and confirm destructive operations. |
-| B. Vendor MCP server | The API MCP server at `https://mcp.cloudflare.com/mcp` exposes about 2,500 API endpoints through two Code Mode tools. **Static token: not viable on 2026.12.3** (live 2026-12-08: `Bearer ${CLOUDFLARE_API_TOKEN}` reached the server literally, a SecretRef in the header was rejected). **OAuth: viable** — `openclaw mcp login cloudflare` produced the consent link (dynamic client registration accepted; `mcp login` also exists on 2026.10.10); default scopes `user:read account:read offline_access` are read-only, the server offers 405 scopes (e.g. `dns-records.write`, `workers-scripts.write`) to request with `oauth.scope`; the redirect goes to the agent's `127.0.0.1:3000`, so Rev4a needs a paste-back or a routed `gateway.publicOrigin`. **End to end verified 2026-12-08** (owner signed in on a throwaway agent with port 3000 published on the Mac's loopback: "You're connected" with no paste-back): tokens only in `state/openclaw.sqlite` (`mcp_oauth_stores`, mode 0600), none in `openclaw.json` or env; MCP tools are deferred — `tool_search` finds `cloudflare__whoami`, `search`, `execute`, `docs`, and `dispatch_action` with id `mcp:cloudflare:cloudflare__whoami` returned the signed-in user (a direct call by name is refused). Not yet checked: 2026.9.x. |
+| B. Vendor MCP server | CONN-9 shipped in Rev4a 1.41.0. Rev4a handles OAuth once per profile, encrypts the grant in its vault, and proxies Cloudflare MCP to assigned agents. OpenClaw uses streamable HTTP and a Rev4a assignment bearer. The consent page offers permission choices. |
 | C. Protected mode using secret egress | The OpenClaw 12.x route is documented in the checked `2026.12.3` package. Rev4a has yet to implement it. Check older releases and test HTTPS substitution for `api.cloudflare.com`. `docs/gateway/secrets/secret-store-and-egress.md:23`, `:55`, `:153`. |
+
+**Direct OpenClaw experiment (2026-12-08).** On 2026.12.3, the Gateway sent the static bearer placeholder literally and rejected a SecretRef in MCP headers. The owner completed `openclaw mcp login cloudflare` on a throwaway agent with the agent callback port 3000 published on loopback. The grant was stored in `state/openclaw.sqlite` (`mcp_oauth_stores`, mode 0600). The default scopes were `user:read account:read offline_access`; `oauth.scope` requested additional scopes. The Gateway discovered deferred tools with `tool_search` and invoked the harmless identity check through `dispatch_action`. The login command also existed on 2026.10.10. This direct-login experiment did not cover 2026.9.x.
 
 Cloudflare documents the server and its token and OAuth routes in its [MCP server docs](https://developers.cloudflare.com/agents/model-context-protocol/cloudflare/servers-for-cloudflare/) and describes API coverage in the [Code Mode announcement](https://blog.cloudflare.com/code-mode-mcp/).
 
 Owner (2026-12-08): the agent should do whatever the token or sign-in allows; no Wrangler in the
-image (Wrangler 4.171.1 has no `dns` or `zone` commands). Pending for CONN-9: OAuth Connect flow
-(B) vs env + skill (A), and C as its own card. For DNS, scope the token to
-the required zones and read or edit permissions. A write token can change production DNS. Evaluate
+image (Wrangler 4.171.1 has no `dns` or `zone` commands). For DNS, grant the agent only the zone
+and record permissions it needs. Write access can change production DNS. Evaluate
 on-demand Wrangler if Workers or Pages deploys require it.

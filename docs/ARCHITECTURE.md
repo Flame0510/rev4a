@@ -1007,15 +1007,15 @@ profiles. The script ends each read with a marker (`store-ok` after the secret s
 assignment (only `last_error`: a row already delivered keeps `synced_at`; nothing is recorded if the container stopped while waiting).
 The Next.js server also runs a background credential retry timer (`lib/credentials/retry.ts`) for transient switch-on failures, with Gateway readiness checks and a six-attempt cap.
 
-**Planned:** encryption at rest, and the protected delivery mode.
+**Planned:** encryption at rest for the remaining stored credentials, and the protected delivery mode.
 
 ### OAuth MCP credentials
 
 Rev4a is the OAuth client for Cloudflare. Credentials starts a profile-level sign-in with dynamic client registration and PKCE. The pending sign-in expires after ten minutes, and only the hash of its state is saved. The callback authenticates with that state. It works without a dashboard cookie, including when a cross-site redirect omits the Strict cookie. A plain HTTP dashboard on a non-loopback address uses a loopback redirect and lets the operator paste the callback address into the same profile.
 
-Cloudflare access and rotating refresh tokens live in the encrypted vault payload. A process-wide queue per profile serializes refresh, reconnect, and revocation. A reconnect saves the replacement grant before it attempts to revoke the previous one. Disconnect and Delete clear the grant and assignment hashes, then revoke the grant before agent config cleanup. Delete retains a disconnected profile when re-apply still needs it for pending cleanup.
+Cloudflare access and rotating refresh tokens live in the encrypted vault payload. A process-wide queue per profile serializes refresh, reconnect, and revocation. A reconnect saves the replacement grant before it attempts to revoke the previous one. Disconnect and Delete clear the grant and assignment hashes, then revoke the grant before agent config cleanup. The envelope keeps a plain revocation warning flag across writes whenever revocation has not been confirmed. Delete retains a disconnected profile when re-apply still needs it for pending cleanup.
 
-The assigned OpenClaw server calls Rev4a's streamable HTTP MCP proxy directly through the Docker host gateway. The agent holds an independent per-assignment bearer in its static headers. Rev4a validates its stored hash before checking the assignment row and the profile connection. The proxy uses the Cloudflare access token upstream, passes through MCP session headers, and streams responses. Switching off removes the hash and ends open streams before waiting for the agent config queue. Rev4a checks the effective server URL for ownership and detection. Lifecycle re-apply issues a fresh bearer for each enabled assignment on a connected profile, including when a restore brought back an older agent config. It also retries pending removal. The shared `rev4a-cloudflare` skill requires `mcp.servers.cloudflare`.
+The assigned OpenClaw server calls Rev4a's streamable HTTP MCP proxy directly through the Docker host gateway. The agent holds an independent per-assignment bearer in its static headers. Rev4a validates its stored hash before checking the assignment row and the profile connection. The proxy uses the Cloudflare access token upstream, passes through MCP session headers, and streams responses. Switching off removes the hash and ends open streams before waiting for the agent config queue. Rev4a checks the effective server URL for ownership and detection. Lifecycle reapply keeps a bearer whose raw-file digest and agent ID match the assignment at the current proxy URL. When the bearer must change, Rev4a verifies the agent write before changing the vault digest. Reapply retries pending removal and clears restored Rev4a entries without an enabled assignment. The shared `rev4a-cloudflare` skill requires `mcp.servers.cloudflare`.
 
 
 ### Subscriptions (ChatGPT / Codex, Claude / Claude Code)
@@ -1600,7 +1600,7 @@ calls, the terminal WebSocket, persisted counters.
 | Database | SQLite (WAL mode) | Current `events.db`, may need to scale |
 | Memory | Per-agent SQLite + central index | New |
 | Config | Generated YAML/JSON | New |
-| Credential stores | SQLite + JSON | credentials.db for service tokens, provider-keys.json for provider API keys. Neither is encrypted |
+| Credential stores | SQLite + JSON | credentials.db encrypts Cloudflare grants and stores other service secrets as raw JSON. provider-keys.json stores model provider API keys unencrypted |
 | Reverse proxy | Optional, operator's choice | Rev4a sets no reverse-proxy labels on agent containers |
 | Monitoring | Rev4a daemon (extended) | Evolution of current daemon |
 | Version control | Git + GitHub | `github.com/Flame0510/rev4a.git` |

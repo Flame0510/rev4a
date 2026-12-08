@@ -1,7 +1,10 @@
 import Database from 'better-sqlite3';
 import { openCredentialsDb as openDb } from './db';
 import { getProvider } from './providers';
-import { CLOUDFLARE_PROVIDER_ID, cloudflareStatus, type CloudflarePayload, type CloudflareProfile } from './cloudflare-profile';
+import {
+  CLOUDFLARE_PROVIDER_ID, CLOUDFLARE_REVOKE_WARNING, cloudflareAttempt, cloudflareStatus,
+  type CloudflarePayload, type CloudflareProfile,
+} from './cloudflare-profile';
 import { CLOUDFLARE_KEY_ERROR, CloudflareVaultKeyError, decryptCloudflarePayload, encryptCloudflarePayload } from './cloudflare-encryption';
 import { cutCloudflareAccess } from './cloudflare-proxy';
 
@@ -47,22 +50,51 @@ export function appendAudit(db: Database.Database, action: string, profileId: st
 const PROFILE_COLUMNS = `id, provider_id AS providerId, label, status,
   secret_masked AS secretMasked, created_at AS createdAt, updated_at AS updatedAt, last_synced_at AS lastSyncedAt`;
 
+// A stale grant must stay blocked even if the vault could not save the new state.
+// The map holds only whether revocation also needs a warning.
+const UNSAVED = Symbol.for('rev4a.cloudflareUnsavedGrants');
+const unsavedState = globalThis as typeof globalThis & { [UNSAVED]?: Map<string, boolean> };
+export const unsavedCloudflareGrants = (unsavedState[UNSAVED] ??= new Map());
+
 function readPayload(db: Database.Database, profileId: string): string | undefined {
   const row = db.prepare('SELECT payload FROM credential_secrets WHERE profile_id = ?')
     .get(profileId) as { payload: string } | undefined;
   return row?.payload;
 }
 
+function envelopeOf(stored: string | undefined): Record<string, unknown> {
+  try {
+    const value = JSON.parse(stored ?? '{}');
+    return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+  } catch { return {}; }
+}
+
+function revokePending(db: Database.Database, id: string): boolean {
+  return unsavedCloudflareGrants.get(id) === true || envelopeOf(readPayload(db, id)).revokePending === true;
+}
+
 function shapeProfile(db: Database.Database, profile: CredentialProfile): CredentialProfile {
   if (profile.providerId !== CLOUDFLARE_PROVIDER_ID) return profile;
+  const warning: Pick<CloudflareProfile, 'revokeWarning'> = {};
   try {
-    const value = readCloudflarePayload(db, profile.id);
-    if (!value) return profile;
-    return { ...profile, oauth: { ...cloudflareStatus(value), connectedAt: value.connectedAt } };
-  } catch {
+    const stored = readPayload(db, profile.id);
+    if (unsavedCloudflareGrants.get(profile.id) === true || envelopeOf(stored).revokePending === true) {
+      warning.revokeWarning = CLOUDFLARE_REVOKE_WARNING;
+    }
+    if (stored === undefined) throw new CloudflareVaultKeyError();
+    const value = decryptCloudflarePayload(profile.id, stored);
+    const status = cloudflareStatus(value);
+    if (unsavedCloudflareGrants.has(profile.id)) status.state = 'needs-reconnect';
+    const pending = status.pending ? value.pending : undefined;
+    return { ...profile, oauth: {
+      ...status, ...warning, connectedAt: value.connectedAt,
+      ...(pending ? { attempt: cloudflareAttempt(pending), pendingUntil: pending.expiresAt, pasteBack: pending.pasteBack } : {}),
+    } };
+  } catch (error) {
     cutCloudflareAccess(profile.id);
     return { ...profile, secretMasked: 'Reconnect needed', oauth: {
-      state: 'needs-reconnect', summary: 'Reconnect needed', scopes: [], pending: false, message: CLOUDFLARE_KEY_ERROR,
+      state: 'needs-reconnect', summary: 'Reconnect needed', scopes: [], pending: false, ...warning,
+      message: error instanceof CloudflareVaultKeyError ? error.message : CLOUDFLARE_KEY_ERROR,
     } };
   }
 }
@@ -111,22 +143,50 @@ export function getCloudflarePayload(id: string): CloudflarePayload | null {
   finally { db.close(); }
 }
 
+function writeCloudflarePayload(db: Database.Database, id: string, value: CloudflarePayload, markRevokePending = false): void {
+  db.prepare('UPDATE credential_secrets SET payload = ? WHERE profile_id = ?')
+    .run(encryptCloudflarePayload(db, id, value, markRevokePending || revokePending(db, id)), id);
+  db.prepare('UPDATE credential_profiles SET secret_masked = ?, updated_at = ? WHERE id = ?')
+    .run(cloudflareStatus(value).summary, Date.now(), id);
+}
+
 /** Update only the intended keys, including when a switch-off ran during an OAuth request. */
-export function changeCloudflarePayload(id: string, change: (value: CloudflarePayload) => CloudflarePayload): void {
+export function changeCloudflarePayload(
+  id: string, change: (value: CloudflarePayload) => CloudflarePayload, markRevokePending = false,
+): void {
   const db = openDb(false);
   try {
     db.transaction(() => {
       const current = readCloudflarePayload(db, id);
       if (!current) throw new Error('Cloudflare profile not found.');
-      const next = change(current);
-      db.prepare('UPDATE credential_secrets SET payload = ? WHERE profile_id = ?')
-        .run(encryptCloudflarePayload(id, next, true), id);
-      db.prepare('UPDATE credential_profiles SET secret_masked = ?, updated_at = ? WHERE id = ?')
-        .run(cloudflareStatus(next).summary, Date.now(), id);
+      writeCloudflarePayload(db, id, change(current), markRevokePending);
     }).immediate();
   } finally {
     db.close();
   }
+}
+
+/** Compare intent and digest in the same write transaction as a delivery outcome. */
+export function commitCloudflareDelivery(
+  id: string, agentId: string, expected: string | undefined, outcome: { digest: string } | { error: string | null },
+): boolean {
+  const db = openDb(false);
+  try {
+    return db.transaction(() => {
+      const live = db.prepare(`SELECT 1 FROM credential_assignments WHERE profile_id = ? AND agent_id = ?
+        AND enabled = 1 AND pending_removal = 0`).get(id, agentId);
+      if (!live || unsavedCloudflareGrants.has(id)) return false;
+      const current = readCloudflarePayload(db, id);
+      if (current?.state !== 'connected' || current.agents[agentId] !== expected) return false;
+      if ('digest' in outcome) {
+        writeCloudflarePayload(db, id, { ...current, agents: { ...current.agents, [agentId]: outcome.digest } });
+      } else {
+        db.prepare(`UPDATE credential_assignments SET synced_at = ?, last_error = ?
+          WHERE profile_id = ? AND agent_id = ?`).run(outcome.error ? null : Date.now(), outcome.error, id, agentId);
+      }
+      return true;
+    }).immediate();
+  } finally { db.close(); }
 }
 
 /** Exclude a revoked digest even if a temporarily unavailable key is restored later. */
@@ -146,29 +206,35 @@ export function excludeUnreadableCloudflareHash(id: string, agentId: string): vo
   } finally { db.close(); }
 }
 
-/** Clear the grant and hashes without needing the key, even when the envelope is unreadable. */
-/** Plain marker kept after a wipe: the grant could not be revoked on Cloudflare. Holds no secret. */
-export function markCloudflareRevokeFailed(id: string): void {
-  const db = openDb(false);
-  try {
-    db.prepare("UPDATE credential_secrets SET payload = '{\"revokeFailed\":true}' WHERE profile_id = ? AND payload = '{}'").run(id);
-  } finally { db.close(); }
-}
-
-export function cloudflareRevokeFailed(id: string): boolean {
-  const db = openDb(true);
-  try {
-    const row = db.prepare("SELECT payload FROM credential_secrets WHERE profile_id = ?").get(id) as { payload: string } | undefined;
-    try { return JSON.parse(row?.payload ?? '{}')?.revokeFailed === true; } catch { return false; }
-  } finally { db.close(); }
-}
-
-export function wipeCloudflarePayload(id: string): void {
+/** Update the plain revocation flag without reading or rewriting the ciphertext. */
+export function setCloudflareRevokePending(id: string, pending: boolean): void {
   const db = openDb(false);
   try {
     db.transaction(() => {
-      db.prepare(`INSERT INTO credential_secrets (profile_id, payload) VALUES (?, '{}')
-        ON CONFLICT(profile_id) DO UPDATE SET payload = excluded.payload`).run(id);
+      const stored = readPayload(db, id);
+      if (stored === undefined) return;
+      const envelope = envelopeOf(stored);
+      if (pending) envelope.revokePending = true;
+      else delete envelope.revokePending;
+      db.prepare('UPDATE credential_secrets SET payload = ? WHERE profile_id = ?').run(JSON.stringify(envelope), id);
+    }).immediate();
+  } finally { db.close(); }
+}
+
+export function cloudflareRevokePending(id: string): boolean {
+  const db = openDb(true);
+  try { return revokePending(db, id); }
+  finally { db.close(); }
+}
+
+/** Clear the grant and hashes, including when the key is unavailable. */
+export function wipeCloudflarePayload(id: string, markRevokePending: boolean): void {
+  const db = openDb(false);
+  try {
+    db.transaction(() => {
+      const envelope = markRevokePending || revokePending(db, id) ? { revokePending: true } : {};
+      db.prepare(`INSERT INTO credential_secrets (profile_id, payload) VALUES (?, ?)
+        ON CONFLICT(profile_id) DO UPDATE SET payload = excluded.payload`).run(id, JSON.stringify(envelope));
       db.prepare("UPDATE credential_profiles SET secret_masked = 'Not connected', updated_at = ? WHERE id = ?").run(Date.now(), id);
       db.prepare(`UPDATE credential_assignments SET enabled = 0, pending_removal = 1, synced_at = NULL, last_error = NULL
         WHERE profile_id = ? AND enabled = 1`).run(id);
@@ -208,7 +274,7 @@ export function createProfile(
       ).run(id, providerId, label, secretMasked, now, now);
 
       const payload = cloudflare
-        ? encryptCloudflarePayload(id, { state: 'not-connected', agents: {} }, true)
+        ? encryptCloudflarePayload(db, id, { state: 'not-connected', agents: {} })
         : JSON.stringify(secret);
       db.prepare('INSERT INTO credential_secrets (profile_id, payload) VALUES (?, ?)').run(id, payload);
     }).immediate();
@@ -293,6 +359,7 @@ export function deleteProfile(id: string): void {
   try {
     db.prepare('DELETE FROM credential_secrets WHERE profile_id = ?').run(id);
     db.prepare('DELETE FROM credential_profiles WHERE id = ?').run(id);
+    unsavedCloudflareGrants.delete(id);
     appendAudit(db, 'delete', id, 'ok');
   } finally {
     db.close();

@@ -3,11 +3,11 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { withAgentConfigLock } from '../agent-config-lock';
 import {
   CLOUDFLARE_BASE_SCOPES, CLOUDFLARE_ENDPOINTS, CLOUDFLARE_PENDING_MS, CLOUDFLARE_PROVIDER_ID, CLOUDFLARE_REVOKE_WARNING,
-  cloudflareStatus, type CloudflarePayload, type CloudflarePending, type CloudflareSignIn,
+  cloudflareAttempt, type CloudflarePayload, type CloudflarePending, type CloudflareSignIn,
 } from './cloudflare-profile';
 import {
-  changeCloudflarePayload, cloudflareAudit, cloudflareRevokeFailed, getCloudflarePayload, getProfile, listProfiles,
-  markCloudflareRevokeFailed, wipeCloudflarePayload,
+  changeCloudflarePayload, cloudflareAudit, cloudflareRevokePending, getCloudflarePayload, getProfile, listProfiles,
+  setCloudflareRevokePending, unsavedCloudflareGrants, wipeCloudflarePayload,
 } from './vault';
 import { CloudflareVaultKeyError } from './cloudflare-encryption';
 import { cutCloudflareAccess } from './cloudflare-proxy';
@@ -135,7 +135,9 @@ export function beginCloudflareSignIn(id: string, origin: URL, fetcher = fetch):
     }
     const verifier = randomBytes(32).toString('base64url');
     const state = randomBytes(32).toString('base64url');
-    const pending = { stateHash: cloudflareHash(state), verifier, clientId, redirectUri, expiresAt: Date.now() + CLOUDFLARE_PENDING_MS };
+    const pending = {
+      stateHash: cloudflareHash(state), verifier, clientId, redirectUri, pasteBack, expiresAt: Date.now() + CLOUDFLARE_PENDING_MS,
+    };
     changeCloudflarePayload(id, (current) => ({ ...current, pending }));
     const authorize = new URL(CLOUDFLARE_ENDPOINTS.authorize);
     authorize.search = new URLSearchParams({
@@ -144,7 +146,7 @@ export function beginCloudflareSignIn(id: string, origin: URL, fetcher = fetch):
       code_challenge: createHash('sha256').update(verifier).digest('base64url'), code_challenge_method: 'S256',
       resource: CLOUDFLARE_ENDPOINTS.mcp,
     }).toString();
-    return { authorizeUrl: authorize.href, pasteBack };
+    return { authorizeUrl: authorize.href, pasteBack, attempt: cloudflareAttempt(pending) };
   });
 }
 
@@ -188,6 +190,13 @@ async function revoke(fetcher: typeof fetch, token: string, clientId: string): P
   }
 }
 
+function confirmRevocation(id: string, earlierUnconfirmed: boolean): void {
+  // An OK for this grant cannot confirm the revocation of a different grant.
+  if (earlierUnconfirmed) return;
+  try { setCloudflareRevokePending(id, false); }
+  catch { /* Leave the warning in place when confirmation cannot be saved. */ }
+}
+
 function stateFrom(params: URLSearchParams): string | null {
   const [state] = params.getAll('state');
   return params.getAll('state').length === 1 && /^[A-Za-z0-9_-]{43}$/.test(state ?? '') ? state : null;
@@ -227,21 +236,32 @@ async function completeSignIn(id: string, payload: CloudflarePayload, params: UR
     changeCloudflarePayload(id, (current) => ({ ...current, pending: undefined }));
     throw new CloudflareError('Cloudflare could not complete this sign-in. Start again from Rev4a.', 502);
   }
+  const previous = payload.refreshToken && payload.refreshToken !== pair.refreshToken ? payload.refreshToken : undefined;
+  let earlierUnconfirmed = true;
   try {
+    earlierUnconfirmed = cloudflareRevokePending(id);
     changeCloudflarePayload(id, (current) => ({
       ...current, ...pair, clientId, redirectUri, pending: undefined, state: 'connected', connectedAt: Date.now(),
-    }));
-    unsavedGrants.delete(id);
+      completedAttempt: cloudflareAttempt(pending),
+    }), !!previous);
+    unsavedCloudflareGrants.delete(id);
   } catch (error) {
-    await revoke(fetcher, pair.refreshToken, clientId);
+    try { setCloudflareRevokePending(id, true); } catch { /* Still try to revoke the unsaved grant. */ }
+    if (await revoke(fetcher, pair.refreshToken, clientId)) confirmRevocation(id, earlierUnconfirmed);
+    else {
+      try { setCloudflareRevokePending(id, true); } catch { /* The vault rejected the warning too. */ }
+    }
     throw error;
   }
-  if (payload.refreshToken && payload.clientId && payload.refreshToken !== pair.refreshToken) {
-    const revoked = await revoke(fetcher, payload.refreshToken, payload.clientId);
+  let previousRevokeFailed = false;
+  if (previous) {
+    const revoked = !!payload.clientId && await revoke(fetcher, previous, payload.clientId);
+    if (revoked) confirmRevocation(id, earlierUnconfirmed);
+    previousRevokeFailed = !revoked;
     cloudflareAudit(id, 'cloudflare-revoke-previous', revoked ? 'ok' : 'failed');
   }
   cloudflareAudit(id, 'cloudflare-connect', 'ok');
-  return cloudflareStatus(requirePayload(id));
+  return { ...cloudflareProfileStatus(id), ...(previousRevokeFailed ? { previousRevokeFailed: true } : {}) };
 }
 
 export async function cloudflareCallback(params: URLSearchParams, fetcher = fetch) {
@@ -280,10 +300,16 @@ export function finishCloudflareSignIn(id: string, value: unknown, fetcher = fet
 }
 
 /** Cancel an open sign-in: its link stops working; a saved grant is kept. */
-export function cancelCloudflareSignIn(id: string) {
+export function cancelCloudflareSignIn(id: string, attempt: unknown) {
+  if (typeof attempt !== 'string' || !/^[a-f0-9]{16}$/.test(attempt)) {
+    throw new CloudflareError('A Cloudflare sign-in attempt is required.', 400);
+  }
   return withCloudflareProfileLock(id, async () => {
-    if (requirePayload(id).pending) changeCloudflarePayload(id, (current) => ({ ...current, pending: undefined }));
-    return cloudflareStatus(requirePayload(id));
+    const { pending, completedAttempt } = requirePayload(id);
+    if (pending && cloudflareAttempt(pending) === attempt) {
+      changeCloudflarePayload(id, (current) => ({ ...current, pending: undefined }));
+    }
+    return { ...cloudflareProfileStatus(id), ...(completedAttempt === attempt ? { alreadyConnected: true } : {}) };
   });
 }
 
@@ -302,15 +328,16 @@ export async function disconnectCloudflareLocked(id: string, fetcher = fetch): P
   } catch (error) {
     if (!(error instanceof CloudflareVaultKeyError)) throw error;
   }
-  // A grant wiped earlier after a failed revocation must keep reporting it on the next Delete.
-  const failedBefore = cloudflareRevokeFailed(id);
-  wipeCloudflarePayload(id);
+  const earlierUnconfirmed = cloudflareRevokePending(id);
+  wipeCloudflarePayload(id, !grant || !!grant.refreshToken);
+  unsavedCloudflareGrants.delete(id);
   cutCloudflareAccess(id);
-  const revoked = grant !== null && !(failedBefore && !grant.refreshToken) &&
-    (!grant.refreshToken || (!!grant.clientId && await revoke(fetcher, grant.refreshToken, grant.clientId)));
-  if (!revoked) markCloudflareRevokeFailed(id);
-  cloudflareAudit(id, 'cloudflare-disconnect', revoked ? 'ok' : 'revocation-failed');
-  return revoked ? undefined : CLOUDFLARE_REVOKE_WARNING;
+  if (grant?.refreshToken && grant.clientId && await revoke(fetcher, grant.refreshToken, grant.clientId)) {
+    confirmRevocation(id, earlierUnconfirmed);
+  }
+  const unconfirmed = cloudflareRevokePending(id);
+  cloudflareAudit(id, 'cloudflare-disconnect', unconfirmed ? 'revocation-failed' : 'ok');
+  return unconfirmed ? CLOUDFLARE_REVOKE_WARNING : undefined;
 }
 
 function withoutGrant({ agents, pending, grantedScope, connectedAt }: CloudflarePayload): CloudflarePayload {
@@ -319,8 +346,8 @@ function withoutGrant({ agents, pending, grantedScope, connectedAt }: Cloudflare
   };
 }
 
-function needsReconnect(id: string, change = withoutGrant): void {
-  try { changeCloudflarePayload(id, change); }
+function needsReconnect(id: string, change = withoutGrant, revokePending = false): void {
+  try { changeCloudflarePayload(id, change, revokePending); }
   finally { cutCloudflareAccess(id); }
   cloudflareAudit(id, 'cloudflare-needs-reconnect', 'ok');
 }
@@ -335,12 +362,6 @@ export function markCloudflareAccessRejected(id: string, rejectedToken: string):
   });
 }
 
-// A rotated grant that could not be saved was revoked; when the vault write that marks the
-// profile failed too, this process still refuses the old token until a new sign-in is saved.
-const UNSAVED = Symbol.for('rev4a.cloudflareUnsavedGrants');
-const unsavedState = globalThis as typeof globalThis & { [UNSAVED]?: Set<string> };
-const unsavedGrants = (unsavedState[UNSAVED] ??= new Set());
-
 function isFresh(value: CloudflarePayload): value is CloudflarePayload & { accessToken: string } {
   return !!value.accessToken && (value.expiresAt ?? 0) > Date.now() + 60_000;
 }
@@ -348,7 +369,7 @@ function isFresh(value: CloudflarePayload): value is CloudflarePayload & { acces
 export function getCloudflareAccessToken(
   id: string, options: { rejectedToken?: string; fetcher?: typeof fetch; wait?: () => Promise<void> } = {},
 ): Promise<string> {
-  if (unsavedGrants.has(id)) return Promise.reject(new CloudflareError(CLOUDFLARE_NOT_CONNECTED, 409));
+  if (unsavedCloudflareGrants.has(id)) return Promise.reject(new CloudflareError(CLOUDFLARE_NOT_CONNECTED, 409));
   const { rejectedToken, fetcher = fetch, wait = () => sleep(1_000) } = options;
   const active = refreshFlights.get(id);
   if (active) {
@@ -392,10 +413,23 @@ export function getCloudflareAccessToken(
       catch {
         try { save(); }
         catch {
-          unsavedGrants.add(id);
-          const revocation = revoke(fetcher, pair.refreshToken, clientId);
-          try { needsReconnect(id); }
-          finally { await revocation; }
+          unsavedCloudflareGrants.set(id, false);
+          let earlierUnconfirmed = true;
+          try { earlierUnconfirmed = cloudflareRevokePending(id); } catch { /* Preserve any warning we could not read. */ }
+          unsavedCloudflareGrants.set(id, true);
+          let grantCleared = false;
+          try {
+            needsReconnect(id, withoutGrant, true);
+            grantCleared = true;
+          } catch {
+            try { setCloudflareRevokePending(id, true); } catch { /* Still revoke the unsaved grant. */ }
+          }
+          const revoked = await revoke(fetcher, pair.refreshToken, clientId);
+          if (revoked) {
+            unsavedCloudflareGrants.set(id, false);
+            confirmRevocation(id, earlierUnconfirmed);
+          }
+          if (!grantCleared) needsReconnect(id, withoutGrant, !revoked);
           throw new CloudflareError(CLOUDFLARE_NOT_CONNECTED, 409);
         }
       }

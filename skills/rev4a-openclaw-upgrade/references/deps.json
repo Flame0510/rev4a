@@ -6,7 +6,8 @@
   "Each entry's `evidence` is a file and a literal text that must appear in it; scripts/test-openclaw-upgrade-scripts.mjs fails when one no longer does, so a moved touchpoint cannot leave this file stale.",
   "Config paths: `.` between keys, `[]` for array items, `<key>` for a map key. JSON paths: the snapshot shape notation (`$.jobs[].id`); `a|b` means either field is accepted.",
   "`values`: the values Rev4a writes; when the target schema has an enum there, each must still be in it.",
-  "`optional`: Rev4a tolerates the field being absent, so its absence in both snapshots is not reported."
+  "`optional`: Rev4a tolerates the field being absent, so its absence in both snapshots is not reported.",
+  "B35: OpenClaw 2026.12.3 returns __OPENCLAW_REDACTED__ for MCP Authorization from C25. KR14 supplies the authored header for in-agent hashing."
  ],
  "configKeys": [
   { "id": "KW1", "mode": "write", "paths": ["hooks.internal.entries.bootstrap-extra-files.enabled", "hooks.internal.entries.bootstrap-extra-files.paths[]"], "evidence": { "file": "lib/agent-setup.ts", "text": "'bootstrap-extra-files'" } },
@@ -31,7 +32,10 @@
   { "id": "KR7", "mode": "read", "paths": ["gateway.auth.token", "gateway.auth.password", "gateway.auth.mode"], "evidence": { "file": "agent-templates/base-image/rev4a-gateway-auth", "text": "set(auth.password)" } },
   { "id": "KR8", "mode": "read", "paths": ["agents.entries.main.tools.github.profileId"], "evidence": { "file": "lib/credentials/detect.ts", "text": "agents.entries.main.tools.github.profileId" } },
   { "id": "KR9", "mode": "read", "paths": ["agents.defaults.bootstrapMaxChars", "agents.defaults.bootstrapTotalMaxChars", "agents.entries.<key>.bootstrapMaxChars", "agents.entries.<key>.bootstrapTotalMaxChars"], "evidence": { "file": "lib/memory-context.ts", "text": "bootstrapTotalMaxChars" } },
-  {"id":"KR13","mode":"read","paths":["meta.lastTouchedVersion"],"evidence":{"file":"lib/backup-inspection.ts","text":"meta?.lastTouchedVersion"}}
+  {"id":"KR13","mode":"read","paths":["meta.lastTouchedVersion"],"evidence":{"file":"lib/backup-inspection.ts","text":"meta?.lastTouchedVersion"}},
+  {"id":"KR14","mode":"read","paths":["mcp.servers.<key>.url","mcp.servers.<key>.headers.<key>"],"evidence":{"file":"lib/credentials/cloudflare.ts","text":"/root/.openclaw/openclaw.json"}},
+  {"id":"KW14","mode":"write","paths":["mcp.servers.<key>.url","mcp.servers.<key>.transport","mcp.servers.<key>.headers.<key>"],"values":["streamable-http"],"valuesAt":"mcp.servers.<key>.transport","evidence":{"file":"lib/credentials/cloudflare.ts","text":"transport: 'streamable-http'"}},
+  {"id":"KW15","mode":"write","paths":["skills.entries.<key>.enabled"],"evidence":{"file":"lib/credentials/cloudflare.ts","text":"'rev4a-cloudflare'"}}
  ],
  "fields": [
   { "id": "J1", "item": "rpc.usage-cost", "paths": ["$.daily[].date", "$.daily[].input", "$.daily[].output", "$.daily[].cacheRead", "$.daily[].cacheWrite", "$.daily[].totalTokens", "$.daily[].totalCost", "$.daily[].inputCost", "$.daily[].outputCost", "$.daily[].cacheReadCost", "$.daily[].cacheWriteCost", "$.daily[].missingCostEntries"], "evidence": { "file": "daemon.js", "text": "function wellFormed(cost, usage)" } },
@@ -92,6 +96,7 @@
   { "id": "C22", "argv": ["secrets", "store", "list"], "evidence": { "file": "lib/credentials/managed.ts", "text": "list" } },
   { "id": "C23", "argv": ["secrets", "reload"], "evidence": { "file": "lib/credentials/native.ts", "text": "'reload'" } },
   { "id": "C24", "argv": ["skills", "info", "--json"], "evidence": { "file": "lib/credentials/mongodb.ts", "text": "'info'" } },
+  {"id":"C25","argv":["config","get","mcp.servers.cloudflare","--json"],"evidence":{"file":"lib/credentials/cloudflare.ts","text":"['config', 'get', SERVER_PATH, '--json']"}},
   { "id": "skill-scripts", "argv": ["cron", "add", "--command", "--name"], "evidence": { "file": "skills/rev4a-openclaw-upgrade/scripts/seed.mjs", "text": "'--command'" } },
   { "id": "skill-scripts", "argv": ["cron", "add", "--name", "--session", "--light-context", "--no-deliver", "--model"], "evidence": { "file": "skills/rev4a-openclaw-upgrade/scripts/seed.mjs", "text": "'--light-context'" } },
   { "id": "skill-scripts", "argv": ["cron", "run"], "evidence": { "file": "skills/rev4a-openclaw-upgrade/scripts/seed.mjs", "text": "'run'" } },
@@ -145,7 +150,9 @@
   "secretref": ["KW11"],
   "gateway.auth": ["KR7", "E1"],
   "token": ["KR7", "E1"],
-  "config patch": ["C6"],
+  "config patch": ["C6", "KW14", "KW15"],
+  "cloudflare": ["C25", "KR14", "KW14", "KW15", "P2", "B35"],
+  "mcp.servers": ["C25", "KR14", "KW14", "B35"],
   "update.": ["KW7"],
   "backup": ["P17"],
   "workspace": ["P10"],

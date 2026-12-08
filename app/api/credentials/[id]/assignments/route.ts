@@ -75,6 +75,7 @@ interface PutItem { agent?: unknown; enabled?: unknown; mode?: unknown; forget?:
  * come back in `results` and in the assignment's `lastError`; the call itself is 200, also when
  * only the final read of the agent rows fails (`refreshFailed: true`, no `agents`; the caller re-reads).
  * 409 (nothing written) for a container write when an agent is stopped or busy.
+ * Cloudflare switch-off cuts proxy access immediately and records pending cleanup instead.
  * `held: true` on a switch-off says the page saw this credential in the container: the removal runs
  * even when Rev4a has no enabled row for it, unless another credential of the same provider is
  * recorded as delivered to that agent (BUG-66: the page may be stale). Then nothing runs in the
@@ -88,6 +89,8 @@ export async function PUT(request: Request,
   { params }: { params: Promise<{ id: string }> },
 ): Promise<NextResponse> {
   const denied = await requireAuthJWT(request); if (denied) return denied as any;
+  // Taken before agent discovery: a Cloudflare switch-off that lands while this request waits wins.
+  const requestedAt = Date.now();
   try {
     const { id } = await params;
     const profile = getProfile(id);
@@ -134,7 +137,7 @@ export async function PUT(request: Request,
         deleteAssignment(id, p.agent);
         return { container: p.agent, status: 'ok' as const };
       }
-      return p.enabled ? enableAssignment(id, p.agent, p.mode) : disableAssignment(id, p.agent, { held: p.held, intentOnly: p.intentOnly });
+      return p.enabled ? enableAssignment(id, p.agent, p.mode, { requestedAt }) : disableAssignment(id, p.agent, { held: p.held, intentOnly: p.intentOnly });
     });
     // The changes are done and recorded. Only the read that builds the answer can fail now, and
     // that must not turn a committed switch into a 500: answer with the results and let the

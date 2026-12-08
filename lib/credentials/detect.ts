@@ -1,4 +1,4 @@
-import { cloudflareProxyUrl, type CloudflareServer } from './cloudflare';
+import { cloudflareProxyProfileId, type CloudflareServer } from './cloudflare';
 import { CLOUDFLARE_PROVIDER_ID } from './cloudflare-profile';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
@@ -444,7 +444,8 @@ export interface DetectedCredential {
 export function detectCloudflareCredential(
   server: CloudflareServer | null, profileIds: readonly string[],
 ): DetectedCredential {
-  const profileId = server?.url ? profileIds.find((id) => server.url === cloudflareProxyUrl(id)) ?? null : null;
+  const owner = cloudflareProxyProfileId(server?.url);
+  const profileId = owner && profileIds.includes(owner) ? owner : null;
   const present = server === null ? null : !!profileId;
   return { providerId: CLOUDFLARE_PROVIDER_ID, present, profileId, profileIds: profileId ? [profileId] : [], method: present ? 'oauth-mcp' : null };
 }

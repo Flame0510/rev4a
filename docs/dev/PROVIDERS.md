@@ -222,13 +222,17 @@ a key through the Gateway page. The existing vault is not rewritten by this chec
 ## Cloudflare MCP proxy
 
 Agents call `/api/provider/mcp/cloudflare/[profileId]` directly on Rev4a's Docker
-host gateway (`http://host.docker.internal:3740`). The endpoint answers **403** unless the socket
-peer that `server.js` records is a loopback or private address, no trusted proxy relayed the request
-(the client key equals the peer's own key), and the `Host` is `host.docker.internal`; a request
-through the public reverse proxy names the public host and is refused. Without `server.js`
-(`next dev`) only the bearer decides. A reapply after a start or restart keeps a bearer that still
-matches its stored hash (only the hash leaves the agent) and issues a new one only for a missing or
-restored older config.
+host gateway at `host.docker.internal` on the configured dashboard port (`PORT`, default 3740).
+The assignment bearer gates access. For defense in depth, the proxy requires a loopback or
+private socket peer, a client key equal to the peer's key, and `Host: host.docker.internal`
+when `server.js` supplies the peer header. A network check failure returns **403**. If the peer
+header is absent (without `server.js`, as in `next dev`), authentication uses the bearer alone.
+A LAN client that knows a valid bearer can pass the check.
+
+Lifecycle reapply keeps the bearer when the effective URL uses the current port and the
+raw config supplies a matching digest and agent ID. A missing or unreadable digest requires
+replacement. Rev4a also recognizes Rev4a entries on old ports, rewrites enabled entries to
+the current port, and removes entries without an enabled assignment.
 The static OpenClaw bearer identifies the agent and contains a random
 per-assignment secret. Rev4a keeps only the hash, requires an enabled
 assignment and a connected profile, and replaces the bearer with the

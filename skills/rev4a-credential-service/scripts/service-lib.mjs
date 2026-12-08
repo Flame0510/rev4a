@@ -408,18 +408,18 @@ export function suggestPattern({ service, releases, supported, tools, cli, reque
     candidates.push(bundledCandidate(skill, releases, supported));
   }
   if (vendorMcp.urls?.length && ['oauth', 'both'].includes(vendorMcp.auth)) {
-    if (target.mcpOAuth?.documented) {
+    if (target.mcpClient?.documented || target.mcpOAuth?.documented) {
       candidates.push({
         pattern: 'Vendor MCP server, OAuth sign-in',
-        documentedVersions: releases.filter((release) => release.mcpOAuth?.documented).map((release) => release.version),
+        documentedVersions: releases.filter((release) => release.mcpClient?.documented || release.mcpOAuth?.documented).map((release) => release.version),
         reasons: [
-          'OpenClaw keeps MCP OAuth tokens in its owner-only state database: no token in openclaw.json or the environment.',
-          'Rev4a needs a Connect flow: `openclaw mcp login <name>` prints the consent link; the provider redirects to the agent Gateway loopback (http://127.0.0.1:3000/oauth/mcp/callback), so the user pastes the failed address back (`mcp login --callback-url`) unless gateway.publicOrigin is routed to the agent.',
-          'Request the scopes the user picks with oauth.scope: the server default can be read-only.',
+          'Cloudflare (CONN-9, Rev4a 1.41.0) is the existing profile-level OAuth pattern: Rev4a registers the client, handles sign-in and stores the grant encrypted in its vault.',
+          'OpenClaw uses a streamable HTTP MCP server with a per-assignment bearer for the Rev4a proxy. The proxy uses the vendor grant upstream.',
+          'Verify vendor registration, consent and revocation, then check OpenClaw MCP transport and static header support on every supported version.',
         ],
       });
     } else {
-      notes.push(`OpenClaw ${version} does not document MCP OAuth sign-in. Check the next delivery route.`);
+      notes.push(`OpenClaw ${version} does not document the MCP client. Check the next delivery route.`);
     }
   }
   if (vendorMcp.urls?.length && ['token', 'both'].includes(vendorMcp.auth)) {
