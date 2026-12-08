@@ -874,7 +874,7 @@ Store third-party service credentials and install them into agent containers.
   SHA-256 hash of the token. Rev4a's own table of switched-on credentials is only its intent, used to
   re-apply after create, recreate, update, edit, restore, rollback, start and restart. Mismatches are shown plainly:
   switched on but "Not found in the agent" (with **Redeliver**), found in the agent though not switched
-  on from this Rev4a (the switch shows on; switching off removes it), or the agent holds another
+  on from this Rev4a (the switch shows on; switching off removes it, unless another credential of the same provider is recorded as delivered to that agent: then only Rev4a's setting is cleared and the page says so), or the agent holds another
   credential of the same provider (it says which one). While detection has not answered, the rows show
   a loading state, not "off". When the agent's credentials cannot be read (secret store locked, script cut short) the
   row says "Could not read the agent's credentials — showing Rev4a's setting" instead of claiming "Not found". After a start or restart Rev4a waits up to 10 minutes for the Gateway

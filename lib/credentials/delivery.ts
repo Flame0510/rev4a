@@ -599,7 +599,7 @@ export async function disableAssignment(
         catch (e) { return { container: name, status: 'error', error: (e as Error).message }; }
       }
       const label = sibling.label ? `“${sibling.label}”` : 'another credential of this service';
-      return { container: name, status: 'ok', keptOther: true, warning: `the agent holds ${label} instead; only Rev4a’s setting was cleared` };
+      return { container: name, status: 'ok', keptOther: true, warning: `${label} is recorded as delivered to this agent, so nothing was removed; only Rev4a’s setting was cleared` };
     }
     if (existing && !needsNativeRemoval(existing) && !opts.held) return { container: name, status: 'ok' };
 

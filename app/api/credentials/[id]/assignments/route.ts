@@ -74,7 +74,9 @@ interface PutItem { agent?: unknown; enabled?: unknown; mode?: unknown; forget?:
  * only the final read of the agent rows fails (`refreshFailed: true`, no `agents`; the caller re-reads).
  * 409 (nothing written) for a container write when an agent is stopped or busy.
  * `held: true` on a switch-off says the page saw this credential in the container: the removal runs
- * even when Rev4a has no enabled row for it (the container, not the table, is the source of truth).
+ * even when Rev4a has no enabled row for it, unless another credential of the same provider is
+ * recorded as delivered to that agent (BUG-66: the page may be stale). Then nothing runs in the
+ * container, only Rev4a's setting is cleared, and the result carries `keptOther: true` and a `warning`.
  * `intentOnly: true` (with `enabled: false`) clears only Rev4a's setting and runs nothing in the container:
  * the page sends it when the agent holds ANOTHER credential of the same provider, which a provider-wide
  * removal would delete.
