@@ -13,6 +13,8 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
 ## Unreleased
 
+## 1.42.0 — Public dev ports in Domain mode, safer Domain setup, ChatGPT Connect after a token rotation
+
 - Domain setup and its dry run refuse with guidance, before changing any Caddy or Rev4a setting, when the local Caddy admin API cannot be verified. Setup checks only the admin section of the live configuration and supports larger Caddyfiles. After an unconfirmed rollback, setup withdraws its Domain settings from `.env` only when the verified admin endpoint refuses the connection or its Unix socket is missing. A rollback restores the original `.env` and its permissions when there were no concurrent edits.
 - Domain setup reloads through the Caddy admin address it verified. It refuses to proceed if the main Caddyfile changes during the locked check, preserving the operator's edit. It supports Unix admin sockets and TCP ranges that select a single port. Setup rejects scoped IPv6 addresses and an empty `CADDY_ADMIN` when the Caddyfile supplies no address. If the locally listening dashboard starts in Domain mode and Caddy's admin API is unavailable, the recovery warning gives the path and keys to edit for Direct access.
 - Docker storage sizes update again on hosts with large volumes, where storage readings had stopped updating.
