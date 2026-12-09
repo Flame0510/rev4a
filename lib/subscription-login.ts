@@ -17,6 +17,7 @@ import { spawn, type ChildProcess } from 'child_process';
 import { waitForGatewayReady } from '@/lib/agent-readiness';
 import { dockerExecNoFail } from '@/lib/docker-exec';
 import { resolveDockerSocket } from '@/lib/docker-socket';
+import { gatewayShellScript } from '@/lib/gateway-cli';
 import { loginDeadlineAt, parseDeviceLogin } from '@/lib/subscriptions-parse';
 import { isValidAgentId } from '@/lib/container';
 import { SubscriptionError, UNSUPPORTED_AGENT_MESSAGE, findAgentContainer, invalidateSubscriptions, readFastStatus, readProfiles, statusReadFailedMessage, withAgentLock } from '@/lib/subscriptions';
@@ -53,8 +54,9 @@ const OUTPUT_KEEP_HEAD = 8_000;
 const OUTPUT_MAX = 80_000;
 const FINISHED_KEEP_MS = 30 * 60_000;
 
+// OpenClaw 2026.10.x delegates login to the Gateway. Export its token before starting the TTY.
 // `script -e` returns the child's exit code: util-linux 2.38 `script` exits 0 whatever the child did.
-const LOGIN_CMD = `timeout ${LOGIN_TIMEOUT_S} script -e -qfc "openclaw models auth login --provider openai --device-code" /dev/null`;
+const LOGIN_CMD = gatewayShellScript(`timeout ${LOGIN_TIMEOUT_S} script -e -qfc "openclaw models auth login --provider openai --device-code" /dev/null`);
 
 /**
  * Kills every process whose command line holds this login (no pkill in the agent image). Only the

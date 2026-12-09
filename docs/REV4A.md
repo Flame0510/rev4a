@@ -15,6 +15,7 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
 - Docker storage sizes update again on hosts with large volumes, where storage readings had stopped updating.
 - The System page and agent panel show when stale Docker storage sizes were measured.
+- ChatGPT Connect works again on agents whose Gateway token was rotated. The next Recreate, Edit or Update aligns the rebuilt container's token environment with the agent's token file.
 - When Rev4a cannot save that a Cloudflare grant still needs revoking and Cloudflare does not confirm the revocation, the log now says to revoke it by hand.
 - In Caddy Domain mode, each published dev port has a **Requires sign-in** switch in the agent panel’s **Ports** section. Ports still require Basic authentication by default. Switch sign-in off and confirm to make that port public. Both protected and public dev routes strip the `Authorization` header before proxying. In Direct (IP) mode, the panel warns when a dev port is published on a non-loopback address and is open without a password.
 - Rolling back to an older release restores Basic authentication on every dev port at its next Caddy sync. The older panel shows Basic authentication for all routed dev ports. Updating again re-applies the saved public ports on the next sync.
