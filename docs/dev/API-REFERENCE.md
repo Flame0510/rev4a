@@ -1659,8 +1659,10 @@ Flow (each step recorded in `agent_recreates`):
    the archive cannot catch its SQLite files mid-write. A failed backup aborts the recreate.
 2. The container is rebuilt (`lib/agent-recreate.ts`) on the current build of its OpenClaw version (`openclaw-agent-base:<version>`, the pinned build when downloaded; an image with no version label and no version tag keeps its current image id, the version read inside the container being display-only, and the current image is kept when Docker cannot be read), environment
    variables (`AGENT_*`, `MODEL_*`, `OPENCLAW_*`), labels, port mappings and network,
-   reattaching the same volume. The network comes from the attached networks, or from
-   the container's `NetworkMode` when its endpoint was lost.
+   reattaching the same volume. A valid token read from the old agent's `/root/.agent-token`
+   sets `OPENCLAW_GATEWAY_TOKEN` in the replacement environment. If the read fails or
+   returns no valid token, the copied environment is used. The network comes from the
+   attached networks, or from the container's `NetworkMode` when its endpoint was lost.
 3. The gateway is waited for (`/startupz`, up to 5 minutes), then `applyRuntimeConfig()`
    (`lib/agent-setup.ts`) guarantees the hooks, shared skills, provider proxy and
    Control UI origin policy.
@@ -3901,6 +3903,10 @@ Consumer Terms §3.7 forbid automated access and Claude Code requires account fl
 
 ### `POST /api/subscriptions/openai/login`
 **Body:** `{ "agentId": "atlas" }`. Starts the device-code login (waits for the agent's Gateway to be ready, then runs `openclaw models auth login --provider openai --device-code` inside the container). **Response:** `{ login }` with `state` `starting`. 409 when the agent is stopped, busy, already connected, or not on a supported OpenClaw version ("This agent is not on a supported OpenClaw version (2026.12.x or 2026.10.x or 2026.9.x). Update it first."); 503 when its subscription status cannot be read ("Could not read this agent's subscription status: <reason>"). Every login answer carries `Cache-Control: no-store` (the body holds the device code). When a login is already running for the agent, the same `{ login }` is returned with 200 (a second tab or a reopened dialog resumes it), also for a login that has just connected and whose CLI is still finishing. `expiresAt` in the login is epoch milliseconds. A busy login lasts at most 60 s readiness + 900 s + 60 s tail; after 1020 s the job counts as expired.
+
+On OpenClaw 2026.10.x the command talks to the Gateway. The login shell exports the
+token from `/root/.agent-token` when present and otherwise inherits the container's
+`OPENCLAW_GATEWAY_TOKEN`.
 
 ### `GET /api/subscriptions/openai/login?agentId=<id>`
 **Response:** `{ login }`, or `{ login: null }` when there is none: `{ agentId, state, url, code, expiresAt, email, error }`, `state` one of `starting`, `waiting`, `connected`, `failed`, `expired`, `cancelled`. The job is in memory; a dashboard restart loses it.

@@ -99,43 +99,100 @@ const dockerCopyIn: CopyIn = async (source, destination) => {
   await execFileAsync('docker', ['cp', source, destination], { timeout: 15_000 });
 };
 
-const dockerCopyOut: CopyOut = async (source) => {
+async function dockerCopyOut(source: string, timeoutMs = 15_000): Promise<Buffer | null> {
   try {
-    const { stdout } = await execFileAsync('docker', ['cp', source, '-'], { encoding: 'buffer', timeout: 15_000, maxBuffer: 1024 * 1024 });
+    const { stdout } = await execFileAsync('docker', ['cp', source, '-'], { encoding: 'buffer', timeout: timeoutMs, maxBuffer: 1024 * 1024 });
     return stdout as Buffer;
   } catch (e) {
     const err = e as { stderr?: Buffer | string; message?: string };
     if (/Could not find the file/i.test(`${err.stderr ?? ''} ${err.message ?? ''}`)) return null;
     throw e;
   }
-};
+}
 
 export type StoppedTokenEntry = { kind: 'absent' } | { kind: 'file'; token: string } | { kind: 'other' };
 
 /**
- * What sits at /root/.agent-token in a container that is not running, read with `docker cp … -`
- * (a tar stream; `docker exec` cannot reach a stopped container). A directory or a symlink there is
- * `other`: copying onto it would land elsewhere (into the directory, or through the link) while the
- * entrypoint keeps the old token. The token itself stays in memory: never logged or returned to a client.
+ * What sits at /root/.agent-token, read with `docker cp … -` (a tar stream, on running or stopped
+ * containers). A directory or a symlink there is `other`: copying onto it would land elsewhere
+ * (into the directory, or through the link) while the entrypoint keeps the old token. The token
+ * itself stays in memory: never logged or returned to a client.
  */
-export async function readStoppedTokenEntry(container: string, copyOut: CopyOut = dockerCopyOut): Promise<StoppedTokenEntry> {
+export async function readStoppedTokenEntry(
+  container: string,
+  copyOut: CopyOut = dockerCopyOut,
+  opts: { strict?: boolean } = {},
+): Promise<StoppedTokenEntry> {
   const tar = await copyOut(`${container}:/root/.agent-token`);
   if (!tar) return { kind: 'absent' };
   let offset = 0;
+  let longName = false;
   // Docker's archive writer may put PAX or GNU long-name records before the entry itself: skip them.
   for (let records = 0; records < 8; records += 1) {
     if (offset + 512 > tar.length) break;
     const type = String.fromCharCode(tar[offset + 156]);
     const size = parseInt(tar.subarray(offset + 124, offset + 136).toString('ascii').replace(/\0.*$/s, '').trim() || '0', 8);
     if (!Number.isFinite(size) || size < 0 || offset + 512 + size > tar.length) break;
+    if (opts.strict && !validTarHeader(tar.subarray(offset, offset + 512))) break;
     if (type === 'x' || type === 'g' || type === 'L' || type === 'K') {
+      if (type === 'x' || type === 'L') longName = true;
       offset += 512 + Math.ceil(size / 512) * 512;
       continue;
     }
     if (type !== '0' && type !== '\0') return { kind: 'other' };
-    return { kind: 'file', token: tar.subarray(offset + 512, offset + 512 + size).toString('utf8').split('\n')[0].trim() };
+    const body = tar.subarray(offset + 512, offset + 512 + size);
+    const newline = body.indexOf(0x0a);
+    const firstLine = newline === -1 ? body : body.subarray(0, newline);
+    if (opts.strict && !longName && tarEntryName(tar.subarray(offset, offset + 512)) !== '.agent-token') break;
+    // Strict: the entrypoint's own rule, `head -1 | tr -d '[:space:]'` (every space, tab, CR,
+    // VT and FF removed), on text that must be valid UTF-8.
+    const token = opts.strict
+      ? new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(firstLine).replace(/[ \t\n\v\f\r]/g, '')
+      : firstLine.toString('utf8').trim();
+    return { kind: 'file', token };
   }
   throw new Error('Unreadable /root/.agent-token entry');
+}
+
+/** A ustar/GNU header whose checksum matches (the checksum field counted as spaces). */
+function validTarHeader(header: Buffer): boolean {
+  const field = header.subarray(148, 156).toString('ascii').replace(/\0.*$/s, '').trim();
+  if (!/^[0-7]{1,7}$/.test(field)) return false;
+  let sum = 0;
+  for (let i = 0; i < 512; i += 1) sum += i >= 148 && i < 156 ? 0x20 : header[i];
+  return sum === parseInt(field, 8);
+}
+
+/** The base name of a header's entry (ustar prefix ignored: only the last component matters). */
+function tarEntryName(header: Buffer): string {
+  const name = header.subarray(0, 100).toString('utf8').replace(/\0.*$/s, '');
+  return name.replace(/\/+$/, '').split('/').pop() ?? '';
+}
+
+/** Hard deadline of the recreate token read, above the 5 s `docker cp` timeout. */
+export const READ_TOKEN_DEADLINE_MS = 6_000;
+
+/**
+ * Best-effort read for recreate: the token the entrypoint would use, or null (absent, not a
+ * regular file, a malformed archive, invalid UTF-8, an invalid token, or any failure).
+ */
+export async function readContainerTokenFile(
+  container: string,
+  copyOut: CopyOut = (source) => dockerCopyOut(source, 5_000),
+  deadlineMs = READ_TOKEN_DEADLINE_MS,
+): Promise<string | null> {
+  const read = readStoppedTokenEntry(container, copyOut, { strict: true })
+    .then((entry) => (entry.kind === 'file' && isValidAgentsToken(entry.token) ? entry.token : null))
+    .catch(() => null);
+  // A hard deadline: a `docker cp` that ignores its kill signal cannot hold a recreate (on
+  // Update the old agent is already stopped when this runs).
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), deadlineMs); });
+  try {
+    return await Promise.race([read, deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /**

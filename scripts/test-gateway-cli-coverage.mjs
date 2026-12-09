@@ -12,7 +12,6 @@ const allowlist = [
   { file: 'lib/credentials/native.ts', pattern: /^\['openclaw', '--version'\]$/, reason: 'Checks the installed CLI version for native delivery.' },
   { file: 'lib/agent-plugins.ts', pattern: /^\['openclaw', 'plugins', 'list', '--json'\]$/, reason: 'Reads installed plugin metadata.' },
   { file: 'lib/credentials/mongodb.ts', pattern: /^\['openclaw', 'skills', 'info', MONGODB_SKILL, '--json'\]$/, reason: 'Reads the local skill and its requirements.' },
-  { file: 'lib/subscription-login.ts', pattern: /^const LOGIN_CMD = \x60timeout \$\{LOGIN_TIMEOUT_S\} script -e -qfc "openclaw models auth login --provider openai --device-code" \/dev\/null\x60;$/, reason: 'Performs provider sign-in and writes local auth state.' },
   { file: 'lib/credentials/managed.ts', pattern: /^"openclaw secrets store list 2>\/dev\/null \| grep -o 'github-setup-\[a-f0-9\].+' \| sort -u \|"$/, reason: 'Reads the local secret-store inventory inside the wrapped handoff sweep.' },
   { file: 'lib/credentials/native.ts', pattern: /^export const SECRETS_RELOAD_ARGV: readonly string\[\] = \['openclaw', 'secrets', 'reload'\];$/, reason: 'Describes the plan. Execution uses secretsReloadExecArgv.' },
   { file: 'lib/claude-lean-tools.ts', pattern: /^\s*'create_goal', 'get_goal', 'update_goal', 'intent', 'transcripts', 'codex_plugins', 'openclaw',$/, reason: 'OpenClaw is a Codex tool name in this filter.' },
@@ -23,7 +22,7 @@ const wrappers = new Set(['gatewayCliArgv', 'gatewayShellScript', 'gatewayCliScr
 const gatewayCommands = [
   'config patch', 'config set', 'config unset', 'secrets store set', 'secrets store rm',
   'secrets store delete', 'secrets reload', 'pairing', 'devices', 'gateway call', 'channels',
-  'cron', 'sessions', 'approvals', 'nodes', 'agent', 'models list', 'status --usage', 'dashboard', 'mcp',
+  'cron', 'sessions', 'approvals', 'nodes', 'agent', 'models list', 'models auth login', 'status --usage', 'dashboard', 'mcp',
 ];
 
 // A shell template can hide the executable in an interpolation. Match the command at a
@@ -120,6 +119,8 @@ const rejected = [
   'dockerExecShell(container, `${cliName} agent --message hello`);',
   'dockerExecShell(container, \'${cliName} config patch\');',
   'dockerExec(container, [...base, "mcp", "list"]);',
+  'const login = `timeout ${limit} script -e -qfc "openclaw models auth login --provider openai --device-code" /dev/null`; dockerExecShell(container, login);',
+  'dockerExecShell(container, `${cliName} models auth login --provider openai --device-code`);',
 ];
 const accepted = [
   "dockerExec(container, gatewayCliArgv(['config', 'patch', '--stdin']));",
@@ -128,6 +129,7 @@ const accepted = [
   'dockerExecShell(container, gatewayShellScript(`${cliName} config patch`));',
   'dockerExec(container, gatewayCliArgv([...flags, "config", "patch"]));',
   'dockerExec(container, gatewayCliArgv(["mcp", "list"]));',
+  'const login = gatewayShellScript(`timeout ${limit} script -e -qfc "openclaw models auth login --provider openai --device-code" /dev/null`); dockerExecShell(container, login);',
   "// Example of a bare call: ['openclaw', 'config', 'patch']",
 ];
 

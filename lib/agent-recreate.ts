@@ -28,6 +28,20 @@ import { removeAgentContainer } from '@/lib/agent-stop';
 const KEEP_ENV_PREFIXES = ['AGENT_', 'MODEL_', 'OPENCLAW_', 'TZ='];
 const KEEP_LABEL_PREFIXES = ['AGENT_ID', 'traefik.', 'description', 'maintainer'];
 
+/**
+ * Removes the gateway token from Docker error text: the plain value and its JSON-escaped form
+ * (both only from 8 characters, so a short token cannot garble ordinary words), and any
+ * `OPENCLAW_GATEWAY_TOKEN=<value>` assignment. Same rule as lib/redact-secret.ts, kept here
+ * without an import (see the dynamic import note in recreateAgentContainer).
+ */
+export function redactGatewayToken(text: string, token: string | undefined): string {
+  let out = text;
+  if (token && token.length >= 8) {
+    for (const form of new Set([token, JSON.stringify(token).slice(1, -1)])) out = out.split(form).join('***');
+  }
+  return out.replace(/(OPENCLAW_GATEWAY_TOKEN=)[^\s'"]+/g, '$1***');
+}
+
 /** How long the recreated gateway may take to report ready. */
 const RECREATE_READY_TIMEOUT_MS = 5 * 60 * 1000;
 
@@ -135,8 +149,6 @@ export async function recreateAgentContainer(
     const eq = entry.indexOf('=');
     if (eq > 0) env[entry.slice(0, eq)] = entry.slice(eq + 1);
   }
-  Object.assign(env, opts.env ?? {});
-
   const labelArgs = Object.entries(container.Config?.Labels ?? {})
     .filter(([k]) => KEEP_LABEL_PREFIXES.some((p) => k === p || k.startsWith(p)))
     .flatMap(([k, v]) => ['-l', `${k}=${v}`]);
@@ -167,6 +179,16 @@ export async function recreateAgentContainer(
     onWarning: opts.onWarning ?? ((message) => console.warn(`[agent:recreate] ${agentId}: ${message}`)),
   });
 
+  const oldName = (container.Name ?? '').replace(/^\//, '') || agentId;
+  // Read the outgoing agent's own token while Docker still has its container. This is
+  // best effort and can overlap the image lookup without delaying the final port check.
+  // The import is dynamic on purpose: the recreate tests load this module with a fixed
+  // dependency map, and a failed load must fall back to the copied env, not break recreate.
+  // The reader has a hard deadline (READ_TOKEN_DEADLINE_MS in lib/agent-token.ts).
+  const tokenRead = import('@/lib/agent-token')
+    .then(({ readContainerTokenFile }) => readContainerTokenFile(container.Id || oldName))
+    .catch(() => null);
+
   // The exact build requested, recorded before the port check so that check stays the last
   // step before the old container is removed (a slow lookup must not widen the window in
   // which another job can take a port).
@@ -176,6 +198,11 @@ export async function recreateAgentContainer(
   } catch {
     // An inconclusive read leaves the caller's reference as the retry choice.
   }
+  const fileToken = await tokenRead;
+  if (fileToken !== null && fileToken !== env.OPENCLAW_GATEWAY_TOKEN) {
+    env.OPENCLAW_GATEWAY_TOKEN = fileToken;
+  }
+  Object.assign(env, opts.env ?? {});
 
   // Refuse on a port clash before anything is removed: the old container is the
   // fallback the caller restarts, so a recreate refused here leaves the agent up. A
@@ -194,7 +221,6 @@ export async function recreateAgentContainer(
     }
   }
 
-  const oldName = (container.Name ?? '').replace(/^\//, '') || agentId;
   // Update and Rollback retain their previous removal policy. Only the claimed
   // Edit (including memory-limit removal) and Recreate jobs opt into this stop.
   if (opts.gracefulStop) await removeAgentContainer(agentId, container.Id, opts.onWarning);
@@ -219,8 +245,19 @@ export async function recreateAgentContainer(
     img,
   ];
 
+  // Docker's own error text can reach both the retry warning and the job result. The token
+  // reaches docker only as `-e KEY`, so this is a second line of defence.
+  const runReplacement = (img: string, retry = false) =>
+    runDocker(runArgs(img, retry), { timeoutMs: 120_000, env }).catch((error: unknown) => {
+      const message = (error as Error)?.message;
+      if (typeof message !== 'string') throw error;
+      const redacted = redactGatewayToken(message, env.OPENCLAW_GATEWAY_TOKEN);
+      if (redacted !== message) throw new Error(redacted);
+      throw error;
+    });
+
   try {
-    await runDocker(runArgs(image), { timeoutMs: 120_000, env });
+    await runReplacement(image);
   } catch (first) {
     // A failed `docker run` here would leave the agent down (the old container is
     // already gone), so try once more. The usual cause is the image tag disappearing
@@ -239,7 +276,7 @@ export async function recreateAgentContainer(
       throw choice;
     }
     try {
-      await runDocker(runArgs(retryImage, true), { timeoutMs: 120_000, env });
+      await runReplacement(retryImage, true);
     } catch (second) {
       // `docker run` creates the container before its network step, so a failed start
       // leaves a container behind — one that reports `running` with no network and
