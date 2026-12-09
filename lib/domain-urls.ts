@@ -1,9 +1,9 @@
 import 'server-only';
 import { readFile } from 'node:fs/promises';
-import { agentHostPort, canRouteAgent, domainConfig, readAssignments, readManagedRoutes, type DomainAgent, type DomainAgentState } from './domain.js';
+import { agentHostPort, canRouteAgent, domainConfig, readAssignments, readManagedRouteAuth, readManagedRoutes, type DomainAgent, type DomainAgentState, type ManagedRouteAuth } from './domain.js';
 import { dockerRequestJson } from './docker-socket-path.js';
 
-type PublicRoute = { url: string; hostPort: number };
+type PublicRoute = { url: string; hostPort: number; auth: ManagedRouteAuth | null };
 export type AgentPublicRouteLookup = (agent: DomainAgent, containerPort: number) => PublicRoute | null;
 
 export function domainIsConfigured(): boolean {
@@ -19,6 +19,7 @@ export async function readAgentPublicRoutes(): Promise<AgentPublicRouteLookup | 
     const content = await readFile(file, 'utf8');
     const routes = readManagedRoutes(content, domain);
     if (!routes) return null;
+    const auth = readManagedRouteAuth(content, domain);
     const assignments = readAssignments(content, domain);
     return (agent, containerPort) => {
       if (!Number.isInteger(containerPort) || containerPort < 3000 || containerPort > 3009) return null;
@@ -27,7 +28,7 @@ export async function readAgentPublicRoutes(): Promise<AgentPublicRouteLookup | 
       const label = containerPort === 3000 ? assignment.name : `${assignment.name}-${containerPort}`;
       const hostPort = routes.get(label);
       return hostPort && hostPort === agentHostPort(agent, containerPort)
-        ? { url: `https://${label}.${domain}`, hostPort } : null;
+        ? { url: `https://${label}.${domain}`, hostPort, auth: containerPort === 3000 ? null : auth?.get(label) ?? null } : null;
     };
   } catch {
     return null;

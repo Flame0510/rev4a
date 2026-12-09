@@ -9,10 +9,11 @@ import ts from 'typescript';
 
 const require = createRequire(import.meta.url);
 const domain = require('../lib/domain.js');
-const { ASK_PATH, RELOAD_UNCONFIRMED, agentBase, agentHostPort, buildNameTable, domainConfig, normalizeDomain, readAssignments, readManagedRoutes, renderCaddyfile } = domain;
+const { ASK_PATH, RELOAD_UNCONFIRMED, agentBase, agentHostPort, buildNameTable, domainConfig, normalizeDomain, readAssignments, readManagedRouteAuth, readManagedRoutes, readRouteReservations, renderCaddyfile } = domain;
 const { CLIENT_IP_HEADER, SOCKET_PEER_HEADER, parseTrustedProxies, setClientAddressHeaders } = require('../lib/client-address.js');
 const envEditor = require('../lib/env-file.js');
-const { checkAgentRoute, syncCaddy } = require('../lib/caddy.js');
+const { checkAgentRoute, syncCaddy, updateDomainPortSignIn } = require('../lib/caddy.js');
+const { setDomainPortSignIn } = require('../lib/domain-public-ports.js');
 const { planCaddyfile, setupDomain } = require('../lib/caddy-setup.js');
 const { sessionCookieOptions } = await import('../lib/session-cookie.ts');
 
@@ -21,6 +22,7 @@ const config = domainConfig(env);
 const dataDir = '/rev4a';
 const envFile = dataDir + '/.env';
 const authFile = dataDir + '/domain-auth.json';
+const publicPortsFile = dataDir + '/domain-public-ports.json';
 const hash = '$2a$14$' + 'a'.repeat(53); // Synthetic bcrypt-shaped test value.
 const binding = (HostPort, HostIp = '127.0.0.1') => ({ HostIp, HostPort });
 const bindings = (control, dev, HostIp) => ({
@@ -492,6 +494,101 @@ test('reload sees the saved credential, and a retry reuses it after reload fails
   assert.equal(m.commands.filter(command => command.args[0] === 'hash-password').length, 1);
 });
 
+test('one public dev route omits only Basic auth and remains in the managed route tables', async () => {
+  const settings = JSON.stringify({ version: 1, public: { atlas: [3001] } });
+  const m = mockRuntime({ initial: { [publicPortsFile]: settings } });
+  assert.equal((await syncCaddy(m.options)).ok, true);
+  const content = m.files.get(config.file).text;
+  const authBlock = ['\t\tbasic_auth {', `\t\t\trev4a ${hash}`, '\t\t}', ''].join('\n');
+  assert.equal(content, golden(3).replace(`\thandle @atlas-3001 {\n${authBlock}`, '\thandle @atlas-3001 {\n'));
+  const routes = readManagedRoutes(content, config.domain);
+  assert.equal(routes.get('atlas-3001'), 3701);
+  assert.deepEqual(readRouteReservations(content + RELOAD_UNCONFIRMED), { routes, dashboardPort: 3740 });
+  const auth = readManagedRouteAuth(content, config.domain);
+  assert.equal(auth.get('atlas-3001'), 'public');
+  assert.equal(auth.get('beacon-3009'), 'basic');
+  assert.equal(readManagedRouteAuth(content + RELOAD_UNCONFIRMED, config.domain), null);
+  assert.equal(readManagedRouteAuth(content, 'elsewhere.example.com'), null);
+  assert.equal(readManagedRouteAuth('unmanaged\n' + content, config.domain), null);
+  for (const label of ['beacon-3009', 'atlas-3001']) {
+    const start = content.indexOf(`\t@${label} host`);
+    const end = content.indexOf('\n\t}', start) + '\n\t}'.length;
+    console.log(content.slice(start, end));
+  }
+});
+
+test('all-public dev routes render and sync without a dev credential', async () => {
+  const settings = JSON.stringify({ version: 1, public: { atlas: [3001], beacon: [3009] } });
+  const m = mockRuntime({ initial: { [publicPortsFile]: settings } });
+  assert.deepEqual(await syncCaddy(m.options), { ok: true, changed: true, routes: 5 });
+  assert.deepEqual(m.commands.map(command => command.args[0]), ['version', 'validate', 'reload']);
+  assert.equal(m.files.has(authFile), false);
+  const content = m.files.get(config.file).text;
+  assert.doesNotMatch(content, /basic_auth/);
+  assert.equal(content.match(/header_up -Authorization/g).length, 2);
+});
+
+test('opening retries a live auth mismatch and restores protection if the retry still renders Basic auth', async () => {
+  for (const failedReads of [1, 2]) {
+    const renamed = { ...fleet[0], containerName: 'z-atlas', displayName: 'New Atlas' };
+    const m = mockRuntime({ agents: [renamed], initial: { [config.file]: golden(1) } });
+    const { readFile } = m.options.io;
+    const failedSyncs = new Set();
+    m.options.io.readFile = async file => {
+      const syncNumber = m.commands.filter(command => command.args[0] === 'version').length;
+      if (file === publicPortsFile && syncNumber > 0 && syncNumber <= failedReads && !failedSyncs.has(syncNumber)) {
+        failedSyncs.add(syncNumber);
+        throw new Error('Public port preferences temporarily unreadable');
+      }
+      return readFile(file);
+    };
+    const result = await updateDomainPortSignIn({ env, dataDir, agentId: 'atlas', containerPort: 3001, requireSignIn: false }, m.options);
+    const content = m.files.get(config.file).text;
+    assert.deepEqual([...failedSyncs], failedReads === 1 ? [1] : [1, 2]);
+    assert.equal(readAssignments(content, config.domain).get('atlas').id, 'atlas', 'old assignment is still remembered');
+    assert.equal(readManagedRouteAuth(content, config.domain).get('new-atlas-3001'), failedReads === 1 ? 'public' : 'basic');
+    assert.equal(m.commands.filter(command => command.args[0] === 'version').length, failedReads + 1);
+    assert.deepEqual(JSON.parse(m.files.get(publicPortsFile).text).public, failedReads === 1 ? { atlas: [3001] } : {});
+    assert.equal(result.ok, failedReads === 1);
+    if (!result.ok) assert.equal(result.error, 'The change was saved but is not live yet. Refresh in a moment.');
+  }
+});
+
+test('a Caddy path on the settings file name keeps syncing after the update; the switch refuses it', async () => {
+  for (const key of ['REV4A_CADDY_FILE', 'REV4A_CADDY_MAIN']) {
+    const m = mockRuntime();
+    const legacyEnv = { ...env, [key]: publicPortsFile };
+    const result = await syncCaddy({ ...m.options, env: legacyEnv });
+    // Sync may fail for other reasons in this fixture, never for the new reserved name.
+    assert.doesNotMatch(result.error ?? '', /Caddyfile paths must be separate/);
+    const before = m.files.get(publicPortsFile)?.text;
+    await assert.rejects(updateDomainPortSignIn({ env: legacyEnv, dataDir, agentId: 'atlas', containerPort: 3001, requireSignIn: false }, m.options),
+      /Caddyfile paths must be separate/);
+    assert.equal(m.files.get(publicPortsFile)?.text, before, 'the switch never touches that file');
+  }
+});
+
+test('the switch never overwrites a settings path that holds another file', async () => {
+  const io = { readFile: async () => '{\n\tadmin off\n}\n' };
+  let writes = 0;
+  const deps = { io, withLock: (_file, fn) => fn(), atomicWrite: async () => { writes++; }, warn: () => {} };
+  await assert.rejects(setDomainPortSignIn(dataDir, '/lock', 'atlas', 3001, false, deps), /not a Rev4a dev port settings file/);
+  assert.equal(await setDomainPortSignIn(dataDir, '/lock', 'atlas', 3001, true, deps), true);
+  assert.equal(writes, 0);
+});
+
+test('setup and dry-run refuse the public port settings path before any writes or commands', async () => {
+  for (const key of ['REV4A_CADDY_FILE', 'REV4A_CADDY_MAIN']) {
+    for (const flags of [[], ['--dry-run']]) {
+      const m = mockRuntime();
+      await assert.rejects(setupDomain({ ...m.options, ...root, args: [...args, ...flags], env: { ...env, [key]: publicPortsFile } }),
+        /Caddyfile paths must be separate from Rev4a data files/);
+      assert.deepEqual([m.commands, m.operations, m.dockerReads()], [[], [], 0]);
+      assert.equal(m.files.has(publicPortsFile), false);
+    }
+  }
+});
+
 test('missing Caddy, disabled mode, and unmanaged files perform no writes', async () => {
   const missing = mockRuntime({ missing: true });
   assert.equal((await syncCaddy(missing.options)).ok, false);
@@ -504,7 +601,7 @@ test('missing Caddy, disabled mode, and unmanaged files perform no writes', asyn
   assert.deepEqual(off.commands, []);
   assert.equal(off.dockerReads(), 0);
   const staleDaemon = mockRuntime({ initial: { [envFile]: 'REV4A_DOMAIN=new.example.com\n' } });
-  assert.deepEqual(await syncCaddy(staleDaemon.options), { ok: true, changed: false });
+  assert.deepEqual(await syncCaddy(staleDaemon.options), { ok: true, changed: false, paused: true });
   assert.deepEqual(staleDaemon.operations, []);
   assert.equal(staleDaemon.dockerReads(), 0);
   const unmanaged = mockRuntime({ initial: { [config.file]: 'operator notes' } });
@@ -810,17 +907,18 @@ test('reusing the legacy Docker name cannot take the original agent hostname', a
   assert.equal((await syncCaddy(m.options)).changed, false);
 });
 
-test('DELETE awaits route removal after Docker removal and continues on failure or timeout', async () => {
-  for (const outcome of ['ok', 'failed', 'rejected', 'timeout', 'off']) {
+test('DELETE bounds both preference cleanup and route removal and continues on failure', async () => {
+  for (const outcome of ['ok', 'failed', 'rejected', 'timeout', 'off', 'cleanup failed', 'cleanup timeout']) {
     const effects = [];
+    const warnings = [];
+    const timers = new Map();
     let finishSync;
-    let expire;
     const pending = new Promise(resolve => { finishSync = resolve; });
     const route = loadRoute('app/api/agents/[id]/route.ts', {
       process: { env: outcome === 'off' ? {} : env },
-      console: { warn: () => effects.push('warn') },
-      setTimeout: (fn, ms) => { assert.equal(ms, 20_000); expire = fn; return 1; },
-      clearTimeout: () => { expire = undefined; },
+      console: { warn: message => { warnings.push(message); effects.push('warn'); } },
+      setTimeout: (fn, ms) => { timers.set(ms, fn); return ms; },
+      clearTimeout: ms => { timers.delete(ms); },
     }, {
       'next/server': { NextResponse: Response },
       'child_process': { execSync: command => effects.push(command.startsWith('docker rm') ? 'remove' : 'volume') },
@@ -828,7 +926,14 @@ test('DELETE awaits route removal after Docker removal and continues on failure 
       '@/lib/container': { isValidAgentId: () => true, resolveAgentedContainer: () => 'fixture' },
       '@/lib/agent-busy': { agentBusyReason: async () => null },
       '@/lib/agent-edit': {},
-      '@/lib/rev4a-paths': {},
+      '@/lib/rev4a-paths': { REV4A_DATA: dataDir },
+      '@/lib/caddy': { removeAgentDomainPublicPorts: async options => {
+        assert.equal(options.agentId, 'fixture');
+        assert.equal(options.dataDir, dataDir);
+        effects.push('cleanup');
+        if (outcome === 'cleanup failed') throw new Error('Cleanup failed');
+        if (outcome === 'cleanup timeout') await new Promise(() => {});
+      } },
       '@/lib/rev4a-auth': { requireAuthJWT: async () => null },
       '@/lib/credentials/assignments': { deleteAssignmentsForAgent: () => 0 },
       '@/lib/backups-volume': { deleteAgentBackups: async () => [] },
@@ -840,16 +945,28 @@ test('DELETE awaits route removal after Docker removal and continues on failure 
       } },
     });
     const result = route.DELETE(new Request('http://localhost'), { params: Promise.resolve({ id: 'fixture' }) });
+    if (outcome === 'cleanup timeout') {
+      await new Promise(resolve => setImmediate(resolve));
+      assert.deepEqual(effects, ['remove', 'cleanup']);
+      assert.deepEqual([...timers.keys()], [5_000]);
+      timers.get(5_000)();
+    }
     if (outcome !== 'off' && outcome !== 'rejected') {
       await new Promise(resolve => setImmediate(resolve));
-      assert.deepEqual(effects, ['remove', 'sync']);
-      if (outcome === 'timeout') expire();
-      else finishSync({ ok: outcome === 'ok' });
+      assert.deepEqual(effects, outcome.startsWith('cleanup ') ? ['remove', 'cleanup', 'warn', 'sync'] : ['remove', 'cleanup', 'sync']);
+      if (outcome === 'timeout') timers.get(20_000)();
+      else finishSync({ ok: outcome === 'ok' || outcome.startsWith('cleanup ') });
     }
     assert.equal((await result).status, 200, outcome);
-    assert.equal(expire, undefined);
-    assert.deepEqual(effects, outcome === 'off' ? ['remove', 'volume']
-      : outcome === 'ok' ? ['remove', 'sync', 'volume'] : ['remove', 'sync', 'warn', 'volume']);
+    assert.equal(timers.size, 0);
+    if (outcome === 'cleanup timeout') assert.deepEqual(warnings, ['[domain] Public dev port settings cleanup timed out for deleted agent fixture.']);
+    const expected = {
+      off: ['remove', 'cleanup', 'volume'],
+      ok: ['remove', 'cleanup', 'sync', 'volume'],
+      'cleanup failed': ['remove', 'cleanup', 'warn', 'sync', 'volume'],
+      'cleanup timeout': ['remove', 'cleanup', 'warn', 'sync', 'volume'],
+    };
+    assert.deepEqual(effects, expected[outcome] ?? ['remove', 'cleanup', 'sync', 'warn', 'volume']);
   }
 });
 
@@ -1142,8 +1259,8 @@ test('the running process waits for restart after same-domain setup moves the da
   assert.match(m.files.get(config.main).text, /ask http:\/\/127\.0\.0\.1:8080\/api\/domain\/ask/);
   assert.match(m.files.get(config.file).text, /reverse_proxy 127\.0\.0\.1:8080/);
   m.operations.length = 0;
-  assert.deepEqual(await syncCaddy(m.options), { ok: true, changed: false });
-  assert.deepEqual(await syncCaddy(m.options), { ok: true, changed: false });
+  assert.deepEqual(await syncCaddy(m.options), { ok: true, changed: false, paused: true });
+  assert.deepEqual(await syncCaddy(m.options), { ok: true, changed: false, paused: true });
   assert.deepEqual(m.operations, []);
   assert.equal(m.messages.filter(message => message.includes('Sync is paused until restart')).length, 1);
   assert.deepEqual(await syncCaddy({ ...m.options, env: afterSetup }), { ok: true, changed: false, routes: 0 });

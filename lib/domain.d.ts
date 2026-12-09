@@ -28,10 +28,11 @@ export interface DomainAssignment {
 export interface DomainNameTable {
   assignments: Map<string, DomainAssignment>;
   retired?: ReadonlySet<string>;
-  routes: { name: string; hostPort: number; dev: boolean; displayName?: string }[];
+  routes: { name: string; hostPort: number; dev: boolean; public?: true; displayName?: string }[];
 }
 export function isGenerated(content: string): boolean;
 export { normalizeDomain } from './domain-name.js';
+export function caddyFilePath(env: DomainEnv): string;
 export function domainConfig(env: DomainEnv): DomainConfig | null;
 export function parsePort(value: string | undefined): number | null;
 export function agentBase(agent: DomainAgent): string;
@@ -44,10 +45,13 @@ export interface DomainAgentState {
 export function canRouteAgent(state?: DomainAgentState): boolean;
 export function buildNameTable(
   agents: readonly DomainAgent[], previous?: ReadonlyMap<string, DomainAssignment>, dashboardPort?: number, retired?: ReadonlySet<string>,
+  publicPorts?: ReadonlyMap<string, ReadonlySet<number>>,
 ): DomainNameTable;
 export function readAssignments(content: string | null, domain: string): Map<string, DomainAssignment>;
 export function readRetiredLabels(content: string | null, domain: string): Set<string>;
 export function readManagedRoutes(content: string, domain: string): Map<string, number> | null;
+export type ManagedRouteAuth = 'basic' | 'public';
+export function readManagedRouteAuth(content: string, domain: string): Map<string, ManagedRouteAuth> | null;
 export function readRouteReservations(content: string): {
   routes: Map<string, number>;
   dashboardPort: number | null;

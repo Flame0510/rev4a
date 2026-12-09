@@ -16,7 +16,8 @@ The `routes` count reflects agent routes in the managed Caddy file on disk when 
 Since 1.30.0, the agent panel's **Ports** list samples the container's TCP listeners when
 the panel opens, when running state or port bindings change, and on Refresh. The status is
 unknown when the container is stopped or paused or its TCP tables cannot be read. Public URLs
-reflect the managed routes at the time of the read.
+and their auth status reflect the applied managed routes at the time of the read. The saved
+**Requires sign-in** switch can show a preference for a dev port before its route is active.
 
 ---
 

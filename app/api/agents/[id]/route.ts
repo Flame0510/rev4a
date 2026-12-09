@@ -6,7 +6,7 @@ import { resolveAgentedContainer, isValidAgentId } from '@/lib/container';
 import { agentBusyReason } from '@/lib/agent-busy';
 import { agentEditView, EditRefusedError, startAgentEdit } from '@/lib/agent-edit';
 import { invalidateAgentReads } from '@/lib/agent-read-cache';
-import { DB_FILE } from '@/lib/rev4a-paths';
+import { DB_FILE, REV4A_DATA } from '@/lib/rev4a-paths';
 import { requireAuthJWT } from '@/lib/rev4a-auth';
 import { deleteAssignmentsForAgent } from '@/lib/credentials/assignments';
 import { deleteAgentBackups } from '@/lib/backups-volume';
@@ -44,6 +44,22 @@ export async function DELETE(request: Request,
       timeout: 30000,
     });
     invalidateAgentReads(containerName);
+
+    let cleanupTimer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const { removeAgentDomainPublicPorts } = await import('@/lib/caddy');
+      const cleaned = await Promise.race([
+        removeAgentDomainPublicPorts({ dataDir: REV4A_DATA, agentId: id }).then(() => true),
+        new Promise<false>(resolve => {
+          cleanupTimer = setTimeout(() => resolve(false), 5_000);
+        }),
+      ]);
+      if (!cleaned) console.warn(`[domain] Public dev port settings cleanup timed out for deleted agent ${id}.`);
+    } catch (e) {
+      console.warn(`[domain] Could not remove public dev port settings for deleted agent ${id}: ${(e as Error).message}`);
+    } finally {
+      if (cleanupTimer !== undefined) clearTimeout(cleanupTimer);
+    }
 
     if (process.env.REV4A_DOMAIN?.trim()) {
       let timer: ReturnType<typeof setTimeout> | undefined;

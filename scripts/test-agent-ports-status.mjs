@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { isIP } from 'node:net';
+import { BlockList, isIP } from 'node:net';
 import { test } from 'node:test';
 import { promisify } from 'node:util';
 import vm from 'node:vm';
@@ -11,6 +11,7 @@ import ts from 'typescript';
 
 const require = createRequire(import.meta.url);
 const domain = require('../lib/domain.js');
+const storage = require('../lib/domain-public-ports.js');
 
 function load(file, dependencies, env = {}, globals = {}) {
   const source = ts.transpileModule(readFileSync(new URL(`../${file}`, import.meta.url), 'utf8'), {
@@ -38,11 +39,12 @@ const bindings = {
   '3008/tcp': [{ HostIp: '0.0.0.0' }],
   '3010/tcp': [published(3710)],
 };
-const table = domain.buildNameTable([
-  { containerName: 'agent-atlas', displayName: 'Atlas', running: true, activeBindings: bindings },
+const fleet = [
+  { agentId: 'atlas-id', containerName: 'agent-atlas', displayName: 'Atlas', running: true, activeBindings: bindings },
   { containerName: 'agent-halted', displayName: 'Halted', running: false, activeBindings: bindings },
-]);
-const render = () => domain.renderCaddyfile(domain.domainConfig(env), table, '$2a$14$' + 'a'.repeat(53));
+];
+const render = (publicPorts = new Map()) => domain.renderCaddyfile(domain.domainConfig(env),
+  domain.buildNameTable(fleet, undefined, undefined, undefined, publicPorts), '$2a$14$' + 'a'.repeat(53));
 
 function urlFixture(file, settings = env, activeBindings = bindings, state = {}) {
   const reads = [];
@@ -107,16 +109,20 @@ const proc = [
 ].join('\n') + '\n';
 
 function portsFixture({ file = render(), settings = env, activeBindings = bindings, running = true, paused = false,
-  output = proc, denied = null, agentExists = true, stall, deadline = new AbortController() } = {}) {
+  output = proc, denied = null, agentExists = true, stall, deadline = new AbortController(),
+  saved = new Map(), syncResult = { ok: true }, inspectError } = {}) {
   const { urls } = urlFixture(file, settings, activeBindings);
   const calls = [];
   const reads = [];
+  const updates = [];
   const aborted = signal => new Promise((_, reject) => {
     if (signal.aborted) reject(signal.reason);
     else signal.addEventListener('abort', () => reject(signal.reason), { once: true });
   });
   const ports = load('lib/agent-ports-status.ts', {
-    'server-only': {}, 'node:net': { isIP }, './domain-urls': urls,
+    'server-only': {}, 'node:net': { BlockList, isIP }, './domain-urls': urls,
+    './domain-public-ports.js': { readDomainPublicPorts: async () => stall === 'rows' ? new Promise(() => {}) : saved },
+    './rev4a-paths': { REV4A_DATA: '/fixture' },
     'node:util': { promisify },
     'node:child_process': { execFile(program, args, opts, done) {
       calls.push({ program, args, opts });
@@ -139,6 +145,14 @@ function portsFixture({ file = render(), settings = env, activeBindings = bindin
     '@/lib/agent-devices': devices,
     '@/lib/agent-ports-status': ports,
     '@/lib/domain': domain,
+    '@/lib/domain-urls': urls,
+    '@/lib/domain-public-ports': storage,
+    '@/lib/rev4a-paths': { REV4A_DATA: '/fixture' },
+    '@/lib/caddy': { async updateDomainPortSignIn({ agentExists, ...update }) {
+      if (!await agentExists()) return null;
+      updates.push(update);
+      return syncResult;
+    } },
     '@/lib/docker-socket-path': {
       dockerRequestJson: async (method, path, _timeout, signal) => {
         reads.push({ path, signal });
@@ -148,6 +162,7 @@ function portsFixture({ file = render(), settings = env, activeBindings = bindin
           return agentExists ? [{ Names: ['/agent-atlas'], State: running ? 'running' : 'exited' }] : [];
         }
         assert.equal(path, '/containers/agent-atlas/json');
+        if (inspectError) throw inspectError;
         if (stall === 'inspect') return aborted(signal);
         return {
           State: { Running: running, Paused: paused },
@@ -164,7 +179,11 @@ function portsFixture({ file = render(), settings = env, activeBindings = bindin
     new Request('https://dashboard.example.test/api/agents/atlas-id/ports?host=untrusted.example.test', { headers: { host }, signal }),
     { params: Promise.resolve({ id: 'atlas-id' }) },
   );
-  return { calls, reads, get, ports, deadline };
+  const patch = body => route.PATCH(
+    new Request('https://dashboard.example.test/api/agents/atlas-id/ports', { method: 'PATCH', body }),
+    { params: Promise.resolve({ id: 'atlas-id' }) },
+  );
+  return { calls, reads, updates, get, patch, ports, deadline };
 }
 
 test('proc parser accepts IPv4 and IPv6 LISTEN rows, handles empty tables and rejects unreadable output', () => {
@@ -182,9 +201,9 @@ test('Ports uses the active binding for managed routes and exposes only the requ
   assert.equal(result.status, 200);
   assert.equal(result.headers.get('cache-control'), 'no-store');
   assert.deepEqual(await result.json(), { ports: [
-    { containerPort: 3000, hostPort: 3700, listening: true, url: 'https://atlas.rev4a.example.test', auth: null },
-    { containerPort: 3005, hostPort: 3705, listening: true, url: 'https://atlas-3005.rev4a.example.test', auth: 'basic' },
-    { containerPort: 3006, hostPort: 3706, listening: false, url: null, auth: null },
+    { containerPort: 3000, hostPort: 3700, listening: true, url: 'https://atlas.rev4a.example.test', auth: null, requireSignIn: null, openWithoutPassword: false },
+    { containerPort: 3005, hostPort: 3705, listening: true, url: 'https://atlas-3005.rev4a.example.test', auth: 'basic', requireSignIn: true, openWithoutPassword: false },
+    { containerPort: 3006, hostPort: 3706, listening: false, url: null, auth: null, requireSignIn: true, openWithoutPassword: false },
   ] });
   assert.equal(calls.length, 1);
   assert.equal(calls[0].program, 'docker');
@@ -204,7 +223,85 @@ test('Ports outside Domain mode links only to bindings reachable at the dashboar
   ]) {
     const { ports } = await (await get(host)).json();
     assert.deepEqual(ports.map(({ url }) => url), expected);
-    assert.ok(ports.every(({ auth }) => auth === null));
+    assert.ok(ports.every(({ auth, requireSignIn }) => auth === null && requireSignIn === null));
+    assert.deepEqual(ports.map(({ openWithoutPassword }) => openWithoutPassword), [false, false, true]);
+  }
+});
+
+test('Direct mode warnings cover all wildcard and non-loopback publishes, including secondary bindings', async () => {
+  const activeBindings = Object.fromEntries([
+    ['3000/tcp', [published(6000, '0.0.0.0')]],
+    ...['', '0.0.0.0', '::', '127.0.0.1', '::1', '127.1.2.3', '0:0:0:0:0:0:0:1', '2001:db8::1']
+      .map((ip, index) => [`${3001 + index}/tcp`, [published(6001 + index, ip)]]),
+    ['3009/tcp', [published(6009), published(7009, '10.0.0.1')]],
+  ]);
+  const { get } = portsFixture({ settings: {}, activeBindings });
+  const { ports } = await (await get()).json();
+  assert.deepEqual(ports.map(({ openWithoutPassword }) => openWithoutPassword),
+    [false, true, true, true, false, false, false, false, true, true]);
+});
+
+test('Ports reports the saved preference independently of live Caddy auth', async () => {
+  const saved = new Map([['atlas-id', new Set([3005])]]);
+  for (const [options, expected] of [
+    [{ saved }, ['basic', false]],
+    [{ file: render(saved) }, ['public', true]],
+    [{ file: render(saved), saved }, ['public', false]],
+    [{ file: render(saved), saved, running: false }, [null, false]],
+    [{ file: render(saved) + domain.RELOAD_UNCONFIRMED, saved }, [null, false]],
+  ]) {
+    const { get } = portsFixture(options);
+    const { ports } = await (await get()).json();
+    const { auth, requireSignIn } = ports.find(row => row.containerPort === 3005);
+    assert.deepEqual([auth, requireSignIn], expected);
+  }
+});
+
+test('PATCH validates auth, mode, body and agent, then maps the sync result to the API response', async () => {
+  const saved = new Map([['atlas-id', new Set([3005])]]);
+  const body = JSON.stringify({ containerPort: 3005, requireSignIn: false });
+  const denied = new Response(null, { status: 401 });
+  assert.equal(await portsFixture({ denied }).patch(body), denied);
+  assert.equal((await portsFixture({ settings: {} }).patch(body)).status, 409);
+  const fixture = portsFixture({ file: render(saved), saved });
+  for (const invalid of ['{', 'null', 'true', '[]', '{}', '{"containerPort":3000,"requireSignIn":false}',
+    '{"containerPort":3010,"requireSignIn":false}', '{"containerPort":3001.5,"requireSignIn":false}',
+    '{"containerPort":"3005","requireSignIn":false}', '{"containerPort":3005,"requireSignIn":"false"}']) {
+    assert.equal((await fixture.patch(invalid)).status, 400);
+  }
+  assert.deepEqual(fixture.reads, []);
+  assert.deepEqual(fixture.updates, []);
+  assert.equal((await portsFixture({ agentExists: false }).patch(body)).status, 404);
+  const response = await fixture.patch(body);
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), await (await fixture.get()).json());
+  assert.deepEqual(fixture.updates, [{ dataDir: '/fixture', agentId: 'atlas-id', containerPort: 3005, requireSignIn: false }]);
+  for (const [syncResult, status, error] of [
+    [{ ok: false, error: 'Could not reload' }, 502, 'Could not reload'],
+    [{ ok: false, error: 'The change was saved but is not live yet. Refresh in a moment.' }, 502,
+      'The change was saved but is not live yet. Refresh in a moment.'],
+    [{ ok: false, restoreFailed: true, error: 'The port may become public on the next sync. Turn the Requires sign-in switch on again.' },
+      500, 'The port may become public on the next sync. Turn the Requires sign-in switch on again.'],
+    [{ ok: true, paused: true }, 409, 'Rev4a must restart before routes can change'],
+  ]) {
+    const result = await portsFixture({ syncResult }).patch(body);
+    assert.equal(result.status, status);
+    assert.deepEqual(await result.json(), { error });
+  }
+});
+
+test('PATCH still reports success when reading the applied port rows fails or times out', async () => {
+  const body = JSON.stringify({ containerPort: 3005, requireSignIn: true });
+  const failed = portsFixture({ inspectError: new Error('Inspector failed') });
+  const timedOut = portsFixture({ stall: 'rows' });
+  const pending = timedOut.patch(body);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(timedOut.calls.length, 1);
+  timedOut.deadline.abort();
+  for (const response of await Promise.all([failed.patch(body), pending])) {
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+    assert.deepEqual(await response.json(), { ok: true, ports: null });
   }
 });
 
@@ -328,7 +425,7 @@ test('unreadable tables return unknown status, and only authenticated requests f
   assert.deepEqual(missing.calls, []);
 });
 
-test('Ports panel refetches for running state and binding changes and clears rows after a failed refresh', async () => {
+function portsPanelFixture() {
   const hooks = [];
   const effects = [];
   const requests = [];
@@ -355,7 +452,7 @@ test('Ports panel refetches for running state and binding changes and clears row
       }
     },
   };
-  const ui = Object.fromEntries(['Button', 'ConfirmModal', 'ItemList', 'Pill', 'Surface'].map(name => [name, function Primitive() {}]));
+  const ui = Object.fromEntries(['Button', 'ConfirmModal', 'ItemList', 'Pill', 'Surface', 'Switch'].map(name => [name, function Primitive() {}]));
   const { default: PortsSection } = load('app/agents/PortsSection.tsx', {
     react, 'react/jsx-runtime': require('react/jsx-runtime'),
     '../components/ui': ui, './BrowserAccessSection': {},
@@ -363,9 +460,9 @@ test('Ports panel refetches for running state and binding changes and clears row
   }, {}, {
     AbortController,
     window: { location: { protocol: 'https:', hostname: 'rev4a.example.test' } },
-    fetch: (url, { signal }) => new Promise(resolve => {
+    fetch: (url, options) => new Promise(resolve => {
       assert.equal(url, '/api/agents/atlas-id/ports');
-      requests.push({ signal, resolve });
+      requests.push({ ...options, resolve });
     }),
   });
   function render(running, mapping = bindings) {
@@ -374,10 +471,20 @@ test('Ports panel refetches for running state and binding changes and clears row
     effects.splice(0).forEach(effect => effect());
     return tree.props.children;
   }
-  const finish = async (index, ok) => {
-    requests[index].resolve({ ok, json: async () => ({ ports: [{ containerPort: 3005, hostPort: 3705, listening: true, url: null }] }) });
+  const finish = async (index, ok, data = { ports: [protectedPort] }) => {
+    requests[index].resolve({ ok, json: async () => data });
     await new Promise(resolve => setImmediate(resolve));
   };
+  return { ui, render, requests, finish };
+}
+
+const protectedPort = {
+  containerPort: 3005, hostPort: 3705, listening: true, url: null, auth: null,
+  requireSignIn: true, openWithoutPassword: false,
+};
+
+test('Ports panel refetches for running state and binding changes and clears rows after a failed refresh', async () => {
+  const { ui, render, requests, finish } = portsPanelFixture();
   render(false);
   await finish(0, true);
   assert.ok(render(false).some(node => node?.type === ui.ItemList));
@@ -394,4 +501,63 @@ test('Ports panel refetches for running state and binding changes and clears row
   const failed = render(true, updated);
   assert.ok(failed.some(node => node?.props?.role === 'alert'));
   assert.ok(!failed.some(node => node?.type === ui.ItemList));
+});
+
+test('Ports panel confirms public access, refreshes after PATCH and keeps errors with the live state', async () => {
+  const { ui, render, requests, finish } = portsPanelFixture();
+  const publicUrl = 'https://atlas-3005.rev4a.example.test';
+  const sibling = { ...protectedPort, containerPort: 3006 };
+  const control = { ...protectedPort, containerPort: 3000, requireSignIn: null };
+  const rowsFrom = tree => tree.find(node => node?.type === ui.ItemList).props.items;
+  const actionsFrom = tree => rowsFrom(tree).map(row => row.action?.props);
+  const modalFrom = tree => tree.find(node => node?.type === ui.ConfirmModal && node.props.confirmLabel === 'Make public').props;
+  const refreshFrom = tree => tree[0].props.children[1].props;
+  const renderPorts = () => render(true);
+  renderPorts();
+  await finish(0, true, { ports: [control, { ...protectedPort, url: publicUrl, auth: 'basic' }, sibling] });
+  const [controlAction, toggle] = actionsFrom(renderPorts());
+  assert.equal(controlAction, undefined);
+  assert.equal(toggle.checked, true);
+  assert.equal(toggle.ariaLabel, 'Requires sign-in for port 3005');
+  toggle.onChange(false);
+  const modal = modalFrom(renderPorts());
+  assert.equal(modal.open, true);
+  assert.equal(modal.title, 'Make port 3005 public?');
+  assert.match(modal.message, /public certificate logs/);
+  assert.equal(requests.length, 1);
+  modal.onConfirm();
+  modal.onConfirm();
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1].method, 'PATCH');
+  assert.deepEqual(JSON.parse(requests[1].body), { containerPort: 3005, requireSignIn: false });
+  const busy = renderPorts();
+  assert.deepEqual(actionsFrom(busy).slice(1).map(({ loading, disabled }) => [loading, disabled]), [[true, true], [false, true]]);
+  assert.equal(refreshFrom(busy).disabled, true);
+  const publicPort = { ...protectedPort, url: publicUrl, auth: 'public', requireSignIn: false };
+  await finish(1, true, { ok: true, ports: null });
+  assert.equal(requests.length, 3);
+  assert.equal(requests[2].method, undefined);
+  assert.ok(!renderPorts().some(node => node?.props?.role === 'alert'));
+  await finish(2, true, { ports: [control, publicPort, sibling] });
+  const publicTree = renderPorts();
+  const pill = rowsFrom(publicTree)[1].content.props.children.find(node => node?.props?.children === 'Public');
+  assert.equal(pill.type, ui.Pill);
+  assert.equal(pill.props.tone, 'warning');
+  actionsFrom(publicTree)[1].onChange(true);
+  assert.equal(modalFrom(renderPorts()).open, false);
+  assert.deepEqual(JSON.parse(requests[3].body), { containerPort: 3005, requireSignIn: true });
+  await finish(3, false, { error: 'Rev4a must restart before routes can change' });
+  assert.equal(requests.length, 5);
+  assert.equal(requests[4].method, undefined);
+  await finish(4, true, { ports: [control, { ...publicPort, requireSignIn: true }, sibling] });
+  const failed = renderPorts();
+  assert.equal(failed.find(node => node?.props?.role === 'alert').props.children, 'Rev4a must restart before routes can change');
+  assert.equal(actionsFrom(failed)[1].checked, true);
+  assert.equal(actionsFrom(failed)[1].disabled, false);
+  const noticesFrom = tree => [...rowsFrom(tree)[1].content.props.children]
+    .filter(node => node?.props?.className === 'agent-port-notice').map(node => node.props.children);
+  assert.deepEqual(noticesFrom(failed), ['Not applied yet. Refresh in a moment.']);
+  render(false);
+  await finish(5, true, { ports: [control, protectedPort, sibling] });
+  assert.deepEqual(noticesFrom(render(false)), ['Applies when the agent is running']);
 });
