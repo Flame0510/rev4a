@@ -58,14 +58,21 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
   try {
     const result = await updateDomainPortSignIn({
       dataDir: REV4A_DATA, agentId: id, containerPort: body.containerPort, requireSignIn: body.requireSignIn,
-      agentExists: async () => {
+      // Only an open needs the agent: a close must be recorded even while Docker is unreachable,
+      // so the daemon cannot keep a public route alive once Docker answers again.
+      agentExists: body.requireSignIn ? undefined : async () => {
         const signal = AbortSignal.any([request.signal, AbortSignal.timeout(5_000)]);
         return Boolean(await findAgentContainer(id, (method, path) => dockerRequestJson(method, path, 0, signal)));
       },
     });
     if (!result) return missingAgent(id);
+    if (result.paused) {
+      const error = body.requireSignIn
+        ? 'Sign-in is saved but Caddy sync is paused until Rev4a restarts; the port may stay public until then.'
+        : 'Sign-in was restored but Caddy sync is paused until Rev4a restarts; the port may be public until then.';
+      return NextResponse.json({ error }, { status: 409 });
+    }
     if (!result.ok) return NextResponse.json({ error: result.error }, { status: result.restoreFailed ? 500 : 502 });
-    if (result.paused) return NextResponse.json({ error: 'Rev4a must restart before routes can change' }, { status: 409 });
   } catch (e) {
     return NextResponse.json({ error: `Could not change dev port sign-in: ${(e as Error).message}` }, { status: 503 });
   }

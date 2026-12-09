@@ -149,7 +149,7 @@ function portsFixture({ file = render(), settings = env, activeBindings = bindin
     '@/lib/domain-public-ports': storage,
     '@/lib/rev4a-paths': { REV4A_DATA: '/fixture' },
     '@/lib/caddy': { async updateDomainPortSignIn({ agentExists, ...update }) {
-      if (!await agentExists()) return null;
+      if (agentExists && !await agentExists()) return null;
       updates.push(update);
       return syncResult;
     } },
@@ -203,7 +203,7 @@ test('Ports uses the active binding for managed routes and exposes only the requ
   assert.deepEqual(await result.json(), { ports: [
     { containerPort: 3000, hostPort: 3700, listening: true, url: 'https://atlas.rev4a.example.test', auth: null, requireSignIn: null, openWithoutPassword: false },
     { containerPort: 3005, hostPort: 3705, listening: true, url: 'https://atlas-3005.rev4a.example.test', auth: 'basic', requireSignIn: true, openWithoutPassword: false },
-    { containerPort: 3006, hostPort: 3706, listening: false, url: null, auth: null, requireSignIn: true, openWithoutPassword: false },
+    { containerPort: 3006, hostPort: 3706, listening: false, url: null, auth: null, requireSignIn: true, openWithoutPassword: true },
   ] });
   assert.equal(calls.length, 1);
   assert.equal(calls[0].program, 'docker');
@@ -282,12 +282,26 @@ test('PATCH validates auth, mode, body and agent, then maps the sync result to t
       'The change was saved but is not live yet. Refresh in a moment.'],
     [{ ok: false, restoreFailed: true, error: 'The port may become public on the next sync. Turn the Requires sign-in switch on again.' },
       500, 'The port may become public on the next sync. Turn the Requires sign-in switch on again.'],
-    [{ ok: true, paused: true }, 409, 'Rev4a must restart before routes can change'],
+    [{ ok: true, paused: true }, 409,
+      'Sign-in was restored but Caddy sync is paused until Rev4a restarts; the port may be public until then.'],
   ]) {
     const result = await portsFixture({ syncResult }).patch(body);
     assert.equal(result.status, status);
     assert.deepEqual(await result.json(), { error });
   }
+  const close = JSON.stringify({ containerPort: 3005, requireSignIn: true });
+  const alreadySaved = portsFixture({ file: render(saved) });
+  assert.equal((await alreadySaved.patch(close)).status, 200);
+  assert.deepEqual(alreadySaved.updates, [{ dataDir: '/fixture', agentId: 'atlas-id', containerPort: 3005, requireSignIn: true }]);
+  // A close is recorded without asking Docker for the agent (Docker may be unreachable).
+  const closeWithoutDocker = portsFixture({ agentExists: false });
+  assert.equal((await closeWithoutDocker.patch(close)).status, 200);
+  assert.deepEqual(closeWithoutDocker.updates, [{ dataDir: '/fixture', agentId: 'atlas-id', containerPort: 3005, requireSignIn: true }]);
+  const pausedClose = await portsFixture({ syncResult: { ok: true, paused: true } }).patch(close);
+  assert.equal(pausedClose.status, 409);
+  assert.deepEqual(await pausedClose.json(), {
+    error: 'Sign-in is saved but Caddy sync is paused until Rev4a restarts; the port may stay public until then.',
+  });
 });
 
 test('PATCH still reports success when reading the applied port rows fails or times out', async () => {
@@ -546,18 +560,40 @@ test('Ports panel confirms public access, refreshes after PATCH and keeps errors
   actionsFrom(publicTree)[1].onChange(true);
   assert.equal(modalFrom(renderPorts()).open, false);
   assert.deepEqual(JSON.parse(requests[3].body), { containerPort: 3005, requireSignIn: true });
-  await finish(3, false, { error: 'Rev4a must restart before routes can change' });
+  const paused = 'Sign-in is saved but Caddy sync is paused until Rev4a restarts; the port may stay public until then.';
+  await finish(3, false, { error: paused });
   assert.equal(requests.length, 5);
   assert.equal(requests[4].method, undefined);
   await finish(4, true, { ports: [control, { ...publicPort, requireSignIn: true }, sibling] });
   const failed = renderPorts();
-  assert.equal(failed.find(node => node?.props?.role === 'alert').props.children, 'Rev4a must restart before routes can change');
+  assert.equal(failed.find(node => node?.props?.role === 'alert').props.children, paused);
   assert.equal(actionsFrom(failed)[1].checked, true);
   assert.equal(actionsFrom(failed)[1].disabled, false);
   const noticesFrom = tree => [...rowsFrom(tree)[1].content.props.children]
     .filter(node => node?.props?.className === 'agent-port-notice').map(node => node.props.children);
   assert.deepEqual(noticesFrom(failed), ['Not applied yet. Refresh in a moment.']);
+  const retryFrom = tree => rowsFrom(tree)[1].content.props.children.find(node => node?.type === ui.Button)?.props;
+  const retry = retryFrom(failed);
+  assert.equal(retry.children, 'Retry sign-in');
+  assert.equal(retry.disabled, false);
+  retry.onClick();
+  retry.onClick();
+  assert.equal(requests.length, 6);
+  assert.equal(requests[5].method, 'PATCH');
+  assert.deepEqual(JSON.parse(requests[5].body), { containerPort: 3005, requireSignIn: true });
+  const retrying = renderPorts();
+  assert.equal(retryFrom(retrying).children, 'Retrying…');
+  assert.equal(retryFrom(retrying).loading, true);
+  assert.equal(retryFrom(retrying).disabled, true);
+  assert.equal(refreshFrom(retrying).disabled, true);
+  assert.deepEqual(actionsFrom(retrying).slice(1).map(({ loading, disabled }) => [loading, disabled]), [[false, true], [false, true]]);
+  assert.equal(modalFrom(retrying).open, false);
+  const applied = { ...publicPort, requireSignIn: true, auth: 'basic' };
+  await finish(5, true, { ports: [control, applied, sibling] });
+  await finish(6, true, { ports: [control, applied, sibling] });
+  assert.equal(retryFrom(renderPorts()), undefined);
   render(false);
-  await finish(5, true, { ports: [control, protectedPort, sibling] });
+  await finish(7, true, { ports: [control, protectedPort, sibling] });
   assert.deepEqual(noticesFrom(render(false)), ['Applies when the agent is running']);
+  assert.equal(retryFrom(render(false)), undefined);
 });

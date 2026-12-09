@@ -110,7 +110,8 @@ On Linux, hosts on the same network segment could route to the Docker bridge gat
    For a stopped agent with wide bindings, choose **Move and start** when you next start it.
 4. Open the dashboard at `https://rev4a.example.com`. For an agent named Atlas, use `https://atlas.rev4a.example.com` for its Control UI and
    `https://atlas-3001.rev4a.example.com` for its published container port 3001. Control UI uses the existing OpenClaw token and device pairing.
-   Sign in to dev ports as `rev4a` with the password in `<REV4A_DATA_DIR>/domain-auth.json`. This is a private file (0600).
+   Dev ports require sign-in unless you switch them to public in the agent's **Ports** section.
+   Sign in as `rev4a` with the password in `<REV4A_DATA_DIR>/domain-auth.json`. This is a private file (0600).
 
 Setup installs Caddy from its official apt repository if needed, backs up the main Caddyfile, comments out an existing dashboard site,
 and adds the Rev4a import and the global certificate permission callback. Setup and Caddy sync require `flock` from util-linux.

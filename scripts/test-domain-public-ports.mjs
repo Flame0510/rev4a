@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -60,17 +61,42 @@ test('public port preferences fail closed and filter values to integer dev ports
   assert.deepEqual(await read(), new Map());
   for (const malformed of ['{', '{"version":2,"public":{"atlas":[3001]}}', '{"version":1,"public":[]}',
     '{"version":1,"public":{"atlas":[3001],"other":"3002"}}']) {
-    await fs.writeFile(f.file, malformed);
+    await fs.writeFile(f.file, malformed, { mode: 0o600 });
     assert.deepEqual(await read(), new Map());
   }
   assert.equal(warnings.length, 1);
-  const unreadable = { readFile: async () => { throw Object.assign(new Error('Unreadable'), { code: 'EACCES' }); } };
+  const unreadable = { lstat: fs.lstat, readFile: async () => { throw Object.assign(new Error('Unreadable'), { code: 'EACCES' }); } };
   assert.deepEqual(await readDomainPublicPorts(f.dataDir, unreadable), new Map());
   await fs.writeFile(f.file, JSON.stringify({
     version: 1, public: { atlas: [3000, 3001, 3009, 3009, 3010, '3002', 3002.5, null], other: [99] },
   }));
   assert.deepEqual(await read(), new Map([['atlas', new Set([3001, 3009])]]));
   await assert.rejects(f.set('atlas', 3000, false), /Invalid dev port sign-in setting/);
+});
+
+test('public port preferences reject unsafe file types and modes before reading', async t => {
+  for (const kind of ['FIFO', 'group-writable file', 'other-writable file', 'symlink']) {
+    const f = await fixture(t);
+    if (kind === 'FIFO') {
+      execFileSync('mkfifo', [f.file]);
+    } else if (kind === 'symlink') {
+      const target = join(f.dataDir, 'target');
+      await fs.writeFile(target, '{"version":1,"public":{"atlas":[3001]}}', { mode: 0o600 });
+      await fs.symlink(target, f.file);
+    } else {
+      await fs.writeFile(f.file, '{"version":1,"public":{"atlas":[3001]}}');
+      await fs.chmod(f.file, kind === 'group-writable file' ? 0o620 : 0o602);
+    }
+    let reads = 0;
+    const io = { lstat: fs.lstat, readFile: () => { reads++; throw new Error('Rejected read'); } };
+    const warnings = [];
+    for (let attempt = 0; attempt < 2; attempt++) {
+      assert.deepEqual(await readDomainPublicPorts(f.dataDir, io, warning => warnings.push(warning)), new Map(), kind);
+    }
+    assert.equal(reads, 0, kind);
+    assert.equal(warnings.length, 1, kind);
+    assert.match(warnings[0], /Ignoring malformed domain-public-ports\.json/);
+  }
 });
 
 test('settings use stable agent IDs, atomic mode 0600 writes and the Caddy lock', async t => {
@@ -107,6 +133,9 @@ test('settings use stable agent IDs, atomic mode 0600 writes and the Caddy lock'
   assert.deepEqual(await f.read(), new Map([['beacon-id', new Set([3002])]]));
 });
 
+const OPEN_FAILED = 'Could not make this port public: Caddy could not apply the change. Sign-in stays on.';
+const OPEN_UNCONFIRMED = 'Could not make this port public, and Caddy could not confirm that sign-in is back on. The port may be public: use Retry sign-in in the Ports section, or check Caddy.';
+
 test('failed and paused sync keep sign-in saved for both closing and opening requests', async t => {
   for (const result of [{ ok: false, error: 'Reload failed' }, { ok: true, paused: true }]) {
     for (const requireSignIn of [true, false]) {
@@ -121,9 +150,9 @@ test('failed and paused sync keep sign-in saved for both closing and opening req
         observed.push((await f.read()).get('atlas-id').has(3001));
         return observed.length === 1 ? result : { ok: true };
       } });
-      assert.deepEqual(response, result);
+      assert.deepEqual(response, requireSignIn && !result.paused ? { ok: true } : result.paused ? result : { ...result, error: OPEN_FAILED });
       assert.deepEqual(await f.read(), new Map([['atlas-id', new Set([3003])]]));
-      assert.deepEqual(observed, requireSignIn || result.paused ? [!requireSignIn] : [true, false]);
+      assert.deepEqual(observed, result.paused ? [!requireSignIn] : [!requireSignIn, false]);
     }
   }
 });
@@ -147,7 +176,7 @@ test('a failed open retries the restoring write and reports a repeated failure o
     assert.equal(writes, 3);
     assert.equal(result.ok, false);
     if (failedWrites === 1) {
-      assert.equal(result.error, 'Reload failed');
+      assert.equal(result.error, OPEN_UNCONFIRMED);
       assert.deepEqual(await f.read(), new Map());
       assert.deepEqual(errors, []);
     } else {
@@ -175,9 +204,13 @@ test('a failed reconciliation sync warns after restoring sign-in', async t => {
       },
       log: { warn: message => warnings.push(message) },
     });
-    assert.equal(result.error, 'Reload failed');
+    assert.equal(result.error, OPEN_UNCONFIRMED);
     assert.equal(syncs, 2);
-    assert.deepEqual(warnings, ['[domain] Could not reapply sign-in for agent atlas-id port 3001: Reconciliation failed.']);
+    assert.deepEqual(warnings, [
+      '[domain] Could not reapply sign-in for agent atlas-id port 3001: Reconciliation failed.',
+      // Caddy output stays in the server log, never in the response.
+      '[domain] Could not make agent atlas-id port 3001 public: Reload failed',
+    ]);
   }
 });
 
@@ -203,6 +236,6 @@ test('overlapping dashboard changes settle in order across sync and rollback', a
   } });
   assert.equal(secondSynced, false);
   complete.resolve();
-  assert.deepEqual(await Promise.all([first, second]), [{ ok: false }, { ok: true }]);
+  assert.deepEqual(await Promise.all([first, second]), [{ ok: false, error: OPEN_FAILED }, { ok: true }]);
   assert.deepEqual(await f.read(), new Map([['atlas-id', new Set([3001])]]));
 });

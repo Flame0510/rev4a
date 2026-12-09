@@ -288,8 +288,8 @@ The central container, running the Next.js dashboard + orchestration API.
   helper has finished, never while the archive is written. On success the older
   `prerecreate` archives are pruned to the newest two. The same `recreateAgentContainer()`
   serves the edit route (`PATCH` → 202, no backup), Update and Rollback.
-  Before removing the old container, it uses a bounded `docker cp` to read that agent's
-  `/root/.agent-token`. A valid token from the file aligns `OPENCLAW_GATEWAY_TOKEN` with
+  Before removing the old container, it reads that agent's `/root/.agent-token` with a
+  5 s `docker cp` timeout and a 6 s deadline for the read. A valid token from the file aligns `OPENCLAW_GATEWAY_TOKEN` with
   the token the entrypoint uses. A missing, invalid or unreadable file keeps the copied
   value. Explicit `opts.env` overrides are applied last. The token is passed to Docker
   through the environment.
@@ -1262,14 +1262,23 @@ without credential content.
 `domain-public-ports.json` in the Rev4a data directory records exceptions as
 `{ "version": 1, "public": { "<agentId>": [3001, 3005] } }`. It is written atomically with mode 0600
 under the managed Caddyfile directory lock. Missing, unreadable or malformed settings default to protected
-ports. Keys are stable Docker `AGENT_ID` values and values are TCP container ports 3001–3009, so the preference
+ports. Rev4a checks the file type and mode before reading it. Non-regular files and files writable by the group
+or others are treated as malformed and logged once. An otherwise valid file retains valid port entries when
+individual port values are invalid. Keys are stable Docker `AGENT_ID` values and values are TCP container ports 3001–3009, so the preference
 survives container replacement, rename, host-port edits, stop and start, and restore. Sync keeps preferences for
 temporarily absent agents. Agent deletion waits up to five seconds for preference cleanup. Cleanup can finish in the background.
+Create does not clear entries: new agent IDs are random (`agent_<8 hex>`). A container started outside Create
+with the ID of a deleted agent whose cleanup failed would inherit its public ports (card SEC-43).
 Public dev handles omit `basic_auth`. Every dev handle strips `Authorization` before proxying so cached
 credentials stay out of agent requests. Every agent handle still strips `X-Forwarded-*`.
 The Ports endpoint reads dev auth from the applied managed block and reports the saved preference separately.
-After saving a change and syncing, PATCH checks the confirmed route's auth and retries sync once if it cannot confirm
-the change. A close keeps sign-in saved even if sync fails. A failed open restores sign-in and reconciles the route.
+After saving a change and syncing, PATCH checks the confirmed route's auth and retries once when a successful
+sync cannot confirm the change. A close also retries once on a sync failure. It keeps sign-in saved if the retry
+fails, and the panel offers **Retry sign-in** on a running agent while the live route is not confirmed as
+Basic auth (public, or unknown when Caddy could not confirm its rollback). A failed open answers a fixed
+message ("Could not make this port public: Caddy could not apply the change. Sign-in stays on."), or says the
+port may be public when the sync that reapplies sign-in fails too; Caddy's own output goes to the server log only.
+A close is saved without asking Docker for the agent, so it is recorded while Docker is unreachable.
 
 Remote access reads Domain status from the running and saved settings, the local Caddy
 configuration, and host interfaces. The Caddy binary check runs only `caddy version`.
@@ -1282,8 +1291,10 @@ username and password from the protected file. It never invokes sync. Setup stay
 The dashboard requests sync on startup and after create, start, stop, restart, Recreate, Update (including rollback), Edit, Restore or
 Delete. Delete waits up to 20 seconds for sync after removing the container. The daemon repeats sync every five minutes to detect
 changes made outside the dashboard. The processes share an advisory lock on the generated file’s directory.
-The dev-port sign-in endpoint releases this lock after saving the preference, then invokes sync. It restores the
-previous preference under the lock if sync fails or is paused pending restart.
+The dev-port sign-in endpoint releases this lock after saving the preference, then invokes sync. A failed open
+restores sign-in under the lock and requests another sync to reconcile any public route the daemon applied in the
+meantime. While sync is paused, Caddy's configuration stays as it is. A paused open restores the saved sign-in
+requirement, and a paused close keeps it saved. Both warn that the port can stay public until Rev4a restarts.
 Changed content is renamed atomically into place and validated through the main Caddyfile. Sync checks for an explicit or matching
 glob import and saves any new dev-port credential before reloading. When a reload fails, sync restores the previous managed
 content and setup also restores the main Caddyfile before attempting one rollback reload. A confirmed rollback clears any
@@ -1387,10 +1398,15 @@ strings — and writes `container_metrics` into `metrics.db` (schema in `docs/de
 - **Names:** an agent's `AGENT_NAME` (read once per container id from its inspect), else the
   container's name. Every running container is sampled — agents, and the rest as "container".
 - **Docker's disk:** the daemon calls `/system/df` for build cache, images, containers and
-  volumes, sequentially in that order. Volumes and the first request get up to 5 min (an older engine ignores the
-  type and measures everything on that first request; the daemon then uses that answer alone);
-  images and containers have 60 s. A malformed part fails the whole pass, so it never replaces a
-  good reading. The first pass starts 25 s after daemon startup. After a successful
+  volumes, sequentially in that order. Socket inactivity limits are 5 min for volumes and the
+  first request and 60 s for images and containers. An older engine (API < 1.42) can ignore the filter. Only
+  when the first answer carries a non-empty `Images`, `Containers` or `Volumes` list does the daemon
+  validate and use it as the full answer alone (Docker 23–28 send the other categories as `null` in a
+  filtered answer, Docker 29 leaves them out; neither is a full answer). Each collection must be `null` or an array of plain
+  objects. Volumes need a non-empty name, containers a `Names` array, and images and build cache
+  a finite, non-negative `Size`. A malformed part fails the whole pass and preserves the previous
+  reading. “Measured at” is the start of the pass. Orphan volumes created at or after the pass start
+  (seconds precision) display an unknown size. The first pass starts 25 s after daemon startup. After a successful
   pass, the daemon waits 20 times the measuring time, bounded to 10–60 min. A failed pass
   keeps the previous reading and retries after 30 min.
 - The shares need Docker's own cores and memory (`/info`, re-read every 10 min): on Docker

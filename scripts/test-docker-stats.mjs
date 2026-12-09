@@ -327,21 +327,43 @@ await test('readStorageParts: a request error stops the pass at that part', asyn
 });
 
 await test('readStorageParts: an older engine returns the full df in one call', async () => {
+  for (const answer of [fullStorage, { ...fullStorage, Volumes: null }]) {
+    const calls = [];
+    const result = await S.readStorageParts(async (...args) => {
+      calls.push(args);
+      return answer;
+    });
+    assert.deepEqual(calls, [['GET', storageParts[0][0], 300_000]]);
+    assert.equal(result.ok, true);
+    assert.deepEqual(result.df, S.parseStorage(answer));
+    assert.deepEqual(result.durationsMs, { buildCache: 0, images: 0, containers: 0, volumes: result.durationsMs.volumes });
+    assert.ok(result.durationsMs.volumes >= 0 && result.durationsMs.volumes <= result.totalMs);
+  }
+});
+
+await test('readStorageParts: Docker 23-28 null categories in a filtered answer are not a full df', async () => {
+  // Docker 23-28 keep the other categories in a filtered answer, as null (Docker 29 leaves them out).
+  const filtered = { LayersSize: 0, Images: null, Containers: null, Volumes: null, BuildCache: storageParts[0][2].BuildCache };
   const calls = [];
-  const result = await S.readStorageParts(async (...args) => {
-    calls.push(args);
-    return fullStorage;
+  const result = await S.readStorageParts(async (method, path, timeout) => {
+    calls.push(path);
+    return path === storageParts[0][0] ? filtered : storageParts.find(([p]) => p === path)[2];
   });
-  assert.deepEqual(calls, [['GET', storageParts[0][0], 300_000]]);
+  assert.deepEqual(calls, storageParts.map(([path]) => path));
   assert.equal(result.ok, true);
-  assert.deepEqual(result.df, S.parseStorage(fullStorage));
-  assert.deepEqual(result.durationsMs, { buildCache: 0, images: 0, containers: 0, volumes: result.durationsMs.volumes });
-  assert.ok(result.durationsMs.volumes >= 0 && result.durationsMs.volumes <= result.totalMs);
+  assert.ok(result.df.volumes.length > 0, 'the volume part is still read');
 });
 
 await test('readStorageParts: a malformed part fails at that part and stops the pass', async () => {
   for (const [bad, failedPart, callsMade] of [
     [{ Images: [null], LayersSize: 0 }, 'images', 2],
+    [{ Images: [{}], LayersSize: 0 }, 'images', 2],
+    [{ Images: [{ Size: '100' }], LayersSize: 0 }, 'images', 2],
+    [{ Containers: [[]] }, 'containers', 3],
+    [{ Containers: [{}] }, 'containers', 3],
+    [{ BuildCache: [{}] }, 'build cache', 1],
+    [{ BuildCache: [{ Size: Infinity }] }, 'build cache', 1],
+    [{ BuildCache: [{ Size: -1 }] }, 'build cache', 1],
     [{ Volumes: [null, {}, false] }, 'volumes', 4],
     [{ Volumes: [{ UsageData: { Size: 1 } }] }, 'volumes', 4],
   ]) {

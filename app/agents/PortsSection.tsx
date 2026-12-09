@@ -7,7 +7,7 @@ import type { PortBindings } from '@/lib/agent-ports';
 import type { AgentPortStatus } from '@/lib/agent-ports-status';
 import { OpenControlUiButton, type GatewayState } from './BrowserAccessSection';
 
-type PortAction = 'refresh' | `toggle:${number}`;
+type PortAction = 'refresh' | `toggle:${number}` | `retry:${number}`;
 
 export default function PortsSection({ agentId, bindings, running, gateway, blocksOpen, modelMissing = false }: {
   agentId: string;
@@ -71,12 +71,12 @@ export default function PortsSection({ agentId, bindings, running, gateway, bloc
     return () => abortRef.current?.abort();
   }, [refresh, running, bindingsKey]);
 
-  async function changeSignIn(containerPort: number, requireSignIn: boolean) {
+  async function changeSignIn(containerPort: number, requireSignIn: boolean, source: 'toggle' | 'retry' = 'toggle') {
     if (busyRef.current) return;
     abortRef.current?.abort();
     const controller = new AbortController();
     mutationRef.current = controller;
-    const action = `toggle:${containerPort}` as const;
+    const action = `${source}:${containerPort}` as const;
     busyRef.current = action;
     setBusyAction(action);
     setConfirmPort(null);
@@ -122,6 +122,7 @@ export default function PortsSection({ agentId, bindings, running, gateway, bloc
         const hostIp = bindings?.[`${containerPort}/tcp`]?.find((binding) => Number(binding?.HostPort) === hostPort)?.HostIp;
         const controlUi = containerPort === 3000;
         const canChangeSignIn = !controlUi && typeof requireSignIn === 'boolean';
+        const retrying = busyAction === `retry:${containerPort}`;
         const publicUrl = url?.startsWith('https://') ? url : undefined;
         // Plain HTTP carries the dashboard cookie to a dev server on the same host.
         const warnBeforeOpening = url?.startsWith('http://') && window.location.protocol === 'http:';
@@ -140,6 +141,13 @@ export default function PortsSection({ agentId, bindings, running, gateway, bloc
             {auth === 'public' && <Pill tone="warning">Public</Pill>}
             {canChangeSignIn && auth !== (requireSignIn ? 'basic' : 'public') &&
               <span className="agent-port-notice">{running ? 'Not applied yet. Refresh in a moment.' : 'Applies when the agent is running'}</span>}
+            {/* Also when the live state is unknown (auth null): Caddy may not have confirmed its rollback. */}
+            {canChangeSignIn && requireSignIn && auth !== 'basic' && running && (
+              <Button type="button" variant="secondary" size="sm" loading={retrying} disabled={busy}
+                onClick={() => void changeSignIn(containerPort, true, 'retry')}>
+                {retrying ? 'Retrying…' : 'Retry sign-in'}
+              </Button>
+            )}
             {openWithoutPassword && <span className="agent-port-notice">Open to anyone who can reach this address — no password.</span>}
             {running && !url && <code>{controlUiTunnelCommand(String(hostPort), window.location.hostname, hostIp)}</code>}
           </>,
