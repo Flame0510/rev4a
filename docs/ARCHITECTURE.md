@@ -1211,8 +1211,12 @@ networks:
 
 The operator Caddyfile imports `REV4A_CADDY_FILE`. Rev4a synchronizes only the generated import, so a Debian Caddy service reload
 from its main file retains all routes. The root setup command is the one operation that edits `REV4A_CADDY_MAIN`.
-It backs up the original, adopts the dashboard site as comments, and installs the global on-demand TLS permission callback.
-The three domain settings are managed on the host. Domain setup and Caddy sync require `flock` from util-linux. Setup and Config share a lock
+Before taking the directory lock or writing setup files, it adapts the current main Caddyfile and checks that its admin
+endpoint answers `GET /config/`. A missing main file uses `localhost:2019`. A disabled or unreachable endpoint blocks setup.
+If adaptation fails (a configuration error or oversized output), setup also refuses before any write. A fresh apt install precedes this check.
+If the main file changes after the check, setup asks the operator to retry before writing.
+Setup then backs up the original, adopts the dashboard site as comments, and installs the global on-demand TLS permission callback.
+Domain settings are managed on the host. Domain setup and Caddy sync require `flock` from util-linux. Setup and Config share a lock
 for `.env` edits on Linux. Config can save with a warning if `flock` is missing. When setup rolls back its environment changes,
 it restores only the settings that still have their setup values. If the main Caddyfile was edited after setup wrote it,
 setup keeps the current file and reports the edit.
