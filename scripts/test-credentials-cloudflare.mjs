@@ -1341,8 +1341,20 @@ test('Reconnect flags the previous grant before revocation and preserves the war
   assert.equal(await oauth.disconnectCloudflareLocked(id), oauth.CLOUDFLARE_REVOKE_WARNING, 'an OK for the newer grant does not confirm the earlier revocation');
 });
 
-test('unsaved refresh grants require reconnect and keep any unconfirmed revocation visible', async () => {
-  for (const allWritesFail of [false, true]) {
+function assertUnsavedRevocationWarning(warn, id, fixtureValues) {
+  assert.equal(warn.mock.callCount(), 1);
+  const [line] = warn.mock.calls[0].arguments;
+  assert.equal(warn.mock.calls[0].arguments.length, 1);
+  assert.ok(typeof line === 'string' && fixtureValues.every((value) => !line.includes(value)), 'Warning omits OAuth fixture values');
+  assert.ok(line === `[credentials] Cloudflare profile ${id}: Rev4a could not save that a grant still needs revoking and Cloudflare did not confirm the revocation. Revoke "Cloudflare MCP Server" under My Profile → Access Management → Connected Applications in Cloudflare.`,
+    'Warning gives the profile ID and manual revocation instructions');
+}
+
+test('unsaved refresh grants require reconnect and keep any unconfirmed revocation visible', async (t) => {
+  const warn = t.mock.method(console, 'warn', () => {});
+  const replacementRefresh = 'replacement-refresh';
+  for (const [allWritesFail, revokeStatus] of [[false, 503], [true, 200], [true, 503]]) {
+    warn.mock.resetCalls();
     const id = profile();
     seedConnected(id, { expiresAt: 0 });
     let saves = 0;
@@ -1357,20 +1369,72 @@ test('unsaved refresh grants require reconnect and keep any unconfirmed revocati
     };
     try {
       const fetcher = mockFetch((_url, opts) => {
-        if (form(opts).grant_type) return pair(rotated, 'replacement-refresh');
+        if (form(opts).grant_type) return pair(rotated, replacementRefresh);
         revoking = true;
         if (!allWritesFail) assert.equal(vault.getSecret(id).revokePending, true);
-        return new Response(null, { status: 503 });
+        return new Response(null, { status: revokeStatus });
       });
       await assert.rejects(oauth.getCloudflareAccessToken(id, { fetcher }), { status: allWritesFail ? 502 : 409 });
       assert.equal(revoking, true);
       const result = await (await status(req('GET'), params(id))).json();
       assert.equal(result.state, 'needs-reconnect');
-      assert.equal(result.revokeWarning, oauth.CLOUDFLARE_REVOKE_WARNING);
-      if (!allWritesFail) assert.equal(vault.getSecret(id).revokePending, true);
+      assert.equal(result.revokeWarning, revokeStatus === 503 ? oauth.CLOUDFLARE_REVOKE_WARNING : undefined);
+      assert.equal(!!vault.getSecret(id).revokePending, !allWritesFail);
       await assert.rejects(oauth.getCloudflareAccessToken(id), { status: 409 });
+      if (allWritesFail && revokeStatus === 503) {
+        assertUnsavedRevocationWarning(warn, id, [access, refresh, rotated, replacementRefresh, 'old-client']);
+      } else {
+        assert.equal(warn.mock.callCount(), 0);
+      }
     } finally { Database.prototype.prepare = prepare; }
   }
+});
+
+test('an unsaved sign-in grant warns once when Cloudflare does not confirm revocation', async (t) => {
+  const id = profile();
+  const { authorizeUrl } = await oauth.beginCloudflareSignIn(id, new URL(loopback), mockFetch(registerClient));
+  const reply = cb(authorizeUrl);
+  const { clientId, verifier } = payload(id).pending;
+  const warn = t.mock.method(console, 'warn', () => {});
+  const prepare = Database.prototype.prepare;
+  Database.prototype.prepare = function (sql) {
+    if (sql === 'UPDATE credential_secrets SET payload = ? WHERE profile_id = ?') {
+      return { run() { throw new Error('Fixture write failure'); } };
+    }
+    return prepare.call(this, sql);
+  };
+  try {
+    let revoking = false;
+    const fetcher = mockFetch((_url, opts) => {
+      if (form(opts).grant_type) return pair();
+      revoking = true;
+      return new Response(null, { status: 503 });
+    });
+    await assert.rejects(oauth.finishCloudflareSignIn(id, reply.href, fetcher), { message: 'Fixture write failure' });
+    assert.equal(revoking, true);
+    assert.equal(vault.cloudflareRevokePending(id), false);
+    assertUnsavedRevocationWarning(warn, id, [access, refresh, code, clientId, verifier, reply.searchParams.get('state')]);
+  } finally { Database.prototype.prepare = prepare; }
+});
+
+test('a profile deleted during the sign-in exchange still gets the manual revocation warning', async (t) => {
+  const id = profile();
+  const { authorizeUrl } = await oauth.beginCloudflareSignIn(id, new URL(loopback), mockFetch(registerClient));
+  const reply = cb(authorizeUrl);
+  const warn = t.mock.method(console, 'warn', () => {});
+  let revoking = false;
+  const fetcher = mockFetch((_url, opts) => {
+    if (form(opts).grant_type) {
+      const db = new Database(process.env.REV4A_CREDENTIALS_DB);
+      try { db.prepare('DELETE FROM credential_secrets WHERE profile_id = ?').run(id); } finally { db.close(); }
+      return pair();
+    }
+    revoking = true;
+    return new Response(null, { status: 503 });
+  });
+  await assert.rejects(oauth.finishCloudflareSignIn(id, reply.href, fetcher));
+  assert.equal(revoking, true);
+  assertUnsavedRevocationWarning(warn, id, [access, refresh, code]);
 });
 
 test('a different 32-byte key cannot split the vault and a readable broad mode is tightened', () => {
