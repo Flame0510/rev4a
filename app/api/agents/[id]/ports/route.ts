@@ -64,8 +64,13 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
       },
     });
     if (!result) return missingAgent(id);
+    if (result.paused) {
+      const error = body.requireSignIn
+        ? 'Sign-in is saved but Caddy sync is paused until Rev4a restarts; the port may stay public until then.'
+        : 'Sign-in was restored but Caddy sync is paused until Rev4a restarts; the port may be public until then.';
+      return NextResponse.json({ error }, { status: 409 });
+    }
     if (!result.ok) return NextResponse.json({ error: result.error }, { status: result.restoreFailed ? 500 : 502 });
-    if (result.paused) return NextResponse.json({ error: 'Rev4a must restart before routes can change' }, { status: 409 });
   } catch (e) {
     return NextResponse.json({ error: `Could not change dev port sign-in: ${(e as Error).message}` }, { status: 503 });
   }

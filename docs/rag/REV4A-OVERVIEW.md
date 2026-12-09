@@ -323,7 +323,9 @@ the operator to try again in a moment. The agent panel's **Ports** list shows TC
 their listening status and links. Open the panel or press **Refresh** to sample again. Protected dev ports
 use the username `rev4a` and point to Remote access for the password. To share a dev port publicly in
 Domain mode, turn off **Requires sign-in** for that port and confirm. Turn the switch back on to restore
-Basic auth. Outside Domain mode, publishes on non-loopback addresses carry a warning that anyone who
+Basic auth. If the running port still shows **Public** with **Requires sign-in** on, select **Retry sign-in**.
+If Caddy sync is paused, the port may stay public until Rev4a restarts. Outside Domain mode, publishes on
+non-loopback addresses carry a warning that anyone who
 can reach the address can open the port without a password. Dev servers bind to
 `0.0.0.0` inside the container and allow the operator's domain in their Host header checks.
 

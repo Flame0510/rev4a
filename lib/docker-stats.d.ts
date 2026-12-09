@@ -92,7 +92,7 @@ export function parseStorage(df: unknown): ParsedStorage | null;
 
 export type StorageReadResult =
   | { ok: true; df: ParsedStorage; durationsMs: { buildCache: number; images: number; containers: number; volumes: number }; totalMs: number }
-  | { ok: false; part: 'build cache' | 'images' | 'containers' | 'volumes'; error: string; totalMs: number };
+  | { ok: false; part: 'build cache' | 'images' | 'containers' | 'volumes' | 'full df' | 'parsing'; error: string; totalMs: number };
 
 export function readStorageParts(
   request: (method: string, path: string, timeoutMs: number) => Promise<unknown>,

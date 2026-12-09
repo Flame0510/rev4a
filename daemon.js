@@ -659,11 +659,12 @@ async function collectDockerStorage() {
   if (!metrics || storageRunning) return;
   storageRunning = true;
   try {
+    // Let size readers reject volumes with a creation timestamp after the pass started.
+    const ts = Math.floor(Date.now() / 1000);
     const result = await dockerStats.readStorageParts(dockerRequestJson);
     // The last reading stays in the table: a failed one records nothing.
     if (!result.ok) return result;
     const { df } = result;
-    const ts = Math.floor(Date.now() / 1000);
     const mb = (bytes) => (bytes === null ? null : Math.round(bytes / dockerStats.MB));
     metrics.db.transaction(() => {
       for (const v of df.volumes) {

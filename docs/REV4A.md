@@ -22,6 +22,8 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 - When Rev4a cannot save that a Cloudflare grant still needs revoking and Cloudflare does not confirm the revocation, the log now says to revoke it by hand.
 - In Caddy Domain mode, each published dev port has a **Requires sign-in** switch in the agent panel’s **Ports** section. Ports still require Basic authentication by default. Switch sign-in off and confirm to make that port public. Both protected and public dev routes strip the `Authorization` header before proxying. In Direct (IP) mode, the panel warns when a dev port is published on a non-loopback address and is open without a password.
 - Rolling back to an older release restores Basic authentication on every dev port at its next Caddy sync. The older panel shows Basic authentication for all routed dev ports. Updating again re-applies the saved public ports on the next sync.
+- Use **Retry sign-in** in the agent's **Ports** section if a running dev port still shows **Public** after you turn sign-in on.
+- Rev4a ignores public-port settings in non-regular files or files writable by the group or others. Those ports require sign-in after the next Caddy sync.
 
 ## 1.41.0 — Cloudflare on the Credentials page, Credentials in the mobile bar
 

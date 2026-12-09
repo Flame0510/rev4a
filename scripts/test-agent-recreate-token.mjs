@@ -49,7 +49,7 @@ function tokenModule(execFile) {
   return loadToken({ child_process: { execFile }, './docker-exec': {}, './redact-secret': {} });
 }
 
-const { readContainerTokenFile } = tokenModule(() => assert.fail('the reader must use the injected copy'));
+const { readContainerTokenFile, readStoppedTokenEntry } = tokenModule(() => assert.fail('the reader must use the injected copy'));
 const read = (tar) => readContainerTokenFile('old-id', async (source) => {
   assert.equal(source, 'old-id:/root/.agent-token');
   return tar;
@@ -59,6 +59,25 @@ assert.equal(await read(null), null);
 assert.equal(await read(tarEntry('5')), null, 'directory');
 assert.equal(await read(tarEntry('2')), null, 'symlink');
 assert.equal(await read(Buffer.alloc(10)), null, 'truncated archive');
+const unpadded = tarEntry('0', fileValue).subarray(0, 512 + fileValue.length);
+assert.equal(await read(unpadded), null, 'token contents without the complete padding block');
+assert.equal((await readStoppedTokenEntry('old-id', async () => unpadded)).token, fileValue, 'the non-strict read still accepts an unpadded body');
+function paxRecord(key, value) {
+  const entry = ' ' + key + '=' + value + '\n';
+  const bytes = Buffer.byteLength(entry);
+  let length = bytes + 1;
+  while (length !== bytes + String(length).length) length = bytes + String(length).length;
+  return String(length) + entry;
+}
+for (const type of ['x', 'L']) {
+  const entry = (pathname, name) => Buffer.concat([
+    tarEntry(type, type === 'x'
+      ? paxRecord('comment', 'with a newline\ninside') + paxRecord('path', pathname) : pathname + '\0').subarray(0, -1024),
+    tarEntry('0', fileValue, { name }),
+  ]);
+  assert.equal(await read(entry('root/another-file', '.agent-token')), null, type + ' header overrides the short name');
+  assert.equal(await read(entry('root/.agent-token', 'short-name')), fileValue, type + ' accepts the effective token name');
+}
 for (const contents of ['', ' \t\n', 'bad\0token\n', 'token\x1f\n', 'x'.repeat(4097), [0xff]]) {
   assert.equal(await read(tarEntry('0', contents)), null, 'invalid first line');
 }

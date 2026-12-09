@@ -66,7 +66,7 @@ export interface OrphanVolume {
   name: string;
   /** Bytes, or null when Docker has not measured it. */
   sizeBytes: number | null;
-  /** Unix seconds of the latest storage reading, or null when it has no row for this volume. */
+  /** Unix seconds at the start of the latest storage pass, or null when no size reading applies. */
   sizeMeasuredAt: number | null;
   /** ISO time from Docker, or null. */
   createdAt: string | null;
@@ -100,10 +100,10 @@ export function findOrphanVolumes(
     if (!isAgentVolumeName(name) || used.has(name)) continue;
     const createdAt = typeof v.CreatedAt === 'string' && v.CreatedAt ? v.CreatedAt : null;
     const createdS = createdAt ? Date.parse(createdAt) / 1000 : NaN;
-    // A volume created after the reading is a new volume under an old name (an agent id reused,
-    // a recreate): the reading measured its predecessor, so its size is unknown.
+    // A volume created after the pass started may have replaced a volume under the same name.
+    // The reading may belong to its predecessor, so its size is unknown.
     const found = sizes?.get(name);
-    const measurement = found && !(Number.isFinite(createdS) && createdS > found.ts) ? found : undefined;
+    const measurement = found && !(Number.isFinite(createdS) && createdS >= found.ts) ? found : undefined;
     out.push({
       name,
       sizeBytes: measurement?.sizeBytes ?? null,

@@ -1,9 +1,9 @@
 import type * as fs from 'node:fs/promises';
 import type { withFileDirectoryLock } from './file-lock.js';
 
-type Reader = Pick<typeof fs, 'readFile'>;
+type Reader = Pick<typeof fs, 'lstat' | 'readFile'>;
 interface PublicPortsDependencies {
-  io: Pick<typeof fs, 'readFile' | 'open' | 'rename' | 'unlink'>;
+  io: Reader & Pick<typeof fs, 'open' | 'rename' | 'unlink'>;
   withLock: typeof withFileDirectoryLock;
   warn?: (message: string) => void;
   atomicWrite: (io: PublicPortsDependencies['io'], file: string, text: string, mode: number) => Promise<void>;

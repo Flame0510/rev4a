@@ -126,24 +126,30 @@ export async function readStoppedTokenEntry(
   const tar = await copyOut(`${container}:/root/.agent-token`);
   if (!tar) return { kind: 'absent' };
   let offset = 0;
-  let longName = false;
-  // Docker's archive writer may put PAX or GNU long-name records before the entry itself: skip them.
+  let longName: string | undefined;
+  // Docker's archive writer may put PAX or GNU long-name records before the entry itself.
   for (let records = 0; records < 8; records += 1) {
     if (offset + 512 > tar.length) break;
     const type = String.fromCharCode(tar[offset + 156]);
     const size = parseInt(tar.subarray(offset + 124, offset + 136).toString('ascii').replace(/\0.*$/s, '').trim() || '0', 8);
     if (!Number.isFinite(size) || size < 0 || offset + 512 + size > tar.length) break;
-    if (opts.strict && !validTarHeader(tar.subarray(offset, offset + 512))) break;
+    const header = tar.subarray(offset, offset + 512);
+    const nextOffset = offset + 512 + Math.ceil(size / 512) * 512;
+    if (opts.strict && (nextOffset > tar.length || !validTarHeader(header))) break;
+    const body = tar.subarray(offset + 512, offset + 512 + size);
     if (type === 'x' || type === 'g' || type === 'L' || type === 'K') {
-      if (type === 'x' || type === 'L') longName = true;
-      offset += 512 + Math.ceil(size / 512) * 512;
+      if (opts.strict && type === 'x') longName = paxEntryPath(body) ?? longName;
+      if (opts.strict && type === 'L') longName = body.toString('utf8').replace(/\0.*$/s, '');
+      offset = nextOffset;
       continue;
     }
     if (type !== '0' && type !== '\0') return { kind: 'other' };
-    const body = tar.subarray(offset + 512, offset + 512 + size);
     const newline = body.indexOf(0x0a);
     const firstLine = newline === -1 ? body : body.subarray(0, newline);
-    if (opts.strict && !longName && tarEntryName(tar.subarray(offset, offset + 512)) !== '.agent-token') break;
+    if (opts.strict) {
+      const name = longName ?? header.subarray(0, 100).toString('utf8').replace(/\0.*$/s, '');
+      if (name.replace(/\/+$/, '').split('/').pop() !== '.agent-token') break;
+    }
     // Strict: the entrypoint's own rule, `head -1 | tr -d '[:space:]'` (every space, tab, CR,
     // VT and FF removed), on text that must be valid UTF-8.
     const token = opts.strict
@@ -163,10 +169,21 @@ function validTarHeader(header: Buffer): boolean {
   return sum === parseInt(field, 8);
 }
 
-/** The base name of a header's entry (ustar prefix ignored: only the last component matters). */
-function tarEntryName(header: Buffer): string {
-  const name = header.subarray(0, 100).toString('utf8').replace(/\0.*$/s, '');
-  return name.replace(/\/+$/, '').split('/').pop() ?? '';
+/** PAX records have the form "byte-length key=value\n". A value can contain newlines. */
+function paxEntryPath(body: Buffer): string | undefined {
+  let name: string | undefined;
+  for (let offset = 0; offset < body.length;) {
+    const space = body.indexOf(0x20, offset);
+    const length = space === -1 ? '' : body.toString('ascii', offset, space);
+    const end = offset + Number(length);
+    if (!/^[0-9]+$/.test(length) || end <= space + 2 || end > body.length || body[end - 1] !== 0x0a) {
+      throw new Error('Unreadable /root/.agent-token PAX record');
+    }
+    const entry = body.toString('utf8', space + 1, end - 1);
+    if (entry.startsWith('path=')) name = entry.slice(5);
+    offset = end;
+  }
+  return name;
 }
 
 /** Hard deadline of the recreate token read, above the 5 s `docker cp` timeout. */

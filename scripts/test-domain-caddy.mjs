@@ -562,8 +562,76 @@ test('opening retries a live auth mismatch and restores protection if the retry 
     assert.equal(m.commands.filter(command => command.args[0] === 'version').length, failedReads + 1);
     assert.deepEqual(JSON.parse(m.files.get(publicPortsFile).text).public, failedReads === 1 ? { atlas: [3001] } : {});
     assert.equal(result.ok, failedReads === 1);
-    if (!result.ok) assert.equal(result.error, 'The change was saved but is not live yet. Refresh in a moment.');
+    if (!result.ok) assert.equal(result.error, 'Could not make this port public: Caddy could not apply the change. Sign-in stays on.');
   }
+});
+
+test('a failed close retries, keeps sign-in saved, and can sync again without another settings write', async () => {
+  const m = mockRuntime({ initial: { [publicPortsFile]: {
+    text: JSON.stringify({ version: 1, public: { atlas: [3001] } }), mode: 0o600,
+  } } });
+  assert.equal((await syncCaddy(m.options)).ok, true);
+  const { run } = m.options;
+  const publicConfig = m.files.get(config.file).text;
+  assert.equal(readManagedRouteAuth(publicConfig, config.domain).get('atlas-3001'), 'public');
+  let failures = 0;
+  m.options.run = (program, args, options) => {
+    if (args[0] === 'validate') {
+      failures++;
+      throw new Error('Rejected validation with fixture config details');
+    }
+    return run(program, args, options);
+  };
+  const close = { env, dataDir, agentId: 'atlas', containerPort: 3001, requireSignIn: true };
+  const failed = await updateDomainPortSignIn(close, m.options);
+  assert.equal(failures, 2);
+  assert.equal(failed.ok, false);
+  assert.equal(failed.error, 'Sign-in is saved but the port is still public: Caddy could not apply it (Caddy sync failed). Use Retry, or check Caddy.');
+  assert.equal(m.files.get(config.file).text, publicConfig, 'validation failure restored the public routes');
+  const saved = m.files.get(publicPortsFile);
+  assert.deepEqual(JSON.parse(saved.text).public, {});
+
+  m.options.run = run;
+  m.commands.length = 0;
+  assert.equal((await updateDomainPortSignIn(close, m.options)).ok, true);
+  assert.deepEqual(m.commands.map(command => command.args[0]), ['version', 'validate', 'reload']);
+  assert.equal(m.files.get(publicPortsFile), saved, 'the saved preference was already true');
+  assert.equal(readManagedRouteAuth(m.files.get(config.file).text, config.domain).get('atlas-3001'), 'basic');
+});
+
+test('a close retries a live auth mismatch even when sync reports success', async () => {
+  const publicPorts = new Map([['atlas', new Set([3001])]]);
+  const configText = renderCaddyfile(config, buildNameTable([fleet[0]], undefined, config.port, undefined, publicPorts));
+  const m = mockRuntime({ initial: { [config.file]: configText } });
+  let syncs = 0;
+  const response = await updateDomainPortSignIn(
+    { env, dataDir, agentId: 'atlas', containerPort: 3001, requireSignIn: true },
+    { ...m.options, sync: async () => { syncs++; return { ok: true, changed: false }; } },
+  );
+  assert.equal(syncs, 2);
+  assert.equal(response.ok, false);
+  assert.match(response.error, /live route authentication did not match/);
+});
+
+test('a paused open restores the saved setting without changing the Caddyfile', async () => {
+  const m = mockRuntime();
+  await syncCaddy(m.options);
+  let syncs = 0;
+  const result = await updateDomainPortSignIn({ env, dataDir, agentId: 'atlas', containerPort: 3001, requireSignIn: false }, {
+    ...m.options,
+    sync: async () => {
+      assert.equal(++syncs, 1, 'a paused result skips reconciliation');
+      // The daemon applied the open preference before the dashboard acquired the sync lock.
+      assert.equal((await syncCaddy(m.options)).ok, true);
+      m.files.set(envFile, { text: 'REV4A_DOMAIN=changed.example.com\n', mode: 0o600 });
+      m.operations.length = 0;
+      return syncCaddy(m.options);
+    },
+  });
+  assert.deepEqual(result, { ok: true, changed: false, paused: true });
+  assert.deepEqual(JSON.parse(m.files.get(publicPortsFile).text).public, {});
+  assert.equal(readManagedRouteAuth(m.files.get(config.file).text, config.domain).get('atlas-3001'), 'public');
+  assert.deepEqual(m.operations.filter(([action]) => action === 'rename').map(([, , target]) => target), [publicPortsFile]);
 });
 
 test('a Caddy path on the settings file name keeps syncing after the update; the switch refuses it', async () => {
@@ -581,7 +649,7 @@ test('a Caddy path on the settings file name keeps syncing after the update; the
 });
 
 test('the switch never overwrites a settings path that holds another file', async () => {
-  const io = { readFile: async () => '{\n\tadmin off\n}\n' };
+  const io = { lstat: async () => ({ isFile: () => true, mode: 0o644 }), readFile: async () => '{\n\tadmin off\n}\n' };
   let writes = 0;
   const deps = { io, withLock: (_file, fn) => fn(), atomicWrite: async () => { writes++; }, warn: () => {} };
   await assert.rejects(setDomainPortSignIn(dataDir, '/lock', 'atlas', 3001, false, deps), /not a Rev4a dev port settings file/);

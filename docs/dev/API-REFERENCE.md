@@ -2225,16 +2225,25 @@ when at least one binding for the dev port uses a non-loopback address.
 
 Requires the same authentication as GET. Send `{ "containerPort": 3005, "requireSignIn": false }` to
 make the specified dev port public. Use an integer container port from 3001 through 3009 and a boolean.
-The preference is keyed by agent ID and container port. A stopped agent's preference takes effect when the agent runs again.
-Success returns the same fresh `{ "ports": [...] }` snapshot as GET. If the change succeeds and the snapshot read
+The preference is keyed by agent ID and container port. A `200` can mean the preference was saved and will
+apply when the agent runs or publishes the port. Success returns the same fresh `{ "ports": [...] }`
+snapshot as GET. If the change succeeds and the snapshot read
 fails or reaches its five-second deadline, PATCH returns `200` with `{ "ok": true, "ports": null }`.
 
 Returns `400` for an invalid body, `404` for an unknown agent, and `409` when Domain mode is off
-or Rev4a must restart before routes can change. If Caddy sync fails, the response is `502` with the sync error.
-Rev4a retries sync once if the live auth cannot be confirmed after a successful sync and returns `502` if the retry
-still cannot confirm it. A failed or paused change keeps sign-in saved for the next sync. If restoring sign-in after
-a failed open fails twice, PATCH returns `500` with instructions to turn the switch back on. A storage or initial
-Docker lookup failure returns `503`.
+or Caddy sync is paused until Rev4a restarts. On pause, both directions warn that the port may stay
+public until restart. A paused open says “Sign-in was restored but Caddy sync is paused until Rev4a
+restarts; the port may be public until then.”
+
+Rev4a retries a close once if sync fails or live auth cannot be confirmed. If it still cannot apply
+sign-in, the response is `502` with “Sign-in is saved but the port is still public: Caddy could not
+apply it (<reason>). Use Retry, or check Caddy.” Sending `requireSignIn: true` again re-runs sync
+when sign-in is already saved. An open retries once if a successful sync cannot confirm live auth.
+A failed open restores sign-in, requests a sync to reapply it and returns `502` if sync is active, with
+“Could not make this port public: Caddy could not apply the change. Sign-in stays on.” Caddy output stays in
+the server log.
+If restoring the preference fails twice, PATCH returns `500` with instructions to turn the switch
+back on. A storage or initial Docker lookup failure returns `503`.
 
 ---
 
@@ -2787,7 +2796,7 @@ Docker volumes named `agent-*-data` that no container uses, in any state (also a
 
 **Auth:** browser cookie or bearer token
 
-**Response** `{ "volumes": [{ "name": "agent-agent_1a2b3c4d-data", "sizeBytes": 597688320, "sizeMeasuredAt": 1792660800, "createdAt": "2026-10-22T09:12:00Z" }] }`, newest first. Sizes come from volume rows in the daemon's latest complete `docker_storage` reading in `metrics.db`. `sizeBytes` is rounded to the nearest MiB and expressed in bytes, or is `null` when the size is unknown. `sizeMeasuredAt` is the reading's Unix timestamp in seconds, or `null` when that reading has no row for the volume, no storage reading is available, or Docker created the volume after the reading (a new volume under an old name). The list and creation times come from `GET /volumes`, cached for 5 minutes and invalidated after a delete. Docker reads time out after 10 s, and concurrent volume-list reads share one request. The route returns `502` if Docker cannot be read.
+**Response** `{ "volumes": [{ "name": "agent-agent_1a2b3c4d-data", "sizeBytes": 597688320, "sizeMeasuredAt": 1792660800, "createdAt": "2026-10-22T09:12:00Z" }] }`, newest first. Sizes come from volume rows in the daemon's latest complete `docker_storage` reading in `metrics.db`. `sizeBytes` is rounded to the nearest MiB and expressed in bytes, or is `null` when the size is unknown. `sizeMeasuredAt` is the Unix timestamp in seconds at the start of the storage pass, or `null` when that reading has no row for the volume, no storage reading is available, or Docker created the volume at or after the second the pass started (a new volume under an old name). The list and creation times come from `GET /volumes`, cached for 5 minutes and invalidated after a delete. Docker reads time out after 10 s, and concurrent volume-list reads share one request. The route returns `502` if Docker cannot be read.
 
 ### `DELETE /api/system/orphan-volumes/<name>`
 Remove one volume. The name must match `agent-<name>-data` (`400` otherwise), the containers are read again (`409` if one, even stopped, mounts it), the volume must exist (`GET /volumes/<name>`, `404`), the agent must not be busy and its last recreate/update must have finished (`409`, checked last, right before the removal), and `docker volume rm` runs without `-f`. Nothing deletes an orphan by itself; this runs on a click in the System page. Response `{ "success": true }`; the removal is logged. `500` with the error text when Docker fails to remove it.
@@ -3599,6 +3608,8 @@ Start or replace a ten-minute OAuth sign-in. Returns `{ authorizeUrl, pasteBack,
 ### `GET /api/credentials/cloudflare/callback`
 
 Complete sign-in with `code`, `state` and optional `iss`. The single-use state authenticates the request. The route checks it against the saved hash and verifies the issuer when supplied. Returns a no-store HTML result without reflecting query parameters. If a replacement grant is saved, Rev4a attempts to revoke the previous grant and adds a line to the HTML if that revocation fails.
+
+If Rev4a cannot save a new or refreshed grant, it attempts to revoke it. When Cloudflare does not confirm revocation and Rev4a cannot save the warning, the server log includes the manual revocation instructions.
 
 ### `POST /api/credentials/[id]/cloudflare/finish`
 
