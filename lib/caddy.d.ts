@@ -25,6 +25,7 @@ interface CaddyCommandOptions {
   timeout?: number;
   cwd?: string;
   env?: DomainEnv;
+  maxBuffer?: number;
 }
 type RunCaddy = (file: string, args: string[], options?: CaddyCommandOptions) => Promise<string>;
 export function caddyDependencies(overrides?: Partial<{ io: CaddyReader; run: RunCaddy }>): { io: CaddyReader; run: RunCaddy };

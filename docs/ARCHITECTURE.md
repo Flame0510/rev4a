@@ -1213,22 +1213,28 @@ The operator Caddyfile imports `REV4A_CADDY_FILE`. Rev4a synchronizes only the g
 from its main file retains all routes. The root setup command is the one operation that edits `REV4A_CADDY_MAIN`.
 Setup and its dry run adapt the current main Caddyfile before taking the directory lock or editing setup files. If adaptation
 fails because a literal managed import is missing, setup removes the line using Caddy's whitespace rules and adapts
-the resulting text over standard input from the main file's directory. For Caddy versions that require a file,
+the resulting text over standard input from the main file's directory. If only whitespace remains, setup uses
+the default admin address rules without adapting again. For Caddy versions that require a file,
 setup adapts a private temporary copy alongside the main
-file and removes it before probing. Other adaptation failures block setup. A fresh apt install precedes the check.
+file and removes it before probing. Adaptation output is capped at 64 MiB. Other adaptation failures block setup.
+A fresh apt install precedes the check.
 Setup checks the adapted admin listen address, then the process's `CADDY_ADMIN` if omitted, then `localhost:2019` if
 the variable is unset. An empty override requires an explicit address or an unset variable. The probe requires a local
-TCP address with a single port or a Unix socket, and a successful `GET /config/` response with a JSON object or `null`,
-at most 1 MiB, within two seconds. Setup refuses a scoped IPv6 address because Caddy cannot reliably reload through it.
+TCP address with a single port or a Unix socket, and a successful `GET /config/admin` response with a JSON object or `null`,
+at most 1 MiB, within two seconds. For Caddy's traversal error on an empty config, the probe checks for a `null` root
+at `GET /config/` within the same deadline. Setup refuses a scoped IPv6 address because Caddy cannot reliably reload through it.
 Under the lock, setup adapts the current Caddyfile with its imports and probes again. It then plans from fresh reads of
-the Caddyfile and `.env` before writing the backup, main Caddyfile or managed import.
+the Caddyfile and `.env`. Setup refuses if the main Caddyfile text changed during the check, before writing the backup,
+main Caddyfile or managed import.
 Setup then backs up the original, adopts the dashboard site as comments, and installs the global on-demand TLS permission callback.
 It validates the result and verifies the import before writing `.env` and reloading Caddy. Setup passes the verified
 endpoint to `caddy reload --address` for both the initial reload and a rollback reload. A Domain settings change
 forces a reload even when both Caddyfiles already match.
 Domain settings are managed on the host. Domain setup and Caddy sync require `flock` from util-linux. Setup and Config share a lock
 for `.env` edits on Linux. Config can save with a warning if `flock` is missing. When setup rolls back its environment changes,
-it restores only the settings that still have their setup values. If the main Caddyfile was edited after setup wrote it,
+it restores the original file and permissions, or removes a file that setup created, if the file still matches what setup wrote.
+After a concurrent edit it restores only the settings that still have their setup values, or names the keys to edit by hand if
+the merge fails. If the main Caddyfile was edited after setup wrote it,
 setup keeps the current file and reports the edit.
 
 The generated import contains a dashboard site and a wildcard site with explicit host matchers and a final 404.
@@ -1273,7 +1279,8 @@ without credential content.
 `{ "version": 1, "public": { "<agentId>": [3001, 3005] } }`. It is written atomically with mode 0600
 under the managed Caddyfile directory lock. Missing, unreadable or malformed settings default to protected
 ports. Rev4a checks the file type and mode before reading it. Non-regular files and files writable by the group
-or others are treated as malformed and logged once. An otherwise valid file retains valid port entries when
+or others are ignored with a permissions warning. Both opening and closing ports return an error until the file
+is fixed or moved away. An otherwise valid file retains valid port entries when
 individual port values are invalid. Keys are stable Docker `AGENT_ID` values and values are TCP container ports 3001–3009, so the preference
 survives container replacement, rename, host-port edits, stop and start, and restore. Sync keeps preferences for
 temporarily absent agents. Agent deletion waits up to five seconds for preference cleanup. Cleanup can finish in the background.
@@ -1312,7 +1319,9 @@ glob import and saves any new dev-port credential before reloading. When a reloa
 content and setup also restores the main Caddyfile before attempting one rollback reload. A confirmed rollback clears any
 earlier reload marker from the restored file. If rollback is unconfirmed, Rev4a logs the unknown live state and keeps the
 candidate with a `# Rev4a reload unconfirmed` comment. Sync rewrites the marked file and retries the reload when the import is
-in place. Setup keeps its Domain settings in `.env` and prints the manual reload command and import removal instructions.
+in place. Setup withdraws its Domain settings from `.env` only when the verified admin endpoint refuses the connection (on every
+address family the host can use; a disabled IPv6 does not count) or its Unix socket is missing. A timeout, HTTP error or invalid response can leave the candidate live. In that case setup
+keeps its Domain settings and prints the manual reload command and import removal instructions.
 For a settings-only reload there is no changed Caddyfile to preserve. Setup restores the previous Domain keys even if the retry fails.
 
 In Domain mode, including first setup before the service restarts, the allocator waits up to 10 seconds for the same directory

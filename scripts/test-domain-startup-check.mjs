@@ -15,6 +15,7 @@ function fixture({ listen, body, missing } = {}) {
   const warnings = [];
   const main = '/etc/caddy/Caddyfile';
   const options = {
+    dataDir: '/var/lib/rev4a',
     env: domainEnv,
     log: { warn: message => warnings.push(message) },
     io: {
@@ -52,12 +53,12 @@ test('startup checks the adapted address and warns once per process when Caddy i
   await Promise.all([checkDomainAtStartup(options), checkDomainAtStartup(options)]);
   await checkDomainAtStartup(options);
   assert.equal(requests.length, 1);
-  assert.equal(requests[0].path, '/config/');
+  assert.equal(requests[0].path, '/config/admin');
   assert.equal(requests[0].port, 2020);
   assert.ok(requests[0].signal instanceof AbortSignal);
   assert.deepEqual(warnings, [
     '[domain] Domain mode is set but no Caddy answers on 127.0.0.1:2020; the dashboard listens only on this host. '
-      + 'Start Caddy (sudo systemctl enable --now caddy) or clear the Domain settings to go back to Direct access.',
+      + 'Start Caddy (sudo systemctl enable --now caddy), or remove REV4A_DOMAIN, REV4A_LISTEN and REV4A_AGENT_PORTS_LISTEN from /var/lib/rev4a/.env and restart Rev4a to go back to Direct access.',
   ]);
 });
 
@@ -110,7 +111,7 @@ test('startup checks the fallback address without creating a temporary file for 
         if (file === '/etc/caddy/rev4a.caddy') throw Object.assign(new Error('File missing'), { code: 'ENOENT' });
         return options.io.lstat(file);
       },
-      async readFile() { return 'import rev4a.caddy\n'; },
+      async readFile() { return '{\n\tadmin 127.0.0.1:2020\n}\nimport rev4a.caddy\n'; },
       async open() { temporaryWrites++; },
     },
     async run(_program, args) {

@@ -1,6 +1,6 @@
 # CONNECT.md — Getting Started with Rev4a
 
-> **Last updated:** 2026-11-30
+> **Last updated:** 2026-12-10
 
 **1.29.0:** Choose guarded presets on the **Remote access** page of the dashboard (`/remote-access`, guide: [rev4a.app](https://rev4a.app/en/docs/remote-access)) or in the Access step of the first run; Save & Restart works under systemd and under `rev4a serve` (a direct `next dev` asks for a manual restart).
 
@@ -98,9 +98,10 @@ On Linux, hosts on the same network segment could route to the Docker bridge gat
 2. On the Linux host, preview and apply root setup. The **Domain mode** section on **Remote access**
    provides commands with the running dashboard port and any custom `REV4A_DATA_DIR`, `REV4A_CADDY_MAIN` and `REV4A_CADDY_FILE`.
    Setup reads omitted port and Caddyfile settings from the selected data directory's `.env`, with a default dashboard port of 3740.
-   If Caddy is already installed, `GET /config/` on its local admin endpoint must return a JSON object or `null`.
-   Setup and `--dry-run` check this before editing the configuration. Setup checks again under the lock, then reads
-   the latest Caddyfile and `.env` before planning edits. Setup reloads the verified address explicitly, including on
+   If Caddy is already installed, `GET /config/admin` on its local admin endpoint must return a JSON object or `null`.
+   When Caddy reports that it cannot read the admin section because no config is loaded, setup accepts a `null` root config.
+   Setup and `--dry-run` check this before editing the configuration. Setup checks again under the lock and refuses
+   if the main Caddyfile changes during that check. Setup reloads the verified address explicitly, including on
    rollback, and reloads even if only the Domain settings changed. Local TCP and Unix sockets are supported.
    A TCP port range must name one port. Use an unscoped IPv6 address and unset an empty `CADDY_ADMIN` if the
    Caddyfile supplies no admin address. The official apt package starts Caddy on a fresh install.
@@ -124,12 +125,13 @@ the system Caddy instance. Caddy must be able to read the import. If you overrid
 Routes are added for running, unpaused agents with active port bindings. The dashboard requests a sync after lifecycle
 operations, and the daemon checks changes made outside the dashboard every five minutes. Rev4a reserves ports from
 the managed file, including a candidate whose reload remains unconfirmed. If setup reports an unconfirmed rollback, follow
-the printed manual reload or import removal instructions. Setup keeps the Domain settings so Rev4a can track the candidate's ports, unless no Caddy admin API answers any more:
-then no candidate route can be live, and setup withdraws the Domain settings from `.env` so a restart keeps Direct (IP) access.
+the printed manual reload or import removal instructions. Setup keeps the Domain settings so Rev4a can track the candidate's ports.
+It withdraws the Domain settings from `.env` only if the verified admin endpoint refuses the connection (on every address family the host can use; a disabled IPv6 does not count) or its Unix socket is missing. A timeout or any HTTP answer keeps them.
 If setup only changes Domain settings, it restores them on a reload failure even if Caddy is still unavailable on retry.
 The local listen settings take effect after the restart and each agent rebuild. During the transition, original wildcard publishes still accept direct connections.
-If the dashboard starts in local Domain mode and Caddy's admin API is unreachable, the dashboard logs a warning with
-instructions to start Caddy or clear the Domain settings to return to Direct access.
+If the dashboard starts in local Domain mode and Caddy's admin API is unreachable, the dashboard logs a warning.
+Start Caddy (`sudo systemctl enable --now caddy`), or remove `REV4A_DOMAIN`, `REV4A_LISTEN` and
+`REV4A_AGENT_PORTS_LISTEN` from `<REV4A_DATA_DIR>/.env` and restart Rev4a to go back to Direct access.
 
 **Rollback or disable Domain mode:** Rolling back to 1.29.0 leaves Caddy serving the last imported file. To restore your earlier
 configuration, remove the Rev4a import (or exclude its file from an existing import glob) and undo the Rev4a ask change and

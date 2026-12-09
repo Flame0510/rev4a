@@ -64,7 +64,7 @@ test('public port preferences fail closed and filter values to integer dev ports
     await fs.writeFile(f.file, malformed, { mode: 0o600 });
     assert.deepEqual(await read(), new Map());
   }
-  assert.equal(warnings.length, 1);
+  assert.deepEqual(warnings, ['Ignoring malformed domain-public-ports.json. Dev ports require sign-in by default.']);
   const unreadable = { lstat: fs.lstat, readFile: async () => { throw Object.assign(new Error('Unreadable'), { code: 'EACCES' }); } };
   assert.deepEqual(await readDomainPublicPorts(f.dataDir, unreadable), new Map());
   await fs.writeFile(f.file, JSON.stringify({
@@ -88,14 +88,24 @@ test('public port preferences reject unsafe file types and modes before reading'
       await fs.chmod(f.file, kind === 'group-writable file' ? 0o620 : 0o602);
     }
     let reads = 0;
-    const io = { lstat: fs.lstat, readFile: () => { reads++; throw new Error('Rejected read'); } };
+    const { io } = f.deps;
+    io.readFile = () => { reads++; throw new Error('Rejected read'); };
     const warnings = [];
+    const warn = warning => warnings.push(warning);
     for (let attempt = 0; attempt < 2; attempt++) {
-      assert.deepEqual(await readDomainPublicPorts(f.dataDir, io, warning => warnings.push(warning)), new Map(), kind);
+      assert.deepEqual(await readDomainPublicPorts(f.dataDir, io, warn), new Map(), kind);
+    }
+    for (const requireSignIn of [true, false]) {
+      await assert.rejects(updateDomainPortSignIn({
+        env, dataDir: f.dataDir, agentId: 'atlas', containerPort: 3001, requireSignIn,
+      }, { ...f.deps, warn, sync: () => assert.fail('Unsafe settings must not be synced') }), {
+        message: `${f.file} is not a regular file writable only by its owner. Run chmod 600 on it (or move it away), then try again.`,
+      });
     }
     assert.equal(reads, 0, kind);
-    assert.equal(warnings.length, 1, kind);
-    assert.match(warnings[0], /Ignoring malformed domain-public-ports\.json/);
+    assert.deepEqual(warnings, [
+      `Ignoring ${f.file}: it must be a regular file writable only by its owner (chmod 600). Dev ports require sign-in until then.`,
+    ], kind);
   }
 });
 

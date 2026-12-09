@@ -340,7 +340,7 @@ async function main() {
 }
 
 main().then(() => {
-  void checkDomainAtStartup();
+  void checkDomainAtStartup({ dataDir: DATA_DIR });
 }, (err) => {
   console.error('[rev4a] Failed to start:', err);
   process.exit(1);

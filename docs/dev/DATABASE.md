@@ -470,7 +470,8 @@ daemon starts (it only records the gauges: a CPU figure needs two readings), the
 complete one 15 s later. The first Docker disk reading starts 25 s after daemon startup.
 The next `docker_storage` pass starts after a wait of 20 times the previous pass's measuring
 time, with a minimum of 10 min and a maximum of 60 min after completion. A failed pass writes
-no rows and retries after 30 min. **Retention:** 30 days, pruned at every successful sample.
+no rows and retries after 30 min. `docker_storage.ts` is the Unix timestamp in seconds at the start
+of the pass. **Retention:** 30 days, pruned at every successful sample.
 A stopped container has no rows, leaving a gap. Estimated size: 60 s × 10 containers × 30 days ≈ 430 000 rows ≈ 35 MB
 (to be measured on the VPS; rollups to 5 min may be added if it grows).
 
