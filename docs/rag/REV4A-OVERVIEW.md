@@ -297,7 +297,7 @@ Point the dashboard host and its wildcard subdomain at the server and allow port
 Setup configures Caddy, preserves any existing dashboard site as comments, and sets the dashboard and agent
 listen settings to local. Restart Rev4a and Recreate running agents to apply those settings.
 Running agents use `https://<agent>.<domain>` for Control UI. Published dev ports use `https://<agent>-<3001..3009>.<domain>`
-and require Basic auth as `rev4a`. On **Remote access → Domain mode**, select **Show** under
+and require Basic auth as `rev4a` by default. On **Remote access → Domain mode**, select **Show** under
 **Dev-port credential**, then **Copy**. The password is read from the protected `domain-auth.json`
 in the Rev4a data directory only after Show is clicked.
 
@@ -320,8 +320,11 @@ Recreate keeps a legacy agent's hostname when its Docker container name changes.
 With the managed route active, **Open** goes directly to the agent's HTTPS subdomain, with a one-time
 link or token link. If the address is being updated, Rev4a requests a Caddy sync and the tab asks
 the operator to try again in a moment. The agent panel's **Ports** list shows TCP publishes in the range 3000–3009,
-their listening status and links. Open the panel or press **Refresh** to sample again. Routed dev ports
-use the username `rev4a` and point to Remote access for the password. Dev servers bind to
+their listening status and links. Open the panel or press **Refresh** to sample again. Protected dev ports
+use the username `rev4a` and point to Remote access for the password. To share a dev port publicly in
+Domain mode, turn off **Requires sign-in** for that port and confirm. Turn the switch back on to restore
+Basic auth. Outside Domain mode, publishes on non-loopback addresses carry a warning that anyone who
+can reach the address can open the port without a password. Dev servers bind to
 `0.0.0.0` inside the container and allow the operator's domain in their Host header checks.
 
 ## Remote access presets and restart (1.29.0)

@@ -220,7 +220,7 @@ export function DomainSection({ data }: { data: ReturnType<typeof useDomainAcces
             onClick={show}>{busy === 'credential' ? 'Showing…' : 'Show'}</Button>}
         </span> },
       ]} />
-      <p className="ui-text-small ui-muted">Managed HTTPS dev-port names (<code>{`<agent>-<3001..3009>.${domain}`}</code>) use Basic authentication with this credential. Direct host-port access follows <code>REV4A_AGENT_PORTS_LISTEN</code>. With the Domain mode setting, Recreate makes the agent ports loopback only.</p>
+      <p className="ui-text-small ui-muted">Managed HTTPS dev-port names (<code>{`<agent>-<3001..3009>.${domain}`}</code>) use Basic authentication with this credential unless the port is made public in the agent&apos;s Ports section. Direct host-port access follows <code>REV4A_AGENT_PORTS_LISTEN</code>. With the Domain mode setting, Recreate makes the agent ports loopback only.</p>
     </> : status && <>
       <p className="ui-text-small">Domain mode is off. Set up Caddy to serve the dashboard and agent subdomains over HTTPS.</p>
       <Input label="Dashboard domain" value={input} placeholder="rev4a.example.com" autoComplete="off"

@@ -1362,6 +1362,7 @@ Deletion uses immediate `docker rm -f` with a 30 s deadline before removing its 
 and backups. In Domain mode, deletion then waits up to 20 s for the route-removing sync.
 A sync failure or timeout is logged and deletion continues. Managed routes keep their host ports
 reserved until sync succeeds.
+Deletion also removes the agent's saved public dev ports on a best-effort basis.
 
 **Auth:** browser cookie
 
@@ -2202,8 +2203,8 @@ deadline is reached. Request cancellation also cancels Docker reads.
 ```json
 {
   "ports": [
-    { "containerPort": 3000, "hostPort": 3700, "listening": true, "url": "https://atlas.example.com", "auth": null },
-    { "containerPort": 3005, "hostPort": 3705, "listening": false, "url": "https://atlas-3005.example.com", "auth": "basic" }
+    { "containerPort": 3000, "hostPort": 3700, "listening": true, "url": "https://atlas.example.com", "auth": null, "requireSignIn": null, "openWithoutPassword": false },
+    { "containerPort": 3005, "hostPort": 3705, "listening": false, "url": "https://atlas-3005.example.com", "auth": "basic", "requireSignIn": true, "openWithoutPassword": false }
   ]
 }
 ```
@@ -2213,7 +2214,25 @@ It is `null` when the container is stopped or paused, or the listener read fails
 `url` is the managed HTTPS route when it matches the active Docker publish, a reachable
 HTTP host-port URL outside Domain mode, or `null` when neither applies. A managed URL on port 3000 is an origin
 only. Use `open-control-ui` to obtain the authenticated navigation.
-`auth` is `"basic"` for routed dev ports and `null` for other ports.
+`auth` is `"basic"` or `"public"` according to the applied dev route, and `null` when there is no applied dev route.
+`requireSignIn` is the saved preference for a published dev port in Domain mode and defaults to `true`.
+It is `null` for Control UI and outside Domain mode. `openWithoutPassword` is `true` outside Domain mode
+when at least one binding for the dev port uses a non-loopback address.
+
+### `PATCH /api/agents/[id]/ports`
+
+Requires the same authentication as GET. Send `{ "containerPort": 3005, "requireSignIn": false }` to
+make the specified dev port public. Use an integer container port from 3001 through 3009 and a boolean.
+The preference is keyed by agent ID and container port. A stopped agent's preference takes effect when the agent runs again.
+Success returns the same fresh `{ "ports": [...] }` snapshot as GET. If the change succeeds and the snapshot read
+fails or reaches its five-second deadline, PATCH returns `200` with `{ "ok": true, "ports": null }`.
+
+Returns `400` for an invalid body, `404` for an unknown agent, and `409` when Domain mode is off
+or Rev4a must restart before routes can change. If Caddy sync fails, the response is `502` with the sync error.
+Rev4a retries sync once if the live auth cannot be confirmed after a successful sync and returns `502` if the retry
+still cannot confirm it. A failed or paused change keeps sign-in saved for the next sync. If restoring sign-in after
+a failed open fails twice, PATCH returns `500` with instructions to turn the switch back on. A storage or initial
+Docker lookup failure returns `503`.
 
 ---
 

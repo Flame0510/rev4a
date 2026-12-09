@@ -1240,9 +1240,22 @@ outputs with unsupported URL schemes use the token fallback on the same HTTPS or
 The Ports endpoint samples Linux's IPv4 and available IPv6 TCP tables with one bounded `docker exec` per
 request on a running container. A failed listener read yields unknown status. The sample is independent of
 Caddy routing and is refreshed on panel open, on changes to the agent's running state or port bindings, and on Refresh.
-Dev handles enforce Basic authentication and remove its Authorization header before proxying. The generated import contains only the
-bcrypt hash. The password is stored in the data directory with mode 0600. Sync rotates an invalid credential or one with an
-incorrect mode and logs the repair without credential content.
+Dev handles require Basic authentication by default. The generated import contains only the bcrypt hash.
+The password is stored in the data directory with mode 0600. Sync reads or generates a credential only when a
+protected dev route exists. It rotates an invalid credential or one with an incorrect mode and logs the repair
+without credential content.
+
+`domain-public-ports.json` in the Rev4a data directory records exceptions as
+`{ "version": 1, "public": { "<agentId>": [3001, 3005] } }`. It is written atomically with mode 0600
+under the managed Caddyfile directory lock. Missing, unreadable or malformed settings default to protected
+ports. Keys are stable Docker `AGENT_ID` values and values are TCP container ports 3001–3009, so the preference
+survives container replacement, rename, host-port edits, stop and start, and restore. Sync keeps preferences for
+temporarily absent agents. Agent deletion waits up to five seconds for preference cleanup. Cleanup can finish in the background.
+Public dev handles omit `basic_auth`. Every dev handle strips `Authorization` before proxying so cached
+credentials stay out of agent requests. Every agent handle still strips `X-Forwarded-*`.
+The Ports endpoint reads dev auth from the applied managed block and reports the saved preference separately.
+After saving a change and syncing, PATCH checks the confirmed route's auth and retries sync once if it cannot confirm
+the change. A close keeps sign-in saved even if sync fails. A failed open restores sign-in and reconciles the route.
 
 Remote access reads Domain status from the running and saved settings, the local Caddy
 configuration, and host interfaces. The Caddy binary check runs only `caddy version`.
@@ -1255,6 +1268,8 @@ username and password from the protected file. It never invokes sync. Setup stay
 The dashboard requests sync on startup and after create, start, stop, restart, Recreate, Update (including rollback), Edit, Restore or
 Delete. Delete waits up to 20 seconds for sync after removing the container. The daemon repeats sync every five minutes to detect
 changes made outside the dashboard. The processes share an advisory lock on the generated file’s directory.
+The dev-port sign-in endpoint releases this lock after saving the preference, then invokes sync. It restores the
+previous preference under the lock if sync fails or is paused pending restart.
 Changed content is renamed atomically into place and validated through the main Caddyfile. Sync checks for an explicit or matching
 glob import and saves any new dev-port credential before reloading. When a reload fails, sync restores the previous managed
 content and setup also restores the main Caddyfile before attempting one rollback reload. A confirmed rollback clears any

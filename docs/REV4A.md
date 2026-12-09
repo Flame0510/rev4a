@@ -16,6 +16,8 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 - Docker storage sizes update again on hosts with large volumes, where storage readings had stopped updating.
 - The System page and agent panel show when stale Docker storage sizes were measured.
 - When Rev4a cannot save that a Cloudflare grant still needs revoking and Cloudflare does not confirm the revocation, the log now says to revoke it by hand.
+- In Caddy Domain mode, each published dev port has a **Requires sign-in** switch in the agent panel’s **Ports** section. Ports still require Basic authentication by default. Switch sign-in off and confirm to make that port public. Both protected and public dev routes strip the `Authorization` header before proxying. In Direct (IP) mode, the panel warns when a dev port is published on a non-loopback address and is open without a password.
+- Rolling back to an older release restores Basic authentication on every dev port at its next Caddy sync. The older panel shows Basic authentication for all routed dev ports. Updating again re-applies the saved public ports on the next sync.
 
 ## 1.41.0 — Cloudflare on the Credentials page, Credentials in the mobile bar
 
@@ -183,7 +185,8 @@ Restore requests a sync as soon as the restored agent is ready.
 Port allocation pauses if the managed file is unreadable or its directory lock cannot be acquired. The Create page shows the reason.
 An Edit can reuse a routed host port for the same TCP container port. It refuses a shift to another container port while the old route exists.
 OpenClaw token and pairing protect Control UI. Managed HTTPS dev-port names use HTTP Basic authentication as `rev4a`
-with the password in `<REV4A_DATA_DIR>/domain-auth.json`. Direct host-port access follows `REV4A_AGENT_PORTS_LISTEN`.
+with the password in `<REV4A_DATA_DIR>/domain-auth.json` unless the port is made public in the agent's **Ports** section.
+Direct host-port access follows `REV4A_AGENT_PORTS_LISTEN`.
 With Domain mode's local setting, Recreate republishes the ports on loopback only.
 Sync replaces an invalid or incorrectly protected credential and saves it before reloading Caddy.
 The dashboard session cookie is host-only.
@@ -221,7 +224,8 @@ is being updated, the tab asks you to try again in a moment and Rev4a requests a
 The **Ports** section lists published TCP ports 3000–3009, their host mapping and whether a process is listening.
 It loads when the panel opens, when the agent's running state or port bindings change, and on **Refresh**.
 It shows managed HTTPS links in Domain mode.
-Each routed dev port prompts for HTTP Basic authentication as `rev4a`. See **Remote access** for the password.
+Each routed dev port prompts for HTTP Basic authentication as `rev4a` unless it is made public in the agent's **Ports** section.
+See **Remote access** for the password.
 A reachable publish outside Domain mode shows a direct link. Unreachable publishes on a running agent show an SSH tunnel command.
 For an IPv6-only wildcard publish, the command forwards to `[::1]` on the server.
 Dev servers must bind to `0.0.0.0` inside the container and accept the operator's domain in their Host checks.

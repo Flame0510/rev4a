@@ -6,8 +6,15 @@ export interface CaddySyncResult {
   changed: boolean;
   routes?: number;
   error?: string;
+  paused?: true;
+  restoreFailed?: true;
 }
 export function syncCaddy(options: { env?: DomainEnv; dataDir: string; forgetContainer?: string }): Promise<CaddySyncResult>;
+export function updateDomainPortSignIn(options: {
+  env?: DomainEnv; dataDir: string; agentId: string; containerPort: number; requireSignIn: boolean;
+  agentExists?: () => Promise<boolean>;
+}): Promise<CaddySyncResult | null>;
+export function removeAgentDomainPublicPorts(options: { env?: DomainEnv; dataDir: string; agentId: string }): Promise<void>;
 export function checkAgentRoute(route: DomainRouteCheck): Promise<boolean>;
 interface CaddyReader {
   lstat: typeof lstat;
