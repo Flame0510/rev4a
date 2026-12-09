@@ -79,6 +79,9 @@ For Control UI deep links, prefer `#token=<token>` instead of `?token=<token>`. 
 
 Requires a dashboard session cookie or bearer token. The response uses `Cache-Control: no-store`.
 Reports read-only local configuration, without looking up DNS or contacting Docker.
+The `caddy` fields report CLI availability and the Caddyfile state on disk. The root setup CLI and the dashboard's
+startup check probe the local admin API separately. The setup CLI pins its reload and rollback reload to the address
+verified under the Caddyfile lock.
 
 ```json
 {

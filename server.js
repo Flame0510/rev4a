@@ -41,6 +41,7 @@ const { passwordFingerprint, fingerprintEquals } = require('./lib/session-finger
 const { readEnvValue } = require('./lib/env-file.js');
 const { listenAddresses, gatewayFromBridge, docker0Address, hostAddressList, parseSetting, formatHostPort } = require('./lib/listen-addresses.js');
 const { dockerRequestJson } = require('./lib/docker-socket-path.js');
+const { checkDomainAtStartup } = require('./lib/domain-startup-check.js');
 
 const PORT = parseInt(process.env.PORT || '3740', 10);
 const TERMINAL_WS_PORT = parseInt(process.env.TERMINAL_WS_PORT || '3741', 10);
@@ -338,7 +339,9 @@ async function main() {
   process.on('SIGINT', stop);
 }
 
-main().catch((err) => {
+main().then(() => {
+  void checkDomainAtStartup();
+}, (err) => {
   console.error('[rev4a] Failed to start:', err);
   process.exit(1);
 });
