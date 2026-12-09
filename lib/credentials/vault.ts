@@ -206,17 +206,18 @@ export function excludeUnreadableCloudflareHash(id: string, agentId: string): vo
   } finally { db.close(); }
 }
 
-/** Update the plain revocation flag without reading or rewriting the ciphertext. */
-export function setCloudflareRevokePending(id: string, pending: boolean): void {
+/** Update the plain revocation flag without reading or rewriting the ciphertext. Returns false when no row exists. */
+export function setCloudflareRevokePending(id: string, pending: boolean): boolean {
   const db = openDb(false);
   try {
-    db.transaction(() => {
+    return db.transaction(() => {
       const stored = readPayload(db, id);
-      if (stored === undefined) return;
+      if (stored === undefined) return false;
       const envelope = envelopeOf(stored);
       if (pending) envelope.revokePending = true;
       else delete envelope.revokePending;
       db.prepare('UPDATE credential_secrets SET payload = ? WHERE profile_id = ?').run(JSON.stringify(envelope), id);
+      return true;
     }).immediate();
   } finally { db.close(); }
 }

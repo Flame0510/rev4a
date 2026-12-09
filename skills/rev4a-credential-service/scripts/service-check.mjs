@@ -315,8 +315,12 @@ function scanProviderIds(repo, service) {
   }
   const providers = [];
   const undetermined = [];
-  for (const match of source.matchAll(/^\s*id:\s*([^,\r\n]+)/gm)) {
-    const expression = match[1].trim();
+  // An `id:` property at the start of a line or after `{` or `,`, ending at `,`, `}`, a comment or the line end.
+  // TypeScript declarations end with `;` (`id: string;`) and type keywords are never provider ids, so both are skipped.
+  const TYPE_KEYWORDS = new Set(['string', 'number', 'boolean', 'unknown', 'any', 'never']);
+  for (const match of source.matchAll(/(?:^|[{,])[ \t]*id:[ \t]*('[\w-]+'|"[\w-]+"|[A-Za-z_$][\w$]*)[ \t]*(?=,|\}|\/\/|\r?$)/gm)) {
+    const expression = match[1];
+    if (TYPE_KEYWORDS.has(expression)) continue;
     const line = lineAt(source, match.index + match[0].indexOf('id:'));
     let id = expression.match(/^(['"])([\w-]+)\1$/)?.[2];
     if (!id && /^[A-Za-z_$][\w$]*$/.test(expression)) {

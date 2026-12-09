@@ -197,6 +197,10 @@ function confirmRevocation(id: string, earlierUnconfirmed: boolean): void {
   catch { /* Leave the warning in place when confirmation cannot be saved. */ }
 }
 
+function warnUnsavedRevocation(id: string): void {
+  console.warn(`[credentials] Cloudflare profile ${id}: Rev4a could not save that a grant still needs revoking and Cloudflare did not confirm the revocation. Revoke "Cloudflare MCP Server" under My Profile → Access Management → Connected Applications in Cloudflare.`);
+}
+
 function stateFrom(params: URLSearchParams): string | null {
   const [state] = params.getAll('state');
   return params.getAll('state').length === 1 && /^[A-Za-z0-9_-]{43}$/.test(state ?? '') ? state : null;
@@ -246,10 +250,16 @@ async function completeSignIn(id: string, payload: CloudflarePayload, params: UR
     }), !!previous);
     unsavedCloudflareGrants.delete(id);
   } catch (error) {
-    try { setCloudflareRevokePending(id, true); } catch { /* Still try to revoke the unsaved grant. */ }
+    let revokePendingSaved = false;
+    try {
+      revokePendingSaved = setCloudflareRevokePending(id, true);
+    } catch { /* Still try to revoke the unsaved grant. */ }
     if (await revoke(fetcher, pair.refreshToken, clientId)) confirmRevocation(id, earlierUnconfirmed);
     else {
-      try { setCloudflareRevokePending(id, true); } catch { /* The vault rejected the warning too. */ }
+      try {
+        revokePendingSaved = setCloudflareRevokePending(id, true);
+      } catch { /* Use the log if neither attempt saved the warning. */ }
+      if (!revokePendingSaved) warnUnsavedRevocation(id);
     }
     throw error;
   }
@@ -418,18 +428,29 @@ export function getCloudflareAccessToken(
           try { earlierUnconfirmed = cloudflareRevokePending(id); } catch { /* Preserve any warning we could not read. */ }
           unsavedCloudflareGrants.set(id, true);
           let grantCleared = false;
+          let revokePendingSaved = false;
           try {
             needsReconnect(id, withoutGrant, true);
             grantCleared = true;
+            revokePendingSaved = true;
           } catch {
-            try { setCloudflareRevokePending(id, true); } catch { /* Still revoke the unsaved grant. */ }
+            try {
+              revokePendingSaved = setCloudflareRevokePending(id, true);
+            } catch { /* Still revoke the unsaved grant. */ }
           }
           const revoked = await revoke(fetcher, pair.refreshToken, clientId);
           if (revoked) {
             unsavedCloudflareGrants.set(id, false);
             confirmRevocation(id, earlierUnconfirmed);
           }
-          if (!grantCleared) needsReconnect(id, withoutGrant, !revoked);
+          if (!grantCleared) {
+            try {
+              needsReconnect(id, withoutGrant, !revoked);
+              if (!revoked) revokePendingSaved = true;
+            } finally {
+              if (!revoked && !revokePendingSaved) warnUnsavedRevocation(id);
+            }
+          }
           throw new CloudflareError(CLOUDFLARE_NOT_CONNECTED, 409);
         }
       }

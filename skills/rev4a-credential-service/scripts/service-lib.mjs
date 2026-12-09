@@ -408,16 +408,18 @@ export function suggestPattern({ service, releases, supported, tools, cli, reque
     candidates.push(bundledCandidate(skill, releases, supported));
   }
   if (vendorMcp.urls?.length && ['oauth', 'both'].includes(vendorMcp.auth)) {
-    if (target.mcpClient?.documented || target.mcpOAuth?.documented) {
+    if (target.mcpClient?.documented) {
       candidates.push({
         pattern: 'Vendor MCP server, OAuth sign-in',
-        documentedVersions: releases.filter((release) => release.mcpClient?.documented || release.mcpOAuth?.documented).map((release) => release.version),
+        documentedVersions: releases.filter((release) => release.mcpClient?.documented).map((release) => release.version),
         reasons: [
           'Cloudflare (CONN-9, Rev4a 1.41.0) is the existing profile-level OAuth pattern: Rev4a registers the client, handles sign-in and stores the grant encrypted in its vault.',
           'OpenClaw uses a streamable HTTP MCP server with a per-assignment bearer for the Rev4a proxy. The proxy uses the vendor grant upstream.',
           'Verify vendor registration, consent and revocation, then check OpenClaw MCP transport and static header support on every supported version.',
         ],
       });
+    } else if (target.mcpOAuth?.documented) {
+      notes.push(`OpenClaw ${version} documents MCP OAuth but not the MCP client headers the Rev4a proxy needs; check the client docs.`);
     } else {
       notes.push(`OpenClaw ${version} does not document the MCP client. Check the next delivery route.`);
     }

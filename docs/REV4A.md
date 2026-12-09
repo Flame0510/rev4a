@@ -13,6 +13,8 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
 ## Unreleased
 
+- When Rev4a cannot save that a Cloudflare grant still needs revoking and Cloudflare does not confirm the revocation, the log now says to revoke it by hand.
+
 ## 1.41.0 — Cloudflare on the Credentials page, Credentials in the mobile bar
 
 - The mobile bottom bar now has a Credentials entry, between Gateway and Subscriptions, and spaces its six entries the same way on phones and small tablets (below 768 px) instead of bunching them in the middle from 576 px up.
