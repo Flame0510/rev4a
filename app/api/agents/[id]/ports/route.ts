@@ -58,7 +58,9 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
   try {
     const result = await updateDomainPortSignIn({
       dataDir: REV4A_DATA, agentId: id, containerPort: body.containerPort, requireSignIn: body.requireSignIn,
-      agentExists: async () => {
+      // Only an open needs the agent: a close must be recorded even while Docker is unreachable,
+      // so the daemon cannot keep a public route alive once Docker answers again.
+      agentExists: body.requireSignIn ? undefined : async () => {
         const signal = AbortSignal.any([request.signal, AbortSignal.timeout(5_000)]);
         return Boolean(await findAgentContainer(id, (method, path) => dockerRequestJson(method, path, 0, signal)));
       },

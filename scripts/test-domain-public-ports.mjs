@@ -134,6 +134,7 @@ test('settings use stable agent IDs, atomic mode 0600 writes and the Caddy lock'
 });
 
 const OPEN_FAILED = 'Could not make this port public: Caddy could not apply the change. Sign-in stays on.';
+const OPEN_UNCONFIRMED = 'Could not make this port public, and Caddy could not confirm that sign-in is back on. The port may be public: use Retry sign-in in the Ports section, or check Caddy.';
 
 test('failed and paused sync keep sign-in saved for both closing and opening requests', async t => {
   for (const result of [{ ok: false, error: 'Reload failed' }, { ok: true, paused: true }]) {
@@ -175,7 +176,7 @@ test('a failed open retries the restoring write and reports a repeated failure o
     assert.equal(writes, 3);
     assert.equal(result.ok, false);
     if (failedWrites === 1) {
-      assert.equal(result.error, OPEN_FAILED);
+      assert.equal(result.error, OPEN_UNCONFIRMED);
       assert.deepEqual(await f.read(), new Map());
       assert.deepEqual(errors, []);
     } else {
@@ -203,7 +204,7 @@ test('a failed reconciliation sync warns after restoring sign-in', async t => {
       },
       log: { warn: message => warnings.push(message) },
     });
-    assert.equal(result.error, OPEN_FAILED);
+    assert.equal(result.error, OPEN_UNCONFIRMED);
     assert.equal(syncs, 2);
     assert.deepEqual(warnings, [
       '[domain] Could not reapply sign-in for agent atlas-id port 3001: Reconciliation failed.',

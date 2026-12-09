@@ -104,7 +104,9 @@ export async function agentPortsStatus(
       url: route?.url ?? (directBinding ? `http://${hostname}:${hostPort}` : null),
       auth: route?.auth ?? null,
       requireSignIn: domainConfigured && dev ? !publicForAgent?.has(containerPort) : null,
-      openWithoutPassword: !domainConfigured && dev && published.some(({ hostIp }) => nonLoopbackBinding(hostIp)),
+      // Also in Domain mode: an agent keeps its old bindings until Recreate, and Caddy's sign-in does not
+      // protect a host port published on a reachable address.
+      openWithoutPassword: dev && published.some(({ hostIp }) => nonLoopbackBinding(hostIp)),
     });
   }
   return rows;

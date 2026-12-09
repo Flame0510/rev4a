@@ -149,7 +149,7 @@ function portsFixture({ file = render(), settings = env, activeBindings = bindin
     '@/lib/domain-public-ports': storage,
     '@/lib/rev4a-paths': { REV4A_DATA: '/fixture' },
     '@/lib/caddy': { async updateDomainPortSignIn({ agentExists, ...update }) {
-      if (!await agentExists()) return null;
+      if (agentExists && !await agentExists()) return null;
       updates.push(update);
       return syncResult;
     } },
@@ -203,7 +203,7 @@ test('Ports uses the active binding for managed routes and exposes only the requ
   assert.deepEqual(await result.json(), { ports: [
     { containerPort: 3000, hostPort: 3700, listening: true, url: 'https://atlas.rev4a.example.test', auth: null, requireSignIn: null, openWithoutPassword: false },
     { containerPort: 3005, hostPort: 3705, listening: true, url: 'https://atlas-3005.rev4a.example.test', auth: 'basic', requireSignIn: true, openWithoutPassword: false },
-    { containerPort: 3006, hostPort: 3706, listening: false, url: null, auth: null, requireSignIn: true, openWithoutPassword: false },
+    { containerPort: 3006, hostPort: 3706, listening: false, url: null, auth: null, requireSignIn: true, openWithoutPassword: true },
   ] });
   assert.equal(calls.length, 1);
   assert.equal(calls[0].program, 'docker');
@@ -293,6 +293,10 @@ test('PATCH validates auth, mode, body and agent, then maps the sync result to t
   const alreadySaved = portsFixture({ file: render(saved) });
   assert.equal((await alreadySaved.patch(close)).status, 200);
   assert.deepEqual(alreadySaved.updates, [{ dataDir: '/fixture', agentId: 'atlas-id', containerPort: 3005, requireSignIn: true }]);
+  // A close is recorded without asking Docker for the agent (Docker may be unreachable).
+  const closeWithoutDocker = portsFixture({ agentExists: false });
+  assert.equal((await closeWithoutDocker.patch(close)).status, 200);
+  assert.deepEqual(closeWithoutDocker.updates, [{ dataDir: '/fixture', agentId: 'atlas-id', containerPort: 3005, requireSignIn: true }]);
   const pausedClose = await portsFixture({ syncResult: { ok: true, paused: true } }).patch(close);
   assert.equal(pausedClose.status, 409);
   assert.deepEqual(await pausedClose.json(), {

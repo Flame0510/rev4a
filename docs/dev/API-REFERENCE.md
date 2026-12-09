@@ -2218,8 +2218,9 @@ HTTP host-port URL outside Domain mode, or `null` when neither applies. A manage
 only. Use `open-control-ui` to obtain the authenticated navigation.
 `auth` is `"basic"` or `"public"` according to the applied dev route, and `null` when there is no applied dev route.
 `requireSignIn` is the saved preference for a published dev port in Domain mode and defaults to `true`.
-It is `null` for Control UI and outside Domain mode. `openWithoutPassword` is `true` outside Domain mode
-when at least one binding for the dev port uses a non-loopback address.
+It is `null` for Control UI and outside Domain mode. `openWithoutPassword` is `true` when at least one
+binding for the dev port uses a non-loopback address, in Domain mode too: an agent keeps its bindings until
+Recreate, and Caddy's sign-in does not protect a host port published on a reachable address.
 
 ### `PATCH /api/agents/[id]/ports`
 
@@ -2230,7 +2231,8 @@ apply when the agent runs or publishes the port. Success returns the same fresh 
 snapshot as GET. If the change succeeds and the snapshot read
 fails or reaches its five-second deadline, PATCH returns `200` with `{ "ok": true, "ports": null }`.
 
-Returns `400` for an invalid body, `404` for an unknown agent, and `409` when Domain mode is off
+Returns `400` for an invalid body, `404` for an unknown agent when opening a port (a close is recorded without
+asking Docker, so it works while Docker is unreachable), and `409` when Domain mode is off
 or Caddy sync is paused until Rev4a restarts. On pause, both directions warn that the port may stay
 public until restart. A paused open says “Sign-in was restored but Caddy sync is paused until Rev4a
 restarts; the port may be public until then.”
@@ -2240,8 +2242,9 @@ sign-in, the response is `502` with “Sign-in is saved but the port is still pu
 apply it (<reason>). Use Retry, or check Caddy.” Sending `requireSignIn: true` again re-runs sync
 when sign-in is already saved. An open retries once if a successful sync cannot confirm live auth.
 A failed open restores sign-in, requests a sync to reapply it and returns `502` if sync is active, with
-“Could not make this port public: Caddy could not apply the change. Sign-in stays on.” Caddy output stays in
-the server log.
+“Could not make this port public: Caddy could not apply the change. Sign-in stays on.”, or, when the sync that
+reapplies sign-in fails too, “Could not make this port public, and Caddy could not confirm that sign-in is back on.
+The port may be public: use Retry sign-in in the Ports section, or check Caddy.” Caddy output stays in the server log.
 If restoring the preference fails twice, PATCH returns `500` with instructions to turn the switch
 back on. A storage or initial Docker lookup failure returns `503`.
 

@@ -1276,8 +1276,9 @@ After saving a change and syncing, PATCH checks the confirmed route's auth and r
 sync cannot confirm the change. A close also retries once on a sync failure. It keeps sign-in saved if the retry
 fails, and the panel offers **Retry sign-in** on a running agent while the live route is not confirmed as
 Basic auth (public, or unknown when Caddy could not confirm its rollback). A failed open answers a fixed
-message ("Could not make this port public: Caddy could not apply the change. Sign-in stays on."); Caddy's
-own output goes to the server log only.
+message ("Could not make this port public: Caddy could not apply the change. Sign-in stays on."), or says the
+port may be public when the sync that reapplies sign-in fails too; Caddy's own output goes to the server log only.
+A close is saved without asking Docker for the agent, so it is recorded while Docker is unreachable.
 
 Remote access reads Domain status from the running and saved settings, the local Caddy
 configuration, and host interfaces. The Caddy binary check runs only `caddy version`.
