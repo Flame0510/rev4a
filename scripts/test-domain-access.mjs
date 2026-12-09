@@ -68,6 +68,7 @@ function fixture() {
     } },
     './env-file.js': envFile, './file-lock.js': { withFileDirectoryLock: forbidden },
     './docker-socket-path.js': { dockerRequestJson: forbidden }, './caddyfile.js': caddyfile, './domain.js': domain,
+    './domain-public-ports.js': { PUBLIC_PORTS_FILE: 'domain-public-ports.json', readDomainPublicPorts: forbidden, setDomainPortSignIn: forbidden, removeDomainPublicPorts: forbidden },
   }, globals);
   const addresses = load('lib/domain-status-addresses.ts', {
     'node:net': require('node:net'), 'node:os': { networkInterfaces: () => {
