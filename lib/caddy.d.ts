@@ -20,7 +20,13 @@ interface CaddyReader {
   lstat: typeof lstat;
   readFile: typeof readFile;
 }
-type RunCaddy = (file: string, args: string[], options?: { input?: string; timeout?: number }) => Promise<string>;
+interface CaddyCommandOptions {
+  input?: string;
+  timeout?: number;
+  cwd?: string;
+  env?: DomainEnv;
+}
+type RunCaddy = (file: string, args: string[], options?: CaddyCommandOptions) => Promise<string>;
 export function caddyDependencies(overrides?: Partial<{ io: CaddyReader; run: RunCaddy }>): { io: CaddyReader; run: RunCaddy };
 export function caddyAvailable(run: RunCaddy): Promise<boolean>;
 export function caddyMain(io: CaddyReader, config: DomainConfig): Promise<{ imports: string[]; askUrl?: string; permission: boolean }>;

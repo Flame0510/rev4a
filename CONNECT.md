@@ -98,8 +98,12 @@ On Linux, hosts on the same network segment could route to the Docker bridge gat
 2. On the Linux host, preview and apply root setup. The **Domain mode** section on **Remote access**
    provides commands with the running dashboard port and any custom `REV4A_DATA_DIR`, `REV4A_CADDY_MAIN` and `REV4A_CADDY_FILE`.
    Setup reads omitted port and Caddyfile settings from the selected data directory's `.env`, with a default dashboard port of 3740.
-   If Caddy is already installed, it must be running and answering on its admin endpoint. Setup and `--dry-run`
-   refuse with guidance when the endpoint is unavailable. The official apt package starts Caddy on a fresh install.
+   If Caddy is already installed, `GET /config/` on its local admin endpoint must return a JSON object or `null`.
+   Setup and `--dry-run` check this before editing the configuration. Setup checks again under the lock, then reads
+   the latest Caddyfile and `.env` before planning edits. Setup reloads the verified address explicitly, including on
+   rollback, and reloads even if only the Domain settings changed. Local TCP and Unix sockets are supported.
+   A TCP port range must name one port. Use an unscoped IPv6 address and unset an empty `CADDY_ADMIN` if the
+   Caddyfile supplies no admin address. The official apt package starts Caddy on a fresh install.
 
    ```bash
    sudo PORT=3740 rev4a domain setup rev4a.example.com --dry-run
@@ -120,8 +124,12 @@ the system Caddy instance. Caddy must be able to read the import. If you overrid
 Routes are added for running, unpaused agents with active port bindings. The dashboard requests a sync after lifecycle
 operations, and the daemon checks changes made outside the dashboard every five minutes. Rev4a reserves ports from
 the managed file, including a candidate whose reload remains unconfirmed. If setup reports an unconfirmed rollback, follow
-the printed manual reload or import removal instructions. Setup keeps the Domain settings so Rev4a can track the candidate's ports.
+the printed manual reload or import removal instructions. Setup keeps the Domain settings so Rev4a can track the candidate's ports, unless no Caddy admin API answers any more:
+then no candidate route can be live, and setup withdraws the Domain settings from `.env` so a restart keeps Direct (IP) access.
+If setup only changes Domain settings, it restores them on a reload failure even if Caddy is still unavailable on retry.
 The local listen settings take effect after the restart and each agent rebuild. During the transition, original wildcard publishes still accept direct connections.
+If the dashboard starts in local Domain mode and Caddy's admin API is unreachable, the dashboard logs a warning with
+instructions to start Caddy or clear the Domain settings to return to Direct access.
 
 **Rollback or disable Domain mode:** Rolling back to 1.29.0 leaves Caddy serving the last imported file. To restore your earlier
 configuration, remove the Rev4a import (or exclude its file from an existing import glob) and undo the Rev4a ask change and

@@ -1211,11 +1211,21 @@ networks:
 
 The operator Caddyfile imports `REV4A_CADDY_FILE`. Rev4a synchronizes only the generated import, so a Debian Caddy service reload
 from its main file retains all routes. The root setup command is the one operation that edits `REV4A_CADDY_MAIN`.
-Before taking the directory lock or writing setup files, it adapts the current main Caddyfile and checks that its admin
-endpoint answers `GET /config/`. A missing main file uses `localhost:2019`. A disabled or unreachable endpoint blocks setup.
-If adaptation fails (a configuration error or oversized output), setup also refuses before any write. A fresh apt install precedes this check.
-If the main file changes after the check, setup asks the operator to retry before writing.
+Setup and its dry run adapt the current main Caddyfile before taking the directory lock or editing setup files. If adaptation
+fails because a literal managed import is missing, setup removes the line using Caddy's whitespace rules and adapts
+the resulting text over standard input from the main file's directory. For Caddy versions that require a file,
+setup adapts a private temporary copy alongside the main
+file and removes it before probing. Other adaptation failures block setup. A fresh apt install precedes the check.
+Setup checks the adapted admin listen address, then the process's `CADDY_ADMIN` if omitted, then `localhost:2019` if
+the variable is unset. An empty override requires an explicit address or an unset variable. The probe requires a local
+TCP address with a single port or a Unix socket, and a successful `GET /config/` response with a JSON object or `null`,
+at most 1 MiB, within two seconds. Setup refuses a scoped IPv6 address because Caddy cannot reliably reload through it.
+Under the lock, setup adapts the current Caddyfile with its imports and probes again. It then plans from fresh reads of
+the Caddyfile and `.env` before writing the backup, main Caddyfile or managed import.
 Setup then backs up the original, adopts the dashboard site as comments, and installs the global on-demand TLS permission callback.
+It validates the result and verifies the import before writing `.env` and reloading Caddy. Setup passes the verified
+endpoint to `caddy reload --address` for both the initial reload and a rollback reload. A Domain settings change
+forces a reload even when both Caddyfiles already match.
 Domain settings are managed on the host. Domain setup and Caddy sync require `flock` from util-linux. Setup and Config share a lock
 for `.env` edits on Linux. Config can save with a warning if `flock` is missing. When setup rolls back its environment changes,
 it restores only the settings that still have their setup values. If the main Caddyfile was edited after setup wrote it,
@@ -1291,6 +1301,8 @@ username and password from the protected file. It never invokes sync. Setup stay
 The dashboard requests sync on startup and after create, start, stop, restart, Recreate, Update (including rollback), Edit, Restore or
 Delete. Delete waits up to 20 seconds for sync after removing the container. The daemon repeats sync every five minutes to detect
 changes made outside the dashboard. The processes share an advisory lock on the generated file’s directory.
+After binding its listeners, the dashboard checks the Caddy admin API in the background when Domain mode is set and the
+dashboard uses local listening. If the check fails, it logs one warning per startup with recovery instructions. This check is read-only.
 The dev-port sign-in endpoint releases this lock after saving the preference, then invokes sync. A failed open
 restores sign-in under the lock and requests another sync to reconcile any public route the daemon applied in the
 meantime. While sync is paused, Caddy's configuration stays as it is. A paused open restores the saved sign-in
@@ -1301,6 +1313,7 @@ content and setup also restores the main Caddyfile before attempting one rollbac
 earlier reload marker from the restored file. If rollback is unconfirmed, Rev4a logs the unknown live state and keeps the
 candidate with a `# Rev4a reload unconfirmed` comment. Sync rewrites the marked file and retries the reload when the import is
 in place. Setup keeps its Domain settings in `.env` and prints the manual reload command and import removal instructions.
+For a settings-only reload there is no changed Caddyfile to preserve. Setup restores the previous Domain keys even if the retry fails.
 
 In Domain mode, including first setup before the service restarts, the allocator waits up to 10 seconds for the same directory
 lock before reading reservations. A sync using

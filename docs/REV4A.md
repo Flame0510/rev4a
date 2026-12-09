@@ -13,9 +13,8 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
 ## Unreleased
 
-- Domain setup and its dry run now refuse with guidance when an installed Caddy's admin endpoint is unavailable.
-  Setup leaves the Caddyfiles and Rev4a settings untouched, preserving Direct (IP) access after a restart.
-  Setup continues as before when Caddy's admin API answers.
+- Domain setup and its dry run refuse with guidance, before changing anything, when no Caddy admin API answers on this host: an admin endpoint that is unavailable, answers anything other than Caddy's JSON, sits on another host or a DNS name other than `localhost`, or is a range of several ports. Direct (IP) access is preserved after a restart. When setup changes the Domain settings it always makes Caddy reload, and if Caddy stops during setup it withdraws the Domain settings from `.env` instead of keeping them.
+- Domain setup reloads through the Caddy admin address it verified and preserves Caddyfile edits made during the check. It supports Unix admin sockets and TCP ranges that select a single port. Setup rejects scoped IPv6 addresses and an empty `CADDY_ADMIN` when the Caddyfile supplies no address. The dashboard logs a recovery warning at startup if Domain mode is set, it listens locally, and Caddy's admin API is unavailable.
 - Docker storage sizes update again on hosts with large volumes, where storage readings had stopped updating.
 - The System page and agent panel show when stale Docker storage sizes were measured.
 - ChatGPT Connect works again on agents whose Gateway token was rotated. The next Recreate, Edit or Update aligns the rebuilt container's token environment with the agent's token file.
