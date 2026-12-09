@@ -1,6 +1,6 @@
 # Rev4a — VPS Dashboard
 
-> **Last updated:** 2026-12-08
+> **Last updated:** 2026-12-09
 
 A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
@@ -13,6 +13,8 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
 ## Unreleased
 
+- Docker storage sizes update again on hosts with large volumes, where storage readings had stopped updating.
+- The System page and agent panel show when stale Docker storage sizes were measured.
 - When Rev4a cannot save that a Cloudflare grant still needs revoking and Cloudflare does not confirm the revocation, the log now says to revoke it by hand.
 
 ## 1.41.0 — Cloudflare on the Credentials page, Credentials in the mobile bar

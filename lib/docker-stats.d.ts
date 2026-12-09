@@ -2,6 +2,7 @@
 
 export const CONTAINER_NAME_RE: RegExp;
 export const DF_TIMEOUT_MS: number;
+export const VOLUME_DF_TIMEOUT_MS: number;
 export const MB: number;
 
 export function cleanName(value: unknown, fallback?: string | null): string | null;
@@ -80,9 +81,21 @@ export interface VolumeUsage {
   unused: boolean;
 }
 
-export function parseStorage(df: unknown): {
+export interface ParsedStorage {
   volumes: VolumeUsage[];
   layers: { container: string; sizeBytes: number | null }[];
   images: { sizeBytes: number | null; reclaimableBytes: number | null };
   buildCache: { sizeBytes: number | null; reclaimableBytes: number | null };
-} | null;
+}
+
+export function parseStorage(df: unknown): ParsedStorage | null;
+
+export type StorageReadResult =
+  | { ok: true; df: ParsedStorage; durationsMs: { buildCache: number; images: number; containers: number; volumes: number }; totalMs: number }
+  | { ok: false; part: 'build cache' | 'images' | 'containers' | 'volumes'; error: string; totalMs: number };
+
+export function readStorageParts(
+  request: (method: string, path: string, timeoutMs: number) => Promise<unknown>,
+): Promise<StorageReadResult>;
+
+export function nextStorageDelayMs(result: StorageReadResult | { ok: true; totalMs: number } | { ok: false; totalMs?: number }): number;

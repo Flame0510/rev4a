@@ -1,6 +1,6 @@
 # What PULSE Can Answer
 
-> **Last updated:** 2026-12-04
+> **Last updated:** 2026-12-09
 
 PULSE is the in-dashboard AI concierge for Rev4a. This document defines what she can and cannot answer.
 
@@ -20,7 +20,7 @@ ChatGPT or Claude subscriptions without a Gateway key.
 - "Can I limit how much memory an agent uses?" — Yes, optionally. In the agent's panel, RESOURCES section, the *Memory limit* row has an Edit button (applied at once, no restart; removing a limit restarts the agent). The default is no limit: a limit kills a process that goes over it, it does not slow it down. The Configuration page has a default that only prefills new agents.
 - "Did the packages I installed with apt come back after an update?" — The agent panel's SYSTEM PACKAGES section shows the recorded packages and the last restore (state, time, reinstalled, failed with the error). A restore that fails or is partial also raises a `packages_failed` alert in Recent alerts on the System page. An agent on an older image says its image does not record packages: update the agent.
 - "Why was something killed in my agent for lack of memory?" — Either the agent reached its own memory limit, or (with no limit set) the host ran out of memory. RESOURCES shows "Out of memory …" for 24 hours and Recent alerts on the System page lists it as `container_oom` (at most one alert per agent every 10 minutes, with the number of kills). With a limit: raise it. Without one: the machine is short of memory; set limits on the other agents or free memory.
-- "What is filling the disk?" — The "Docker storage" block on the System page: images, volumes (an unused volume is named), writable layers and build cache.
+- "What is filling the disk?" — The "Docker storage" block on the System page lists images, volumes (including names of unused volumes), writable layers and build cache. It shows when Docker measured them and warns when the reading is more than two hours old.
 - "Why is there a red bar or an alert on the System page?" — "Recent alerts" at the bottom of the System page lists what crossed its limit and when.
 - "Why did I get a spend or loop alarm?" — The daemon checks the proxy's metering after each costs pass. `spend.session`: a session reached its model's whole context window (a healthy one compacts first; compactions failing is the usual cause). `spend.loop`: in the last hour most calls failed with millions of prompt tokens. `spend.unusual`: the last 24 hours cost over 3 times the agent's usual day and over $2. `spend.unaccounted`: a provider balance fell more than Rev4a's agents explain, so the key may be used elsewhere. They are alarms only, nothing is blocked. Snooze 24 h on the alert, or in the agent panel under COSTS, silences an agent for a day.
 - "Where can I see the first-run wizard?"

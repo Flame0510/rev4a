@@ -1,7 +1,7 @@
 # Rev4a Architecture — Design & Vision
 
 > **Status:** Active — `main` branch
-> **Last updated:** 2026-12-08
+> **Last updated:** 2026-12-09
 > **Goal:** Transform Rev4a from a monitoring dashboard into a central orchestrator for a distributed multi-container agency.
 
 ---
@@ -1286,8 +1286,9 @@ The Rev4a daemon (`daemon.js`) is a standalone Node.js process that bridges the 
 3. Emit `session_started` / `subagent_spawned` / `session_ended` / `session_failed` / `session_aborted` events into the `events` table (`session_id` = the session key, `data.container` = the container)
 4. Sample the host machine (CPU, RAM, swap, storage) every 30 s into `metrics.db`, on a
    timer of its own
-5. Sample what each container consumes every 60 s, and the disk Docker holds every 10 min,
-   into `metrics.db` (see [Container Consumption](#container-consumption))
+5. Sample what each container consumes every 60 s and read the disk Docker holds on an adaptive
+   schedule (10–60 min after each completed reading). Store both in `metrics.db`.
+   See [Container Consumption](#container-consumption).
 6. Detect anomalies (CPU > 85%, RAM > 90%, a disk at 90%) and record them as events
 7. Read what each running agent spent, as its own OpenClaw priced it, every 5 min into
    `costs.db`, and each vendor's balance or usage every hour (see [Agent Costs](#agent-costs));
@@ -1356,21 +1357,28 @@ strings — and writes `container_metrics` into `metrics.db` (schema in `docs/de
   leaves a gap; one that is gone takes its counters with it.
 - **Names:** an agent's `AGENT_NAME` (read once per container id from its inspect), else the
   container's name. Every running container is sampled — agents, and the rest as "container".
-- **Docker's disk** (`/system/df`, every 10 min): each named volume — which gives each agent's
-  storage, through the volume names its mounts list —, each writable layer, the images and the
-  build cache with what no container/build uses. Sizes and "unused" are readings, not advice.
+- **Docker's disk:** the daemon calls `/system/df` for build cache, images, containers and
+  volumes, sequentially in that order. Volumes and the first request get up to 5 min (an older engine ignores the
+  type and measures everything on that first request; the daemon then uses that answer alone);
+  images and containers have 60 s. A malformed part fails the whole pass, so it never replaces a
+  good reading. The first pass starts 25 s after daemon startup. After a successful
+  pass, the daemon waits 20 times the measuring time, bounded to 10–60 min. A failed pass
+  keeps the previous reading and retries after 30 min.
 - The shares need Docker's own cores and memory (`/info`, re-read every 10 min): on Docker
   Desktop those are its VM's (8 GB of a 16 GB Mac), on the VPS the machine's.
 
 The socket path rules (env, `/var/run`, Docker Desktop's `~/.docker/run`, `docker context`) live
 once, in `lib/docker-socket-path.js`, required by both the daemon and `lib/docker-socket.ts`. A
-Docker that is down is logged once and recovered from by itself; a failed disk reading leaves the
-previous one in place. A running cold-backup helper (name `rev4a-backup-…` with the label
+Docker that is down is recovered from by itself. Storage logs the first success, the first failure
+in a streak and the recovery. During a failure streak or repeated slow readings, updates are logged
+at most once every 6 h. A running cold-backup helper (name `rev4a-backup-…` with the label
 `rev4a.backup.agent`, identified in `lib/backup-helper.js`) is named "Backup of <agent> (<kind>)" by the sampler
 (the agent's `AGENT_NAME`, else its id; cached per container id) and stays a non-agent row; the read side lists
 it only while it runs. `lib/container-metrics.ts` reads it all for `GET /api/metrics/containers`
 (the System page's *Agents and containers* section, the agent panel's RESOURCES, the Containers
-page). Anomalies per container (processes, sustained memory) are not raised yet.
+page). The orphan-volume route lists names and creation times with Docker's `GET /volumes` and
+looks up sizes in the same latest storage reading. HTTP routes never ask Docker to measure storage.
+The System page and agent panel flag sizes older than two hours.
 
 ### Agent Costs
 

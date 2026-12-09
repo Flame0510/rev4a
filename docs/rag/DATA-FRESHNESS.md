@@ -1,6 +1,6 @@
 # Data Freshness in Rev4a
 
-> **Last updated:** 2026-12-06
+> **Last updated:** 2026-12-09
 
 Understanding how current the data in Rev4a is — and what is truly real-time vs. periodically updated.
 
@@ -72,10 +72,14 @@ the collector is not running instead of showing stale numbers as current.
 ## Container consumption (System page, Containers page, agent panel)
 
 **Update frequency:** every 60 seconds for CPU, memory, processes, network and block I/O of
-each running container; every 10 minutes for the disk Docker holds (volumes, writable layers,
-images, build cache). Both are sampled by the Rev4a daemon on timers of their own and kept 30
-days in `metrics.db`. The first figures after the daemon starts take about 20 seconds (a CPU
-figure needs two readings). A stopped container leaves a gap in its charts, not zeros.
+each running container. The daemon starts its first reading of the disk Docker holds (volumes,
+writable layers, images, build cache) 25 seconds after startup. After each successful reading
+it waits 20 times the measuring time, with a minimum wait of 10 minutes and a maximum of 60.
+A failed pass retries after 30 minutes. A reading older than two hours is flagged on the System
+page and in the agent panel. Orphan-volume sizes also come from the latest reading and show its
+age when old. Both samplers run on their own timers and keep 30 days in `metrics.db`. The first
+CPU figures take about 20 seconds after startup because they need two readings. A stopped
+container leaves a gap in its charts.
 
 CPU is a share of Docker's cores and memory a share of Docker's memory: on Docker Desktop that
 is its virtual machine (for example 8 GB of a 16 GB Mac), on a server it is the machine. If the

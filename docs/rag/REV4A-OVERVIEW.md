@@ -1,6 +1,6 @@
 # What is Rev4a?
 
-> **Last updated:** 2026-12-06
+> **Last updated:** 2026-12-09
 
 Rev4a is the control panel for your AI agent infrastructure. It shows you everything your agents are doing, how much they cost, and whether the system is healthy — all in one dashboard.
 
@@ -153,6 +153,11 @@ At the top of the System page a **Memory limit** warning appears when the runnin
 Shown only when Docker holds `agent-*-data` volumes that no container uses. Each row has the volume's name, size and creation time and a Delete button behind a confirmation; nothing is deleted automatically. A volume whose agent is being recreated or updated is not listed, and one whose agent's last recreate, update or edit did not finish is listed as kept, without Delete, because it may hold the only copy of that agent's data. A create that fails now removes its own container and volume.
 
 ### Agents and containers (on the System page)
+The daemon waits between 10 and 60 minutes after a successful Docker storage reading, depending
+on how long Docker took to measure, and retries failed readings after 30 minutes. The System
+page warns when the reading is more than two hours old. The agent panel and the orphan-volume
+list show the age beside stale sizes. Orphan volumes without a measured size show "size unknown".
+
 Under the machine's charts: what Docker holds on disk (images, volumes, writable layers, build cache, and how much of each no container uses), then one row per container sorted by CPU. A closed row shows its name, whether it is an agent, and its CPU share, memory, storage and processes now, with the average and peak over the chosen range (1 hour to 30 days); open it for the same three charts as the machine — CPU, Memory, Storage — for that container. "Everything else" is what is not a container (the host, Rev4a, other software). Each agent's panel on the Agents page has the same numbers in its RESOURCES section, with a link to its charts. Below, the recent alerts (spend and loop alarms (spend.session: a session that reached its model's whole context window; spend.loop: most calls failing in the last hour; spend.unusual: the last 24 hours cost over 3 times the agent's usual day; spend.unaccounted: a provider balance fell more than Rev4a's agents explain), which are alarms only and carry a Snooze 24 h button): CPU, memory or a disk that crossed its limit, a container with 1000 or more processes on two samples in a row, or one holding 90 % of Docker's memory for five, a process killed for lack of memory in an agent (an out-of-memory alert, `container_oom`: at most one per container per 10 minutes, with the number of kills in between; it can happen with or without a memory limit), and when.
 When Docker still sees a container but it has no current statistics, its row says "no data". If collection stops, the current figures are hidden and old rows say "not current" instead of implying a live reading.
 
