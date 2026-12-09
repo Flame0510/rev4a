@@ -9,6 +9,7 @@
 import Link from 'next/link';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { apiFetch } from '@/lib/apiFetch';
+import { isStorageStale, storageAgeLabel } from '@/lib/storage-age';
 import { formatMb, formatRate, formatSharePercent } from '@/lib/utils/format';
 import { formatLimit } from '@/lib/agent-memory-limit';
 import type { CpuLimitInfo } from '@/lib/agent-cpu-limit-server';
@@ -24,7 +25,7 @@ interface Overview {
     running: boolean;
     now: { cpu_cores: number | null; cpu_percent: number | null; mem_mb: number | null; mem_percent: number | null; pids: number | null; net_rx_bps: number | null; net_tx_bps: number | null } | null;
     range: { cpu_avg_percent: number | null; cpu_max_percent: number | null; mem_avg_mb: number | null; mem_max_mb: number | null };
-    storage: { volume_mb: number | null; layer_mb: number | null; total_mb: number | null };
+    storage: { volume_mb: number | null; layer_mb: number | null; total_mb: number | null; ts: number | null };
   }[];
 }
 
@@ -524,10 +525,12 @@ export default function ResourceSection({ container, agentId, agentBusy = false,
 }) {
   const [data, setData] = useState<Overview | null>(null);
   const [error, setError] = useState('');
+  const [nowS, setNowS] = useState(() => Math.floor(Date.now() / 1000));
   const abortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     const load = async () => {
+      setNowS(Math.floor(Date.now() / 1000));
       abortRef.current?.abort();
       const controller = new AbortController();
       abortRef.current = controller;
@@ -568,6 +571,11 @@ export default function ResourceSection({ container, agentId, agentBusy = false,
   const stale = data.age_s != null && data.age_s > data.interval_s * 3;
   const r = row.range;
   const n = row.now;
+  const storage = row.storage;
+  const storageTs = storage.ts ?? null;
+  const storageAge = storage.total_mb !== null && isStorageStale(storageTs, nowS)
+    ? storageTs === null ? ' · not measured yet' : ` · measured ${storageAgeLabel(storageTs, nowS)}`
+    : '';
 
   return (
     <div>
@@ -597,7 +605,7 @@ export default function ResourceSection({ container, agentId, agentBusy = false,
       <PanelRow label="Memory · last 24 h" value={`avg ${formatMb(r.mem_avg_mb)} · peak ${formatMb(r.mem_max_mb)}`} />
       <PanelRow
         label="Storage"
-        value={`${formatMb(row.storage.total_mb)}${row.storage.volume_mb !== null ? ` · volume ${formatMb(row.storage.volume_mb)}` : ''}${row.storage.layer_mb !== null ? ` · layer ${formatMb(row.storage.layer_mb)}` : ''}`}
+        value={`${formatMb(storage.total_mb)}${storage.volume_mb !== null ? ` · volume ${formatMb(storage.volume_mb)}` : ''}${storage.layer_mb !== null ? ` · layer ${formatMb(storage.layer_mb)}` : ''}${storageAge}`}
       />
       <div style={{ padding: '8px 14px', fontSize: 11 }}>
         <Link href={`/system?agent=${encodeURIComponent(container)}`} className="ui-link">Charts on the System page →</Link>

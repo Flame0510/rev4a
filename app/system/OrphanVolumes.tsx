@@ -2,10 +2,10 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { apiFetch } from '@/lib/apiFetch';
+import type { OrphanVolume } from '@/lib/agent-volumes';
+import { isStorageStale, storageAgeLabel } from '@/lib/storage-age';
 import { formatMb } from '@/lib/utils/format';
 import { Button, ConfirmModal, Surface, showToast } from '../components/ui';
-
-interface OrphanVolume { name: string; sizeBytes: number | null; createdAt: string | null; keptReason?: string }
 
 const POLL_MS = 5 * 60_000;
 
@@ -16,12 +16,14 @@ const POLL_MS = 5 * 60_000;
  */
 export function OrphanVolumes({ timeZone }: { timeZone: string }) {
   const [volumes, setVolumes] = useState<OrphanVolume[]>([]);
+  const [nowS, setNowS] = useState(() => Math.floor(Date.now() / 1000));
   const [confirming, setConfirming] = useState<string | null>(null);
   // The volume being deleted, if any: every Delete button is disabled meanwhile.
   const [deleting, setDeleting] = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
 
   const load = useCallback(async () => {
+    setNowS(Math.floor(Date.now() / 1000));
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
@@ -78,6 +80,8 @@ export function OrphanVolumes({ timeZone }: { timeZone: string }) {
               {v.name}
               <span className="ui-muted" style={{ display: 'block', fontSize: 12 }}>
                 {v.sizeBytes === null ? 'size unknown' : formatMb(v.sizeBytes / (1024 * 1024))}
+                {v.sizeBytes !== null && v.sizeMeasuredAt != null && isStorageStale(v.sizeMeasuredAt, nowS)
+                  && ` · measured ${storageAgeLabel(v.sizeMeasuredAt, nowS)}`}
                 {v.createdAt ? ` · created ${date.format(new Date(v.createdAt))}` : ''}
               </span>
             </span>

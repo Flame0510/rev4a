@@ -10,8 +10,9 @@
 import type Database from 'better-sqlite3';
 import { isBackupHelperName } from './backup-helper';
 
-/** How often daemon.js samples containers, and reads Docker's disk (seconds). */
+/** How often daemon.js samples containers (seconds). */
 export const CONTAINER_INTERVAL_S = 60;
+/** Minimum delay between Docker storage passes, used to size storage chart buckets (seconds). */
 export const STORAGE_INTERVAL_S = 600;
 /** History points per chart. */
 const POINTS = 120;
@@ -107,6 +108,14 @@ export interface ContainerOverview {
 interface NowRow {
   ts: number; cpu_cores: number | null; mem_mb: number | null; pids: number | null;
   net_rx_bps: number | null; net_tx_bps: number | null; blk_read_bps: number | null; blk_write_bps: number | null;
+}
+
+/** Volume rows from the newest complete storage reading. */
+export function readLatestVolumeRows(db: Database.Database): { name: string; size_mb: number | null; ts: number }[] {
+  return db.prepare(`
+    SELECT name, size_mb, ts FROM docker_storage
+    WHERE ts = (SELECT MAX(ts) FROM docker_storage) AND kind = 'volume'
+  `).all() as { name: string; size_mb: number | null; ts: number }[];
 }
 
 /** The newest reading of each volume, layer and total, or null before the first. */

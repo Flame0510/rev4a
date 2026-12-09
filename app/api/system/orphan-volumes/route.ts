@@ -4,7 +4,7 @@ import { listOrphanVolumes } from '@/lib/agent-volumes-server';
 
 export const dynamic = 'force-dynamic';
 
-/** `agent-*-data` volumes no container uses. Lists only; deleting is DELETE /[name]. */
+/** Unused agent volumes with sizes from the daemon's latest storage reading. */
 export async function GET(request: NextRequest): Promise<NextResponse> {
   const denied = await requireAuthJWT(request); if (denied) return denied as any;
   try {

@@ -1,6 +1,6 @@
 # Rev4a API Reference
 
-> **Last updated:** 2026-12-06
+> **Last updated:** 2026-12-09
 
 All routes are under `/api/`. Authentication is required on every endpoint
 unless otherwise noted.
@@ -2619,7 +2619,8 @@ see `docs/dev/DATABASE.md`). Default range `1h`.
   `running: false` ones stay listed while they were seen in the range. A rate that is null in
   the newest sample (the first after a start) is replaced by the previous reading.
 - The list is sorted running first, then by CPU now. `storage` is the named volumes plus the
-  writable layer, from the last Docker disk reading (every 10 min).
+  writable layer, from the last Docker disk reading. The next pass waits 20 times the time
+  Docker took to measure, bounded to 10–60 min, or retries after 30 min on failure.
 - `rest` is the machine's newest sample minus the running containers (the containers' CPU
   re-scaled to the machine's cores first, so on Docker Desktop the two shares still compare):
   the host, Rev4a and other software (`null` without a machine sample or Docker's figures).
@@ -2765,7 +2766,7 @@ Docker volumes named `agent-*-data` that no container uses, in any state (also a
 
 **Auth:** browser cookie or bearer token
 
-**Response:** `{ "volumes": [{ "name": "agent-agent_1a2b3c4d-data", "sizeBytes": 597688320, "createdAt": "2026-10-22T09:12:00Z" }] }`, newest first. `sizeBytes` is `null` when Docker has not measured it. Sizes and creation times come from `GET /system/df` (the one call that measures volumes, on Docker Desktop and Linux alike; it can take seconds on a big host), cached for 5 minutes (`type=volume`), and the cache is dropped after a delete. `502` when Docker cannot be read (every Docker read has a 10 s timeout; concurrent reads share one request).
+**Response** `{ "volumes": [{ "name": "agent-agent_1a2b3c4d-data", "sizeBytes": 597688320, "sizeMeasuredAt": 1792660800, "createdAt": "2026-10-22T09:12:00Z" }] }`, newest first. Sizes come from volume rows in the daemon's latest complete `docker_storage` reading in `metrics.db`. `sizeBytes` is rounded to the nearest MiB and expressed in bytes, or is `null` when the size is unknown. `sizeMeasuredAt` is the reading's Unix timestamp in seconds, or `null` when that reading has no row for the volume, no storage reading is available, or Docker created the volume after the reading (a new volume under an old name). The list and creation times come from `GET /volumes`, cached for 5 minutes and invalidated after a delete. Docker reads time out after 10 s, and concurrent volume-list reads share one request. The route returns `502` if Docker cannot be read.
 
 ### `DELETE /api/system/orphan-volumes/<name>`
 Remove one volume. The name must match `agent-<name>-data` (`400` otherwise), the containers are read again (`409` if one, even stopped, mounts it), the volume must exist (`GET /volumes/<name>`, `404`), the agent must not be busy and its last recreate/update must have finished (`409`, checked last, right before the removal), and `docker volume rm` runs without `-f`. Nothing deletes an orphan by itself; this runs on a click in the System page. Response `{ "success": true }`; the removal is logged. `500` with the error text when Docker fails to remove it.

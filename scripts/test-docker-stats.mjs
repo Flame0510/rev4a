@@ -6,8 +6,7 @@
  *
  *   node scripts/test-docker-stats.mjs
  *
- * and it exits non-zero on the first failing case. (Not wired into CI: the repo has no test
- * runner yet — see plans for the Playwright work — so this is a script, like check-language.)
+ * It exits non-zero on the first failing case and is also picked up by npm test.
  */
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
@@ -285,6 +284,111 @@ await test('parseStorage: an error body is not a df answer — null, never zeros
   assert.equal(S.parseStorage(null), null);
   assert.equal(S.parseStorage({}), null);
   assert.equal(S.parseStorage({ message: 'error processing /system/df' }), null);
+});
+
+const storageParts = [
+  ['/system/df?type=build-cache', 300_000, { BuildCache: [{ Size: 400, InUse: false }] }],
+  ['/system/df?type=image', 60_000, { Images: [{ Size: 1500, Containers: 0 }], LayersSize: 5000 }],
+  ['/system/df?type=container', 60_000, { Containers: [{ Names: ['/agent_a'], SizeRw: 10 }] }],
+  ['/system/df?type=volume', 300_000, { Volumes: [{ Name: 'v-used', UsageData: { Size: 100, RefCount: 1 } }] }],
+];
+const fullStorage = Object.assign({}, ...storageParts.map(([, , body]) => body));
+
+await test('readStorageParts: reads one part at a time with the right timeout and merges the answer', async () => {
+  const calls = [];
+  let running = false;
+  const result = await S.readStorageParts(async (method, path, timeout) => {
+    calls.push([method, path, timeout]);
+    assert.equal(running, false);
+    running = true;
+    await Promise.resolve();
+    running = false;
+    return storageParts.find(([partPath]) => partPath === path)[2];
+  });
+  assert.deepEqual(calls, storageParts.map(([path, timeout]) => ['GET', path, timeout]));
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.df, S.parseStorage(fullStorage));
+  assert.deepEqual(Object.keys(result.durationsMs), ['buildCache', 'images', 'containers', 'volumes']);
+  const measured = Object.values(result.durationsMs);
+  assert.ok(measured.every((ms) => ms >= 0));
+  assert.ok(result.totalMs >= measured.reduce((sum, ms) => sum + ms, 0));
+});
+
+await test('readStorageParts: a request error stops the pass at that part', async () => {
+  const calls = [];
+  const result = await S.readStorageParts(async (_method, path) => {
+    calls.push(path);
+    if (path === storageParts[1][0]) throw new Error('timed out');
+    return storageParts[0][2];
+  });
+  assert.deepEqual(calls, storageParts.slice(0, 2).map(([path]) => path));
+  assert.deepEqual(result, { ok: false, part: 'images', error: 'timed out', totalMs: result.totalMs });
+  assert.ok(result.totalMs >= 0);
+});
+
+await test('readStorageParts: an older engine returns the full df in one call', async () => {
+  const calls = [];
+  const result = await S.readStorageParts(async (...args) => {
+    calls.push(args);
+    return fullStorage;
+  });
+  assert.deepEqual(calls, [['GET', storageParts[0][0], 300_000]]);
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.df, S.parseStorage(fullStorage));
+  assert.deepEqual(result.durationsMs, { buildCache: 0, images: 0, containers: 0, volumes: result.durationsMs.volumes });
+  assert.ok(result.durationsMs.volumes >= 0 && result.durationsMs.volumes <= result.totalMs);
+});
+
+await test('readStorageParts: a malformed part fails at that part and stops the pass', async () => {
+  for (const [bad, failedPart, callsMade] of [
+    [{ Images: [null], LayersSize: 0 }, 'images', 2],
+    [{ Volumes: [null, {}, false] }, 'volumes', 4],
+    [{ Volumes: [{ UsageData: { Size: 1 } }] }, 'volumes', 4],
+  ]) {
+    const calls = [];
+    const field = Object.keys(bad)[0];
+    const result = await S.readStorageParts(async (_method, path) => {
+      calls.push(path);
+      const body = storageParts.find(([p]) => p === path)[2];
+      return field in body ? bad : body;
+    });
+    assert.equal(result.ok, false);
+    assert.equal(result.part, failedPart);
+    assert.equal(calls.length, callsMade);
+  }
+});
+
+await test('readStorageParts: a malformed full answer from an older engine fails', async () => {
+  const result = await S.readStorageParts(async () => ({ ...fullStorage, Volumes: [null] }));
+  assert.equal(result.ok, false);
+  assert.equal(result.part, 'full df');
+});
+
+await test('readStorageParts: rejects a non-df body even after a valid answer', async () => {
+  const calls = [];
+  const result = await S.readStorageParts(async (_method, path) => {
+    calls.push(path);
+    return path === storageParts[0][0] ? storageParts[0][2] : { message: 'x' };
+  });
+  assert.deepEqual(calls, storageParts.slice(0, 2).map(([path]) => path));
+  assert.equal(result.ok, false);
+  assert.equal(result.part, 'images');
+  assert.match(result.error, /expected Images/);
+});
+
+await test('readStorageParts: accepts null collections when Docker has no items of that kind', async () => {
+  const answers = [{ BuildCache: null }, { Images: null, LayersSize: 0 }, { Containers: null }, { Volumes: null }];
+  const result = await S.readStorageParts(async () => answers.shift());
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.df, S.parseStorage({ BuildCache: [], Images: [], Containers: [], Volumes: [] }));
+  assert.equal(answers.length, 0);
+});
+
+await test('nextStorageDelayMs: clamps successful passes to 10–60 min and retries failures after 30 min', () => {
+  for (const [totalMs, delay] of [[0, 600_000], [30_000, 600_000], [33_900, 678_000], [180_000, 3_600_000], [600_000, 3_600_000]]) {
+    assert.equal(S.nextStorageDelayMs({ ok: true, totalMs }), delay, `totalMs=${totalMs}`);
+  }
+  assert.equal(S.nextStorageDelayMs({ ok: false }), 1_800_000);
 });
 
 await test('dockerRequestJson: an HTTP error is not data — error status rejects, valid 200 resolves', async () => {

@@ -49,11 +49,10 @@ export function readyTimeoutMs(imageArch: unknown, hostArch: unknown): number {
   return isEmulated(imageArch, hostArch) ? EMULATED_READY_TIMEOUT_MS : NATIVE_READY_TIMEOUT_MS;
 }
 
-/** A volume as `GET /volumes` and `GET /system/df` report it. */
+/** A volume as `GET /volumes` reports it. */
 export interface DockerVolume {
   Name?: string;
   CreatedAt?: string;
-  UsageData?: { Size?: number; RefCount?: number } | null;
 }
 
 /** A container as `GET /containers/json?all=1` reports it. */
@@ -67,6 +66,8 @@ export interface OrphanVolume {
   name: string;
   /** Bytes, or null when Docker has not measured it. */
   sizeBytes: number | null;
+  /** Unix seconds of the latest storage reading, or null when it has no row for this volume. */
+  sizeMeasuredAt: number | null;
   /** ISO time from Docker, or null. */
   createdAt: string | null;
 }
@@ -84,22 +85,30 @@ export function usedVolumeNames(containers: readonly DockerContainerMounts[]): S
 
 /**
  * The `agent-*-data` volumes no container uses, newest first. Anything else (`rev4a-*`, other
- * projects' volumes, an agent volume a container still mounts) is never listed.
+ * projects' volumes, an agent volume a container still mounts) is never listed. Attach sizes
+ * from the latest storage reading when available.
  */
 export function findOrphanVolumes(
   volumes: readonly DockerVolume[],
   containers: readonly DockerContainerMounts[],
+  sizes?: ReadonlyMap<string, { sizeBytes: number | null; ts: number }>,
 ): OrphanVolume[] {
   const used = usedVolumeNames(containers);
   const out: OrphanVolume[] = [];
   for (const v of volumes) {
     const name = v?.Name;
     if (!isAgentVolumeName(name) || used.has(name)) continue;
-    const size = v.UsageData?.Size;
+    const createdAt = typeof v.CreatedAt === 'string' && v.CreatedAt ? v.CreatedAt : null;
+    const createdS = createdAt ? Date.parse(createdAt) / 1000 : NaN;
+    // A volume created after the reading is a new volume under an old name (an agent id reused,
+    // a recreate): the reading measured its predecessor, so its size is unknown.
+    const found = sizes?.get(name);
+    const measurement = found && !(Number.isFinite(createdS) && createdS > found.ts) ? found : undefined;
     out.push({
       name,
-      sizeBytes: typeof size === 'number' && size >= 0 ? size : null,
-      createdAt: typeof v.CreatedAt === 'string' && v.CreatedAt ? v.CreatedAt : null,
+      sizeBytes: measurement?.sizeBytes ?? null,
+      sizeMeasuredAt: measurement?.ts ?? null,
+      createdAt,
     });
   }
   return out.sort((a, b) => (b.createdAt ?? '').localeCompare(a.createdAt ?? '') || a.name.localeCompare(b.name));

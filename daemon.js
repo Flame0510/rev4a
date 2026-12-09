@@ -168,7 +168,7 @@ CREATE TABLE IF NOT EXISTS docker_host (
   updated_at INTEGER
 );
 
--- Disk Docker holds, read from /system/df every 10 min: kind 'volume' (name = the volume;
+-- Disk Docker holds, recorded after each complete storage pass: kind 'volume' (name = the volume;
 -- reclaimable_mb = its size when no container uses it), 'layer' (a container's writable layer),
 -- 'images' and 'build_cache' (totals, with what could be freed).
 CREATE TABLE IF NOT EXISTS docker_storage (
@@ -446,8 +446,8 @@ const CONTAINERS_INTERVAL_MS = 60_000;
 /** The first pass only primes the CPU counters; the second, this long after, is the first with a CPU figure. */
 const CONTAINERS_FIRST_DELAY_MS = 6_000;
 const CONTAINERS_SECOND_DELAY_MS = 15_000;
-const STORAGE_INTERVAL_MS = 10 * 60_000;
 const STORAGE_FIRST_DELAY_MS = 25_000;
+const STORAGE_LOG_INTERVAL_MS = 6 * 60 * 60_000;
 
 // A rate over a gap longer than three intervals (a laptop that slept, skipped passes) is no rate.
 const containerSampler = dockerStats.createContainerSampler({
@@ -654,23 +654,15 @@ function stopOomStream() {
 }
 
 let storageRunning = false;
-let dockerStorageFailing = false;
 
 async function collectDockerStorage() {
   if (!metrics || storageRunning) return;
   storageRunning = true;
   try {
-    let df;
-    try {
-      df = dockerStats.parseStorage(await dockerRequestJson('GET', '/system/df', dockerStats.DF_TIMEOUT_MS));
-      if (!df) throw new Error('not a /system/df answer');
-      dockerStorageFailing = false;
-    } catch (e) {
-      // The last reading stays in the table: a failed one records nothing.
-      if (!dockerStorageFailing) log(`[CONTAINERS] Docker storage unreadable: ${e.message}`);
-      dockerStorageFailing = true;
-      return;
-    }
+    const result = await dockerStats.readStorageParts(dockerRequestJson);
+    // The last reading stays in the table: a failed one records nothing.
+    if (!result.ok) return result;
+    const { df } = result;
     const ts = Math.floor(Date.now() / 1000);
     const mb = (bytes) => (bytes === null ? null : Math.round(bytes / dockerStats.MB));
     metrics.db.transaction(() => {
@@ -684,6 +676,7 @@ async function collectDockerStorage() {
       metrics.insertDockerStorage.run({ ts, kind: 'build_cache', name: '', size_mb: mb(df.buildCache.sizeBytes), reclaimable_mb: mb(df.buildCache.reclaimableBytes) });
       metrics.pruneDockerStorage.run(ts - METRICS_RETENTION_S);
     })();
+    return result;
   } finally {
     storageRunning = false;
   }
@@ -1513,9 +1506,6 @@ if (metrics) log(`Machine metrics every ${METRICS_INTERVAL_MS / 1000}s into ${ME
 function sampleContainers() {
   collectContainerMetrics().catch((e) => log(`[CONTAINERS ERROR] ${e.message}`));
 }
-function sampleStorage() {
-  collectDockerStorage().catch((e) => log(`[CONTAINERS ERROR] ${e.message}`));
-}
 let containersTimer = null;
 let containersPasses = 0;
 function scheduleContainers(delay) {
@@ -1526,13 +1516,51 @@ function scheduleContainers(delay) {
   }, delay);
 }
 let storageTimer = null;
-const firstStorage = metrics
-  ? setTimeout(() => { sampleStorage(); storageTimer = setInterval(sampleStorage, STORAGE_INTERVAL_MS); }, STORAGE_FIRST_DELAY_MS)
-  : null;
+let storageHasSucceeded = false;
+let storageFailures = 0;
+let lastStorageFailureLogAt = -Infinity;
+let lastSlowStorageLogAt = -Infinity;
+
+async function sampleStorage() {
+  const started = performance.now();
+  const result = await collectDockerStorage().catch((error) => ({
+    ok: false,
+    part: 'database',
+    error: error.message,
+    totalMs: performance.now() - started,
+  }));
+  if (!result) return;
+
+  const now = performance.now();
+  const delay = dockerStats.nextStorageDelayMs(result);
+  const nextMinutes = Math.round(delay / 60_000);
+  const seconds = (ms) => (ms / 1000).toFixed(1);
+  if (result.ok) {
+    const slow = result.totalMs > 60_000;
+    if (!storageHasSucceeded || storageFailures > 0 || (slow && now - lastSlowStorageLogAt >= STORAGE_LOG_INTERVAL_MS)) {
+      const { volumes, containers, images, buildCache } = result.durationsMs;
+      log(`[CONTAINERS] Docker storage read in ${seconds(result.totalMs)} s (volumes ${seconds(volumes)} s, containers ${seconds(containers)} s, images ${seconds(images)} s, build cache ${seconds(buildCache)} s); next in ${nextMinutes} min`);
+      if (slow) lastSlowStorageLogAt = now;
+    }
+    storageHasSucceeded = true;
+    storageFailures = 0;
+  } else {
+    storageFailures++;
+    if (storageFailures === 1 || now - lastStorageFailureLogAt >= STORAGE_LOG_INTERVAL_MS) {
+      const streak = storageFailures === 1 ? '' : ` (${storageFailures} failed passes since ${storageHasSucceeded ? 'the last success' : 'startup'})`;
+      log(`[CONTAINERS] Docker storage unreadable (${result.part}, after ${seconds(result.totalMs)} s): ${result.error}${streak}; next try in ${nextMinutes} min`);
+      lastStorageFailureLogAt = now;
+    }
+  }
+  storageTimer = setTimeout(sampleStorage, delay);
+}
+
 if (metrics) {
   scheduleContainers(CONTAINERS_FIRST_DELAY_MS);
+  storageTimer = setTimeout(sampleStorage, STORAGE_FIRST_DELAY_MS);
   startOomStream();
-  log(`Container consumption every ${CONTAINERS_INTERVAL_MS / 1000}s, Docker storage every ${STORAGE_INTERVAL_MS / 60000} min, into ${METRICS_DB_PATH}`);
+  log(`Container consumption every ${CONTAINERS_INTERVAL_MS / 1000}s into ${METRICS_DB_PATH}`);
+  log('Docker storage every 10 min or slower (20× the time Docker takes to measure, up to 60 min)');
 }
 
 // Agent costs: first pass shortly after start (agents may still be booting), then every
@@ -1750,8 +1778,7 @@ process.on('SIGTERM', () => {
   clearTimeout(firstSample);
   clearInterval(metricsTimer);
   clearTimeout(containersTimer);
-  clearTimeout(firstStorage);
-  clearInterval(storageTimer);
+  clearTimeout(storageTimer);
   clearTimeout(firstCosts);
   clearInterval(costsTimer);
   clearTimeout(firstEventsRetention);
@@ -1774,8 +1801,7 @@ process.on('SIGINT', () => {
   clearTimeout(firstSample);
   clearInterval(metricsTimer);
   clearTimeout(containersTimer);
-  clearTimeout(firstStorage);
-  clearInterval(storageTimer);
+  clearTimeout(storageTimer);
   clearTimeout(firstCosts);
   clearInterval(costsTimer);
   clearTimeout(firstEventsRetention);

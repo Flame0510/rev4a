@@ -10,9 +10,8 @@
  * whose agent is busy is left out, one whose last recreate/update did not finish is listed as kept,
  * and the busy check is the last thing before `docker volume rm`.
  *
- * Sizes come from `GET /system/df?type=volume` (the only call that measures volumes; it works the
- * same on Docker Desktop and Linux, and takes seconds on a big host), so the volume list is cached for
- * 5 minutes and one in-flight read is shared. Which containers use a volume is never cached.
+ * Sizes come from the daemon's latest storage reading in metrics.db. The Docker volume list is
+ * cached for 5 minutes and one in-flight read is shared. Container mounts are read fresh.
  */
 import { execFileSync } from 'child_process';
 import { dockerRequestJson } from '@/lib/docker-socket-path';
@@ -22,6 +21,9 @@ import { latestRecreate } from '@/lib/agent-recreate-state';
 import { latestUpdate } from '@/lib/agent-update-state';
 import { latestEdit } from '@/lib/agent-edit-state';
 import { isValidAgentId } from '@/lib/container';
+import { readLatestVolumeRows } from '@/lib/container-metrics';
+import { MB } from '@/lib/docker-stats';
+import { openMetricsDb } from '@/lib/metrics-db';
 import {
   agentIdFromVolumeName,
   findOrphanVolumes,
@@ -90,15 +92,33 @@ function loadVolumes(): Promise<DockerVolume[]> {
   if (cache && Date.now() - cache.at < CACHE_TTL_MS) return Promise.resolve(cache.volumes);
   if (inflight) return inflight;
   const started = generation;
-  const read: Promise<DockerVolume[]> = dockerGet<{ Volumes?: DockerVolume[] | null }>('/system/df?type=volume')
-    .then((df) => {
-      const volumes = Array.isArray(df?.Volumes) ? df.Volumes : [];
+  const read: Promise<DockerVolume[]> = dockerGet<{ Volumes?: DockerVolume[] | null }>('/volumes')
+    .then((list) => {
+      const volumes = Array.isArray(list?.Volumes) ? list.Volumes : [];
       if (started === generation) cache = { at: Date.now(), volumes };
       return volumes;
     })
     .finally(() => { if (inflight === read) inflight = null; });
   inflight = read;
   return read;
+}
+
+function loadVolumeSizes(): Map<string, { sizeBytes: number | null; ts: number }> {
+  try {
+    const db = openMetricsDb();
+    if (db) {
+      try {
+        return new Map(readLatestVolumeRows(db).map(({ name, size_mb, ts }) => [
+          name, { sizeBytes: size_mb === null ? null : size_mb * MB, ts },
+        ]));
+      } finally {
+        db.close();
+      }
+    }
+  } catch {
+    // Older databases can lack the storage table. The list still works with unknown sizes.
+  }
+  return new Map();
 }
 
 /** `'busy'`, a reason to keep it, or null. Fails closed: an unreadable state keeps the volume. */
@@ -125,7 +145,7 @@ async function keepDecision(name: string): Promise<'busy' | string | null> {
 export async function listOrphanVolumes(): Promise<OrphanVolume[]> {
   const [volumes, containers] = await Promise.all([loadVolumes(), allContainers()]);
   const out: OrphanVolume[] = [];
-  for (const v of findOrphanVolumes(volumes, containers)) {
+  for (const v of findOrphanVolumes(volumes, containers, loadVolumeSizes())) {
     const d = await keepDecision(v.name);
     if (d === 'busy') continue;
     out.push(d === null ? v : { ...v, keptReason: d });
@@ -154,6 +174,6 @@ export async function deleteOrphanVolume(name: string): Promise<DeleteOrphanResu
   if (d !== null) return 'kept';
   // No -f: docker itself refuses a volume that became used in the meantime.
   await runDocker(['volume', 'rm', name], { timeoutMs: 60_000 });
-  cache = null;
+  invalidateVolumesCache();
   return 'deleted';
 }

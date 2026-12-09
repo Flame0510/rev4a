@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { apiFetch } from '@/lib/apiFetch';
+import { isStorageStale, storageAgeLabel } from '@/lib/storage-age';
 import { formatMb, formatRate, formatSharePercent } from '@/lib/utils/format';
 import { Accordion, Pill, Surface } from '../components/ui';
 import { AgentCharts } from './AgentCharts';
@@ -47,14 +48,6 @@ interface OverviewPayload {
   containers?: ContainerRow[];
   rest?: { cpu_percent: number | null; mem_mb: number | null } | null;
   docker_storage?: DockerStorage | null;
-}
-
-function ago(ts: number): string {
-  const min = Math.round((Date.now() / 1000 - ts) / 60);
-  if (min < 1) return 'just now';
-  if (min < 60) return `${min} min ago`;
-  const h = Math.round(min / 60);
-  return h < 48 ? `${h} h ago` : `${Math.round(h / 24)} d ago`;
 }
 
 function Figure({ label, value }: { label: string; value: ReactNode }) {
@@ -203,9 +196,14 @@ export function AgentsSection({
                 />
               </div>
               <p className="ui-muted" style={{ fontSize: 11, marginTop: 10 }}>
-                Read {ago(storage.ts)}, every 10 min.
+                Read {storageAgeLabel(storage.ts, nowS)}.
                 {storage.unused_volumes.length > 0 && ` Not attached: ${storage.unused_volumes.map((v) => `${v.name} (${formatMb(v.size_mb)})`).join(', ')}.`}
               </p>
+              {isStorageStale(storage.ts, nowS) && (
+                <p style={{ color: 'var(--yellow)', fontSize: 11, marginTop: 4 }}>
+                  Docker has not given a new storage reading since then; these sizes may be out of date.
+                </p>
+              )}
             </Surface>
           )}
 
@@ -228,7 +226,7 @@ export function AgentsSection({
                   current.mem_percent !== null ? `${current.mem_percent}% of Docker's memory` : null,
                   current.net_rx_bps !== null || current.net_tx_bps !== null ? `↓ ${formatRate(current.net_rx_bps)} ↑ ${formatRate(current.net_tx_bps)}` : null,
                 ]
-              : [`Last seen ${ago(c.last_seen)}`, r.cpu_avg_percent !== null ? `CPU avg ${formatSharePercent(r.cpu_avg_percent)} · peak ${formatSharePercent(r.cpu_max_percent)} while running` : null];
+              : [`Last seen ${storageAgeLabel(c.last_seen, nowS)}`, r.cpu_avg_percent !== null ? `CPU avg ${formatSharePercent(r.cpu_avg_percent)} · peak ${formatSharePercent(r.cpu_max_percent)} while running` : null];
             return (
               <Accordion
                 key={c.container}

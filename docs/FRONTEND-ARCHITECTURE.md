@@ -1,6 +1,6 @@
 # Rev4a Frontend Architecture
 
-> **Last updated:** 2026-12-04
+> **Last updated:** 2026-12-09
 
 ## Layering
 
@@ -97,6 +97,13 @@ statistics. A row seen in Docker without figures says *no data*. When the newest
 sample ages past three intervals, current CPU, memory and processes disappear; an older row
 says *not current*. The page advances its clock at each poll and recomputes age from
 `sampled_at`, so repeated failed refreshes cannot leave a previous answer labelled as current.
+
+### Docker storage age
+
+`lib/storage-age.ts` formats storage timestamps and flags readings older than two hours. The
+System page's Docker storage block shows the age and adds a warning when the reading is stale.
+The agent panel and orphan-volume list append the age to stale sizes. Orphan volumes without a
+size in the latest reading show *size unknown*.
 
 ### Agent start port choice (NET-1e, 1.29.0)
 
