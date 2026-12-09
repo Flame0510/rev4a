@@ -13,8 +13,8 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
 ## Unreleased
 
-- Domain setup and its dry run refuse with guidance, before changing anything, when no Caddy admin API answers on this host: an admin endpoint that is unavailable, answers anything other than Caddy's JSON, sits on another host or a DNS name other than `localhost`, or is a range of several ports. Direct (IP) access is preserved after a restart. When setup changes the Domain settings it always makes Caddy reload, and if Caddy stops during setup it withdraws the Domain settings from `.env` instead of keeping them.
-- Domain setup reloads through the Caddy admin address it verified and preserves Caddyfile edits made during the check. It supports Unix admin sockets and TCP ranges that select a single port. Setup rejects scoped IPv6 addresses and an empty `CADDY_ADMIN` when the Caddyfile supplies no address. The dashboard logs a recovery warning at startup if Domain mode is set, it listens locally, and Caddy's admin API is unavailable.
+- Domain setup and its dry run refuse with guidance, before changing any Caddy or Rev4a setting, when the local Caddy admin API cannot be verified. Setup checks only the admin section of the live configuration and supports larger Caddyfiles. After an unconfirmed rollback, setup withdraws its Domain settings from `.env` only when the verified admin endpoint refuses the connection or its Unix socket is missing. A rollback restores the original `.env` and its permissions when there were no concurrent edits.
+- Domain setup reloads through the Caddy admin address it verified. It refuses to proceed if the main Caddyfile changes during the locked check, preserving the operator's edit. It supports Unix admin sockets and TCP ranges that select a single port. Setup rejects scoped IPv6 addresses and an empty `CADDY_ADMIN` when the Caddyfile supplies no address. If the locally listening dashboard starts in Domain mode and Caddy's admin API is unavailable, the recovery warning gives the path and keys to edit for Direct access.
 - Docker storage sizes update again on hosts with large volumes, where storage readings had stopped updating.
 - The System page and agent panel show when stale Docker storage sizes were measured.
 - ChatGPT Connect works again on agents whose Gateway token was rotated. The next Recreate, Edit or Update aligns the rebuilt container's token environment with the agent's token file.
@@ -22,8 +22,8 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 - In Caddy Domain mode, each published dev port has a **Requires sign-in** switch in the agent panel’s **Ports** section. Ports still require Basic authentication by default. Switch sign-in off and confirm to make that port public. Both protected and public dev routes strip the `Authorization` header before proxying. In Direct (IP) mode, the panel warns when a dev port is published on a non-loopback address and is open without a password.
 - Rolling back to an older release restores Basic authentication on every dev port at its next Caddy sync. The older panel shows Basic authentication for all routed dev ports. Updating again re-applies the saved public ports on the next sync.
 - In Domain mode, a dev port that an older agent still publishes on a reachable address now shows "Open to anyone who can reach this address — no password." next to **Requires sign-in**: Caddy's sign-in protects only the HTTPS hostname. Recreate the agent to bind it to this host only.
-- Use **Retry sign-in** in the agent's **Ports** section if a running dev port still shows **Public** after you turn sign-in on.
-- Rev4a ignores public-port settings in non-regular files or files writable by the group or others. Those ports require sign-in after the next Caddy sync.
+- Use **Retry sign-in** in the agent's **Ports** section when sign-in is enabled for a running dev port and the live route is public or its authentication is unknown. A failed close warns that the port may still be public.
+- Rev4a ignores public-port settings in non-regular files or files writable by the group or others. Those ports require sign-in after the next Caddy sync. Opening or closing a port fails with a `chmod 600` hint until you fix or move the unsafe settings file.
 
 ## 1.41.0 — Cloudflare on the Credentials page, Credentials in the mobile bar
 
@@ -231,7 +231,9 @@ The **Ports** section lists published TCP ports 3000–3009, their host mapping 
 It loads when the panel opens, when the agent's running state or port bindings change, and on **Refresh**.
 It shows managed HTTPS links in Domain mode.
 Each routed dev port prompts for HTTP Basic authentication as `rev4a` unless it is made public in the agent's **Ports** section.
-See **Remote access** for the password.
+See **Remote access** for the password. While **Requires sign-in** is on for a running port, **Retry sign-in** appears if
+the live route is public or its authentication is unknown. A dev port published on a non-loopback address warns that
+direct access is open without a password, including in Domain mode.
 A reachable publish outside Domain mode shows a direct link. Unreachable publishes on a running agent show an SSH tunnel command.
 For an IPv6-only wildcard publish, the command forwards to `[::1]` on the server.
 Dev servers must bind to `0.0.0.0` inside the container and accept the operator's domain in their Host checks.

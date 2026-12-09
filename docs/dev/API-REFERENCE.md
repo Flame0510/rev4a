@@ -2241,15 +2241,18 @@ public until restart. A paused open says “Sign-in was restored but Caddy sync 
 restarts; the port may be public until then.”
 
 Rev4a retries a close once if sync fails or live auth cannot be confirmed. If it still cannot apply
-sign-in, the response is `502` with “Sign-in is saved but the port is still public: Caddy could not
-apply it (<reason>). Use Retry, or check Caddy.” Sending `requireSignIn: true` again re-runs sync
+sign-in, the response is `502` with “Sign-in is saved, but Rev4a could not confirm that the port is protected:
+Caddy could not apply it (<reason>). The port may still be public: use Retry sign-in in the Ports section, or check Caddy.”
+Sending `requireSignIn: true` again re-runs sync
 when sign-in is already saved. An open retries once if a successful sync cannot confirm live auth.
 A failed open restores sign-in, requests a sync to reapply it and returns `502` if sync is active, with
 “Could not make this port public: Caddy could not apply the change. Sign-in stays on.”, or, when the sync that
 reapplies sign-in fails too, “Could not make this port public, and Caddy could not confirm that sign-in is back on.
 The port may be public: use Retry sign-in in the Ports section, or check Caddy.” Caddy output stays in the server log.
 If restoring the preference fails twice, PATCH returns `500` with instructions to turn the switch
-back on. A storage or initial Docker lookup failure returns `503`.
+back on. A storage or initial Docker lookup failure returns `503`. Opening or closing also returns `503` if
+`domain-public-ports.json` is non-regular or writable by the group or others. The error names the file and
+asks the operator to run `chmod 600` on it or move it away.
 
 ---
 

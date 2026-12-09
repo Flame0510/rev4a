@@ -70,10 +70,10 @@ ChatGPT or Claude subscriptions without a Gateway key.
 - "How do I see the session lineage?"
 - "How do I log in to an agent's control UI?"
 - "Where can I see if my dev server is listening and find its public URL?" — In 1.30.0, open the agent panel's Ports section and press Refresh for a new sample.
-- "How do I set up Domain mode or check its DNS?" — Open **Remote access → Domain mode** for the required records, **Check**, the server setup commands and Caddy status.
+- "How do I set up Domain mode or check its DNS?" — Open **Remote access → Domain mode** for the required records, **Check**, the server setup commands and Caddy status. Setup and its dry run refuse when the local Caddy admin API does not answer. If the dashboard listens locally in Domain mode and Caddy's admin API is unreachable at startup, the dashboard log gives recovery instructions and the path to the data directory's `.env`.
 - "Can I install each agent as its own app?" — In Domain mode, open the agent's HTTPS Control UI and use your browser's install action. On iOS, **Add to Home Screen** may suggest **OpenClaw Control**. Edit that name before adding it.
 - "Where is the password for agent dev ports?" — In Domain mode, open **Remote access → Domain mode** and select **Show** under **Dev-port credential**. The username is `rev4a`.
-- "Can I share one dev port without a password?" — In Caddy Domain mode, open the agent panel's **Ports** section, turn off **Requires sign-in** for that port and confirm. Turn it back on to require Basic auth again. If the running port still shows **Public**, select **Retry sign-in**.
+- "Can I share one dev port without a password?" — In Caddy Domain mode, open the agent panel's **Ports** section, turn off **Requires sign-in** for that port and confirm. Turn it back on to require Basic auth again. When sign-in is enabled for a running port, **Retry sign-in** appears if the live route is public or its authentication is unknown. A dev port published on a non-loopback address warns that it is open without a password, including in Domain mode.
 - "Why does the Control UI ask me to approve this browser?"
 - "How do I approve or revoke a browser for an agent?"
 - "How do I give someone else access to an agent's Control UI?"

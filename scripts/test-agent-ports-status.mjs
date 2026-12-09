@@ -110,7 +110,7 @@ const proc = [
 
 function portsFixture({ file = render(), settings = env, activeBindings = bindings, running = true, paused = false,
   output = proc, denied = null, agentExists = true, stall, deadline = new AbortController(),
-  saved = new Map(), syncResult = { ok: true }, inspectError } = {}) {
+  saved = new Map(), syncResult = { ok: true }, updateError, inspectError } = {}) {
   const { urls } = urlFixture(file, settings, activeBindings);
   const calls = [];
   const reads = [];
@@ -151,6 +151,7 @@ function portsFixture({ file = render(), settings = env, activeBindings = bindin
     '@/lib/caddy': { async updateDomainPortSignIn({ agentExists, ...update }) {
       if (agentExists && !await agentExists()) return null;
       updates.push(update);
+      if (updateError) throw updateError;
       return syncResult;
     } },
     '@/lib/docker-socket-path': {
@@ -302,6 +303,12 @@ test('PATCH validates auth, mode, body and agent, then maps the sync result to t
   assert.deepEqual(await pausedClose.json(), {
     error: 'Sign-in is saved but Caddy sync is paused until Rev4a restarts; the port may stay public until then.',
   });
+  const updateError = new Error('/fixture/domain-public-ports.json is not a regular file writable only by its owner. Run chmod 600 on it (or move it away), then try again.');
+  for (const payload of [body, close]) {
+    const unsafe = await portsFixture({ updateError }).patch(payload);
+    assert.equal(unsafe.status, 503);
+    assert.deepEqual(await unsafe.json(), { error: `Could not change dev port sign-in: ${updateError.message}` });
+  }
 });
 
 test('PATCH still reports success when reading the applied port rows fails or times out', async () => {
@@ -564,14 +571,17 @@ test('Ports panel confirms public access, refreshes after PATCH and keeps errors
   await finish(3, false, { error: paused });
   assert.equal(requests.length, 5);
   assert.equal(requests[4].method, undefined);
-  await finish(4, true, { ports: [control, { ...publicPort, requireSignIn: true }, sibling] });
+  await finish(4, true, { ports: [control, { ...publicPort, auth: null, requireSignIn: true, openWithoutPassword: true }, sibling] });
   const failed = renderPorts();
   assert.equal(failed.find(node => node?.props?.role === 'alert').props.children, paused);
   assert.equal(actionsFrom(failed)[1].checked, true);
   assert.equal(actionsFrom(failed)[1].disabled, false);
   const noticesFrom = tree => [...rowsFrom(tree)[1].content.props.children]
     .filter(node => node?.props?.className === 'agent-port-notice').map(node => node.props.children);
-  assert.deepEqual(noticesFrom(failed), ['Not applied yet. Refresh in a moment.']);
+  assert.deepEqual(noticesFrom(failed), [
+    'Not applied yet. Refresh in a moment.',
+    'Open to anyone who can reach this address — no password.',
+  ]);
   const retryFrom = tree => rowsFrom(tree)[1].content.props.children.find(node => node?.type === ui.Button)?.props;
   const retry = retryFrom(failed);
   assert.equal(retry.children, 'Retry sign-in');

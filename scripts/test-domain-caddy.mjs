@@ -13,7 +13,7 @@ const domain = require('../lib/domain.js');
 const { ASK_PATH, RELOAD_UNCONFIRMED, agentBase, agentHostPort, buildNameTable, domainConfig, normalizeDomain, readAssignments, readManagedRouteAuth, readManagedRoutes, readRouteReservations, renderCaddyfile } = domain;
 const { CLIENT_IP_HEADER, SOCKET_PEER_HEADER, parseTrustedProxies, setClientAddressHeaders } = require('../lib/client-address.js');
 const envEditor = require('../lib/env-file.js');
-const { checkAgentRoute, syncCaddy, updateDomainPortSignIn } = require('../lib/caddy.js');
+const { caddyDependencies, checkAgentRoute, syncCaddy, updateDomainPortSignIn } = require('../lib/caddy.js');
 const { setDomainPortSignIn } = require('../lib/domain-public-ports.js');
 const { planCaddyfile, setupDomain } = require('../lib/caddy-setup.js');
 const { sessionCookieOptions } = await import('../lib/session-cookie.ts');
@@ -588,7 +588,7 @@ test('a failed close retries, keeps sign-in saved, and can sync again without an
   const failed = await updateDomainPortSignIn(close, m.options);
   assert.equal(failures, 2);
   assert.equal(failed.ok, false);
-  assert.equal(failed.error, 'Sign-in is saved but the port is still public: Caddy could not apply it (Caddy sync failed). Use Retry, or check Caddy.');
+  assert.equal(failed.error, 'Sign-in is saved, but Rev4a could not confirm that the port is protected: Caddy could not apply it (Caddy sync failed). The port may still be public: use Retry sign-in in the Ports section, or check Caddy.');
   assert.equal(m.files.get(config.file).text, publicConfig, 'validation failure restored the public routes');
   const saved = m.files.get(publicPortsFile);
   assert.deepEqual(JSON.parse(saved.text).public, {});
@@ -1194,7 +1194,7 @@ test('setup and dry-run refuse a Caddy admin endpoint that does not answer succe
       const [request] = m.adminRequests;
       assert.equal(request.hostname, 'localhost');
       assert.equal(request.port, 2019);
-      assert.equal(request.path, '/config/');
+      assert.equal(request.path, '/config/admin');
       assert.deepEqual(request.headers, { Host: 'localhost:2019', Origin: 'http://localhost:2019' });
       assert.ok(request.signal instanceof AbortSignal);
     }
@@ -1218,13 +1218,33 @@ test('setup requires a bounded Caddy JSON response before taking the lock', asyn
   }
 });
 
+test('setup accepts a Caddy admin endpoint with no active config', async () => {
+  const noAdmin = JSON.stringify({ error: 'invalid traversal path at: config/admin' });
+  for (const [adminBody, rootBody, succeeds] of [
+    [noAdmin, 'null', true],
+    [noAdmin, '{}', false],
+    ['{"error":"Bad request"}', 'null', false],
+  ]) {
+    const m = mockRuntime({ adminReply: 400, adminBody });
+    const fallback = mockRuntime({ adminBody: rootBody });
+    const httpGet = (options, onResponse) =>
+      (options.path === '/config/admin' ? m : fallback).options.httpGet(options, onResponse);
+    const setup = setupDomain({ ...m.options, ...root, args: [...args, '--dry-run'], httpGet });
+    if (succeeds) assert.deepEqual(await setup, { changed: false });
+    else await assert.rejects(setup, /HTTP 400.*Nothing was changed/);
+    assert.deepEqual(m.adminRequests.map(request => request.path), ['/config/admin']);
+    assert.deepEqual(fallback.adminRequests.map(request => request.path), adminBody === noAdmin ? ['/config/'] : []);
+    assert.deepEqual(m.operations, []);
+  }
+});
+
 test('setup and dry-run refuse a disabled admin API before locking or sending an HTTP request', async () => {
   for (const flags of [[], ['--dry-run']]) {
     const main = '{\n\tadmin off\n}\n' + previous;
     const m = mockRuntime({ initial: { [config.main]: main }, admin: { disabled: true } });
     await assert.rejects(setupDomain({ ...m.options, ...root, args: [...args, ...flags],
       withLock: () => assert.fail('Caddy preflight must precede the setup lock'),
-    }), { message: `The Caddy admin API is disabled in ${config.main}; Rev4a needs it to reload routes.` });
+    }), { message: `The Caddy admin API is disabled in ${config.main}; Rev4a needs it to reload routes. Nothing was changed. Enable the local Caddy admin API, apply the Caddyfile and run setup again.` });
     assert.deepEqual(m.commands.map(command => command.args), [['version'], adaptArgs]);
     assert.deepEqual([m.adminRequests, m.operations, m.dockerReads()], [[], [], 0]);
     assert.deepEqual([...m.files], [[config.main, { text: main, mode: 0o644 }]]);
@@ -1250,7 +1270,7 @@ test('setup sends its admin request to the adapted TCP or Unix address', async (
     assert.equal(m.adminRequests.length, 2);
     const [request] = m.adminRequests;
     for (const [key, value] of Object.entries(target)) assert.equal(request[key], value);
-    assert.equal(request.path, '/config/');
+    assert.equal(request.path, '/config/admin');
     assert.equal(request.headers.Host, host);
     assert.equal(request.headers.Origin, `http://${host}`);
     assert.deepEqual(m.commands[1].args, adaptArgs);
@@ -1331,8 +1351,8 @@ test('setup uses an empty Host on Unix sockets and reloads the same socket path'
   }
 });
 
-test('setup preserves a main Caddyfile edit made while the locked probe is in flight', async () => {
-  const editedMain = '# Operator edit while the admin request was in flight\n' + previous;
+test('setup refuses and preserves a main Caddyfile edit made while the locked probe is in flight', async () => {
+  const editedMain = '{\n\tadmin off\n}\n' + previous;
   const m = mockRuntime({ initial: { [config.main]: previous } });
   let probes = 0;
   const httpGet = (options, onResponse) => {
@@ -1345,11 +1365,12 @@ test('setup preserves a main Caddyfile edit made while the locked probe is in fl
       onResponse(response);
     });
   };
-  assert.deepEqual(await setupDomain({ ...m.options, ...root, args, httpGet }), { changed: true });
+  await assert.rejects(setupDomain({ ...m.options, ...root, args, httpGet }), {
+    message: 'The main Caddyfile changed during the admin endpoint check. Nothing was changed. Run setup again.',
+  });
   assert.equal(probes, 2);
-  assert.equal(m.files.get(config.main).text, planCaddyfile(editedMain, config).content);
-  const backup = [...m.files.keys()].find(file => file.includes('.bak-'));
-  assert.equal(m.files.get(backup).text, editedMain);
+  assert.deepEqual([...m.files], [[config.main, { text: editedMain, mode: 0o644 }]]);
+  assert.deepEqual(m.operations, []);
 });
 
 test('setup checks the current main Caddyfile again after taking the lock', async () => {
@@ -1418,6 +1439,21 @@ test('setup probes the default endpoint before creating a missing main file or d
   assert.equal(m.adminRequests[0].headers.Host, 'localhost:2019');
 });
 
+test('setup adapts configurations larger than the default command buffer and probes only the admin section', async () => {
+  const m = mockRuntime({ agents: [] });
+  const actualRun = caddyDependencies().run;
+  const run = async (program, argv, options) => {
+    if (argv[0] !== 'adapt') return m.options.run(program, argv, options);
+    assert.equal(options.maxBuffer, 64 * 1024 * 1024);
+    return actualRun(process.execPath, ['-e', "process.stdout.write(JSON.stringify({ apps: 'x'.repeat(2 ** 20) }))"], options);
+  };
+  const largeResponse = mockRuntime({ adminBody: JSON.stringify({ apps: 'x'.repeat(2 ** 20) }) });
+  const httpGet = (options, onResponse) =>
+    (options.path === '/config/admin' ? m : largeResponse).options.httpGet(options, onResponse);
+  assert.deepEqual(await setupDomain({ ...m.options, ...root, args, run, httpGet }), { changed: true });
+  assert.equal(m.adminRequests.length, 2);
+});
+
 test('an adapt failure (bad config or oversized output) refuses before any write', async () => {
   for (const flags of [[], ['--dry-run']]) {
     const m = mockRuntime({ initial: { [config.main]: previous }, agents: [] });
@@ -1467,15 +1503,13 @@ test('setup adapts without a missing managed import while preserving relative im
   assert.equal(m.files.get(config.file).text, golden(0));
 });
 
-test('setup can preview a missing managed import with a BOM, quoted directive and next-line whitespace', async () => {
-  const main = '\uFEFF"import"\u0085./rev4a.caddy\n';
+test('setup skips adapting whitespace left by a missing managed import with a BOM and quoted directive', async () => {
+  const main = '\uFEFF"import"\u0085./rev4a.caddy\n\t\u0085\r\n';
   const m = mockRuntime({ initial: { [config.main]: main } });
   const run = async (program, argv, options) => {
     if (argv[0] !== 'adapt') return m.options.run(program, argv, options);
     if (argv[2] === config.main) throw new Error('File to import not found: rev4a.caddy');
-    assert.equal(argv[2], '-');
-    assert.equal(options.input, '\n');
-    return '{}';
+    throw new Error('Empty Caddyfile: EOF');
   };
   await setupDomain({ ...m.options, ...root, args: [...args, '--dry-run'], run });
   assert.equal(m.adminRequests.length, 1);
@@ -1618,35 +1652,93 @@ test('setup reload failure restores the managed import and adopted main site bef
   assert.equal(m.files.get(envFile).text, 'EXAMPLE=value\n');
 });
 
-test('unconfirmed setup withdraws the Domain keys when Caddy stopped after the locked probe', async () => {
-  const m = mockRuntime({ initial: { [config.main]: previous, [envFile]: 'EXAMPLE=value\n' } });
-  let reloads = 0;
-  const run = async (program, argv, options) => {
-    if (program === 'caddy' && argv[0] === 'reload') {
-      reloads++;
-      throw new Error(reloads === 1 ? 'Candidate reload failed: connection refused' : 'Rollback reload failed');
+test('unconfirmed setup withdraws Domain settings only when the verified endpoint proves nothing listens', async t => {
+  const refused = Object.assign(new Error('Connection refused'), { code: 'ECONNREFUSED' });
+  const missing = Object.assign(new Error('Endpoint missing'), { code: 'ENOENT' });
+  const timeout = Object.assign(new Error('The operation was aborted'), { name: 'AbortError' });
+  for (const [name, listen, adminReply, adminBody, withdraw] of [
+    ['TCP refusal', undefined, refused, undefined, true],
+    ['TCP refusals for both families', undefined, new Error('Connection failed', {
+      cause: new AggregateError([refused, new Error('IPv6 failed', { cause: refused })]),
+    }), undefined, true],
+    ['IPv4 refused, IPv6 disabled on the host', undefined, new AggregateError([refused,
+      Object.assign(new Error('connect EADDRNOTAVAIL ::1:2019'), { code: 'EADDRNOTAVAIL' })]), undefined, true],
+    ['IPv6 unreachable only, no refusal', undefined, new AggregateError([
+      Object.assign(new Error('connect ENETUNREACH ::1:2019'), { code: 'ENETUNREACH' })]), undefined, false],
+    ['IPv6 disabled but IPv4 timed out', undefined, new AggregateError([timeout,
+      Object.assign(new Error('connect EAFNOSUPPORT ::1:2019'), { code: 'EAFNOSUPPORT' })]), undefined, false],
+    ['missing Unix socket', 'unix//run/caddy.sock', missing, undefined, true],
+    ['refused Unix socket', 'unix//run/caddy.sock', refused, undefined, true],
+    ['unexpected ENOENT on TCP', undefined, missing, undefined, false],
+    ['probe timeout', undefined, timeout, undefined, false],
+    ['mixed aggregate', undefined, Object.assign(new AggregateError([refused, timeout]), { code: 'ECONNREFUSED' }), undefined, false],
+    ['HTTP error', undefined, 503, undefined, false],
+    ['HTTP error suggesting no active config', undefined, 400, '{"error":"invalid traversal path at: config/admin"}', false],
+    ['non-JSON response', undefined, 200, '<html>Service busy</html>', false],
+  ]) await t.test(name, async () => {
+    const snapshot = { text: 'EXAMPLE=value\n', mode: 0o600 };
+    const m = mockRuntime({ initial: { [config.main]: previous, [envFile]: snapshot }, admin: { listen }, failure: 'reload' });
+    const later = mockRuntime({ adminReply, adminBody });
+    const fallback = mockRuntime({ adminReply: refused });
+    let probes = 0;
+    const httpGet = (options, onResponse) => {
+      ++probes;
+      const endpoint = probes <= 2 ? m : options.path === '/config/' ? fallback : later;
+      return endpoint.options.httpGet(options, onResponse);
+    };
+    await assert.rejects(setupDomain({ ...m.options, ...root, args, httpGet }), error => {
+      assert.match(error.message, /CADDY ROLLBACK UNCONFIRMED/);
+      assert.match(error.message, withdraw ? /Domain settings were withdrawn/ : /Domain settings were kept/);
+      return true;
+    });
+    assert.equal(m.commands.filter(command => command.args[0] === 'reload').length, 2);
+    assert.equal(probes, adminReply === 400 ? 4 : 3);
+    const [verified] = m.adminRequests.slice(-1);
+    assert.deepEqual({ ...later.adminRequests[0], signal: verified.signal }, verified);
+    if (withdraw) assert.deepEqual(m.files.get(envFile), { ...snapshot, uid: 1, gid: 2 });
+    else {
+      const saved = envEditor.parseEnvValues(m.files.get(envFile).text);
+      assert.equal(saved.REV4A_LISTEN, 'local');
+      assert.equal(saved.REV4A_DOMAIN, config.domain);
     }
-    return m.options.run(program, argv, options);
-  };
-  // Caddy answers the two setup checks, then stops before the reload.
-  let probes = 0;
-  const httpGet = (options, onResponse) => {
-    if (++probes <= 2) return m.options.httpGet(options, onResponse);
-    const request = new EventEmitter();
-    queueMicrotask(() => request.emit('error', Object.assign(new Error(''), { code: 'ECONNREFUSED' })));
-    return request;
-  };
-  await assert.rejects(setupDomain({ ...m.options, ...root, args, run, httpGet }), error => {
-    assert.match(error.message, /CADDY ROLLBACK UNCONFIRMED/);
-    assert.match(error.message, /Domain settings were withdrawn/);
-    return true;
   });
-  assert.equal(reloads, 2);
-  assert.ok(probes >= 3, 'setup checked the admin API again after the unconfirmed rollback');
-  const saved = envEditor.parseEnvValues(m.files.get(envFile).text);
-  assert.equal(saved.REV4A_LISTEN, undefined);
-  assert.equal(saved.REV4A_DOMAIN, undefined);
-  assert.equal(saved.EXAMPLE, 'value');
+});
+
+test('confirmed setup rollback restores the exact original environment or removes a newly created file', async () => {
+  for (const snapshot of [null, { text: '# Retain CRLF and duplicate assignment\r\nREV4A_LISTEN=all\r\n'
+    + "export REV4A_LISTEN = '${MODE}'\r\nREV4A_AGENT_PORTS_LISTEN = \"\"", mode: 0o644 }]) {
+    const m = mockRuntime({ agents: [], initial: { [config.main]: previous, ...(snapshot && { [envFile]: snapshot }) } });
+    let reloads = 0;
+    const run = async (...argv) => {
+      if (argv[1][0] === 'reload' && ++reloads === 1) throw new Error('Candidate reload failed');
+      return m.options.run(...argv);
+    };
+    await assert.rejects(setupDomain({ ...m.options, ...root, args, run }), { message: 'Candidate reload failed' });
+    assert.equal(reloads, 2);
+    if (snapshot) assert.deepEqual(m.files.get(envFile), { ...snapshot, uid: 1, gid: 2 });
+    else assert.equal(m.files.has(envFile), false);
+  }
+});
+
+test('confirmed rollback merges concurrent environment edits and names the keys if the merge fails', async () => {
+  for (const originalListen of ['all', '${MODE}']) {
+    const m = mockRuntime({ agents: [], initial: { [config.main]: previous, [envFile]: `REV4A_LISTEN=${originalListen}\n` } });
+    let reloads = 0;
+    let operatorText;
+    const run = async (...argv) => {
+      if (argv[1][0] === 'reload' && ++reloads === 1) {
+        operatorText = m.files.get(envFile).text + 'OPERATOR_SETTING=kept\n';
+        m.files.get(envFile).text = operatorText;
+        throw new Error('Candidate reload failed');
+      }
+      return m.options.run(...argv);
+    };
+    await assert.rejects(setupDomain({ ...m.options, ...root, args, run }), originalListen === 'all'
+      ? { message: 'Candidate reload failed' }
+      : /Setup rollback failed: .*Remove REV4A_DOMAIN, REV4A_LISTEN, REV4A_AGENT_PORTS_LISTEN, REV4A_TRUSTED_PROXIES from \/rev4a\/\.env .* by hand/);
+    assert.equal(reloads, 2);
+    assert.equal(m.files.get(envFile).text, originalListen === 'all' ? 'REV4A_LISTEN=all\nOPERATOR_SETTING=kept\n' : operatorText);
+  }
 });
 
 test('unconfirmed first setup keeps Domain keys and reserves the candidate before Rev4a restarts', async () => {

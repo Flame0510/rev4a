@@ -296,6 +296,10 @@ On a Linux host, root can preview `rev4a domain setup <domain> --dry-run` and th
 Point the dashboard host and its wildcard subdomain at the server and allow ports 80 and 443.
 Setup configures Caddy, preserves any existing dashboard site as comments, and sets the dashboard and agent
 listen settings to local. Restart Rev4a and Recreate running agents to apply those settings.
+Setup and its dry run refuse when the local Caddy admin API does not answer. If the locally listening dashboard
+starts in Domain mode without a reachable Caddy admin API, it logs a warning. Start Caddy
+(`sudo systemctl enable --now caddy`), or remove `REV4A_DOMAIN`, `REV4A_LISTEN` and `REV4A_AGENT_PORTS_LISTEN`
+from the data directory's `.env` path shown in the warning and restart Rev4a to go back to Direct access.
 Running agents use `https://<agent>.<domain>` for Control UI. Published dev ports use `https://<agent>-<3001..3009>.<domain>`
 and require Basic auth as `rev4a` by default. On **Remote access → Domain mode**, select **Show** under
 **Dev-port credential**, then **Copy**. The password is read from the protected `domain-auth.json`
@@ -323,10 +327,10 @@ the operator to try again in a moment. The agent panel's **Ports** list shows TC
 their listening status and links. Open the panel or press **Refresh** to sample again. Protected dev ports
 use the username `rev4a` and point to Remote access for the password. To share a dev port publicly in
 Domain mode, turn off **Requires sign-in** for that port and confirm. Turn the switch back on to restore
-Basic auth. If the running port still shows **Public** with **Requires sign-in** on, select **Retry sign-in**.
-If Caddy sync is paused, the port may stay public until Rev4a restarts. Outside Domain mode, publishes on
-non-loopback addresses carry a warning that anyone who
-can reach the address can open the port without a password. Dev servers bind to
+Basic auth. When **Requires sign-in** is on for a running port, select **Retry sign-in** if the live route is
+public or its authentication is unknown. If Caddy sync is paused, the port may stay public until Rev4a restarts.
+A dev port published on a non-loopback address warns that anyone who can reach the address can open it
+without a password, including in Domain mode. Dev servers bind to
 `0.0.0.0` inside the container and allow the operator's domain in their Host header checks.
 
 ## Remote access presets and restart (1.29.0)
