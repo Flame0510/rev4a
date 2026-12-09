@@ -277,10 +277,12 @@ function inspectAgent(agent) {
     NetworkSettings: { Ports: agent.activeBindings },
   };
 }
-function mockRuntime({ initial = {}, agents = fleet, failure, missing = false, list, hashOutput = hash } = {}) {
+function mockRuntime({ initial = {}, agents = fleet, failure, missing = false, list, hashOutput = hash,
+  admin, adminReply = 200 } = {}) {
   const operations = [];
   const commands = [];
   const messages = [];
+  const adminRequests = [];
   const files = new Map(Object.entries({ [config.main]: mainImport, ...initial })
     .map(([file, value]) => [file, typeof value === 'string' ? { text: value, mode: 0o644 } : value]));
   const entry = file => {
@@ -331,12 +333,22 @@ function mockRuntime({ initial = {}, agents = fleet, failure, missing = false, l
       files.set(config.main, { text: ':80 {\n\trespond "Package default"\n}\n', mode: 0o644 });
     }
     if (args[0] === failure) throw new Error('rejected by mock ' + failure);
+    if (args[0] === 'adapt') return JSON.stringify({ admin });
     if (args[0] === 'hash-password') return hashOutput;
     if (args[0] === 'validate') {
       assert.deepEqual(args, ['validate', '--config', config.main, '--adapter', 'caddyfile']);
       if (files.has(config.file)) assert.ok(entry(config.file).text.includes('rev4a.example.com'));
     }
     return '';
+  };
+  const httpGet = (options, onResponse) => {
+    const request = new EventEmitter();
+    adminRequests.push(options);
+    queueMicrotask(() => {
+      if (adminReply instanceof Error) request.emit('error', adminReply);
+      else onResponse({ statusCode: adminReply, destroy() {} });
+    });
+    return request;
   };
   let dockerReads = 0;
   const dockerFetch = async (method, url) => {
@@ -359,8 +371,8 @@ function mockRuntime({ initial = {}, agents = fleet, failure, missing = false, l
     return job;
   };
   const log = { warn: message => messages.push(message), info: message => messages.push(message) };
-  const options = { io, run, dockerFetch, withLock, log, dataDir, env };
-  return { files, operations, commands, messages, options, dockerReads: () => dockerReads };
+  const options = { io, run, httpGet, dockerFetch, withLock, log, dataDir, env };
+  return { files, operations, commands, messages, adminRequests, options, dockerReads: () => dockerReads };
 }
 
 test('sync writes atomically, validates before reload, stores a 0600 password sent only on stdin, and reuses its hash', async t => {
@@ -1084,6 +1096,126 @@ test('setup planner creates a fresh config, adopts the existing site, and merges
 });
 const args = ['setup', config.domain];
 const root = { uid: 0, platform: 'linux', now: () => new Date('2026-11-18T00:00:00.000Z') };
+const adaptArgs = ['adapt', '--config', config.main, '--adapter', 'caddyfile'];
+
+test('setup and dry-run refuse a Caddy admin endpoint that does not answer successfully', async () => {
+  const originalEnv = { text: 'REV4A_LISTEN=all\nREV4A_AGENT_PORTS_LISTEN=all\n', mode: 0o600 };
+  const originalMain = { text: previous, mode: 0o644 };
+  const cases = [
+    [new Error('connect ECONNREFUSED ::1:2019'), 'connect ECONNREFUSED ::1:2019'],
+    [Object.assign(new Error('The operation was aborted'), { name: 'AbortError' }), 'timed out after 2 seconds'],
+    [403, 'HTTP 403'],
+  ];
+  for (const [adminReply, reason] of cases) {
+    for (const flags of [[], ['--dry-run']]) {
+      const m = mockRuntime({ initial: { [config.main]: originalMain, [envFile]: originalEnv }, adminReply });
+      await assert.rejects(setupDomain({ ...m.options, ...root, args: [...args, ...flags],
+        withLock: () => assert.fail('Caddy preflight must precede the setup lock'),
+      }), { message: `Caddy is installed but not answering on its admin endpoint localhost:2019 (${reason}). Nothing was changed. `
+        + 'If this host should serve Rev4a through Caddy, start it: sudo systemctl enable --now caddy '
+        + '(check sudo journalctl -u caddy if it does not start). If another proxy serves ports 80/443, '
+        + 'choose Domain (your own proxy) on the Remote access page instead.' });
+      assert.deepEqual(m.commands.map(({ program, args }) => [program, ...args]), [['caddy', 'version'], ['caddy', ...adaptArgs]]);
+      assert.deepEqual(m.operations, []);
+      assert.equal(m.dockerReads(), 0);
+      assert.deepEqual([...m.files], [[config.main, { text: previous, mode: 0o644 }],
+        [envFile, { text: 'REV4A_LISTEN=all\nREV4A_AGENT_PORTS_LISTEN=all\n', mode: 0o600 }]]);
+      assert.equal(m.adminRequests.length, 1);
+      const [request] = m.adminRequests;
+      assert.equal(request.hostname, 'localhost');
+      assert.equal(request.port, 2019);
+      assert.equal(request.path, '/config/');
+      assert.deepEqual(request.headers, { Host: 'localhost:2019' });
+      assert.ok(request.signal instanceof AbortSignal);
+    }
+  }
+});
+
+test('setup and dry-run refuse a disabled admin API before locking or sending an HTTP request', async () => {
+  for (const flags of [[], ['--dry-run']]) {
+    const main = '{\n\tadmin off\n}\n' + previous;
+    const m = mockRuntime({ initial: { [config.main]: main }, admin: { disabled: true } });
+    await assert.rejects(setupDomain({ ...m.options, ...root, args: [...args, ...flags],
+      withLock: () => assert.fail('Caddy preflight must precede the setup lock'),
+    }), { message: `The Caddy admin API is disabled in ${config.main}; Rev4a needs it to reload routes.` });
+    assert.deepEqual(m.commands.map(command => command.args), [['version'], adaptArgs]);
+    assert.deepEqual([m.adminRequests, m.operations, m.dockerReads()], [[], [], 0]);
+    assert.deepEqual([...m.files], [[config.main, { text: main, mode: 0o644 }]]);
+  }
+});
+
+test('setup sends its admin request to the adapted TCP or Unix address', async () => {
+  const listens = [
+    ['127.0.0.1:8123', '127.0.0.1:8123', { hostname: '127.0.0.1', port: 8123 }],
+    ['tcp/[fe80::1%eth0]:8123', '[fe80::1%eth0]:8123', { hostname: 'fe80::1%eth0', port: 8123 }],
+    [':8123', ':8123', { hostname: 'localhost', port: 8123 }],
+    ['unix//run/caddy/admin.sock', 'localhost', { socketPath: '/run/caddy/admin.sock' }],
+  ];
+  for (const [listen, host, target] of listens) {
+    const main = `{\n\tadmin ${listen}\n}\n` + previous;
+    const m = mockRuntime({ agents: [], initial: { [config.main]: main }, admin: { listen }, adminReply: 204 });
+    assert.deepEqual(await setupDomain({ ...m.options, ...root, args }), { changed: true });
+    assert.equal(m.adminRequests.length, 1);
+    const [request] = m.adminRequests;
+    for (const [key, value] of Object.entries(target)) assert.equal(request[key], value);
+    assert.equal(request.path, '/config/');
+    assert.deepEqual(request.headers, { Host: host });
+    assert.deepEqual(m.commands[1].args, adaptArgs);
+    assert.equal(m.files.get(config.file).text, golden(0));
+  }
+});
+
+test('setup refuses to use a Caddyfile changed after the admin check', async () => {
+  const m = mockRuntime({ initial: { [config.main]: previous } });
+  const edited = '{\n\tadmin 127.0.0.1:8123\n}\n' + previous;
+  const withLock = (...lock) => {
+    assert.equal(m.adminRequests.length, 1);
+    m.files.get(config.main).text = edited;
+    return m.options.withLock(...lock);
+  };
+  await assert.rejects(setupDomain({ ...m.options, ...root, args, withLock }), /main Caddyfile changed during the admin endpoint check/);
+  assert.deepEqual(m.commands.map(command => command.args), [['version'], adaptArgs]);
+  assert.deepEqual([m.operations, m.dockerReads()], [[], 0]);
+  assert.deepEqual([...m.files], [[config.main, { text: edited, mode: 0o644 }]]);
+});
+
+test('setup probes the default endpoint before creating a missing main file or data directory', async () => {
+  const m = mockRuntime({ adminReply: new Error('connection refused') });
+  m.files.delete(config.main);
+  await assert.rejects(setupDomain({ ...m.options, ...root, args,
+    withLock: () => assert.fail('Caddy preflight must precede the setup lock'),
+  }), /localhost:2019 \(connection refused\)\. Nothing was changed/);
+  assert.deepEqual(m.commands.map(command => command.args), [['version']]);
+  assert.deepEqual([m.operations, m.files.size, m.dockerReads()], [[], 0, 0]);
+  assert.equal(m.adminRequests.length, 1);
+  assert.deepEqual(m.adminRequests[0].headers, { Host: 'localhost:2019' });
+});
+
+test('an adapt failure (bad config or oversized output) refuses before any write', async () => {
+  for (const flags of [[], ['--dry-run']]) {
+    const m = mockRuntime({ initial: { [config.main]: previous }, agents: [] });
+    const run = async (...argv) => {
+      if (argv[1][0] === 'adapt') throw Object.assign(new Error('stdout maxBuffer length exceeded'), { code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' });
+      return m.options.run(...argv);
+    };
+    await assert.rejects(setupDomain({ ...m.options, ...root, args: [...args, ...flags], run }),
+      /Could not read the Caddy admin address .*maxBuffer.*Nothing was changed/);
+    assert.deepEqual(m.commands.map(command => command.args[0]), ['version']);
+    assert.deepEqual(m.adminRequests, []);
+    assert.deepEqual(m.operations, []);
+    assert.equal(m.files.get(config.main).text, previous);
+    assert.equal(m.files.has(envFile), false);
+  }
+});
+
+test('an admin listen on port 0 is refused as invalid', async () => {
+  const m = mockRuntime({ initial: { [config.main]: previous }, agents: [] });
+  const run = async (...argv) => argv[1][0] === 'adapt' ? JSON.stringify({ admin: { listen: 'localhost:0' } }) : m.options.run(...argv);
+  await assert.rejects(setupDomain({ ...m.options, ...root, args, run }), /invalid TCP listen address/);
+  assert.deepEqual(m.adminRequests, []);
+  assert.deepEqual(m.operations, []);
+});
+
 test('root setup backs up the original, edits .env through its shared editor, and runs idempotently', async () => {
   const originalEnv = '# settings\nEXAMPLE=value\nREV4A_TRUSTED_PROXIES=192.0.2.1,127.0.0.1\n';
   const m = mockRuntime({ initial: { [config.main]: previous, [envFile]: { text: originalEnv, mode: 0o600 } } });
@@ -1100,7 +1232,7 @@ test('root setup backs up the original, edits .env through its shared editor, an
   m.commands.length = 0;
   assert.deepEqual(await setupDomain({ ...m.options, ...root, args }), { changed: false });
   assert.deepEqual(m.operations, []);
-  assert.deepEqual(m.commands.map(command => command.args[0]), ['version']);
+  assert.deepEqual(m.commands.map(command => command.args), [['version'], adaptArgs]);
 });
 
 test('failed setup validation preserves the original main and environment and keeps the backup', async () => {
@@ -1162,8 +1294,8 @@ test('unconfirmed first setup keeps Domain keys and reserves the candidate befor
       assert.equal(m.files.get(file).text, domain.emptyCaddyfile());
       throw new Error('Rollback reload failed');
     }
-    assert.ok(['version', 'validate'].includes(argv[0]));
-    return '';
+    assert.ok(['version', 'adapt', 'validate'].includes(argv[0]));
+    return argv[0] === 'adapt' ? '{}' : '';
   };
   await assert.rejects(setupDomain({ ...m.options, ...root, args, run, env: setupEnv }), error => {
     assert.match(error.message, /Domain settings were kept/);
@@ -1299,21 +1431,23 @@ test('lifecycle start, stop and both restart routes request a sync after the Doc
   }
 });
 
-test('non-root and non-Linux are refused and dry-run uses the service directory and port without writes or commands', async t => {
+test('non-root and non-Linux are refused and dry-run checks Caddy without writes', async t => {
   const m = mockRuntime({ initial: { [config.main]: previous } });
   await assert.rejects(setupDomain({ ...m.options, ...root, args, uid: 1000 }), /requires root/);
   await assert.rejects(setupDomain({ ...m.options, ...root, args, platform: 'darwin' }), /requires Linux/);
   await setupDomain({ ...m.options, ...root, args: [...args, '--dry-run'] });
-  assert.deepEqual(m.commands, []);
+  assert.deepEqual(m.commands.map(command => command.args), [['version'], adaptArgs]);
   assert.deepEqual(m.operations, []);
   assert.equal(m.dockerReads(), 0);
   assert.equal(m.files.get(config.main).text, previous);
+  assert.ok(m.messages.includes('Caddy answered on its admin endpoint localhost:2019.'));
   assert.ok(m.messages.some(message => message.includes('Comment out and preserve')));
   const customDir = '/service/rev4a';
   const custom = mockRuntime({ agents: [], initial: { [config.main]: previous, [`${customDir}/.env`]: 'PORT=3740\n' } });
   const customEnv = { ...env, PORT: '8080', REV4A_DATA_DIR: customDir };
   await setupDomain({ ...custom.options, ...root, args: [...args, '--dry-run'], dataDir: customDir, env: customEnv });
-  assert.deepEqual([custom.commands, custom.operations, custom.dockerReads()], [[], [], 0]);
+  assert.deepEqual(custom.commands.map(command => command.args), [['version'], adaptArgs]);
+  assert.deepEqual([custom.operations, custom.dockerReads()], [[], 0]);
   assert.ok(custom.messages.includes(`Set REV4A_DOMAIN in ${customDir}/.env.`));
   assert.deepEqual(await setupDomain({ ...custom.options, ...root, args, dataDir: customDir, env: customEnv }), { changed: true });
   assert.ok(custom.files.get(`${customDir}/.env`).text.includes(`REV4A_DOMAIN=${config.domain}`));
@@ -1323,12 +1457,31 @@ test('non-root and non-Linux are refused and dry-run uses the service directory 
   assert.deepEqual(await setupDomain({ ...savedPort.options, ...root, args }), { changed: true });
   assert.match(savedPort.files.get(config.main).text, /ask http:\/\/127\.0\.0\.1:7070\/api\/domain\/ask/);
   assert.match(savedPort.files.get(config.file).text, /reverse_proxy 127\.0\.0\.1:7070/);
-  t.diagnostic('Service-matched dry run: /service/rev4a/.env, subprocesses=0, writes=0. Mock setup: callback and dashboard upstream 127.0.0.1:8080.');
+  t.diagnostic('Service-matched dry run checked the admin endpoint with zero writes. Mock setup used port 8080 for the callback and dashboard upstream.');
+});
+
+test('dry-run previews installation and skips the admin check when Caddy is missing', async () => {
+  const m = mockRuntime({ missing: true });
+  assert.deepEqual(await setupDomain({ ...m.options, ...root, args: [...args, '--dry-run'] }), { changed: false });
+  assert.deepEqual(m.commands.map(command => command.args), [['version']]);
+  assert.deepEqual([m.adminRequests, m.operations, m.dockerReads()], [[], [], 0]);
+  assert.ok(m.messages.includes('Install Caddy from its official apt repository if missing.'));
 });
 
 test('missing Caddy uses the official apt repository and adopts the packaged main file', async () => {
   const m = mockRuntime({ missing: true, agents: [] });
-  assert.deepEqual(await setupDomain({ ...m.options, ...root, args }), { changed: true });
+  m.files.delete(config.main);
+  const httpGet = (...request) => {
+    assert.deepEqual(m.commands.slice(-2).map(({ program, args }) => [program, ...args]), [
+      ['apt-get', 'install', '-y', 'caddy'], ['caddy', ...adaptArgs],
+    ]);
+    assert.equal(m.files.get(config.main).text, ':80 {\n\trespond "Package default"\n}\n');
+    assert.ok(!m.files.has(config.file));
+    assert.ok(!m.files.has(envFile));
+    return m.options.httpGet(...request);
+  };
+  assert.deepEqual(await setupDomain({ ...m.options, ...root, args, httpGet }), { changed: true });
+  assert.equal(m.adminRequests.length, 1);
   assert.ok(m.commands.some(command => command.program === 'curl' && command.args.includes('https://dl.cloudsmith.io/public/caddy/stable/gpg.key')));
   assert.ok(m.commands.some(command => command.program === 'apt-get' && command.args.join(' ') === 'install -y caddy'));
   assert.ok(m.files.has('/usr/share/keyrings/caddy-stable-archive-keyring.gpg'));
@@ -1348,7 +1501,7 @@ test('setup prefers explicit service paths and port over the saved environment',
   assert.ok(m.messages.includes(`Sync ${caddyFile} and validate ${caddyMain} before any reload.`));
   const run = async (_command, [action, ...argv]) => {
     if (action !== 'version') assert.deepEqual(argv, ['--config', caddyMain, '--adapter', 'caddyfile']);
-    return '';
+    return '{}';
   };
   await setupDomain({ ...m.options, ...root, env: service, args, run });
   assert.match(m.files.get(caddyMain).text, /ask http:\/\/127\.0\.0\.1:3740\/api\/domain\/ask/);

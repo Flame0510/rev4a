@@ -98,6 +98,8 @@ On Linux, hosts on the same network segment could route to the Docker bridge gat
 2. On the Linux host, preview and apply root setup. The **Domain mode** section on **Remote access**
    provides commands with the running dashboard port and any custom `REV4A_DATA_DIR`, `REV4A_CADDY_MAIN` and `REV4A_CADDY_FILE`.
    Setup reads omitted port and Caddyfile settings from the selected data directory's `.env`, with a default dashboard port of 3740.
+   If Caddy is already installed, it must be running and answering on its admin endpoint. Setup and `--dry-run`
+   refuse with guidance when the endpoint is unavailable. The official apt package starts Caddy on a fresh install.
 
    ```bash
    sudo PORT=3740 rev4a domain setup rev4a.example.com --dry-run
