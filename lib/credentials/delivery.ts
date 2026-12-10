@@ -5,7 +5,7 @@ import { agentBusyReason, currentBusyReason } from '@/lib/agent-busy';
 import { listAgentContainers as listAgentRows } from '@/lib/subscriptions';
 import { waitForGatewayReady } from '@/lib/agent-readiness';
 import { LABEL_AGENT } from '../backup-helper';
-import { TOKEN_MISMATCH, withoutCommandOutput, withoutInputCommandOutput } from '../command-error';
+import { storedErrorText, TOKEN_MISMATCH, withoutCommandOutput, withoutInputCommandOutput } from '../command-error';
 import { dockerRequestJson } from '../docker-socket-path';
 import { writeRefusal } from './guard';
 import { getSecret, getProfile, markSynced, markDesynced } from './vault';
@@ -60,7 +60,7 @@ export interface SyncResult {
   error?: string;
   /** Automatic delivery was skipped or its failed result had no assignment left to update. */
   skipped?: boolean;
-  /** The switch worked, but a leftover of an earlier release could not be removed. */
+  /** A successful switch can carry a delivery note or a warning about leftover files. */
   warning?: string;
   /** Switch-off only: another credential of the same provider is delivered on the agent, so nothing was removed. */
   keptOther?: boolean;
@@ -360,7 +360,7 @@ const STALE_ENV_ENTRIES: Record<string, readonly string[]> = {
 };
 
 /** Deliver one provider, including the two the secret store cannot carry (see managed.ts). */
-async function applyEnable(exec: NativeExec, name: string, providerId: string, secret: Record<string, string>): Promise<void> {
+async function applyEnable(exec: NativeExec, name: string, providerId: string, secret: Record<string, string>): Promise<string | undefined> {
   if (providerId === 'github-pat') {
     const token = (secret.token ?? '').trim();
     if (!token) throw new Error('Missing token in the stored credential');
@@ -381,10 +381,14 @@ async function applyEnable(exec: NativeExec, name: string, providerId: string, s
   if (providerId === 'mongodb') {
     // mongosh, the shared skill, the store entry and the skill entry, then a check that the
     // skill is really eligible (rolled back when it is not). See mongodb.ts.
-    await enableMongodb(exec, secret, { ensureSkill: (name) => ensureRev4aSkill(name).then(() => undefined) });
-    return;
+    const { note, foreignVersion } = await enableMongodb(exec, secret, {
+      ensureSkill: (name) => ensureRev4aSkill(name).then(() => undefined),
+    });
+    if (foreignVersion) console.log(`[credentials] ${name}: using the mongosh ${foreignVersion} not installed by Rev4a`);
+    return note;
   }
   await runEnable(exec, providerId, secret);
+  return undefined;
 }
 
 /** Remove one provider. Every step is attempted; returns the failures (empty = fully removed). */
@@ -712,11 +716,20 @@ async function deliverEnabledAssignment(
   opts: { retryingLegacyGithubError?: boolean; updateOnly?: boolean } = {},
 ): Promise<SyncResult> {
   const exec = execFor(name);
+  let note: string | undefined;
+  let values: string[] = [];
   try {
-    await applyEnable(exec, name, providerId, getSecret(profileId));
+    let secret: Record<string, string>;
+    // A parse error of the stored payload quotes the payload itself: never let it travel.
+    try { secret = getSecret(profileId); } catch { throw new Error('The stored credential could not be read'); }
+    values = Object.values(secret).map((v) => v ?? '');
+    note = await applyEnable(exec, name, providerId, secret);
   } catch (e) {
     const message = (e as Error).message;
     const error = opts.retryingLegacyGithubError ? GITHUB_STARTUP_RETRY_FAILURE_PREFIX + message : message;
+    // The same output-free text that is stored, on one line, with the secret values masked again.
+    const logged = redact(storedErrorText(error), values).replace(/\s+/g, ' ');
+    console.warn(`[credentials] switch-on failed on ${name} (${providerId}): ${logged}`);
     // An unsupported version refused delivery before writing anything. Preserve any
     // previous assignment, except when recording the repair of an existing enabled row.
     try {
@@ -740,8 +753,11 @@ async function deliverEnabledAssignment(
   } catch (e) {
     console.warn(`[credentials] delivered to ${name} but could not record it:`, (e as Error).message);
   }
-  return warnings.length
-    ? { container: name, status: 'ok', warning: `Switched on, but ${warnings.join(' and ')}` }
+  const warning = warnings.length
+    ? `${note ? `${note}. Also: ` : 'Switched on, but '}${warnings.join(' and ')}`
+    : note;
+  return warning
+    ? { container: name, status: 'ok', warning }
     : { container: name, status: 'ok' };
 }
 

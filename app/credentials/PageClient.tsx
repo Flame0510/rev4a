@@ -92,8 +92,9 @@ export default function CredentialsPageClient() {
     trelloLoggedIn: boolean;
     trelloCliInstalled: boolean;
     notionLoggedIn: boolean;
-    /** Installed mongosh version in the agent ('' when none). */
+    /** Managed mongosh version in the agent ('' when none). */
     mongoshVersion?: string;
+    mongoshForeign?: boolean;
     /** The agent's default model runs on the ChatGPT (Codex) runtime. */
     codex?: boolean;
     matchedProfiles?: { profileId: string; providerId: string; label: string }[];
@@ -775,12 +776,13 @@ export default function CredentialsPageClient() {
                                   {connectFirst && !intentOn && !pending && (
                                     <div style={{ marginLeft: 18, color: 'var(--text-dim)' }}>Connect the profile first</div>
                                   )}
-                                  {provider.switchOnNote && busy === `on:${key}` && (
+                                  {provider.switchOnNote && busy === `on:${key}` && !(p.providerId === 'mongodb' && d.mongoshForeign) && (
                                     <div style={{ marginLeft: 18, color: 'var(--text-dim)', fontSize: 10 }}>{provider.switchOnNote}</div>
                                   )}
                                   {p.providerId === 'mongodb' && native && (
-                                    <div style={{ marginLeft: 18, color: d.mongoshVersion ? 'var(--text-dim)' : 'var(--red)', fontSize: 10 }}>
-                                      {d.mongoshVersion ? `mongosh ${d.mongoshVersion}` : 'mongosh missing — switch MongoDB off and on'}
+                                    <div style={{ marginLeft: 18, color: (d.mongoshForeign || d.mongoshVersion) ? 'var(--text-dim)' : 'var(--red)', fontSize: 10 }}>
+                                      {d.mongoshForeign ? 'mongosh installed outside Rev4a'
+                                        : d.mongoshVersion ? `mongosh ${d.mongoshVersion}` : 'mongosh missing — switch MongoDB off and on'}
                                     </div>
                                   )}
                                   {missing && (

@@ -1,7 +1,7 @@
 /**
  * MongoDB credential: the steps around the standard native delivery (native.ts).
  *
- * A MongoDB switch-on does more than a store entry: it installs `mongosh` in the agent, makes
+ * A MongoDB switch-on does more than a store entry: it checks or installs `mongosh` in the agent, makes
  * sure Rev4a's shared skill `rev4a-mongodb` is on the host, writes the store entry and the skill
  * entry (native.ts runEnable), and then asks OpenClaw whether the skill is really eligible.
  * Everything here takes the exec primitives (and the skill deployer) as arguments, so a test
@@ -14,29 +14,55 @@
 
 import { assertDeliverable, redact, runDisable, runEnable, type NativeExec } from './native';
 
-/** The only mongosh release Rev4a installs. A different installed version is replaced by this one. */
+/** The only mongosh release Rev4a installs or upgrades its own installation to. */
 export const MONGOSH_VERSION = '2.13.0';
+export const MONGOSH_MIN_MAJOR = 2;
 export const MONGODB_PROVIDER_ID = 'mongodb';
 export const MONGODB_SKILL = 'rev4a-mongodb';
 
 /** `npm install -g --prefix` target. `/root` is the agent's persistent volume, so mongosh survives a recreate. */
 export const MONGOSH_PREFIX = '/root/.local';
 export const MONGOSH_BIN = `${MONGOSH_PREFIX}/bin/mongosh`;
-export const MONGOSH_PACKAGE_JSON = `${MONGOSH_PREFIX}/lib/node_modules/mongosh/package.json`;
 
 /** The install can take minutes on a slow host or under emulation. */
 export const MONGOSH_INSTALL_TIMEOUT_MS = 5 * 60_000;
+export const MONGOSH_VERSION_TIMEOUT_MS = 30_000;
 /** `openclaw skills info` took 7 s on a Mac. */
 export const SKILL_INFO_TIMEOUT_MS = 60_000;
 
 /**
- * Prints the installed package.json, but only when the launcher is executable (a package.json
- * with no `bin/mongosh` is a broken install: it is installed again). Constant text, nothing
- * variable in it; always exits 0 so "absent" is an empty answer, not an error.
+ * Shared by the switch-on check and the detection digest. An unresolved link is foreign, and
+ * only a launcher that actually resolves inside the npm package can be managed. Keep this
+ * constant text free of single quotes for the digest's shell argument.
  */
+export const MONGOSH_PROBE_SCRIPT = `
+function probeMongosh(fs) {
+  const bin = "/root/.local/bin/mongosh";
+  const packageDir = "/root/.local/lib/node_modules/mongosh/";
+  try { fs.lstatSync(bin); }
+  catch (error) { return { kind: error.code === "ENOENT" ? "absent" : "unknown" }; }
+  let resolved;
+  try { resolved = fs.realpathSync(bin); }
+  catch { return { kind: "foreign" }; }
+  let realPackageDir = packageDir;
+  try { realPackageDir = fs.realpathSync(packageDir) + "/"; } catch {}
+  if (!resolved.startsWith(packageDir) && !resolved.startsWith(realPackageDir)) return { kind: "foreign" };
+  let version = "";
+  try {
+    fs.accessSync(bin, fs.constants.X_OK);
+    const pkg = JSON.parse(fs.readFileSync(packageDir + "package.json", "utf8"));
+    if (typeof pkg.version === "string") version = pkg.version;
+  } catch {}
+  return { kind: "managed", version };
+}
+`;
+
+/** Classify the launcher with a constant argv. Filesystem failures are reported in JSON, with exit 0. */
 export const MONGOSH_CHECK_ARGV: readonly string[] = [
-  'sh', '-c', `if [ -x ${MONGOSH_BIN} ]; then cat ${MONGOSH_PACKAGE_JSON} 2>/dev/null; fi; exit 0`,
+  'node', '-e', MONGOSH_PROBE_SCRIPT + 'process.stdout.write(JSON.stringify(probeMongosh(require("node:fs"))))',
 ];
+
+export const MONGOSH_VERSION_ARGV: readonly string[] = [MONGOSH_BIN, '--version'];
 
 /** The pinned install, as an argv array: no shell, nothing interpolated. */
 export const MONGOSH_INSTALL_ARGV: readonly string[] = [
@@ -44,16 +70,6 @@ export const MONGOSH_INSTALL_ARGV: readonly string[] = [
 ];
 
 export const SKILL_INFO_ARGV: readonly string[] = ['openclaw', 'skills', 'info', MONGODB_SKILL, '--json'];
-
-/** The `version` of the package.json text {@link MONGOSH_CHECK_ARGV} printed, or '' (absent, empty, unparseable). */
-export function parseMongoshVersion(text: string): string {
-  try {
-    const v = (JSON.parse(text) as { version?: unknown }).version;
-    return typeof v === 'string' ? v.trim() : '';
-  } catch {
-    return '';
-  }
-}
 
 export interface SkillInfo {
   eligible: boolean;
@@ -106,36 +122,75 @@ const isTimeout = (message: string): boolean => /timed out/i.test(message);
 const lastLines = (text: string, n: number): string =>
   text.split('\n').map((l) => l.trim()).filter(Boolean).slice(-n).join(' / ');
 
-async function installedVersion(exec: NativeExec): Promise<string> {
+type MongoshCheck = { kind: 'absent' | 'foreign' } | { kind: 'managed'; version: string };
+
+async function checkMongosh(exec: NativeExec): Promise<MongoshCheck> {
+  const output = await exec.run([...MONGOSH_CHECK_ARGV]);
   try {
-    return parseMongoshVersion(await exec.run([...MONGOSH_CHECK_ARGV]));
-  } catch {
-    return '';
-  }
+    const check = JSON.parse(output);
+    if (check?.kind === 'absent' || check?.kind === 'foreign') return { kind: check.kind };
+    if (check?.kind === 'managed' && typeof check.version === 'string') {
+      return { kind: 'managed', version: check.version.trim() };
+    }
+  } catch { /* No valid classification. */ }
+  throw new Error(`Could not check mongosh at ${MONGOSH_BIN}: make sure ${MONGOSH_PREFIX}/bin is a readable directory in the agent, then switch MongoDB on again`);
 }
 
 /**
- * Make sure the pinned mongosh is in the agent. Skipped when `package.json` says
- * {@link MONGOSH_VERSION} and the launcher is executable. A different version (say 2.12.0, put
- * there by the user) or a package.json without the launcher counts as not installed: the pinned
- * version is installed over it. `docker exec` resolves, not rejects, in some timeout cases, so
- * the result is checked again after the install rather than trusted from the exit.
+ * The version `mongosh --version` printed (it prints the bare version, e.g. "2.5.10"). A line that
+ * is only a version wins over a version inside other text (a banner or warning before it); each
+ * part is at most 4 digits, so a long number or an IP address is never read as a version.
+ * '' when none is found.
  */
-export async function ensureMongosh(exec: NativeExec): Promise<'present' | 'installed'> {
-  if ((await installedVersion(exec)) === MONGOSH_VERSION) return 'present';
-  let output = '';
+export function parseMongoshVersionOutput(output: string): string {
+  const part = '(?:0|[1-9]\\d{0,3})';
+  const exact = new RegExp(`^\\s*v?(${part}\\.${part}\\.${part})(?:[-+][\\w.]{0,30})?\\s*$`, 'm').exec(output);
+  if (exact) return exact[1];
+  const loose = new RegExp(`(?<![\\d.])(${part}\\.${part}\\.${part})(?![\\d.])`).exec(output);
+  return loose ? loose[1] : '';
+}
+
+async function foreignMongoshVersion(exec: NativeExec): Promise<string> {
+  const prefix = `Could not use mongosh: ${MONGOSH_BIN} was not installed by Rev4a and`;
+  const advice = 'Update or remove it, then switch MongoDB on again';
+  let output: string;
   try {
-    output = await exec.run([...MONGOSH_INSTALL_ARGV], undefined, { timeoutMs: MONGOSH_INSTALL_TIMEOUT_MS });
+    output = await exec.run([...MONGOSH_VERSION_ARGV], undefined, { timeoutMs: MONGOSH_VERSION_TIMEOUT_MS });
+  } catch (e) {
+    const message = (e as Error).message;
+    // Docker itself unavailable says nothing about the launcher: keep that error as it is.
+    if (/^Docker is not available/.test(message)) throw e;
+    const reason = isTimeout(message) ? 'timed out answering --version' : 'does not run';
+    throw new Error(`${prefix} ${reason}. ${advice}`);
+  }
+  const version = parseMongoshVersionOutput(output);
+  if (!version) throw new Error(`${prefix} does not run. ${advice}`);
+  if (Number(version.split('.')[0]) < MONGOSH_MIN_MAJOR) {
+    throw new Error(`${prefix} is version ${version}; 2.0 or later is needed. ${advice}`);
+  }
+  return version;
+}
+
+function isPinnedMongosh(check: MongoshCheck): boolean {
+  return check.kind === 'managed' && check.version === MONGOSH_VERSION;
+}
+
+/** Ensure a usable mongosh and return the version only when it was installed outside Rev4a. */
+export async function ensureMongosh(exec: NativeExec): Promise<string | undefined> {
+  const check = await checkMongosh(exec);
+  if (check.kind === 'foreign') return foreignMongoshVersion(exec);
+  if (isPinnedMongosh(check)) return;
+  try {
+    await exec.run([...MONGOSH_INSTALL_ARGV], undefined, { timeoutMs: MONGOSH_INSTALL_TIMEOUT_MS });
   } catch (e) {
     const msg = (e as Error).message;
     const cause = isTimeout(msg) ? 'timed out: ' : '';
     throw new Error(`Could not install mongosh: ${cause}${lastLines(msg, 3)}`);
   }
-  if ((await installedVersion(exec)) !== MONGOSH_VERSION) {
-    const tail = lastLines(output, 3);
-    throw new Error(`Could not install mongosh: the install did not finish${tail ? ` (${tail})` : ''}`);
+  // Verify the launcher and package after npm. The journal must never receive npm stdout.
+  if (!isPinnedMongosh(await checkMongosh(exec))) {
+    throw new Error('Could not install mongosh: the install did not finish');
   }
-  return 'installed';
 }
 
 export interface MongodbDeps {
@@ -159,11 +214,14 @@ export interface MongodbDeps {
  *    because a slow host did not answer in time. The error asks for a retry.
  * mongosh itself stays installed on a rollback and on a switch-off.
  */
-export async function enableMongodb(exec: NativeExec, secret: Record<string, string>, deps: MongodbDeps): Promise<void> {
+export async function enableMongodb(
+  exec: NativeExec, secret: Record<string, string>, deps: MongodbDeps,
+): Promise<{ note?: string; foreignVersion?: string }> {
   const values = Object.values(secret).map((v) => v ?? '');
   await assertDeliverable(exec, MONGODB_PROVIDER_ID);
+  let foreignVersion: string | undefined;
   try {
-    await ensureMongosh(exec);
+    foreignVersion = await ensureMongosh(exec);
     await deps.ensureSkill(MONGODB_SKILL);
   } catch (e) {
     throw new Error(redact((e as Error).message, values));
@@ -187,7 +245,11 @@ export async function enableMongodb(exec: NativeExec, secret: Record<string, str
     }
     failure = `Switched on, but OpenClaw does not load the MongoDB skill: could not read the skill state (${lastLines(redact(msg, values), 2)})`;
   }
-  if (!failure) return;
-  const rollback = await runDisable(exec, MONGODB_PROVIDER_ID, values);
-  throw new Error(redact(rollback.length ? `${failure}. Undoing it also failed: ${rollback.join('; ')}` : failure, values));
+  if (failure) {
+    const rollback = await runDisable(exec, MONGODB_PROVIDER_ID, values);
+    throw new Error(redact(rollback.length ? `${failure}. Undoing it also failed: ${rollback.join('; ')}` : failure, values));
+  }
+  if (!foreignVersion) return {};
+  const note = `Switched on, using the mongosh ${foreignVersion} already in the agent at ${MONGOSH_BIN} (not installed by Rev4a, so Rev4a does not update it)`;
+  return { note: redact(note, values), foreignVersion: redact(foreignVersion, values) };
 }
