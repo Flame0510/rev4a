@@ -201,7 +201,7 @@ await test('production lookup: deletion retains historical attribution; rotation
       fs: { existsSync: () => false }, path,
       '@/lib/container': { isValidAgentId: (id) => usage.AGENT_ID_RE.test(id), resolveAgentedContainer: () => containerExists ? 'c-atlas' : null },
       '@/lib/agent-busy': { agentBusyReason: async () => null }, '@/lib/agent-edit': {},
-      '@/lib/rev4a-paths': { DB_FILE: '/virtual/events.db' }, '@/lib/rev4a-auth': { requireAuthJWT: async () => null },
+      '@/lib/rev4a-paths': { DB_FILE: '/virtual/events.db' }, '@/lib/rev4a-auth': { requireAuthJWT: async () => null }, '@/lib/rev4a-settings': { forgetAgentPin: () => {} },
       '@/lib/credentials/assignments': { deleteAssignmentsForAgent: () => 0 }, '@/lib/backups-volume': { deleteAgentBackups: async () => [] },
     });
     const copiedToken = derive(key, 'atlas');

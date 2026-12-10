@@ -8,6 +8,7 @@ import { agentEditView, EditRefusedError, startAgentEdit } from '@/lib/agent-edi
 import { invalidateAgentReads } from '@/lib/agent-read-cache';
 import { DB_FILE, REV4A_DATA } from '@/lib/rev4a-paths';
 import { requireAuthJWT } from '@/lib/rev4a-auth';
+import { forgetAgentPin } from '@/lib/rev4a-settings';
 import { deleteAssignmentsForAgent } from '@/lib/credentials/assignments';
 import { deleteAgentBackups } from '@/lib/backups-volume';
 
@@ -44,6 +45,11 @@ export async function DELETE(request: Request,
       timeout: 30000,
     });
     invalidateAgentReads(containerName);
+    try {
+      forgetAgentPin(REV4A_DATA, id);
+    } catch (e) {
+      console.warn(`[agents] Could not clear the pin for deleted agent ${id}:`, e);
+    }
 
     let cleanupTimer: ReturnType<typeof setTimeout> | undefined;
     try {

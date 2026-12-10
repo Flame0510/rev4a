@@ -1,14 +1,22 @@
 /**
- * Rev4a application settings, kept in REV4A_DATA/settings.json (`{ "timezone"?: string }`).
+ * Rev4a application settings, kept in REV4A_DATA/settings.json.
  * The file is optional: a missing, unreadable or invalid one reads as "nothing saved" and never
  * throws. The directory is a parameter so tests can use a temp dir (the route passes REV4A_DATA).
  */
 import * as fs from 'fs';
 import * as path from 'path';
+import { parseAgentSort, type AgentSort } from '@/lib/agent-list-order';
 
 export interface Rev4aSettings {
   timezone?: string;
 }
+
+export interface AgentListPrefs {
+  sort: AgentSort;
+  pinned: string[];
+}
+
+const MAX_PINNED_AGENTS = 500;
 
 /** Where the old Tools page kept the time zone (host path, VPS layout). Imported once, never written. */
 export const LEGACY_SETTINGS_FILE = '/data/rev4a/settings.json';
@@ -54,9 +62,16 @@ export function serverTimezone(): string {
   }
 }
 
-function readJsonObject(file: string): Record<string, unknown> | null {
+function readJsonObject(file: string, rejectReadError = false): Record<string, unknown> | null {
+  let contents: string;
   try {
-    const raw = JSON.parse(fs.readFileSync(file, 'utf-8')) as unknown;
+    contents = fs.readFileSync(file, 'utf-8');
+  } catch (e) {
+    if (rejectReadError && (e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
+    return null;
+  }
+  try {
+    const raw = JSON.parse(contents) as unknown;
     return raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : null;
   } catch {
     return null;
@@ -64,7 +79,7 @@ function readJsonObject(file: string): Record<string, unknown> | null {
 }
 
 /** Written through a temp file and a rename, mode 0644. */
-function writeSettings(dir: string, settings: Rev4aSettings): void {
+function writeSettings(dir: string, settings: Record<string, unknown>): void {
   const file = settingsFile(dir);
   fs.mkdirSync(dir, { recursive: true });
   const tmp = `${file}.${process.pid}.tmp`;
@@ -81,12 +96,16 @@ function writeSettings(dir: string, settings: Rev4aSettings): void {
  * One-time import: when the new file is absent and the legacy one holds a valid zone, copy it.
  * Never throws; a failed import just leaves the server default in place.
  */
+function legacyTimezone(dir: string, legacyFile: string): string | null {
+  if (fs.existsSync(settingsFile(dir))) return null;
+  return canonicalTimezone(readJsonObject(legacyFile)?.timezone);
+}
+
 function importLegacy(dir: string, legacyFile: string): Rev4aSettings | null {
   try {
-    if (fs.existsSync(settingsFile(dir))) return null;
-    const legacy = readJsonObject(legacyFile);
-    if (!legacy || !isValidTimezone(legacy.timezone)) return null;
-    const imported: Rev4aSettings = { timezone: canonicalTimezone(legacy.timezone) ?? legacy.timezone };
+    const timezone = legacyTimezone(dir, legacyFile);
+    if (!timezone) return null;
+    const imported = { timezone };
     writeSettings(dir, imported);
     return imported;
   } catch {
@@ -125,7 +144,7 @@ export function readTimezone(
  */
 export function clearTimezone(dir: string): void {
   const { timezone: _removed, ...rest } = readJsonObject(settingsFile(dir)) ?? {};
-  writeSettings(dir, rest as Rev4aSettings);
+  writeSettings(dir, rest);
 }
 
 /** `timezone` must be valid (see isValidTimezone); it is stored canonicalised. Other keys are kept. */
@@ -135,4 +154,68 @@ export function writeTimezone(dir: string, timezone: string): string {
   const existing = readJsonObject(settingsFile(dir)) ?? {};
   writeSettings(dir, { ...existing, timezone: canonical });
   return canonical;
+}
+
+export function isValidAgentListId(value: unknown): value is string {
+  // Match isValidAgentId in lib/container.ts without loading its Docker helpers.
+  return typeof value === 'string' && value.length <= 64 && /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/.test(value);
+}
+
+function parseAgentListPrefs(value: unknown): AgentListPrefs {
+  const raw = value && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : {};
+  const pinned = new Set<string>();
+  if (Array.isArray(raw.pinned)) {
+    for (const id of raw.pinned) {
+      if (isValidAgentListId(id)) pinned.add(id);
+      if (pinned.size === MAX_PINNED_AGENTS) break;
+    }
+  }
+  return { sort: parseAgentSort(raw.sort), pinned: [...pinned] };
+}
+
+export function readAgentListPrefs(dir: string): AgentListPrefs {
+  return parseAgentListPrefs(readJsonObject(settingsFile(dir))?.agentList);
+}
+
+function readForAgentListWrite(dir: string): Record<string, unknown> {
+  const raw = readJsonObject(settingsFile(dir), true);
+  if (raw) return raw;
+  // A preference save can create settings.json before the first time zone read.
+  const timezone = legacyTimezone(dir, LEGACY_SETTINGS_FILE);
+  return timezone ? { timezone } : {};
+}
+
+export function writeAgentListSort(dir: string, sort: AgentSort): AgentListPrefs {
+  if (sort !== 'name' && sort !== 'status') throw new Error('sort must be name or status');
+  const existing = readForAgentListWrite(dir);
+  const agentList = { ...parseAgentListPrefs(existing.agentList), sort };
+  writeSettings(dir, { ...existing, agentList });
+  return agentList;
+}
+
+/** Thrown when one more pin would pass MAX_PINNED_AGENTS: a client error (400), not a server fault. */
+export class PinLimitError extends Error {
+  constructor() { super(`At most ${MAX_PINNED_AGENTS} agents can be pinned`); this.name = 'PinLimitError'; }
+}
+
+export function setAgentPinned(dir: string, agentId: string, pinned: boolean): AgentListPrefs {
+  if (!isValidAgentListId(agentId)) throw new Error('Invalid agent id');
+  const existing = readForAgentListWrite(dir);
+  const agentList = parseAgentListPrefs(existing.agentList);
+  const index = agentList.pinned.indexOf(agentId);
+  if (pinned === (index !== -1)) return agentList;
+  if (pinned) {
+    if (agentList.pinned.length >= MAX_PINNED_AGENTS) throw new PinLimitError();
+    agentList.pinned.push(agentId);
+  } else {
+    agentList.pinned.splice(index, 1);
+  }
+  writeSettings(dir, { ...existing, agentList });
+  return agentList;
+}
+
+export function forgetAgentPin(dir: string, agentId: string): void {
+  if (isValidAgentListId(agentId)) setAgentPinned(dir, agentId, false);
 }

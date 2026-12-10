@@ -33,8 +33,8 @@ All shared UI primitives live in `app/components/ui/` and are exported from `app
 | `LoadingSpinner` | `LoadingSpinner.tsx` | Inline (`compact`, spinner + label in a row, the label wraps and the spinner never shrinks) or fullscreen spinner. Built on the shared `.ui-spinner` classes. |
 | `Tabs` | `Tabs.tsx` | Tab navigation bar with optional count badges. |
 | `ItemList` / `ListContainer` / `ListItem` / `ListItemSeparator` | `ItemList.tsx` | List primitives for sidebar/panel item lists. ItemList accepts read-only `{ id, content, action }` rows as a semantic ul/li, with a separate action slot so buttons are never nested. |
-| `AgentCard` | `AgentCard.tsx` | One agent in the Agents list: line 1 status `Switch` + display name (CSS ellipsis, never sliced in JS, so emoji stay whole) + an `action` slot (Open Control UI); line 2 muted meta (template pill, image, ports); line 3 `model` (+ its chip); `chips` wrap in one row. It is a `div`, not a button around buttons: a transparent button (`.agent-card__hit`) covers the card and selects it, and the switch and the action sit above it, so touching them never opens the detail. `selected` gives a violet left rule and `#1a1030` fill (desktop split view). Touch targets are at least 44 px high under 768 px. Styles: `.agent-card` family in `globals.css`. |
-| `FilterBar` | `FilterBar.tsx` | Horizontal filter button group. |
+| `AgentCard` | `AgentCard.tsx` | One agent in the Agents list: line 1 status `Switch` + display name (CSS ellipsis, never sliced in JS, so emoji stay whole) + an `action` slot (Open Control UI); line 2 muted meta (template pill, image, ports); line 3 `model` (+ its chip); `chips` wrap in one row. With `onPinToggle`, a pin `Button` (`aria-pressed`, filled violet when `pinned`, `pinSaving` spinner, `pinDisabled`) sits between the name and the action, in the same place on every card. **Exception to the rule that a persistent on/off is a `Switch`**, decided by the maintainer on 2026-12-10: a second switch on every row next to the running switch would be ambiguous, and a pin is expected as a one-click icon in the list. It is a `div`, not a button around buttons: a transparent button (`.agent-card__hit`) covers the card and selects it, and the switch and the action sit above it, so touching them never opens the detail. `selected` gives a violet left rule and `#1a1030` fill (desktop split view). Touch targets are at least 44 px high under 768 px. Styles: `.agent-card` family in `globals.css`. |
+| `FilterBar<T extends string>` | `FilterBar.tsx` | Wrapping group of shared filter buttons. The caller's string union types the option values, active value, change handler and optional counts. |
 | `DataTable` | `DataTable.tsx` | Read-only table with column and row headers, scroll containment, and cells that accept shared primitives. Used for Domain mode DNS records. |
 | `PropertyList` | `PropertyList.tsx` | 2-column grid for label/value pairs (labels accept ReactNode for code keys); opt-in wrap stacks long rows on narrow screens; opt-in `spacious` (taller, centred rows) for a list whose values include a Pill or a Button, e.g. Remote access Current setup. Children rendered as `<Fragment>` — do not wrap in extra `<div>`. |
 | `TemplateOption` | `TemplateOption.tsx` | Shared selectable card for agent templates and access presets: avatar, description, optional icon, badge, current marker and inline disabledReason, disabled state and aria-pressed. The default letter avatar retains its circular shape, 600 weight and legacy colors. Access presets and the wizard opt into the square icon treatment with `avatarVariant="icon"`. Shared CSS in .ui-template-option; no inline interactive styles. |
@@ -196,9 +196,8 @@ Rules:
 ## Current responsive behaviors
 
 - **Agents page**
-  - below `lg` (`< 992px`) switches to stacked/mobile mode
-  - shows one section at a time (`AGENTS` → `FILES + CONFIG` → `EDITOR`)
-  - avoids split-column clipping on narrow, fold, and small-tablet devices
+  - Below `md` (768 px), the list and the detail panel are shown one at a time. At wider widths they share a split view.
+  - Both layouts use the same search, sort, fleet counts and agent rows. The controls wrap on smaller screens.
 - **Sidebar and mobile drawer**
   - one shared render (`navItems` in `Sidebar.tsx`) lists the pages in three titled groups, each with a small uppercase title and a thin line above every group but the first: Monitor (Dashboard, Lineage, Costs, System, Containers), Agents (Agents, Workspace, Context, Crons, Skills, Plugins) and Setup (Gateway, Credentials, Subscriptions, Config, Wizard)
   - titles are plain text hidden from screen readers (the `role="group"` wrapper carries the name in `aria-label`); the desktop nav scrolls instead of pushing Logout off screen; the Wizard link is hidden on mobile
@@ -208,6 +207,10 @@ Rules:
   - items grow from their label width and share the spare space equally, the same on phones and small tablets (no separate centering from `sm` upward)
 - **PDF preview in Agents**
   - rendered in-page for mobile browsers instead of relying on the native iframe PDF viewer
+
+## Agents list
+
+The page applies search, filters and ordering in `app/agents/PageClient.tsx` using `lib/agent-list-order.ts`. Filter counts cover the full fleet. The filter lives in browser storage under `rev4a.agents.filter`, and the search lasts for the current page visit. The list displays by name while its server preferences load from `GET /api/settings/agent-list`. A successful pin change from a row's pin button updates the groups (a failed one shows PIN NOT SAVED on that row), and the rows use the stable `agentId` as their React key across sorting and recreates.
 
 ## Workspace page
 

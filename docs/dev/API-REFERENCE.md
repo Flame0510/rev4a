@@ -1059,6 +1059,28 @@ List running and stopped agent containers (Docker containers with `AGENT_ID` lab
 
 ---
 
+### `GET /api/settings/agent-list`
+
+Returns the Agents page preferences from `REV4A_DATA/settings.json` with
+`Cache-Control: no-store`. The default is `{ "sort": "name", "pinned": [] }`.
+Pins are stable `AGENT_ID` values. At most 500 valid, distinct IDs are returned.
+
+**Auth:** browser cookie or Bearer token
+
+### `PUT /api/settings/agent-list`
+
+Send exactly `{ "sort": "name" }` or `{ "sort": "status" }` to change the sort mode.
+Send exactly `{ "agentId": "agent_1234abcd", "pinned": true }` to pin an agent,
+or set `pinned` to `false` to unpin it. The response is the full `{ sort, pinned }`
+object. Pinning and unpinning the same ID repeatedly is safe.
+
+**Auth:** browser cookie or Bearer token
+
+Invalid JSON, fields, sort modes and agent IDs return 400, and so does a pin past the
+limit of 500 pinned agents. A failed save returns 500.
+
+---
+
 ### `GET /api/agents/gateway`
 Whether each agent's Gateway has finished starting. Docker reports a container `running` at
 once; the Gateway inside needs seconds to minutes. The list route answers from Docker alone, so
@@ -1366,6 +1388,8 @@ and backups. In Domain mode, deletion then waits up to 20 s for the route-removi
 A sync failure or timeout is logged and deletion continues. Managed routes keep their host ports
 reserved until sync succeeds.
 Deletion also removes the agent's saved public dev ports on a best-effort basis.
+After removing the container, Rev4a also clears the agent's list pin. A pin cleanup
+failure is logged and deletion continues.
 
 **Auth:** browser cookie
 

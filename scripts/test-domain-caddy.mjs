@@ -1017,6 +1017,7 @@ test('DELETE bounds both preference cleanup and route removal and continues on f
         if (outcome === 'cleanup timeout') await new Promise(() => {});
       } },
       '@/lib/rev4a-auth': { requireAuthJWT: async () => null },
+      '@/lib/rev4a-settings': { forgetAgentPin: () => {} },
       '@/lib/credentials/assignments': { deleteAssignmentsForAgent: () => 0 },
       '@/lib/backups-volume': { deleteAgentBackups: async () => [] },
       '@/lib/domain-sync': { syncDomainRoutes: async name => {

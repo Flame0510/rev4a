@@ -3,7 +3,7 @@
 import { useEffect, useState, useMemo, useCallback, useRef } from 'react';
 import { useRouter } from 'next/navigation';
 import { SkeletonLines } from '../components/Skeleton';
-import { Button, AgentCard, AgentStartDialog, Badge, ConfirmModal, Input, Pill, Surface, type AgentStartPrompt, type Tone } from '../components/ui';
+import { Button, AgentCard, AgentStartDialog, Badge, ConfirmModal, FilterBar, Input, ListItemSeparator, Pill, Select, Surface, Switch, type AgentStartPrompt, type Tone } from '../components/ui';
 import PasswordInput from '../components/PasswordInput';
 import ImageDownloadBanner from './ImageDownloadBanner';
 import ChannelManager from './ChannelManager';
@@ -20,6 +20,11 @@ import UpdateSection from './UpdateSection';
 import { validatePortInput, type PortBindings } from '@/lib/agent-ports';
 import { agentPortsLabel, requestAgentLifecycle } from '@/lib/agent-start';
 import { needsModelSetup } from '@/lib/agent-model-setup';
+import {
+  hasFailingModelHealth, matchesSearch, needsAttention, parseAgentFilter, parseAgentSort, sortAgents,
+  type AgentFilter, type AgentSort,
+} from '@/lib/agent-list-order';
+import type { AgentListPrefs } from '@/lib/rev4a-settings';
 import { GATEWAY_POLL_STUCK_MS, skipGatewayTick } from '@/lib/gateway-state';
 import {
   InfoIcon, BracesIcon, KeyIcon, TrashIcon, TerminalIcon,
@@ -90,7 +95,19 @@ interface Agent {
  */
 const FLOATING_CLEARANCE = 64;
 
-type FilterState = 'all' | 'running' | 'exited';
+const AGENT_FILTER_KEY = 'rev4a.agents.filter';
+const AGENT_FILTERS: { value: AgentFilter; label: string }[] = [
+  { value: 'all', label: 'All' },
+  { value: 'running', label: 'Running' },
+  { value: 'stopped', label: 'Stopped' },
+  { value: 'attention', label: 'Needs attention' },
+];
+const AGENT_SORTS = [
+  { value: 'name', label: 'Name' },
+  { value: 'status', label: 'Status' },
+];
+
+type AgentListChange = { sort: AgentSort } | { agentId: string; pinned: boolean };
 
 const STATUS_BULLET: Record<string, string> = {
   running: '#22c55e',
@@ -179,10 +196,22 @@ function compactPorts(ports: string): string {
 /** One agent's Gateway state from `/api/agents/gateway`. */
 type GatewayInfo = { state: GatewayState; startedAtMs: number | null; blocksOpen?: boolean };
 
+function cardModelHealth(row?: { primary: string | null; health: string }): string | undefined {
+  // Bare subscription models are intentionally outside the Rev4a catalogue.
+  return row?.primary?.startsWith('openai/') || row?.primary?.startsWith('anthropic/')
+    ? 'subscription'
+    : row?.health;
+}
+
 /** Shared agent list-item used in both mobile and desktop views. */
 function AgentListItem({
   agent,
   loading,
+  pinned,
+  pinSaving,
+  pinDisabled,
+  pinError,
+  onPinToggle,
   selected,
   channelSummary,
   modelSummary,
@@ -196,6 +225,12 @@ function AgentListItem({
 }: {
   agent: Agent;
   loading: boolean;
+  pinned: boolean;
+  pinSaving: boolean;
+  pinDisabled: boolean;
+  /** The last pin change of this agent failed. */
+  pinError: boolean;
+  onPinToggle: () => void;
   selected?: boolean;
   channelSummary: Record<string, { telegram: boolean }>;
   modelSummary: Record<string, { primary: string | null; health: string; fallbackCount: number; firstFallback?: string | null }>;
@@ -218,18 +253,12 @@ function AgentListItem({
   if (modelMissing) {
     model = <Pill tone="warning" title="Connect a subscription or add an API key">No model</Pill>;
   } else if (row && row.primary) {
-    // A bare `openai/<id>` or `anthropic/<id>` is a subscription model: it is not in the Rev4a
-    // catalogue on purpose, so the catalogue health the summary computes does not apply to it.
-    // Whether the agent is signed in is shown in its panel (Subscription line), so the card
-    // shows a neutral state, neither green nor red.
-    const primary: string = row.primary;
-    const isSubscription = primary.startsWith('openai/') || primary.startsWith('anthropic/');
-    const m = { ...row, primary, health: isSubscription ? 'subscription' : row.health };
+    const m = { ...row, primary: row.primary, health: cardModelHealth(row) };
     // Tone follows what the operator has to do about it: red means the agent
     // will fail on its next turn, amber means it still works on a retired name.
     // The red states differ in remedy — pick another model for the first two,
     // run Sync All on the Gateway page for OUT OF SYNC.
-    const failing = m.health === 'missing' || m.health === 'disabled' || m.health === 'out-of-sync';
+    const failing = hasFailingModelHealth(m.health);
     const tone = failing ? 'danger' : m.health === 'deprecated' ? 'warning' : undefined;
     const chip = m.health === 'missing' ? 'NOT IN CATALOGUE'
                : m.health === 'disabled' ? 'NOT ENABLED'
@@ -272,8 +301,9 @@ function AgentListItem({
     : 'UPDATING';
   const gw = agent.state === 'running' ? gatewaySummary[agent.agentId] : undefined;
   const hasChips = agent.portsDiffer || !!b || gw?.state === 'starting' || gw?.state === 'not_ready' || channelSummary[agent.agentId]?.telegram || pending > 0 || agent.updateAvailable || agent.newBuildAvailable;
-  const chips = hasChips ? (
+  const chips = hasChips || pinError ? (
     <>
+      {pinError && <Badge tone="danger"><span style={{ fontSize: 8, padding: '1px 6px' }}>PIN NOT SAVED</span></Badge>}
       {agent.portsDiffer && <Pill tone="warning" title="Recreate to apply the Remote access setting">Ports: {agentPortsLabel(agent.controlUiHostIp)}</Pill>}
       {activity && <Badge tone="neutral"><span style={{ fontSize: 8, padding: '1px 6px' }}>{activity}</span></Badge>}
       {gw?.state === 'starting' && (
@@ -299,6 +329,10 @@ function AgentListItem({
   return (
     <AgentCard
       name={agent.displayName || agent.name}
+      pinned={pinned}
+      onPinToggle={onPinToggle}
+      pinSaving={pinSaving}
+      pinDisabled={pinDisabled}
       template={agent.template}
       running={agent.state === 'running'}
       toggling={loading}
@@ -326,7 +360,16 @@ export default function AgentsPageClient() {
   const [agents, setAgents] = useState<Agent[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
-  const [filter, setFilter] = useState<FilterState>('all');
+  const [filter, setFilter] = useState<AgentFilter>('all');
+  const [query, setQuery] = useState('');
+  const searchRef = useRef<HTMLInputElement>(null);
+  const [sort, setSort] = useState<AgentSort>('name');
+  const [pinnedIds, setPinnedIds] = useState<string[]>([]);
+  const [prefsReady, setPrefsReady] = useState(false);
+  const [savingListChange, setSavingListChange] = useState<AgentListChange | null>(null);
+  const prefsSaveRef = useRef<AbortController | null>(null);
+  const [sortError, setSortError] = useState('');
+  const [pinErrorId, setPinErrorId] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [setupAgentId, setSetupAgentId] = useState<string | null>(null);
   const [scrollModelFor, setScrollModelFor] = useState<string | null>(null);
@@ -461,6 +504,93 @@ export default function AgentsPageClient() {
     window.addEventListener('resize', check);
     return () => window.removeEventListener('resize', check);
   }, []);
+
+  useEffect(() => {
+    try { setFilter(parseAgentFilter(window.localStorage.getItem(AGENT_FILTER_KEY))); }
+    catch { /* The filter still works when storage is unavailable. */ }
+  }, []);
+
+  function changeFilter(next: AgentFilter) {
+    setFilter(next);
+    try { window.localStorage.setItem(AGENT_FILTER_KEY, next); }
+    catch { /* The current filter still applies. */ }
+  }
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void (async () => {
+      try {
+        const res = await fetch('/api/settings/agent-list', { signal: controller.signal });
+        if (!res.ok) throw new Error('load failed');
+        const prefs: AgentListPrefs = await res.json();
+        if (controller.signal.aborted) return;
+        setSort(prefs.sort);
+        setPinnedIds(prefs.pinned);
+      } catch {
+        // The list renders with the defaults; say so, or a saved order and pins would silently look lost.
+        if (!controller.signal.aborted) setSortError('Could not load the saved order and pins.');
+      } finally {
+        if (!controller.signal.aborted) setPrefsReady(true);
+      }
+    })();
+    return () => {
+      controller.abort();
+      prefsSaveRef.current?.abort();
+    };
+  }, []);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== '/' || event.defaultPrevented || event.isComposing
+        || event.altKey || event.ctrlKey || event.metaKey) return;
+      const focused = document.activeElement;
+      if (focused instanceof HTMLElement && (focused.matches('input, textarea, select') || focused.isContentEditable)) return;
+      if (document.querySelector('.ui-modal-overlay, [aria-modal="true"], dialog[open]')) return;
+      // Only where the list is on screen: on the mobile detail view `/` does nothing.
+      if (searchRef.current) {
+        event.preventDefault();
+        searchRef.current.focus();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  async function saveListChange(change: AgentListChange) {
+    if (!prefsReady || prefsSaveRef.current) return;
+    const controller = new AbortController();
+    prefsSaveRef.current = controller;
+    setSavingListChange(change);
+    if ('sort' in change) {
+      setSort(change.sort);
+      setSortError('');
+    } else {
+      setPinErrorId(null);
+    }
+    try {
+      const res = await fetch('/api/settings/agent-list', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(change),
+        signal: controller.signal,
+      });
+      if (!res.ok) throw new Error('Save failed');
+      const prefs: AgentListPrefs = await res.json();
+      if (!controller.signal.aborted) {
+        setPinnedIds(prefs.pinned);
+        // Keep a locally chosen order after a failed sort save, even when a pin saves later.
+        if ('sort' in change || !sortError) setSort(prefs.sort);
+      }
+    } catch {
+      if (!controller.signal.aborted) {
+        if ('sort' in change) setSortError('Could not save sort order.');
+        else setPinErrorId(change.agentId);
+      }
+    } finally {
+      prefsSaveRef.current = null;
+      if (!controller.signal.aborted) setSavingListChange(null);
+    }
+  }
 
   /**
    * Gateway readiness per agent. Decorates the cards and the Open buttons, so a failure
@@ -680,12 +810,34 @@ export default function AgentsPageClient() {
     }
   }
 
-  const filtered = useMemo(() => {
-    let list = [...agents];
-    if (filter === 'running') list = list.filter((a) => a.state === 'running');
-    if (filter === 'exited') list = list.filter((a) => a.state === 'exited');
-    return list;
-  }, [agents, filter]);
+  const attentionAgents = useMemo(() => new Set(agents.filter((agent) => {
+    const model = mdSummary[agent.agentId];
+    return needsAttention({
+      state: agent.state,
+      modelMissing: needsModelSetup(model),
+      modelHealth: cardModelHealth(model),
+      gatewayState: gwSummary[agent.agentId]?.state,
+      pendingBrowsers: dvSummary[agent.agentId]?.pending,
+      portsDiffer: agent.portsDiffer,
+    });
+  }).map((agent) => agent.agentId)), [agents, mdSummary, dvSummary, gwSummary]);
+
+  const runningCount = agents.filter((agent) => agent.state === 'running').length;
+  const filterCounts: Record<AgentFilter, number> = {
+    all: agents.length,
+    running: runningCount,
+    stopped: agents.length - runningCount,
+    attention: attentionAgents.size,
+  };
+  const { pinned, others } = useMemo(() => {
+    const visible = agents.filter((agent) => {
+      if (filter === 'running' && agent.state !== 'running') return false;
+      if (filter === 'stopped' && agent.state === 'running') return false;
+      if (filter === 'attention' && !attentionAgents.has(agent.agentId)) return false;
+      return matchesSearch(agent, query, mdSummary[agent.agentId]?.primary);
+    });
+    return sortAgents(visible, sort, pinnedIds);
+  }, [agents, attentionAgents, filter, mdSummary, pinnedIds, query, sort]);
 
   // Derive the selected agent from the live list rather than holding a snapshot.
   // A snapshot goes stale on every 15s poll (status, ports, version) and
@@ -735,6 +887,8 @@ export default function AgentsPageClient() {
     }
     deepLinked.current = true;
     if (hit) {
+      // A remembered filter must not hide the row of the agent the link opens.
+      setFilter('all');
       setSelectedId(hit.agentId);
       if (isMobile) setShowList(false);
       if (url.hash === '#model-section') setScrollModelFor(hit.agentId);
@@ -766,6 +920,7 @@ export default function AgentsPageClient() {
     // spares the user the round trip — the API tears down container, volume and
     // backups before it answers, which takes seconds.
     setAgents((prev) => prev.filter((a) => a.agentId !== agentId));
+    setPinnedIds((prev) => prev.filter((id) => id !== agentId));
     void load();
   }, [load]);
 
@@ -824,6 +979,8 @@ export default function AgentsPageClient() {
   );
   // Keep panel state tied to the agent. Changing selection discards its pending
   // actions and dialogs. Setup only remounts the model picker after a sign-in or save.
+  const pendingPin = savingListChange && 'agentId' in savingListChange ? savingListChange : null;
+  const prefsDisabled = !prefsReady || savingListChange !== null;
   const detailPanel = selected && (
     <DetailPanel
       key={selected.agentId}
@@ -840,6 +997,78 @@ export default function AgentsPageClient() {
       onActivity={notifyActivity}
       onRestarted={boostGateway}
     />
+  );
+
+  const listControls = (
+    <div className="agents-list-controls">
+      <FilterBar options={AGENT_FILTERS} active={filter} onChange={changeFilter} counts={filterCounts} />
+      <div className="agents-list-controls__fields">
+        <Input
+          ref={searchRef}
+          // type="text" on purpose: Safari clears type="search" on Escape through an event React never sees (see app/gateway/PageClient.tsx).
+          type="text"
+          placeholder="Search agents"
+          aria-label="Search agents"
+          value={query}
+          onChange={(event) => setQuery(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === 'Escape' && query) {
+              event.preventDefault();
+              setQuery('');
+            }
+          }}
+        />
+        <Select
+          options={AGENT_SORTS}
+          value={sort}
+          aria-label="Sort agents"
+          aria-busy={!!savingListChange && 'sort' in savingListChange}
+          disabled={prefsDisabled}
+          onChange={(event) => void saveListChange({ sort: parseAgentSort(event.target.value) })}
+        />
+      </div>
+      {sortError && <div className="agents-list-error" role="alert">{sortError}</div>}
+    </div>
+  );
+
+  function renderAgentRow(agent: Agent, isPinned: boolean) {
+    return (
+      <AgentListItem
+        key={agent.agentId}
+        agent={agent}
+        loading={lifecycleLoading === agent.agentId}
+        pinned={pendingPin?.agentId === agent.agentId ? pendingPin.pinned : isPinned}
+        pinSaving={pendingPin?.agentId === agent.agentId}
+        pinDisabled={prefsDisabled}
+        pinError={pinErrorId === agent.agentId}
+        onPinToggle={() => void saveListChange({ agentId: agent.agentId, pinned: !isPinned })}
+        selected={!isMobile && selectedId === agent.agentId}
+        channelSummary={chSummary}
+        modelSummary={mdSummary}
+        deviceSummary={dvSummary}
+        backupSummary={bkSummary}
+        gatewaySummary={gwSummary}
+        busy={!!bkSummary[agent.agentId] || !!lifecycleLoading || !!startPrompt}
+        onClick={() => selectAgent(agent)}
+        onLifecycle={() => handleLifecycle(agent)}
+        onSetupModel={() => openSetup(agent.agentId)}
+      />
+    );
+  }
+
+  const listRows = pinned.length || others.length ? [
+    ...(pinned.length ? [
+      <ListItemSeparator key="group:pinned" label="Pinned" />,
+      ...pinned.map((agent) => renderAgentRow(agent, true)),
+      ...(others.length ? [<ListItemSeparator key="group:all" label="All agents" />] : []),
+    ] : []),
+    ...others.map((agent) => renderAgentRow(agent, false)),
+  ] : (
+    <div className="agents-list-empty">
+      {query.trim() && filterCounts[filter] > 0 ? `No agents match "${query.trim()}"`
+        : filter === 'attention' && agents.length > 0 ? 'No agents need attention'
+        : 'No agents found'}
+    </div>
   );
 
   const tokenSection = (
@@ -933,35 +1162,13 @@ export default function AgentsPageClient() {
             + NEW
           </Button>
         </div>
-        <div style={{ padding: '8px 14px', display: 'flex', gap: 6, borderBottom: '1px solid var(--border)', flexShrink: 0 }}>
-          {(['all', 'running', 'exited'] as const).map((f) => (
-            <Button key={f} variant={filter === f ? 'primary' : 'ghost'} size="sm" onClick={() => setFilter(f)}>
-              {f}
-            </Button>
-          ))}
-        </div>
+        {listControls}
         {/* One scrolling region: banners, the gateway token form, then the list. Header and filters stay put; the form scrolls away with the rest. */}
         <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', overscrollBehavior: 'contain', WebkitOverflowScrolling: 'touch', paddingBottom: FLOATING_CLEARANCE }} data-testid="agents-list-scroll">
           <ImageDownloadBanner onImageReady={handleImageReady} />
           {providersConfigured === false && <NoProviderBanner />}
           {tokenSection}
-          {filtered.length === 0 && <div style={{ padding: 14, color: '#888', fontSize: 12 }}>No agents found</div>}
-          {filtered.map((agent) => (
-            <AgentListItem
-              key={agent.id}
-              agent={agent}
-              loading={lifecycleLoading === agent.agentId}
-              channelSummary={chSummary}
-              modelSummary={mdSummary}
-              deviceSummary={dvSummary}
-              backupSummary={bkSummary}
-              gatewaySummary={gwSummary}
-              busy={!!bkSummary[agent.agentId] || !!lifecycleLoading || !!startPrompt}
-              onClick={() => selectAgent(agent)}
-              onLifecycle={() => handleLifecycle(agent)}
-              onSetupModel={() => openSetup(agent.agentId)}
-            />
-          ))}
+          {listRows}
         </div>
       </div>
     );
@@ -975,48 +1182,19 @@ export default function AgentsPageClient() {
       <div style={{ height: 48, padding: '0 14px', borderBottom: '1px solid var(--border)', display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexShrink: 0 }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
           <span style={{ fontFamily: 'var(--font-serif-stack)', fontSize: '20px', letterSpacing: '4px', color: 'var(--violet)' }}>AGENTS</span>
-          <span style={{ fontSize: 11, color: '#888' }}>{agents.length} agents · {agents.filter((a) => a.state === 'running').length} running</span>
+          <span style={{ fontSize: 11, color: '#888' }}>{agents.length} agents · {runningCount} running</span>
           <Button variant="primary" size="sm" disabled={!imageReady} onClick={() => router.push('/agents/create')} title={!imageReady ? 'Agent base image not built yet' : undefined}>
             + NEW
           </Button>
         </div>
       </div>
-      <div style={{ padding: '8px 14px', display: 'flex', gap: 6, borderBottom: '1px solid var(--border)', flexShrink: 0 }}>
-        {(['all', 'running', 'exited'] as const).map((f) => (
-          <Button key={f} variant={filter === f ? 'primary' : 'ghost'} size="sm" onClick={() => setFilter(f)}>
-            {f}
-          </Button>
-        ))}
-      </div>
+      {listControls}
       <ImageDownloadBanner onImageReady={handleImageReady} />
       {providersConfigured === false && <NoProviderBanner />}
       {tokenSection}
       <div style={{ flex: 1, display: 'flex', minHeight: 0 }}>
         <div style={{ width: '38%', minWidth: 300, borderRight: '1px solid var(--border)', overflow: 'auto' }}>
-          {filtered.length === 0 && <div style={{ padding: 14, color: '#888', fontSize: 12 }}>No agents found</div>}
-          {filtered.map((agent) => {
-            // Match on agentId, not the container id: recreate gives the agent a
-            // new container (new id) and would otherwise silently deselect it.
-            const isSelected = selectedId === agent.agentId;
-
-            return (
-              <AgentListItem
-                key={agent.id}
-                agent={agent}
-                loading={lifecycleLoading === agent.agentId}
-                channelSummary={chSummary}
-                modelSummary={mdSummary}
-                deviceSummary={dvSummary}
-                backupSummary={bkSummary}
-                gatewaySummary={gwSummary}
-                busy={!!bkSummary[agent.agentId] || !!lifecycleLoading || !!startPrompt}
-                selected={isSelected}
-                onClick={() => selectAgent(agent)}
-                onLifecycle={() => handleLifecycle(agent)}
-                onSetupModel={() => openSetup(agent.agentId)}
-              />
-            );
-          })}
+          {listRows}
         </div>
         <div style={{ flex: 1, overflow: 'auto', background: 'var(--bg2)', padding: 16 }}>
           {detailPanel ?? (
@@ -1145,6 +1323,9 @@ function EditAgentModal({ agent, onClose, onSaved, onStarted }: {
         onClick={saving ? undefined : onClose}
       >
         <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Edit agent"
           style={{
             background: 'var(--bg)', border: '1px solid var(--border)', borderRadius: 0,
             maxWidth: 400, width: '100%', maxHeight: '90vh', overflow: 'auto',
@@ -1227,6 +1408,9 @@ function ConfigModal({ agent, onClose }: { agent: Agent; onClose: () => void }) 
       }}
     >
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="Agent configuration"
         onClick={(e) => e.stopPropagation()}
         style={{
           maxWidth: 800, width: '100%', maxHeight: '85vh',
@@ -1344,7 +1528,11 @@ function EditBanner({ agentId, onChanged, ping }: { agentId: string; onChanged: 
   );
 }
 
-function DetailPanel({ agent, busy, gateway, modelMissing, modelRevision, onSetupModel, onDeleted, onChanged, onModelSaved, onAccessChanged, onActivity, onRestarted }: {
+function DetailPanel({
+  agent,
+  busy, gateway, modelMissing, modelRevision, onSetupModel, onDeleted, onChanged,
+  onModelSaved, onAccessChanged, onActivity, onRestarted,
+}: {
   agent: Agent;
   modelMissing: boolean;
   modelRevision: number;

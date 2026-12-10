@@ -13,6 +13,8 @@ ChatGPT or Claude subscriptions without a Gateway key.
 ## Navigation Questions
 
 - "Where do I find the agents page?"
+- "How do I find or pin an agent?" — On **Agents**, search by name, ID or primary model, or use the **Name** and **Status** sort options. Click the pin button on the agent's row (between its name and Open) to move it to the top group across devices; pinned agents keep the order they were pinned in.
+- "Which agents need action?" — Use **Needs attention** on the Agents page to find model issues, running agents with a **NOT READY** Gateway chip, browsers waiting for approval, unapplied port changes, and dead or restarting agents.
 - "How do I get to the container list?"
 - "Where do I see CPU, RAM or disk usage of the server?" — The System page (`/system`), and the Machine card on the Dashboard.
 - "Which agent is using the most CPU or memory?" — The "Agents and containers" section of the System page: one row per container, sorted by CPU, with memory, storage and processes; open a row for its charts. An agent's own panel has the same numbers under RESOURCES.
