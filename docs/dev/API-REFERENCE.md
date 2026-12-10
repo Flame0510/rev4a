@@ -1,6 +1,6 @@
 # Rev4a API Reference
 
-> **Last updated:** 2026-12-09
+> **Last updated:** 2026-12-10
 
 All routes are under `/api/`. Authentication is required on every endpoint
 unless otherwise noted.
@@ -1531,8 +1531,8 @@ has started; the work continues in a helper container, `rev4a-backup-<id>`.
    refuses when the backups folder has less free space than about 60% of it, and writes
    `agent-<id>-cold-<ts>.tar.gz.partial` (npm cache excluded) with GNU tar checkpoints
    for progress.
-3. `tar -tzf` reads the whole archive back and must find `.openclaw/openclaw.json`;
-   only then is it renamed to `.tar.gz`. A failed or cancelled job leaves no archive.
+3. `tar -tzf` reads the whole archive back with its own progress checkpoints and must
+   find `.openclaw/openclaw.json` before the helper renames it to `.tar.gz`.
 4. The agent is started again if it was running.
 
 The job's state is the helper container and its labels, so it survives a Rev4a
@@ -1559,17 +1559,21 @@ The running or last job; `{ "backup": null }` when there is none since Rev4a sta
     "agentId": "agent_9253eee3", "status": "running", "kind": "manual",
     "file": "agent-agent_9253eee3-cold-2026-09-16_000607123.tar.gz",
     "startedAtMs": 1789524367123, "finishedAtMs": null,
-    "totalBytes": 2023456789, "doneBytes": 812400000, "percent": 40,
+    "totalBytes": 2023456789, "doneBytes": 812400000, "percent": 40, "phase": "archiving",
     "archiveBytes": null, "error": null
   }
 }
 ```
 
 `status` is `running`, `succeeded` or `failed`; `error` is `cancelled` for a cancelled job.
+`phase` is `archiving` or `verifying` when reported by the helper and may be absent.
 
 ### `DELETE /api/agents/[id]/cold-backup`
-Cancel the running job: the helper is removed, the partial archive deleted and the
-agent started again if it was running. `409` when nothing is running.
+Cancel the running job: the helper is removed, the partial archive deleted (a failed
+deletion is logged) and the agent started again if it was running. A failed or cancelled
+job leaves no finished archive. `409` when nothing is running. If Docker cannot confirm the
+helper's removal, the answer is `502` `{ "error": "Could not cancel the backup: …" }` and Rev4a
+leaves the agent stopped.
 
 ---
 
@@ -1660,6 +1664,9 @@ container id therefore reads the new container's version.
 Flow (each step recorded in `agent_recreates`):
 1. **Cold backup** `agent-<id>-prerecreate-<ts>.tar.gz` — the agent stops for it, so
    the archive cannot catch its SQLite files mid-write. A failed backup aborts the recreate.
+   Rev4a waits up to 6 hours while the backup is making progress. After 30 minutes of
+   silent volume measuring, 10 minutes without progress afterwards, or at the ceiling, Rev4a cancels the helper and removes the
+   partial archive before restarting an agent that was running.
 2. The container is rebuilt (`lib/agent-recreate.ts`) on the current build of its OpenClaw version (`openclaw-agent-base:<version>`, the pinned build when downloaded; an image with no version label and no version tag keeps its current image id, the version read inside the container being display-only, and the current image is kept when Docker cannot be read), environment
    variables (`AGENT_*`, `MODEL_*`, `OPENCLAW_*`), labels, port mappings and network,
    reattaching the same volume. A valid token read from the old agent's `/root/.agent-token`
@@ -1681,7 +1688,8 @@ marked `failed`.
 After a Rev4a restart, an active job becomes `interrupted`. Recovery leaves a job
 admitted on a stopped agent alone. For a job admitted on a running agent or an older
 row without a recorded state, recovery waits for any backup helper to finish before
-trying to start the agent's container if it exists and is stopped.
+trying to start the agent's container if it exists and is stopped. A helper created
+by an earlier release uses the 6-hour ceiling because its verification is silent.
 
 **Auth:** browser cookie or bearer token
 
@@ -1798,7 +1806,9 @@ the background.
    `session-sqlite-import-archive/` the 9.x import moves old files into, taking the
    maximum per session; trajectory files not counted) and cron job names.
 3. **`backing_up`**: cold backup `agent-<id>-preupdate-<from>-<ts>.tar.gz`
-   (`startColdBackup`, agent left stopped).
+   (`startColdBackup`, agent left stopped). The wait fails after 30 minutes of silent volume measuring, 10 minutes without
+   progress or 6 hours in total. Progress includes read-back verification. Rev4a
+   cancels the helper and removes its partial archive before restarting the agent.
 4. **`migrating`**: the container is recreated on `openclaw-agent-base:<to>`
    (`lib/agent-recreate.ts`); its entrypoint runs `doctor --fix`; Rev4a waits up to 10
    minutes for `/startupz` to report `started` with the target version, then re-applies
@@ -1807,8 +1817,8 @@ the background.
    job is still there → `done`, then unused agent images are removed (`pruneAgentImages`).
 
 A failure between the cold backup stopping the old container and the recreate restarting it
-starts the old container again. A failure after the recreate leaves the agent on the new
-version; the panel offers Rollback.
+starts the old container again once backup cleanup is confirmed. A failure after the recreate
+leaves the agent on the new version and the panel offers Rollback.
 
 **Errors:** `400` unsupported version, `409` refused (reason in `error`), `500`.
 

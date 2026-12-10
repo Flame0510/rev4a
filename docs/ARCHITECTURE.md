@@ -1,7 +1,7 @@
 # Rev4a Architecture — Design & Vision
 
 > **Status:** Active — `main` branch
-> **Last updated:** 2026-12-09
+> **Last updated:** 2026-12-10
 > **Goal:** Transform Rev4a from a monitoring dashboard into a central orchestrator for a distributed multi-container agency.
 
 ---
@@ -213,6 +213,16 @@ The central container, running the Next.js dashboard + orchestration API.
   on it and a Rev4a restart does not lose it (`reconcileColdBackups()` in
   `instrumentation.ts`). While a helper runs, the routes that change the agent answer
   409 (`isColdBackupRunning()`), and `syncAllAgents()` skips the agent.
+  Update and Recreate allow 30 minutes for measuring the volume (`du` prints nothing until
+  it ends), then 10 minutes between signs of progress, with a 6-hour ceiling. GNU tar
+  checkpoints count during gzip archiving and read-back verification. If the wait fails,
+  Rev4a confirms Docker removed the helper, tries to remove its `.partial` (a failure is
+  logged and does not keep the agent down) and restarts the old agent. If the helper's
+  removal cannot be confirmed, the job reports the failure and leaves the agent stopped,
+  saying how to start it once no backup runs.
+  Startup recovery waits in the background. Helpers from an earlier release use the
+  ceiling alone because their read-back is silent. Rev4a cancels and logs an older
+  pre-operation helper if startup finds the agent has already restarted.
 - **Agent backups are plain files** (`lib/backups.ts`, `lib/backups-volume.ts`): `BACKUPS_DIR` is
   `<REV4A_DATA>/backups` (0700, created by `ensurePaths()` / `ensureHostDirs()`). Listing, size/mtime,
   existence, deletion and the pre-recreate pruning are `fs` calls on validated names (no request path, symlinks

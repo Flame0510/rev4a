@@ -126,6 +126,16 @@ await test('removeDirFile removes a file, reports missing, refuses names that ar
   assert.throws(() => b.removeDirFile('agent-a1-../../etc.tar.gz', d));
   assert.throws(() => b.removeDirFile('/etc/passwd', d));
 });
+await test('removing a cancelled backup partial preserves a finished archive of the same name', () => {
+  const d = tmp();
+  const file = 'agent-a1-preupdate-2026.10.10-2026-12-10_000000001.tar.gz';
+  put(d, file, 7);
+  put(d, `${file}.partial`, 11);
+  assert.equal(b.removeDirFile(`${file}.partial`, d), 'removed');
+  assert.equal(b.removeDirFile(`${file}.partial`, d), 'missing');
+  assert.equal(fs.statSync(path.join(d, file)).size, 7);
+  assert.deepEqual(b.listDirBackups('a1', d).map((entry) => entry.name), [file]);
+});
 await test('a file outside the directory is never touched by a traversal name', () => {
   const d = tmp();
   const parent = path.dirname(d);
