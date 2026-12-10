@@ -4,7 +4,7 @@
 [![CI](https://github.com/Flame0510/rev4a/actions/workflows/ci.yml/badge.svg)](https://github.com/Flame0510/rev4a/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
 
-> **Last updated:** 2026-11-30
+> **Last updated:** 2026-12-10
 
 > **A self-hosted control plane for your OpenClaw agent fleet.**
 > Each agent in its own Docker container; providers, credentials, costs and
@@ -21,6 +21,18 @@ On a Mac, for personal use: the same two commands **without sudo**, with Docker 
 running ([Run on macOS](./CONNECT.md#run-on-macos-personal-use)).
 
 The full steps, prerequisites included, are in [Quick Start](#quick-start).
+
+## Screenshots
+
+<!-- Taken on an instance with made-up agents and accounts. The files live in .github/screenshots,
+     outside the npm package; absolute URLs so they also render on npmjs.com. Retake them at a
+     minor release when the UI has changed visibly. -->
+
+![Dashboard: system health, machine load, spend and subscription usage](https://raw.githubusercontent.com/Flame0510/rev4a/main/.github/screenshots/dashboard.png)
+
+| Agents | Gateway |
+|---|---|
+| ![Agents: search, filters, pinned agents and each agent with its image, ports, model and pending updates](https://raw.githubusercontent.com/Flame0510/rev4a/main/.github/screenshots/agents.png) | ![Gateway: provider keys and the models each agent can use, with prices](https://raw.githubusercontent.com/Flame0510/rev4a/main/.github/screenshots/gateway.png) |
 
 ---
 
