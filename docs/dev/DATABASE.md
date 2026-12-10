@@ -120,6 +120,24 @@ crosses a threshold — see [Metrics Database](#metrics-database-metricsdb). The
 page's Recent alerts reads them (`GET /api/metrics/alerts`); otherwise they only pass through
 the generic event feeds.
 
+### Agents list activity and spend
+
+`GET /api/agents/live-summary` reads `events.db.agent_sessions` and
+`costs.db.proxy_usage_hourly` with independent read-only handles. It does not need
+`metrics.db` or the daemon's other cost tables. A missing file or table makes that
+source unavailable. There is no schema change.
+
+The session rollup groups rows with `gone_at IS NULL` by container. SQLite can
+use the existing container-leading indexes for grouping and matching running
+rows. Activity is `MAX(COALESCE(updated_at, started_at))`, and the observation
+time is `MAX(last_seen_at)`, both in Unix milliseconds. Running rows must have
+been seen within ten minutes of that container's latest observation. The proxy
+rollup uses the leading `hour` column of the primary key to sum `cost` by `agent`
+from the UTC hour bucket that contains dashboard midnight. In zones with a
+fractional-hour offset, activity within that starting bucket can precede midnight.
+The estimates use the Rev4a price catalogue. Unpriced models and calls with no
+usage data contribute zero. The list omits the `assistant` and `unknown` buckets.
+
 ### Removed dead tables
 
 Removed on 2026-10-06: `tool_calls` and `chat_messages` were created by

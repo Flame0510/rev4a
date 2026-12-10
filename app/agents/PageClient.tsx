@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState, useMemo, useCallback, useRef } from 'react';
+import { useEffect, useState, useMemo, useCallback, useRef, type ComponentProps } from 'react';
 import { useRouter } from 'next/navigation';
 import Link from 'next/link';
 import { SkeletonLines } from '../components/Skeleton';
@@ -20,6 +20,8 @@ import CredentialsSection from './CredentialsSection';
 import PortsSection from './PortsSection';
 import BrowserAccessSection, { Elapsed, OpenControlUiButton, type GatewayState } from './BrowserAccessSection';
 import UpdateSection from './UpdateSection';
+import { useAgentsLive } from './useAgentsLive';
+import { formatAgentsLiveTitle, formatRunningSessions, formatSpendToday, isSpendFromToday, LIVE_SNAPSHOT_FRESH_MS } from '@/lib/agent-live';
 import { validatePortInput, type PortBindings } from '@/lib/agent-ports';
 import { agentPortsLabel, requestAgentLifecycle } from '@/lib/agent-start';
 import { needsModelSetup } from '@/lib/agent-model-setup';
@@ -196,6 +198,7 @@ type AgentActivity = {
 /** Shared agent list-item used in both mobile and desktop views. */
 function AgentListItem({
   agent,
+  live,
   loading,
   pinned,
   pinSaving,
@@ -214,6 +217,7 @@ function AgentListItem({
   onSetupModel,
 }: {
   agent: Agent;
+  live: ComponentProps<typeof AgentCard>['live'];
   loading: boolean;
   pinned: boolean;
   pinSaving: boolean;
@@ -292,6 +296,7 @@ function AgentListItem({
         imageLabel(agent),
         compactPorts(agent.ports),
       ]}
+      live={live}
       model={modelMissing || row?.primary ? <AgentModelSummary row={row} /> : null}
       chips={chips}
       selected={selected}
@@ -302,6 +307,10 @@ function AgentListItem({
 
 export default function AgentsPageClient() {
   const router = useRouter();
+  const live = useAgentsLive();
+  const liveTitle = live ? formatAgentsLiveTitle(live.snapshot, live.nowMs) : undefined;
+  const liveStale = live ? live.nowMs - live.snapshot.asOf > LIVE_SNAPSHOT_FRESH_MS : false;
+  const liveCosts = live && isSpendFromToday(live.snapshot, live.nowMs) ? live.snapshot.costs : null;
   // "+ New" navigates with router.push, which prefetches nothing: warm the route up front,
   // so the click shows Create Agent (or its loading frame) at once.
   useEffect(() => { router.prefetch('/agents/create'); }, [router]);
@@ -1016,10 +1025,29 @@ export default function AgentsPageClient() {
   );
 
   function renderAgentRow(agent: Agent, isPinned: boolean) {
+    const running = agent.state === 'running';
+    const today = liveCosts && (Object.hasOwn(liveCosts, agent.agentId) ? liveCosts[agent.agentId].today : undefined);
+    const spend = formatSpendToday(today, running);
+    const sessions = live?.snapshot.sessions;
+    const sessionRow = sessions && Object.hasOwn(sessions, agent.name) ? sessions[agent.name] : null;
+    const activity = live ? formatRunningSessions(running, sessionRow, live.nowMs) : null;
     return (
       <AgentListItem
         key={agent.agentId}
         agent={agent}
+        live={running || spend ? {
+          title: activity?.title ? `${liveTitle}\n${activity.title}` : liveTitle,
+          stale: liveStale,
+          content: live ? (
+            <>
+              {spend}
+              {spend && activity ? ' · ' : null}
+              {activity && (
+                <span className={activity.active ? 'agent-card__live-active' : undefined}>{activity.text}</span>
+              )}
+            </>
+          ) : '…',
+        } : undefined}
         loading={lifecycleLoading === agent.agentId}
         pinned={pendingPin?.agentId === agent.agentId ? pendingPin.pinned : isPinned}
         pinSaving={pendingPin?.agentId === agent.agentId}
