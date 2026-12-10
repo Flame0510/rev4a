@@ -157,6 +157,78 @@ test('reset before any read: the legacy zone is not imported afterwards', () => 
   assert.equal(s.readTimezone(dir, legacy, undefined).source, 'server');
 });
 
+test('agent list defaults for a missing file or invalid preferences', () => {
+  const dir = tmp();
+  const file = s.settingsFile(dir);
+  const defaults = { sort: 'name', pinned: [] };
+  assert.deepEqual(s.readAgentListPrefs(dir), defaults);
+  s.forgetAgentPin(dir, 'agent_a');
+  assert.equal(fs.existsSync(file), false);
+  for (const agentList of [undefined, null, 'status', [], { sort: 'unknown', pinned: true }]) {
+    fs.writeFileSync(file, JSON.stringify({ timezone: 'UTC', agentList }));
+    assert.deepEqual(s.readAgentListPrefs(dir), defaults);
+  }
+});
+
+test('agent list keeps the first 500 valid unique pins in saved order', () => {
+  const dir = tmp();
+  const ids = Array.from({ length: 501 }, (_, i) => `agent_${i}`);
+  const pinned = [ids[0], ids[0], '../invalid', '', 42, '-invalid', 'a'.repeat(65), ...ids.slice(1)];
+  fs.writeFileSync(s.settingsFile(dir), JSON.stringify({ agentList: { sort: 'status', pinned } }));
+  assert.deepEqual(s.readAgentListPrefs(dir), { sort: 'status', pinned: ids.slice(0, 500) });
+  assert.throws(() => s.setAgentPinned(dir, 'agent_extra', true), /500/);
+  assert.throws(() => s.setAgentPinned(dir, '../invalid', true), /Invalid agent id/);
+  assert.deepEqual(s.readAgentListPrefs(dir).pinned, ids.slice(0, 500));
+});
+
+test('agent list pin, unpin and forget are idempotent and preserve append order', () => {
+  const dir = tmp();
+  const file = s.settingsFile(dir);
+  s.setAgentPinned(dir, 'agent_b', true);
+  s.setAgentPinned(dir, 'agent_a', true);
+  s.setAgentPinned(dir, 'agent_b', true);
+  assert.deepEqual(s.readAgentListPrefs(dir), { sort: 'name', pinned: ['agent_b', 'agent_a'] });
+  s.setAgentPinned(dir, 'agent_b', false);
+  s.setAgentPinned(dir, 'agent_b', false);
+  assert.deepEqual(s.readAgentListPrefs(dir).pinned, ['agent_a']);
+  s.forgetAgentPin(dir, 'agent_a');
+  assert.deepEqual(s.readAgentListPrefs(dir).pinned, []);
+  const saved = fs.readFileSync(file, 'utf-8').trim();
+  fs.writeFileSync(file, saved);
+  s.forgetAgentPin(dir, 'agent_a');
+  assert.equal(fs.readFileSync(file, 'utf-8'), saved, 'an absent pin does not rewrite the file');
+});
+
+test('agent list recovers a corrupt file on save and preserves other keys in valid JSON', () => {
+  const dir = tmp();
+  const file = s.settingsFile(dir);
+  fs.writeFileSync(file, '{ corrupt');
+  assert.deepEqual(s.readAgentListPrefs(dir), { sort: 'name', pinned: [] });
+  s.writeAgentListSort(dir, 'status');
+  assert.deepEqual(s.readAgentListPrefs(dir), { sort: 'status', pinned: [] });
+
+  fs.writeFileSync(file, JSON.stringify({ timezone: 'Asia/Tokyo', other: { version: 1 }, agentList: [] }));
+  s.setAgentPinned(dir, 'agent_a', true);
+  s.writeAgentListSort(dir, 'status');
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf-8')), {
+    timezone: 'Asia/Tokyo',
+    other: { version: 1 },
+    agentList: { sort: 'status', pinned: ['agent_a'] },
+  });
+  s.forgetAgentPin(dir, 'agent_a');
+  assert.equal(s.readSettings(dir, path.join(dir, 'no-legacy.json')).timezone, 'Asia/Tokyo');
+});
+
+test('time zone writes and resets keep agent list preferences', () => {
+  const dir = tmp();
+  s.writeAgentListSort(dir, 'status');
+  s.setAgentPinned(dir, 'agent_a', true);
+  s.writeTimezone(dir, 'Asia/Tokyo');
+  assert.deepEqual(s.readAgentListPrefs(dir), { sort: 'status', pinned: ['agent_a'] });
+  s.clearTimezone(dir);
+  assert.deepEqual(s.readAgentListPrefs(dir), { sort: 'status', pinned: ['agent_a'] });
+});
+
 test('client: an unknown zone never reaches Intl, it falls back', () => {
   assert.equal(tz.normalizeRev4aTimezone('Mars/Base'), tz.fallbackRev4aTimezone());
   assert.equal(tz.normalizeRev4aTimezone(''), tz.fallbackRev4aTimezone());

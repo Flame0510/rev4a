@@ -26,7 +26,11 @@ First-run setup wizard that guides new users through configuration. Five screens
 The wizard is always accessible from the sidebar. There is no progress badge on that entry and no banner elsewhere.
 
 ### Agents (`/agents`)
-Manage Docker containers running OpenClaw agents. See which agents are running, stopped, or errored. Filter by status, view agent details (environment variables, ports, auth tokens, backups, Telegram channels), and create new agents. Each agent card shows its template, status, TG channel chip, and a direct link to its Control UI.
+Manage Docker containers running OpenClaw agents. View agent details (environment variables, ports, auth tokens, backups, Telegram channels) and create new agents. Each agent card shows its template, status, TG channel chip, and a direct link to its Control UI.
+
+**Search agents** finds a display name, container name, agent ID or primary model ID. Press `/` to focus search and Escape in the field to clear it. Filter by **All**, **Running**, **Stopped** (every non-running state), or **Needs attention**. The counts cover all agents regardless of the search. **Needs attention** includes a missing or failing model, running agents with a **NOT READY** Gateway chip, pending browser approvals, port settings waiting for a recreate, and a dead or restarting container. Update and new-build notices, missing fallbacks and an ordinary stopped agent alone do not count.
+
+The default sort is **Name**. **Status** puts running agents first, then intermediate states, then exited or dead agents, with names in order inside each state group. Click the pin button on an agent's row (between its name and Open) to keep it in the top **Pinned** group across recreates and renames; pinned agents stay in the order they were pinned, in every sort mode. The server remembers sort and pins across devices. The browser remembers the filter, and the search clears on a new visit.
 
 The RESOURCES section of an agent's panel starts with its **memory limit**: the limit, the memory in use against it and an Edit button. A size is applied live without a restart; removing the limit rebuilds the container (the agent restarts, its data is kept). An "Out of memory" note shows when a process in that agent was killed for lack of memory in the last 24 hours.
 

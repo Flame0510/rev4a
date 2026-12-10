@@ -2,16 +2,14 @@
 
 import { Button } from './Button';
 
-type FilterOption = 'all' | 'running' | 'exited';
-
-interface FilterBarProps {
-  options: { value: FilterOption; label: string }[];
-  active: FilterOption;
-  onChange: (v: FilterOption) => void;
-  counts?: Partial<Record<FilterOption, number>>;
+interface FilterBarProps<T extends string> {
+  options: { value: T; label: string }[];
+  active: T;
+  onChange: (v: T) => void;
+  counts?: Partial<Record<T, number>>;
 }
 
-export function FilterBar({ options, active, onChange, counts }: FilterBarProps) {
+export function FilterBar<T extends string>({ options, active, onChange, counts }: FilterBarProps<T>) {
   return (
     <div className="ui-filter-bar">
       {options.map((opt) => {
@@ -20,6 +18,8 @@ export function FilterBar({ options, active, onChange, counts }: FilterBarProps)
         return (
           <Button
             key={opt.value}
+            type="button"
+            aria-pressed={active === opt.value}
             variant={active === opt.value ? 'primary' : 'ghost'}
             size="sm"
             onClick={() => onChange(opt.value)}
