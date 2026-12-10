@@ -32,7 +32,7 @@ The full steps, prerequisites included, are in [Quick Start](#quick-start).
 
 | Agents | Gateway |
 |---|---|
-| ![Agents: every agent with its image, ports, model and pending updates](https://raw.githubusercontent.com/Flame0510/rev4a/main/.github/screenshots/agents.png) | ![Gateway: provider keys and the models each agent can use, with prices](https://raw.githubusercontent.com/Flame0510/rev4a/main/.github/screenshots/gateway.png) |
+| ![Agents: search, filters, pinned agents and each agent with its image, ports, model and pending updates](https://raw.githubusercontent.com/Flame0510/rev4a/main/.github/screenshots/agents.png) | ![Gateway: provider keys and the models each agent can use, with prices](https://raw.githubusercontent.com/Flame0510/rev4a/main/.github/screenshots/gateway.png) |
 
 ---
 
