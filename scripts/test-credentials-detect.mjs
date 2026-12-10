@@ -32,6 +32,7 @@ export async function resolve(specifier, context, next) {
 `;
 register('data:text/javascript,' + encodeURIComponent(hooks), pathToFileURL(import.meta.dirname + '/'));
 const d = await import('../lib/credentials/detect.ts');
+const { MONGOSH_CHECK_ARGV } = await import('../lib/credentials/mongodb.ts');
 const { hashToken } = await import('../lib/credentials/hash.ts');
 
 let passed = 0;
@@ -375,32 +376,67 @@ test('mongodb: the mongosh version is parsed; absent or odd text gives an empty 
   assert.equal(d.parseDigests('').mongoshVersion, '');
 });
 
-test('DIGEST_SCRIPT, run for real, prints the mongosh version (or nothing) from its package.json', async () => {
+test('mongodb: a foreign launcher has its own flag and no managed version', () => {
+  const foreign = d.parseDigests('mongosh-foreign\t1\ndigest-ok');
+  assert.equal(foreign.mongoshForeign, true);
+  assert.equal(foreign.mongoshVersion, '');
+  const managed = d.parseDigests('mongosh\t2.13.0\ndigest-ok');
+  assert.equal(managed.mongoshForeign, false);
+  assert.equal(managed.mongoshVersion, '2.13.0');
+});
+
+test('the real switch-on check and digest distinguish missing, managed and foreign launchers', async () => {
   const fs = await import('node:fs');
   const os = await import('node:os');
   const path = await import('node:path');
   const { spawnSync } = await import('node:child_process');
-  const box = fs.mkdtempSync(path.join(os.tmpdir(), 'rev4a-digest-mongo-'));
+  const box = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'rev4a-digest-mongo-'));
   try {
-    const run = () => spawnSync(process.execPath, ['-e', d.DIGEST_SCRIPT.replaceAll('/root/', box + '/root/')], { encoding: 'utf8' });
-    const absent = run();
-    assert.equal(absent.status, 0, absent.stderr);
-    assert.equal(d.parseDigests(absent.stdout).mongoshVersion, '');
-    assert.ok(d.parseDigests(absent.stdout).digestOk);
+    const run = (script) => {
+      const r = spawnSync(process.execPath, ['-e', script.replaceAll('/root/', box + '/root/')], { encoding: 'utf8' });
+      assert.equal(r.status, 0, r.stderr);
+      return r.stdout;
+    };
+    const expect = (kind, version = '') => {
+      const check = JSON.parse(run(MONGOSH_CHECK_ARGV[2]));
+      assert.deepEqual(check, kind === 'managed' ? { kind, version } : { kind });
+      const dg = d.parseDigests(run(d.DIGEST_SCRIPT));
+      assert.equal(dg.mongoshVersion, version);
+      assert.equal(dg.mongoshForeign, kind === 'foreign');
+      assert.ok(dg.digestOk);
+    };
+    expect('absent');
     const dir = path.join(box, 'root/.local/lib/node_modules/mongosh');
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'mongosh', version: '2.13.0' }));
-    assert.equal(d.parseDigests(run().stdout).mongoshVersion, '', 'no launcher: not installed (same rule as the switch-on check)');
+    expect('absent');
     const bin = path.join(box, 'root/.local/bin');
     fs.mkdirSync(bin, { recursive: true });
-    fs.writeFileSync(path.join(bin, 'mongosh'), '#!/bin/sh\n');
-    assert.equal(d.parseDigests(run().stdout).mongoshVersion, '', 'a launcher that is not executable does not count');
-    fs.chmodSync(path.join(bin, 'mongosh'), 0o755);
-    const present = run();
-    assert.equal(present.status, 0, present.stderr);
-    assert.equal(d.parseDigests(present.stdout).mongoshVersion, '2.13.0');
+    const launcher = path.join(bin, 'mongosh');
+    const managedBin = path.join(dir, 'cli.js');
+    fs.writeFileSync(managedBin, '#!/bin/sh\n');
+    fs.symlinkSync(managedBin, launcher);
+    expect('managed');
+    fs.chmodSync(managedBin, 0o755);
+    expect('managed', '2.13.0');
     fs.writeFileSync(path.join(dir, 'package.json'), '{ not json');
-    assert.equal(d.parseDigests(run().stdout).mongoshVersion, '', 'a broken package.json is not a version');
+    expect('managed');
+    fs.writeFileSync(path.join(dir, 'package.json'), '{"version":"2.13.0"}');
+    fs.unlinkSync(managedBin);
+    expect('foreign'); // A dangling link, even when its target would be in the package.
+    fs.unlinkSync(launcher);
+    const marker = path.join(box, 'mongosh-was-run');
+    const foreignScript = `#!/bin/sh\ntouch "${marker}"\necho 2.5.10\n`;
+    fs.writeFileSync(launcher, foreignScript, { mode: 0o755 });
+    expect('foreign');
+    fs.unlinkSync(launcher);
+    const otherDir = dir + '-custom';
+    fs.mkdirSync(otherDir);
+    const otherBin = path.join(otherDir, 'mongosh');
+    fs.writeFileSync(otherBin, foreignScript, { mode: 0o755 });
+    fs.symlinkSync(otherBin, launcher);
+    expect('foreign'); // A sibling package path shares the prefix but is outside the package.
+    assert.ok(!fs.existsSync(marker), 'the check and digest never launched mongosh');
   } finally {
     fs.rmSync(box, { recursive: true, force: true });
   }

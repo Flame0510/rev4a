@@ -115,6 +115,7 @@ register('data:text/javascript,' + encodeURIComponent(`
 
 const d = await import('../lib/credentials/delivery.ts');
 const n = await import('../lib/credentials/native.ts');
+const { MONGOSH_BIN, MONGOSH_CHECK_ARGV } = await import('../lib/credentials/mongodb.ts');
 const { withAgentConfigLock } = await import('../lib/agent-config-lock.ts');
 const { runWithWrapperFallback } = await import('../lib/docker-exec.ts');
 let passed = 0;
@@ -217,6 +218,33 @@ try {
     assert.equal(state.calls.find((c) => c.argv.includes('GH_TOKEN')).opts.timeoutMs, 30000);
     for (const c of state.calls) assert.ok(!JSON.stringify([c.argv, c.opts]).includes('ghp_offline_test_secret'));
   });
+  await test('switch-on returns the foreign mongosh note and logs the version once', async () => {
+    reset();
+    state.providers = { profile: 'mongodb' };
+    state.secrets = { profile: { uri: 'mongodb://localhost:27017/fixture' } };
+    state.onExec = ({ argv }) => {
+      if (argv[0] === MONGOSH_BIN) return '2.5.10';
+      if (argv[1] === '--version') return 'OpenClaw 2026.12.3';
+      if (argv[2] === MONGOSH_CHECK_ARGV[2]) return '{"kind":"foreign"}';
+      if (argv[1] === 'skills') return '{"eligible":true}';
+      assert.notEqual(argv[0], 'npm');
+      return '';
+    };
+    const log = console.log;
+    const lines = [];
+    console.log = (line) => lines.push(line);
+    let result;
+    try { result = await d.enableAssignment('profile', 'agent-test'); }
+    finally { console.log = log; }
+    assert.deepEqual(result, {
+      container: 'agent-test',
+      status: 'ok',
+      warning: 'Switched on, using the mongosh 2.5.10 already in the agent at /root/.local/bin/mongosh (not installed by Rev4a, so Rev4a does not update it)',
+    });
+    assert.deepEqual(lines, ['[credentials] agent-test: using the mongosh 2.5.10 not installed by Rev4a']);
+    assert.equal(state.assignment.lastError, null);
+    assert.equal(state.status, 'active');
+  });
   await test('automatic retry skips a lifecycle refusal that appears while waiting for the lock', async () => {
     reset();
     state.assignment = assignment('profile');
@@ -311,6 +339,7 @@ try {
         const result = await d.enableAssignment('profile', 'agent-test');
         assert.equal(result.status, 'error');
         const stored = state.assignment.lastError;
+        assert.deepEqual(lines, [`[credentials] switch-on failed on agent-test (github-pat): ${stored}`]);
         await d.reapplyAssignments('agent-test');
         assert.deepEqual([
           result.error.includes(otherKey),

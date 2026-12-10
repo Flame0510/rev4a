@@ -3805,6 +3805,7 @@ effective-config URL probe runs per container. Callers should run detection in t
       "trelloCliInstalled": false,
       "notionLoggedIn": false,
       "mongoshVersion": "2.13.0",
+      "mongoshForeign": false,
       "codex": false,
       "toolsMdHasMarkers": true,
       "matchedProfiles": [
@@ -3854,7 +3855,11 @@ failure whose wording is unfamiliar still reads as not logged in.
 (one line, no spaces, not starting with `>`, `Error` or `Vercel CLI`); the hint a
 logged-out CLI prints ("> Run `vercel deploy --temporary` … `vercel login` to log
 in.") is not a user, and gives `vercelLoggedIn: false`, `vercelUser: ""`.
-`mongoshVersion` is the version in `/root/.local/lib/node_modules/mongosh/package.json` (`""` when mongosh is not installed or the file is unreadable); it comes from the same single in-container script, no extra `docker exec`. `trelloLoggedIn` and `notionLoggedIn` come from the config files instead, and so
+`mongoshVersion` is read from `/root/.local/lib/node_modules/mongosh/package.json` when
+`/root/.local/bin/mongosh` is executable and resolves inside that package. Otherwise
+it is `""`. `mongoshForeign` is true when the launcher exists and does not resolve
+inside that package, including dangling links. Both fields come from the same
+in-container script and detection never runs `mongosh`. `trelloLoggedIn` and `notionLoggedIn` come from the config files instead, and so
 survive a probe cut short. The three calls reach the network from inside the
 container, so a completion sentinel is emitted before them: a probe cut short
 during them still yields valid token matching, with those display fields empty.
@@ -3865,7 +3870,7 @@ Credential files read: `~/.config/gh/hosts.yml`,
 `~/.openclaw/credentials/github/agents/*/<profileId>/hosts.yml` for the managed GitHub identity,
 `~/.local/share/com.vercel.cli/auth.json` and `config.json`,
 `~/.supabase/access-token` and `/data/supabase/config.toml`,
-`~/.config/trello/config.json`, `~/.config/notion/config.json`, `~/.local/lib/node_modules/mongosh/package.json` (version only), plus TOOLS.md
+`~/.config/trello/config.json`, `~/.config/notion/config.json`, `~/.local/bin/mongosh` (launcher metadata), `~/.local/lib/node_modules/mongosh/package.json` (version only), plus TOOLS.md
 markers at `/root/.openclaw/workspace/TOOLS.md`. The managed GitHub identity and secret store contribute to `githubLoggedIn` and `matchedProfiles` when their tokens match stored profiles. `trelloCliInstalled` is a legacy CLI probe; it is false on the 2026.9.9 image, whose bundled Trello skill uses `curl` and `jq`. The detect route allows up to 300 seconds for its container probes.
 
 `matchedProfiles` is determined by SHA256-hashing the token installed in the container

@@ -49,21 +49,15 @@ test('the pin and the argv arrays', () => {
   assert.deepEqual(m.MONGOSH_INSTALL_ARGV, ['npm', 'install', '-g', '--prefix', '/root/.local', '--no-fund', '--no-audit', 'mongosh@2.13.0']);
   assert.deepEqual(m.SKILL_INFO_ARGV, ['openclaw', 'skills', 'info', 'rev4a-mongodb', '--json']);
   assert.equal(m.MONGOSH_INSTALL_TIMEOUT_MS, 300000);
-  assert.ok(m.MONGOSH_CHECK_ARGV.join(' ').includes('/root/.local/bin/mongosh'));
-  assert.ok(m.MONGOSH_CHECK_ARGV.join(' ').includes('/root/.local/lib/node_modules/mongosh/package.json'));
+  assert.equal(m.MONGOSH_VERSION_TIMEOUT_MS, 30000);
+  assert.equal(m.MONGOSH_MIN_MAJOR, 2);
+  assert.deepEqual(m.MONGOSH_VERSION_ARGV, ['/root/.local/bin/mongosh', '--version']);
 });
 
 test('no Rev4a code names the env MONGODB_URI (OpenClaw drops it)', () => {
   for (const argv of [m.MONGOSH_CHECK_ARGV, m.MONGOSH_INSTALL_ARGV, m.SKILL_INFO_ARGV]) {
     assert.ok(!/(^|[^_])MONGODB_URI/.test(argv.join(' ')));
   }
-});
-
-test('parseMongoshVersion', () => {
-  assert.equal(m.parseMongoshVersion('{"name":"mongosh","version":"2.13.0"}'), '2.13.0');
-  assert.equal(m.parseMongoshVersion(''), '');
-  assert.equal(m.parseMongoshVersion('not json'), '');
-  assert.equal(m.parseMongoshVersion('{"version":2}'), '');
 });
 
 // ── parseSkillInfo ─────────────────────────────────────────────────────────────────────
@@ -95,18 +89,21 @@ test('parseSkillInfo: a missing list given as an array is accepted', () => {
 
 // ── the switch-on, with a mocked exec ──────────────────────────────────────────────────
 
-const PKG = (v) => JSON.stringify({ name: 'mongosh', version: v });
 const SKILL_OK = JSON.stringify({ eligible: true, modelVisible: true, missing: { bins: [], env: [] } });
 
 /**
- * installed: what the check prints ('' = absent). After a successful install the check prints
- * the pinned version, unless installBroken. skillInfo: what 'skills info' prints (or an Error).
+ * installed: managed package version ('' = absent). A foreign probe has its own output or
+ * Error. After a successful install the check returns a managed pin, unless installBroken.
  */
-function mockExec({ version = 'OpenClaw 2026.9.9 (abc)', installed = '', installFails = null, installBroken = false, skillInfo = SKILL_OK, failOn = () => false } = {}) {
+function mockExec({
+  version = 'OpenClaw 2026.9.9 (abc)', installed = '', foreign = null, checkOutput,
+  installFails = null, installBroken = false, skillInfo = SKILL_OK, failOn = () => false,
+} = {}) {
   const calls = [];
   let current = installed;
   const label = (argv) => {
-    if (argv[1] === '--version') return 'version';
+    if (argv[0] === m.MONGOSH_BIN && argv[1] === '--version') return 'mongosh-version';
+    if (argv[0] === 'openclaw' && argv[1] === '--version') return 'version';
     if (JSON.stringify(argv) === JSON.stringify(m.MONGOSH_CHECK_ARGV)) return 'check';
     if (argv[0] === 'npm') return 'install';
     if (argv[1] === 'skills') return 'skills-info';
@@ -120,9 +117,14 @@ function mockExec({ version = 'OpenClaw 2026.9.9 (abc)', installed = '', install
     calls,
     labels: () => calls.map((c) => c.label),
     run: async (argv, env, opts) => {
-      const l = label(argv); calls.push({ label: l, argv, opts, input: null });
+      const l = label(argv); calls.push({ label: l, argv, env, opts, input: null });
       if (l === 'version') return version;
-      if (l === 'check') return current ? PKG(current) : '';
+      if (l === 'check') return checkOutput ?? JSON.stringify(foreign !== null ? { kind: 'foreign' }
+        : current ? { kind: 'managed', version: current } : { kind: 'absent' });
+      if (l === 'mongosh-version') {
+        if (foreign instanceof Error) throw foreign;
+        return foreign;
+      }
       if (l === 'install') {
         if (installFails) throw new Error(installFails);
         if (!installBroken) current = m.MONGOSH_VERSION;
@@ -164,31 +166,100 @@ test('the connection string reaches only stdin of the store write, never an argv
   assert.deepEqual(patch.skills.entries['rev4a-mongodb'].apiKey, { source: 'store', provider: 'default', id: 'REV4A_MONGODB_URI' });
 });
 
-test('mongosh already at the pinned version: the install is skipped', async () => {
+test('managed mongosh already at the pinned version: the install is skipped', async () => {
   const exec = mockExec({ installed: '2.13.0' });
-  await m.enableMongodb(exec, SECRET, deps());
+  assert.deepEqual(await m.enableMongodb(exec, SECRET, deps()), {});
   assert.ok(!exec.labels().includes('install'));
   assert.deepEqual(exec.labels().slice(0, 3), ['version', 'check', 'version']);
 });
 
-test('mongosh at a different version (2.12.0): the pinned version is installed over it', async () => {
+test('managed mongosh at 2.12.0: the pinned version is installed over it', async () => {
   const exec = mockExec({ installed: '2.12.0' });
   await m.enableMongodb(exec, SECRET, deps());
   assert.ok(exec.labels().includes('install'));
 });
 
-test('ensureMongosh: present / installed', async () => {
-  assert.equal(await m.ensureMongosh(mockExec({ installed: '2.13.0' })), 'present');
-  assert.equal(await m.ensureMongosh(mockExec()), 'installed');
+test('the check argv is constant and carries no secret or environment', async () => {
+  for (const uri of [URI, 'mongodb://localhost:27017/other']) {
+    const exec = mockExec();
+    await m.enableMongodb(exec, { uri }, deps());
+    const checks = exec.calls.filter((c) => c.label === 'check');
+    assert.equal(checks.length, 2);
+    for (const check of checks) {
+      assert.deepEqual(check.argv, m.MONGOSH_CHECK_ARGV);
+      assert.deepEqual(check.argv.slice(0, 2), ['node', '-e']);
+      assert.equal(check.env, undefined);
+      assert.ok(!check.argv[2].includes(uri));
+      assert.ok(!check.argv[2].includes('${'));
+    }
+  }
 });
 
-test('a package.json without the launcher counts as absent (the check prints nothing)', async () => {
-  // The check script prints the package.json only when /root/.local/bin/mongosh is executable.
-  assert.match(m.MONGOSH_CHECK_ARGV[2], /^if \[ -x \/root\/\.local\/bin\/mongosh \]; then cat /);
-  const exec = mockExec({ installed: '' });
-  await m.ensureMongosh(exec);
-  assert.ok(exec.labels().includes('install'));
+test('an unreadable classification stops delivery before npm or other writes', async () => {
+  const exec = mockExec({ checkOutput: '{"kind":"unknown"}' });
+  const skills = [];
+  await assert.rejects(m.enableMongodb(exec, SECRET, deps(skills)), /Could not check mongosh/);
+  assert.deepEqual(exec.labels(), ['version', 'check']);
+  assert.deepEqual(skills, []);
 });
+
+test('foreign mongosh 2.5.10 is used, writes the store entry, and returns a note without running npm', async () => {
+  const exec = mockExec({ foreign: 'mongosh v2.5.10\nother version 1.10.6\n' });
+  const skills = [];
+  const result = await m.enableMongodb(exec, SECRET, deps(skills));
+  assert.deepEqual(result, {
+    note: 'Switched on, using the mongosh 2.5.10 already in the agent at /root/.local/bin/mongosh (not installed by Rev4a, so Rev4a does not update it)',
+    foreignVersion: '2.5.10',
+  });
+  assert.deepEqual(exec.labels(), ['version', 'check', 'mongosh-version', 'version', 'store-set', 'config-patch', 'reload', 'skills-info']);
+  assert.deepEqual(skills, ['rev4a-mongodb']);
+  const probe = exec.calls.find((c) => c.label === 'mongosh-version');
+  assert.deepEqual(probe.argv, ['/root/.local/bin/mongosh', '--version']);
+  assert.deepEqual(probe.opts, { timeoutMs: 30000 });
+  assert.equal(probe.env, undefined);
+  assert.equal(exec.calls.find((c) => c.label === 'store-set').input, URI);
+});
+
+test('foreign mongosh at the 2.0.0 floor is accepted', async () => {
+  const exec = mockExec({ foreign: '2.0.0' });
+  assert.equal(await m.ensureMongosh(exec), '2.0.0');
+  assert.deepEqual(exec.labels(), ['check', 'mongosh-version']);
+});
+
+test('parseMongoshVersionOutput: a bare version line wins; long numbers and IPs are not versions', () => {
+  for (const [out, want] of [
+    ['2.5.10\n', '2.5.10'], ['v2.5.10', '2.5.10'], ['2.0.0-rc1', '2.0.0'],
+    ['Warning: Node.js v18.20.4 is deprecated\n1.10.6', '1.10.6'],
+    ['Current Mongosh Log ID: 65a1.2.3\n1.10.6', '1.10.6'],
+    ['Connecting to 127.0.0.1 failed\n', ''],
+    ['build 20261203.1.2', ''], ['1' + '0'.repeat(100) + '.1.1', ''],
+    ['Using Mongosh: 2.5.10', '2.5.10'], ['', ''], ['2.5', ''],
+  ]) assert.equal(m.parseMongoshVersionOutput(out), want, JSON.stringify(out));
+});
+
+test('Docker unavailable during the foreign version check keeps its own error (not "does not run")', async () => {
+  const exec = mockExec({ foreign: new Error('Docker is not available') });
+  await assert.rejects(m.ensureMongosh(exec), { message: 'Docker is not available' });
+});
+
+const foreignErrorPrefix = 'Could not use mongosh: /root/.local/bin/mongosh was not installed by Rev4a and';
+for (const [label, foreign, reason] of [
+  ['1.10.6', '1.10.6\n', 'is version 1.10.6; 2.0 or later is needed'],
+  ['command failure', new Error(`exit 1 — ${URI}`), 'does not run'],
+  ['no version', 'cannot identify version', 'does not run'],
+  ['timeout', new Error(`docker exec c: timed out — ${URI}`), 'timed out answering --version'],
+  ['dangling link', new Error('exit 127 — no such file or directory'), 'does not run'],
+]) {
+  test(`foreign mongosh (${label}) is refused before npm or other writes`, async () => {
+    const exec = mockExec({ foreign });
+    const skills = [];
+    await assert.rejects(m.enableMongodb(exec, SECRET, deps(skills)), {
+      message: `${foreignErrorPrefix} ${reason}. Update or remove it, then switch MongoDB on again`,
+    });
+    assert.deepEqual(exec.labels(), ['version', 'check', 'mongosh-version']);
+    assert.deepEqual(skills, []);
+  });
+}
 
 test('install failure: error names the last 3 lines, redacted; nothing else is written, no skill deployed', async () => {
   const exec = mockExec({ installFails: `docker exec c: exit 1 — line1\nnpm ERR! one\nnpm ERR! two with ${URI}\nnpm ERR! three` });
@@ -203,9 +274,11 @@ test('install failure: error names the last 3 lines, redacted; nothing else is w
   for (const l of ['store-set', 'config-patch', 'reload', 'skills-info']) assert.ok(!exec.labels().includes(l), l);
 });
 
-test('an install that "finished" (timeout resolves) but left no mongosh is an error', async () => {
+test('an install that returned success but left no mongosh is an error without npm stdout', async () => {
   const exec = mockExec({ installBroken: true });
-  await assert.rejects(m.enableMongodb(exec, SECRET, deps()), /Could not install mongosh: the install did not finish/);
+  await assert.rejects(m.enableMongodb(exec, SECRET, deps()), {
+    message: 'Could not install mongosh: the install did not finish',
+  });
   assert.ok(!exec.labels().includes('store-set'));
 });
 

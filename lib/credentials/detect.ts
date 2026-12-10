@@ -4,6 +4,7 @@ import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { dockerExecShellNoFail } from '@/lib/docker-exec';
 import { hashToken } from './hash';
+import { MONGOSH_PROBE_SCRIPT } from './mongodb';
 
 const execFileAsync = promisify(execFile);
 
@@ -49,8 +50,10 @@ export interface ProbeDigests {
   supabaseLegacy: string;
   trelloLegacy: string;
   notionLegacy: string;
-  /** Installed mongosh version ('' when absent). From its package.json under /root/.local. */
+  /** Managed mongosh version from its package.json. Empty if no managed version could be read. */
   mongoshVersion: string;
+  /** The launcher at /root/.local/bin/mongosh was installed outside Rev4a. */
+  mongoshForeign: boolean;
   /** The secret store was read successfully (an empty store counts). False: its absence is unknown. */
   storeOk: boolean;
   /** The script ran to its last line. False: nothing it printed proves anything. */
@@ -60,7 +63,7 @@ export interface ProbeDigests {
 const EMPTY_DIGESTS: ProbeDigests = {
   store: [], githubProfileId: '', ghIdentityFound: false,
   ghIdentity: { hash: '', login: '' }, ghLegacy: { hash: '', login: '' },
-  vercel: '', supabaseLegacy: '', trelloLegacy: '', notionLegacy: '', mongoshVersion: '',
+  vercel: '', supabaseLegacy: '', trelloLegacy: '', notionLegacy: '', mongoshVersion: '', mongoshForeign: false,
   storeOk: false, digestOk: false,
 };
 
@@ -126,7 +129,7 @@ export interface ContainerProbe {
 /**
  * Runs inside the agent (node is in the image) and prints one tab-separated line per finding,
  * hashes only: `store<TAB>NAME<TAB>kind<TAB>hash`, `gh-profile<TAB>id`, `gh-identity<TAB>hash<TAB>login`,
- * `gh-legacy`, `vercel`, `supabase-legacy`, `trello-legacy`, `notion-legacy`, `mongosh<TAB>version` (empty when not installed), plus two completion
+ * `gh-legacy`, `vercel`, `supabase-legacy`, `trello-legacy`, `notion-legacy`, `mongosh<TAB>version` or `mongosh-foreign<TAB>1`, plus two completion
  * markers: `store-ok` after the secret store was read (including an older database without the
  * table; a locked or corrupt database or a missing node:sqlite prints none) and `digest-ok` as the
  * last line (the script ran to its end). The hash is exactly
@@ -158,8 +161,10 @@ export const DIGEST_SCRIPT = [
   'o("supabase-legacy",h(rd("/root/.supabase/access-token").split("\\n")[0]));',
   'o("trello-legacy",h(js("/root/.config/trello/config.json").token));',
   'o("notion-legacy",h(js("/root/.config/notion/config.json").token));',
-  // Same rule as the switch-on install check: a version counts only when the launcher is executable.
-  'try{fs.accessSync("/root/.local/bin/mongosh",fs.constants.X_OK);const v=js("/root/.local/lib/node_modules/mongosh/package.json").version;o("mongosh",typeof v==="string"?v:"")}catch(e){}',
+  MONGOSH_PROBE_SCRIPT,
+  'const mongosh=probeMongosh(fs);',
+  'if(mongosh.kind==="foreign")o("mongosh-foreign",1);',
+  'if(mongosh.kind==="managed")o("mongosh",mongosh.version);',
   'o("digest-ok");',
   'process.stdout.write(out.join("\\n"))',
 ].join('');
@@ -264,6 +269,7 @@ export function parseDigests(raw: string): ProbeDigests {
       case 'trello-legacy': d.trelloLegacy = hashOrEmpty(a); break;
       case 'notion-legacy': d.notionLegacy = hashOrEmpty(a); break;
       case 'mongosh': d.mongoshVersion = /^\d+\.\d+\.\d+[\w.+-]{0,30}$/.test(a ?? '') ? a : ''; break;
+      case 'mongosh-foreign': d.mongoshForeign = a === '1'; break;
     }
   }
   return d;
