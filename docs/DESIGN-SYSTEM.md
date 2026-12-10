@@ -114,6 +114,13 @@ every Pill from 80% up to the limit. The row uses High usage when no pace verdic
 that range and Limit reached at 100%. On the dashboard, the compact row uses a shorter meter track
 inside one shared `Surface`.
 
+`Tabs` uses `.ui-tabs` for the strip, `.ui-tabs__tab` for the square buttons and
+`.ui-tabs__tab--active` for the violet label and underline. `.ui-tabs--fill` shares the
+available width between buttons. `.ui-tabs--scroll` retains each label's width and lets the
+strip scroll horizontally when it overflows, as in the agent panel.
+
+On phones, shared buttons in the agent panel have a minimum touch height of 44 px.
+
 ### React hook
 
 ```ts
@@ -131,7 +138,7 @@ The hook uses `matchMedia` (passive, zero-CPU) and returns `boolean`.
 
 | Page | Breakpoint | Behaviour when active |
 |------|-----------|----------------------|
-| Agents | `lg` (992px) | Single-column stacked: AGENTS → FILES+CONFIG → EDITOR |
+| Agents | `md` (768px) | Agents list and detail are separate views with a Back bar above the sticky detail header. |
 | Crons | `lg` (992px) | Tab navigation: jobs / runs |
 | Skills | `lg` (992px) | Sidebar → Detail step |
 | Plugins | none | Single list: header with agent selector and Reload wraps; search and filter wrap; no detail step |

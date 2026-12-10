@@ -153,9 +153,13 @@ about 27 s. Claude status is one read with a 40 s exec timeout. Read errors appe
 Retry button. Each provider's model list is cached for 10 minutes.
 
 The server caches quota results and failures for 3 minutes per account. The Subscriptions
-page and agent panel read usage every 60 s while visible and when the tab gets focus. The
-container list is cached for 5 s and the account-to-agent lookup for 60 s. The Claude login
-dialog polls the in-memory job every 2 s while it runs.
+page and Model tab's subscription line read usage every 60 s while visible and when the
+browser tab gets focus. **Agents → Overview** reads each connected account as soon as its
+connection check completes, then refreshes quota after 3 minutes while the browser tab is
+visible. When it becomes visible again, Overview refreshes once if the last read is due.
+Leaving Overview cancels its requests and timers. The container list is cached for 5 s and
+the account-to-agent lookup for 60 s. The Claude login dialog polls the in-memory job every
+2 s while it runs.
 
 **Refresh** sends `refresh=1` to bypass the quota cache. **Check again**, the automatic
 checks after **Open claude.ai**, and Claude model setup send `refresh=1&terms=1`.

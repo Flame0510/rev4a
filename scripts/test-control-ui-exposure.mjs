@@ -133,8 +133,12 @@ test('the local-only variant: https included, no "Open anyway", the agent list c
   assert.match(list, /controlUiHostIp = port3000Binding\?\.\[0\]\?\.HostIp \|\| null/);
   assert.ok(!/token/i.test(list.slice(list.indexOf('controlUiHostIp'), list.indexOf('controlUiHostIp') + 120)));
   const page = fs.readFileSync(path.join(root, 'app/agents/PageClient.tsx'), 'utf8');
-  assert.equal((page.match(/<OpenControlUiButton\b[^>]*hostIp=\{agent\.controlUiHostIp\}/g) || []).length, 2, 'both Open buttons get the HostIp');
-  assert.equal((page.match(/<OpenControlUiButton\b[^>]*publicUrl=\{agent\.domainConfigured === false \? undefined : agent\.publicUrl\}/g) || []).length, 2, 'both Open buttons get the public URL in Domain mode');
+  const buttons = page.match(/<OpenControlUiButton\b[^>]*>/g) ?? [];
+  assert.equal(buttons.length, 3, 'list card, detail header, and Browser access have an Open button');
+  for (const button of buttons) {
+    assert.ok(button.includes('hostIp={agent.controlUiHostIp}'), 'Open gets the HostIp');
+    assert.ok(button.includes('publicUrl={agent.domainConfigured === false ? undefined : agent.publicUrl}'), 'Open gets the public URL in Domain mode');
+  }
 });
 
 console.log(`\n${passed} passed`);

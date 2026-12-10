@@ -106,14 +106,15 @@ assert.equal((page.match(/title="Recreate to apply the Remote access setting"/g)
 assert.ok(page.includes('(!portsDiffer || agentRunning)'));
 console.log('All agent start dialog tests passed (409, both choices, loading, duplicate clicks, polling, failures, cancellation, pills).');
 
-// Execute the panel's actual RestartSection, then its actual shared dialog.
-for (const choice of ['as_is', 'move']) {
+// Execute the panel's actual restart action, then its actual shared dialog.
+for (const choice of ['as_is', 'move', 'success', 'busy', 'timeout']) {
   const ast = ts.createSourceFile('PageClient.tsx', page, ts.ScriptTarget.Latest, true);
-  const section = ast.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'RestartSection');
-  assert.ok(section);
+  const sections = ast.statements.filter(node => ts.isFunctionDeclaration(node) &&
+    ['DetailPanel', 'RestartSection'].includes(node.name?.text));
+  assert.equal(sections.length, 2);
   const stores = { panel: [], dialog: [] }, effects = [], timers = new Map();
-  let activeStore, cursor, completed = 0;
-  const calls = [];
+  let activeStore, cursor, completed = 0, releaseRestart;
+  const calls = [], toasts = [];
   const hooks = {
     useState(initial) { const store = activeStore, i = cursor++; if (!(i in store)) store[i] = initial;
       return [store[i], value => { store[i] = typeof value === 'function' ? value(store[i]) : value; }]; },
@@ -121,9 +122,18 @@ for (const choice of ['as_is', 'move']) {
     useEffect(fn) { const store = activeStore, i = cursor++; if (!(i in store)) { store[i] = true; effects.push(() => { store[i] = { cleanup: fn() }; }); } },
   };
   const ui = { Button: function Button() {}, Modal: function Modal() {} };
+  const restartResult = {
+    success: [200, { success: true }],
+    busy: [409, { error: 'Agent is busy' }],
+    timeout: [500, { error: 'Docker restart timed out' }],
+  }[choice] || [409, { code: 'ports_differ', setting: 'local' }];
   const fetch = async (url, options = {}) => {
     calls.push({ url, options });
-    if (url.endsWith('/restart')) return { status: 409, ok: false, json: async () => ({ code: 'ports_differ', setting: 'local' }) };
+    if (url.endsWith('/restart')) {
+      await new Promise(resolve => { releaseRestart = resolve; });
+      const [status, payload] = restartResult;
+      return { status, ok: status === 200, json: async () => payload };
+    }
     if (options.method === 'POST') return { status: choice === 'move' ? 202 : 200, ok: true, json: async () => choice === 'move' ? { id: 73 } : { status: 'running' } };
     return { status: 200, ok: true, json: async () => ({ recreate: { id: 73, status: 'done' } }) };
   };
@@ -132,29 +142,61 @@ for (const choice of ['as_is', 'move']) {
   const { AgentStartDialog } = load('app/components/ui/AgentStartDialog.tsx', { react: hooks, 'react/jsx-runtime': require('react/jsx-runtime'),
     './Modal': { Modal: ui.Modal }, './Button': { Button: ui.Button }, '@/lib/agent-start': client }, globals);
   const module = { exports: {} };
-  const code = ts.transpileModule(section.getText(ast) + '\nmodule.exports = { RestartSection };', { fileName: 'section.tsx', compilerOptions: { jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
+  const code = ts.transpileModule(sections.map(section => section.getText(ast)).join('\n') + '\nmodule.exports = { DetailPanel, RestartSection };', { fileName: 'sections.tsx', compilerOptions: { jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
+  const stubs = Object.fromEntries([
+    'SectionHeader', 'RotateIcon', 'EditBanner', 'Tabs', 'ConfirmModal', 'AgentOverview',
+    'UpdateSection', 'BackupSection', 'RecreateSection', 'Pill',
+  ].map(name => [name, function Stub() {}]));
   vm.runInNewContext(code, { module, exports: module.exports, ...hooks, ...globals, ...ui, AgentStartDialog,
-    SectionHeader: function SectionHeader() {}, RotateIcon: function RotateIcon() {}, require: name => { assert.equal(name, 'react/jsx-runtime'); return require(name); } });
+    ...stubs, needsModelSetup: () => false, imageLabel: () => '', compactPorts: () => '',
+    AGENT_PANEL_TABS: [{ key: 'overview' }, { key: 'maintenance' }],
+    showToast: (message, type) => toasts.push({ message, type }),
+    require: name => { assert.equal(name, 'react/jsx-runtime'); return require(name); } });
   const render = (component, props, store) => {
     activeStore = stores[store]; cursor = 0; const nodes = [];
-    const walk = node => { if (Array.isArray(node)) return node.forEach(walk); if (!node || typeof node !== 'object') return; nodes.push(node); walk(node.props?.children); };
+    const walk = node => {
+      if (Array.isArray(node)) return node.forEach(walk);
+      if (!node || typeof node !== 'object') return;
+      if (node.type === module.exports.RestartSection) return walk(node.type(node.props));
+      nodes.push(node);
+      walk(node.props?.children);
+    };
     walk(component(props)); effects.splice(0).forEach(fn => fn()); return nodes;
   };
-  const props = { agentName: 'agent_fixture', displayName: 'Stopped fixture', hostIp: '0.0.0.0', agentBusy: false, onRestarted: () => completed++ };
-  const panel = () => render(module.exports.RestartSection, props, 'panel');
-  const restartButton = panel().find(n => n.type === ui.Button && n.props.children === 'Restart Container');
+  const props = { agent: { agentId: 'agent_fixture', displayName: 'Stopped fixture', name: 'fixture', state: 'exited', controlUiHostIp: '0.0.0.0' },
+    tab: 'maintenance', onRestarted: () => completed++ };
+  const panel = () => render(module.exports.DetailPanel, props, 'panel');
+  const findRestart = (label = 'Restart Container') => panel().find(n => n.type === ui.Button && n.props.children === label);
+  const restartButton = findRestart();
   assert.equal(restartButton.props.disabled, false);
-  const pending = restartButton.props.onClick(); await restartButton.props.onClick(); await pending;
+  const pending = restartButton.props.onClick(); await restartButton.props.onClick();
   assert.equal(calls.length, 1, 'panel double click sends one guarded restart');
+  props.tab = 'overview';
+  assert.equal(findRestart('Restarting…'), undefined);
+  props.tab = 'maintenance';
+  assert.equal(findRestart('Restarting…').props.disabled, true);
+  props.tab = 'overview';
+  panel();
+  releaseRestart();
+  await pending;
+  if (choice === 'success' || choice === 'busy' || choice === 'timeout') {
+    const { message, type } = toasts[0];
+    assert.equal(completed, choice === 'success' ? 1 : 0);
+    assert.equal(type, choice === 'success' ? 'success' : 'error');
+    assert.ok(message.includes(choice === 'success' ? 'Container restarted' : restartResult[1].error));
+    console.log(`RESTART_ON_OVERVIEW ${choice} gatewayBoosts=${completed} toast="${message}"`);
+    continue;
+  }
   const dialogNode = panel().find(n => n.type === AgentStartDialog);
   assert.equal(dialogNode.props.prompt.agentId, 'agent_fixture'); assert.equal(dialogNode.props.prompt.name, 'Stopped fixture');
-  assert.equal(panel().find(n => n.type === ui.Button).props.disabled, true);
+  props.tab = 'maintenance';
+  assert.equal(findRestart().props.disabled, true);
   const dialog = () => render(AgentStartDialog, dialogNode.props, 'dialog');
   dialog().find(n => n.type === ui.Button && n.props.children === (choice === 'move' ? 'Move and start' : 'Start as is')).props.onClick();
   await flush();
   assert.equal(calls[1].url, '/api/agents/agent_fixture/lifecycle');
   assert.deepEqual(JSON.parse(calls[1].options.body), { action: 'start', ports: choice });
   assert.ok(completed > 0); assert.equal(panel().some(n => n.type === AgentStartDialog), false);
-  console.log(`STOPPED_PANEL_RESTART ${choice} restartPosts=1 dialogTitle="Start Stopped fixture" choiceBody=${calls[1].options.body} completed=true`);
+  console.log(`STOPPED_PANEL_RESTART ${choice} restartPosts=1 promptOnOverview=true dialogTitle="Start Stopped fixture" choiceBody=${calls[1].options.body} completed=true`);
   for (const store of Object.values(stores)) for (const h of store) h?.cleanup?.();
 }
