@@ -7,7 +7,7 @@
  * or a live resource limit being applied. The routes that
  * change an agent answer 409 with this reason.
  */
-import { isColdBackupRunning } from '@/lib/cold-backup';
+import { isColdBackupClaimed, isColdBackupRunning } from '@/lib/cold-backup';
 import { isUpdateActive } from '@/lib/agent-update-state';
 import { isRecreateActive } from '@/lib/agent-recreate-state';
 import { isRestoreActive } from '@/lib/agent-restore-state';
@@ -38,6 +38,13 @@ const cpuLimitClaims: Set<string> = (g.__rev4aCpuLimitClaims ??= new Set<string>
 const lifecycleClaims = (g.__rev4aLifecycleClaims ??= new Set<ReadonlySet<string>>());
 const CPU_LIMIT_BUSY = 'A CPU limit change for this agent is being applied';
 
+/** Hold the existing lifecycle claim after synchronous admission, until the command settles. */
+export function holdAgentOperation(agentId: string): () => void {
+  const claim = new Set([agentId]);
+  lifecycleClaims.add(claim);
+  return () => { lifecycleClaims.delete(claim); };
+}
+
 /** Takes the claim; false when another operation already owns this agent. */
 export function claimMemoryLimit(agentId: string): boolean {
   return claimResourceLimit(agentId, memoryLimitClaims) === null;
@@ -54,12 +61,8 @@ export function claimCpuLimit(agentId: string): string | null {
 
 /** Synchronous check and claim so another request cannot enter between them. */
 function claimResourceLimit(agentId: string, claims: Set<string>): string | null {
-  const busy = currentBusyReason(agentId);
+  const busy = currentBusyReason(agentId, { includePreparing: true });
   if (busy) return busy;
-  for (const claim of lifecycleClaims) {
-    if (claim.size === 0) lifecycleClaims.delete(claim);
-    if (claim.has(agentId)) return 'A lifecycle operation for this agent is being prepared';
-  }
   claims.add(agentId);
   return null;
 }
@@ -80,13 +83,23 @@ function ignoreLoginSkips(ignore: IgnoreLogin | undefined, provider: 'openai' | 
 }
 
 /** Synchronous owners, also revalidated inside the short lifecycle command reservation. */
-export function currentBusyReason(agentId: string, opts?: { ignoreLogin?: IgnoreLogin }): string | null {
+export function currentBusyReason(agentId: string, opts?: {
+  ignoreLogin?: IgnoreLogin; includePreparing?: boolean; ownsBackupRecovery?: boolean; lifecycleClaim?: ReadonlySet<string>;
+}): string | null {
+  if (!opts?.ownsBackupRecovery && isColdBackupClaimed(agentId)) return 'A backup of this agent is running';
   if (memoryLimitClaims.has(agentId)) return 'A memory limit change for this agent is being applied';
   if (cpuLimitClaims.has(agentId)) return CPU_LIMIT_BUSY;
   if (isUpdateActive(agentId)) return 'An update of this agent is running';
   if (isRecreateActive(agentId)) return 'A recreate of this agent is running';
   if (isRestoreActive(agentId)) return 'A restore of this agent is running';
   if (isEditActive(agentId)) return 'An edit of this agent is running';
+  // The generic claim comes after the named jobs, so a request during an Update still says "update".
+  if (opts?.includePreparing) {
+    for (const claim of lifecycleClaims) {
+      if (claim.size === 0) lifecycleClaims.delete(claim);
+      if (claim !== opts.lifecycleClaim && claim.has(agentId)) return 'A lifecycle operation for this agent is in progress';
+    }
+  }
   if (!ignoreLoginSkips(opts?.ignoreLogin, 'openai') && isLoginActive(agentId)) return 'A subscription login for this agent is running';
   if (!ignoreLoginSkips(opts?.ignoreLogin, 'anthropic') && claudeLoginActive(agentId)) return 'A subscription login for this agent is running';
   const sub = actionBusyReason(agentId);
@@ -100,10 +113,11 @@ export async function agentBusyReason(agentId: string, opts?: { ignoreLogin?: Ig
   // every exit. Register it before awaiting Docker so a live resource change cannot slip
   // between the initial busy check and the snapshot or persisted job claim.
   if (opts?.lifecycleClaim) lifecycleClaims.add(opts.lifecycleClaim);
-  const before = currentBusyReason(agentId, opts);
+  const check = { ...opts, includePreparing: true };
+  const before = currentBusyReason(agentId, check);
   if (before) return before;
-  if (await isColdBackupRunning(agentId)) return 'A backup of this agent is running';
+  if (await isColdBackupRunning(agentId).catch(() => true)) return 'A backup of this agent is running';
   // A lifecycle job or sign-in may have claimed this agent while Docker answered.
-  return currentBusyReason(agentId, opts);
+  return currentBusyReason(agentId, check);
 }
 

@@ -50,6 +50,12 @@ export async function DELETE(request: Request,
     } catch (e) {
       console.warn(`[agents] Could not clear the pin for deleted agent ${id}:`, e);
     }
+    try {
+      const { removeColdBackupRestart } = await import('@/lib/cold-backup');
+      removeColdBackupRestart(id);
+    } catch (error) {
+      console.warn(`[agents] could not remove the cold backup restart record for ${id}: ${(error as Error).message}`);
+    }
 
     let cleanupTimer: ReturnType<typeof setTimeout> | undefined;
     try {

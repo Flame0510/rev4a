@@ -4,7 +4,7 @@ import * as fs from 'fs';
 import { NextResponse, type NextRequest } from 'next/server';
 import { AGENTS_TOKEN_FILE } from '@/lib/rev4a-paths';
 import { requireAuthJWT } from '@/lib/rev4a-auth';
-import { agentBusyReason } from '@/lib/agent-busy';
+import { AgentOperationBusyError, runAgentOperation } from '@/lib/agent-operation';
 import { redactedMessage } from '@/lib/redact-secret';
 import { isValidAgentsToken, writeTokenToContainer, writeTokenToStoppedContainer, restartArgv } from '@/lib/agent-token';
 import { acquireTokenLock } from '@/lib/agent-token-lock';
@@ -103,34 +103,32 @@ export async function PUT(request: NextRequest): Promise<NextResponse> {
 
     for (const { name, agentId, state } of containers) {
       try {
-        // Restarting an agent mid-update, mid-recreate, mid-restore or mid-edit would cut
-        // the operation in half: leave it and say so.
-        if (agentId && (await agentBusyReason(agentId))) {
-          skipped.push(name);
-          continue;
-        }
         // A paused gateway keeps the old token in memory and cannot be exec-ed or restarted: leave it, listed.
         if (state === 'paused') {
           skipped.push(name);
           continue;
         }
-        // Not running: `docker exec` cannot reach it. Write the file on its volume; the entrypoint reads it
-        // at the next start. Without this a stopped agent kept the old token, even across Recreate.
-        if (state !== 'running' && state !== 'restarting') {
-          await writeTokenToStoppedContainer(name, token);
-          // Started between the listing and the write: its gateway already runs on the old token.
-          if (await currentState(name) !== 'running') {
-            stopped.push(name);
-            continue;
+        const rotate = async () => {
+          // A stopped container reads the file at its next start.
+          if (state !== 'running' && state !== 'restarting') {
+            await writeTokenToStoppedContainer(name, token);
+            if (await currentState(name) !== 'running') {
+              stopped.push(name);
+              return;
+            }
           }
-        }
-        // Write token to /root/.agent-token (entrypoint reads this, overrides env var).
-        // The token goes on stdin: never in argv, never in a shell string.
-        await writeTokenToContainer(name, token);
-        // Restart to pick up new token
-        await execFileAsync('docker', restartArgv(name), { encoding: 'utf-8', timeout: 20000 });
-        containersUpdated += 1;
+          // The token goes on stdin: never in argv or a shell string.
+          await writeTokenToContainer(name, token);
+          await execFileAsync('docker', restartArgv(name), { encoding: 'utf-8', timeout: 20000 });
+          containersUpdated += 1;
+        };
+        if (agentId) await runAgentOperation(agentId, rotate);
+        else await rotate();
       } catch (e) {
+        if (e instanceof AgentOperationBusyError) {
+          skipped.push(name);
+          continue;
+        }
         // Report the failure instead of swallowing it: a token that reached only some
         // agents used to look like a full success.
         failed.push({ container: name, error: redactedMessage(e, token) });

@@ -37,7 +37,7 @@ function fixture({ status = 'unresolved', phase = 'cleanup_unresolved', helper =
   const labels = { 'rev4a.restore.agent': agentId, 'rev4a.restore.id': String(id) };
   const writer = { Id: 'helper-' + agentId, Config: { Labels: ownLabel ? { ...labels, AGENT_ID: agentId } : labels } };
   const cold = { Id: 'cold-backup', Config: { Labels: {} }, Mounts: [{ Name: `agent-${agentId}-data`, RW: false }] };
-  const context = { module: { exports: {} }, console, path, BACKUPS_DIR: '/backups', running: new Set(), ...state,
+  const context = { module: { exports: {} }, console, path, AbortSignal, BACKUPS_DIR: '/backups', running: new Set(), ...state,
     RestoreRefusedError: Error, isValidAgentId: () => true,
     fsp: { rm: async () => { deleted = true; events.push(['delete-source']); } },
     inspectAgentContainer: async () => { if (unavailable) throw Error('Docker unavailable'); return absentAgent ? null : structuredClone(own); },

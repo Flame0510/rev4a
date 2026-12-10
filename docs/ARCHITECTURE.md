@@ -209,20 +209,42 @@ The central container, running the Next.js dashboard + orchestration API.
   container, `rev4a-backup-<id>` from the agent's own image, archives its volume to
   `<REV4A_DATA>/backups` (bind-mounted at `/backup`) as `.partial`, reads it back and renames it,
   gives it to Rev4a's user (`OWNER=uid:gid`, mode 600); the agent is started
-  again if it was running. The helper and its labels are the job, so no request waits
-  on it and a Rev4a restart does not lose it (`reconcileColdBackups()` in
-  `instrumentation.ts`). While a helper runs, the routes that change the agent answer
-  409 (`isColdBackupRunning()`), and `syncAllAgents()` skips the agent.
-  Update and Recreate allow 30 minutes for measuring the volume (`du` prints nothing until
-  it ends), then 10 minutes between signs of progress, with a 6-hour ceiling. GNU tar
-  checkpoints count during gzip archiving and read-back verification. If the wait fails,
-  Rev4a confirms Docker removed the helper, tries to remove its `.partial` (a failure is
-  logged and does not keep the agent down) and restarts the old agent. If the helper's
-  removal cannot be confirmed, the job reports the failure and leaves the agent stopped,
-  saying how to start it once no backup runs.
-  Startup recovery waits in the background. Helpers from an earlier release use the
-  ceiling alone because their read-back is silent. Rev4a cancels and logs an older
-  pre-operation helper if startup finds the agent has already restarted.
+  again if it was running. Rev4a creates the helper before stopping the agent and starts
+  it by Docker ID. Wait, cancel and startup recovery bind to that ID. A Docker read
+  timeout leaves the backup state unknown and lifecycle requests blocked. The per-agent
+  admission check sees the backup claim through launch, removal, partial cleanup and
+  power recovery. The lifecycle owner also checks the helper name before volume changes
+  and start, even after Docker confirms removal of the original helper ID.
+  Update, Recreate and Restore retry unknown helper reads for up to two minutes.
+  Once a rebuild has removed the old container, only a confirmed helper blocks recreation
+  after those retries.
+  Manual backups, Update, Recreate and Restore's safety backup allow 30 minutes for measuring the volume
+  (`du` prints nothing until it ends), then 10 minutes between signs of progress, with
+  a 6-hour ceiling. GNU tar checkpoints count during gzip archiving and read-back.
+  On failure, Rev4a confirms helper removal before cleaning the partial and restarting
+  the old agent. If it cannot confirm removal, the job reports how to recover.
+  Helper labels distinguish the original running state from a live operation's request
+  to leave the agent stopped. Private restart records at
+  `<data>/backups/.rev4a-cold-restart-<agentId>` hold the helper ID, creation time and
+  power recovery intent across helper removal. A timed-out stop keeps that intent pending
+  until the agent stops or successful reads show it running for five consecutive minutes.
+  An unstarted helper found beside a running agent is removed by ID without saving a restart
+  record. Rev4a tries to quarantine unreadable or corrupt records and discards records
+  older than seven days or belonging to a removed agent. If the record cannot be saved,
+  the dashboard logs the error and keeps the intent in memory for cleanup and restart.
+  Startup scans restart records independently and retries failed helper listings in the
+  background with backoff capped at five minutes. Interrupted job recovery retries its
+  initial Docker reads for up to two minutes. Legacy helpers with silent
+  read-back use the 6-hour ceiling. Rev4a cancels and logs a legacy pre-operation helper
+  if its agent has already restarted.
+  Docker can execute a command long after its CLI timed out. A late Start can
+  run during a subsequent backup, and a late Stop can take the agent down after a successful
+  fallback Kill, backup and restart. The planned direction is to confirm state from Docker
+  events instead of relying on CLI timeouts (card BUG-76). Two more known trade-offs: once
+  Update or Recreate has removed the old container, two minutes of unanswered helper reads let
+  the rebuild proceed (abandoning it would leave the agent without a container; only a confirmed
+  helper stops it), and a same-name helper created outside Rev4a between the startup listing and
+  its first inspect is finished only by the next status read of the Backups panel.
 - **Agent backups are plain files** (`lib/backups.ts`, `lib/backups-volume.ts`): `BACKUPS_DIR` is
   `<REV4A_DATA>/backups` (0700, created by `ensurePaths()` / `ensureHostDirs()`). Listing, size/mtime,
   existence, deletion and the pre-recreate pruning are `fs` calls on validated names (no request path, symlinks

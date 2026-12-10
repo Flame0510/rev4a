@@ -36,7 +36,7 @@ function loadAgentBusy({ openai, claude }) {
   sandbox.globalThis = sandbox;
   sandbox.__rev4aClaudeLoginActive = () => claude;
   const dependencies = {
-    '@/lib/cold-backup': { isColdBackupRunning: async () => false },
+    '@/lib/cold-backup': { isColdBackupClaimed: () => false, isColdBackupRunning: async () => false },
     '@/lib/agent-update-state': { isUpdateActive: () => false },
     '@/lib/agent-recreate-state': { isRecreateActive: () => false },
     '@/lib/agent-restore-state': { isRestoreActive: () => false },

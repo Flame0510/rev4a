@@ -15,12 +15,12 @@ async function test(name,fn){try{await fn();passed++;console.log('ok   '+name);}
 function fixture(opts={}){
   const row={id:7,agent_id:'agent_fixture',status:'restoring',phase:'preflight',error:null}; const events=[]; let alive=false;let agentRunning=true;let sourceDeleted=false;let stopAttempted=false;
   const container={Id:'agent-container',Image:'agent-image',Name:'/fixture',State:{Running:true}};
-  const context={module:{exports:{}},console,path,randomUUID,EXTRACT_TIMEOUT_MS:1,READY_TIMEOUT_MS:1,BACKUPS_DIR:'/fixture-backups',
+  const context={module:{exports:{}},console,path,randomUUID,AbortSignal,EXTRACT_TIMEOUT_MS:1,READY_TIMEOUT_MS:1,BACKUPS_DIR:'/fixture-backups',
     RestoreRefusedError:Error,BackupInspectionError:class extends Error{},safeFailure:()=>'',
     prepareRestore:async()=>({directory:'/fixture-backups/.rev4a-restore-source-fixture',container:structuredClone(container),name:'fixture',targetVersion:'2026.10.10',inspection:{sha256:'hash'}}),
     inspectAgentContainer:async()=>opts.inspectUnknown&&stopAttempted?null:{...container,State:{Running:agentRunning}},
     updateRestoreRow:(id,patch)=>{Object.assign(row,patch);events.push(['state',structuredClone(patch)]);},
-    startColdBackup:async()=>{agentRunning=false;return{file:'recovery.tar.gz'};},waitForColdBackup:async()=>({status:'succeeded',file:'recovery.tar.gz'}),isColdBackupRunning:async()=>false,
+    releaseColdBackup() {},startColdBackup:async()=>{agentRunning=false;return{file:'recovery.tar.gz'};},waitForColdBackup:async()=>({status:'succeeded',file:'recovery.tar.gz'}),isColdBackupRunning:async()=>false,
     startAndVerifyContainer:async()=>{events.push(['agent-start']);agentRunning=true;return{ok:true};},waitForGatewayReady:async()=>opts.ready!==false,reapplyWhenReady:async()=>{},invalidateAgentReads:()=>{},
     fsp:{rm:async()=>{sourceDeleted=true;events.push(['delete-source']);}},
     runDocker:async args=>{events.push(Array.from(args));if(args[0]==='run'||(args[0]==='start'&&args.includes('--attach'))){alive=true;if(opts.timeout)throw Error('docker start timed out');alive=false;}
@@ -63,7 +63,7 @@ await test('two failing status writes release restore and live resource claims',
   const busy = {};
   let persistedActive = false;
   const deps = {
-    '@/lib/cold-backup': { isColdBackupRunning: async () => false },
+    '@/lib/cold-backup': { isColdBackupClaimed: () => false, isColdBackupRunning: async () => false },
     '@/lib/agent-update-state': { isUpdateActive: () => false },
     '@/lib/agent-recreate-state': { isRecreateActive: () => false },
     '@/lib/agent-restore-state': { isRestoreActive: () => persistedActive },

@@ -348,6 +348,7 @@ try {
           async startAndVerifyContainer() { starts++; events.push({ kind: 'start' }); current.State.Running = true; return options.startFails ? { ok: false, error: 'network failure' } : { ok: true }; },
         };
         if (spec === '@/lib/cold-backup') return {
+          releaseColdBackup() {},
           async startColdBackup(_agent, opts) {
             backupsStarted++; events.push({ kind: 'backup', opts }); current.State.Running = false;
             if (options.replaceOriginal) fs.copyFileSync(archive(content('2026.10.10', 22, 27)), path.join(backups, name));

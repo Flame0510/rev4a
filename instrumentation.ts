@@ -52,17 +52,16 @@ export async function register() {
     }
     // Updates cut off by the restart: no job runs in a fresh process, so any update
     // still marked active becomes `interrupted` and waits for the operator.
-    try {
-      const { recoverInterruptedUpdates } = await import('./lib/agent-update');
-      const interrupted = await recoverInterruptedUpdates();
-      if (interrupted) console.warn(`[rev4a] ${interrupted} agent update(s) were interrupted by the restart`);
-    } catch {
-      console.warn('[rev4a] Could not check agent updates on startup');
-    }
+    const updateRecovery = import('./lib/agent-update')
+      .then(({ recoverInterruptedUpdates }) => recoverInterruptedUpdates())
+      .then((interrupted) => {
+        if (interrupted) console.warn(`[rev4a] ${interrupted} agent update(s) were interrupted by the restart`);
+      })
+      .catch(() => console.warn('[rev4a] Could not check agent updates on startup'));
     // Updates recorded as failed or interrupted although the agent has run the new version fine
     // since (a slow start, a restart during the wait): proved with the stored baseline, then marked
     // resolved. Idempotent, not awaited, so it cannot delay the server start.
-    import('./lib/agent-update')
+    updateRecovery.then(() => import('./lib/agent-update'))
       .then(async ({ resolveFailedUpdatesAtStartup }) => {
         const { readPreUpdateCronEvidence } = await import('./lib/backup-cron-evidence');
         return resolveFailedUpdatesAtStartup(readPreUpdateCronEvidence);
@@ -82,6 +81,12 @@ export async function register() {
     }
     // An interrupted restore needs review: mark it without extracting again or
     // restarting an agent whose current volume may contain partial or newer work.
+    // Scheduled before the awaited restore and edit recovery below, so a slow Docker read there
+    // cannot keep it from starting. Cold backups whose helper outlived a Rev4a restart: finish the exited ones (the
+    // agent is started again if it was running) and keep watching the rest.
+    import('./lib/cold-backup')
+      .then(({ reconcileColdBackups }) => reconcileColdBackups())
+      .catch((e) => console.warn(`[rev4a] Could not reconcile cold backups on startup: ${(e as Error).message}. Once Docker is available, check Agents > Backups before starting a stopped agent.`));
     try {
       const { recoverInterruptedRestores } = await import('./lib/agent-restore');
       const interrupted = await recoverInterruptedRestores();
@@ -96,14 +101,6 @@ export async function register() {
       if (interrupted) console.warn(`[rev4a] ${interrupted} agent edit(s) were interrupted by the restart`);
     } catch {
       console.warn('[rev4a] Could not check agent edits on startup');
-    }
-    // Cold backups whose helper outlived a Rev4a restart: finish the exited ones (the
-    // agent is started again if it was running) and keep watching the rest.
-    try {
-      const { reconcileColdBackups } = await import('./lib/cold-backup');
-      await reconcileColdBackups();
-    } catch {
-      console.warn('[rev4a] Could not reconcile cold backups on startup');
     }
     // Backups of older releases sit in the Docker volume rev4a-backups: move them, one verified file at a
     // time, into <data>/backups (plain files). Resumable and idempotent; a no-op once the volume is gone.

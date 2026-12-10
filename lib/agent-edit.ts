@@ -178,7 +178,8 @@ export async function recoverInterruptedEdits(): Promise<number> {
   if (ids.size === 0) return 0;
   const interrupted = markInterruptedEdits();
   for (const agentId of ids) {
-    const container = await inspectAgentContainer(agentId).catch(() => null);
+    // Bounded: startup awaits this loop.
+    const container = await inspectAgentContainer(agentId, AbortSignal.timeout(10_000)).catch(() => null);
     const name = container?.Name?.replace(/^\//, '');
     if (!container || !name || container.State?.Running) continue;
     const { editRecoveryBlockReason } = await import('@/lib/agent-update');
@@ -187,7 +188,11 @@ export async function recoverInterruptedEdits(): Promise<number> {
       console.warn(`[agent:edit] ${agentId}: ${reason}`);
       continue;
     }
-    const started = await startAndVerifyContainer(agentId, name);
+    const { AgentOperationBusyError, runAgentOperation } = await import('@/lib/agent-operation');
+    const started = await runAgentOperation(agentId, () => startAndVerifyContainer(agentId, name)).catch((error: unknown) => {
+      if (!(error instanceof AgentOperationBusyError)) throw error;
+      return { ok: false as const, error: error.message };
+    });
     if (!started.ok) console.warn(`[agent:edit] ${agentId} did not come back after an interrupted edit: ${started.error}`);
   }
   return interrupted;

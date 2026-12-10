@@ -14,7 +14,7 @@ import { inspectAgentContainer, startAndVerifyContainer, type AgentContainerInsp
 import { markInterruptedRestores, insertRestore, isRestoreActive, latestRestore, updateRestoreRow, type AgentRestoreRow } from '@/lib/agent-restore-state';
 import { agentBusyReason } from '@/lib/agent-busy';
 import { reapplyWhenReady } from '@/lib/credentials/delivery';
-import { startColdBackup, waitForColdBackup, isColdBackupRunning } from '@/lib/cold-backup';
+import { COLD_BACKUP_START_GUIDANCE, cancelColdBackup, isColdBackupRunning, releaseColdBackup, removeColdBackupRestart, startColdBackup, waitForColdBackup } from '@/lib/cold-backup';
 import { waitForGatewayReady } from '@/lib/agent-readiness';
 import { inspectBackupArchive, BackupInspectionError, type BackupInspection } from '@/lib/backup-inspection';
 import { checkBackupCompatibility } from '@/lib/backup-compatibility';
@@ -76,7 +76,7 @@ async function prepareRestore(agentId: string, file: string): Promise<RestorePla
   const directory = await pinBackup(file);
   try {
     const inspection = await inspectBackupArchive(path.join(directory, 'source.tar.gz'));
-    const container = await inspectAgentContainer(agentId);
+    const container = await inspectAgentContainer(agentId, AbortSignal.timeout(10_000));
     const name = container?.Name?.replace(/^\//, '');
     if (!container?.Id || !container.Image || !name) throw new RestoreRefusedError('The agent container could not be inspected');
     const targetVersion = await containerOpenClawVersion({ id: container.Id, name, imageId: container.Image, running: container.State?.Running === true }, await listLocalAgentImages());
@@ -147,7 +147,7 @@ async function removeRestoreHelper(name: string, agentId: string, id: number): P
 
 async function stopRestoreAgent(agentId: string, containerId?: string, name?: string): Promise<'stopped' | 'still running' | 'unknown'> {
   if (name) await runDocker(['stop', '-t', '30', name], { timeoutMs: 45_000 }).catch(() => {});
-  const current = await inspectAgentContainer(agentId).catch(() => null);
+  const current = await inspectAgentContainer(agentId, AbortSignal.timeout(10_000)).catch(() => null);
   if (!current || (containerId && current.Id !== containerId) || typeof current.State?.Running !== 'boolean') return 'unknown';
   return current.State.Running ? 'still running' : 'stopped';
 }
@@ -163,6 +163,8 @@ async function runRestore(id: number, agentId: string, file: string): Promise<vo
   let plan: RestorePlan | null = null;
   let recovery: string | null = null;
   let replacing = false;
+  let backupPending = false;
+  let backupHelperId: string | undefined;
   let helperName: string | null = null;
   let helperGone = true;
   let unresolved = false;
@@ -175,18 +177,25 @@ async function runRestore(id: number, agentId: string, file: string): Promise<vo
       stateSchemaVersion: plan.inspection.stateSchemaVersion, agentSchemaVersions: plan.inspection.agentSchemaVersions,
       targetVersion: plan.targetVersion, containerId: plan.container.Id, imageId: plan.container.Image,
     }) });
-    const current = await inspectAgentContainer(agentId);
+    const current = await inspectAgentContainer(agentId, AbortSignal.timeout(10_000));
     if (current?.Id !== plan.container.Id || current?.Image !== plan.container.Image) throw new RestoreRefusedError('The agent container changed after preflight; no volume was replaced');
     updateRestoreRow(id, { phase: 'backing_up' });
     const backup = await startColdBackup(agentId, { kind: 'manual', leaveStopped: true });
-    const result = await waitForColdBackup(agentId, { timeoutMs: EXTRACT_TIMEOUT_MS });
+    backupHelperId = backup.helperId;
+    backupPending = true;
+    const result = await waitForColdBackup(agentId, { expectedHelperId: backupHelperId });
+    backupPending = false;
     if (result.status !== 'succeeded' || result.file !== backup.file) throw new RestoreRefusedError('The cold recovery backup did not complete; the volume was not replaced');
     recovery = backup.file;
     updateRestoreRow(id, { recovery_file: recovery, phase: 'backed_up' });
-    const stopped = await inspectAgentContainer(agentId);
+    const stopped = await inspectAgentContainer(agentId, AbortSignal.timeout(10_000));
     if (stopped?.Id !== plan.container.Id || stopped?.Image !== plan.container.Image || stopped?.State?.Running) throw new RestoreRefusedError('The agent changed or restarted during backup; no volume was replaced');
+    if (await isColdBackupRunning(agentId, backupHelperId, 'retry')) throw new RestoreRefusedError('Could not confirm the backup helper is gone before extraction');
     helperName = `rev4a-restore-${agentId}-${id}-${randomUUID()}`;
     updateRestoreRow(id, { phase: 'extracting', helper_name: helperName, source_directory: plan.directory });
+    // From here a failed restore is handled as a potentially partial replacement.
+    // Keep the live backup claim but retire its automatic restart intent.
+    if (backupHelperId) removeColdBackupRestart(agentId);
     helperGone = false;
     replacing = true;
     await runDocker([
@@ -195,16 +204,19 @@ async function runRestore(id: number, agentId: string, file: string): Promise<vo
       'alpine', 'sh', '-c',
       'test -f /backup/source.tar.gz && find /target -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + && tar xzf /backup/source.tar.gz -C /target',
     ], { timeoutMs: EXTRACT_TIMEOUT_MS });
+    if (await isColdBackupRunning(agentId, backupHelperId, 'retry')) throw new RestoreRefusedError('Could not confirm the backup helper is gone before extraction');
     await runDocker(['start', '--attach', helperName], { timeoutMs: EXTRACT_TIMEOUT_MS });
     const extracted = await inspectRestoreHelper(helperName);
     if (extracted?.State?.Running !== false || extracted.State.ExitCode !== 0) throw new RestoreRefusedError('The extraction helper did not confirm a successful exit');
     helperGone = await removeRestoreHelper(helperName, agentId, id);
     if (!helperGone) throw new RestoreRefusedError('The extraction helper could not be confirmed gone');
     updateRestoreRow(id, { phase: 'awaiting_ready' });
+    if (await isColdBackupRunning(agentId, backupHelperId, 'retry')) throw new RestoreRefusedError('Could not confirm the backup helper is gone before restarting the agent');
     const started = await startAndVerifyContainer(agentId, plan.name);
     if (!started.ok || !(await waitForGatewayReady(plan.name, plan.migrates ? MIGRATING_READY_TIMEOUT_MS : READY_TIMEOUT_MS))) {
       throw new RestoreRefusedError('The restored Gateway did not finish startup');
     }
+    if (backupHelperId) releaseColdBackup(agentId, backupHelperId);
     void reapplyWhenReady(plan.name).catch(() => console.warn('[restore] credential re-apply failed after Gateway readiness'));
     updateRestoreRow(id, { status: 'done', phase: 'complete' });
     // The container (and so the cache key) is the same, but its data is the archive's now.
@@ -224,20 +236,35 @@ async function runRestore(id: number, agentId: string, file: string): Promise<vo
       failure += '; do not use partial data: restore the recovery backup after cleanup or review the current volume';
       if (unresolved) failure += `; helper: ${helperName ?? 'not recorded'}; cleanup unresolved: the volume remains reserved; pinned source retained; resolve this restore in Agents > Backups`;
     }
-    else if (plan?.container.State?.Running && !(await isColdBackupRunning(agentId).catch(() => true))) {
-      const current = await inspectAgentContainer(agentId).catch(() => null);
-      if (current?.Id === plan.container.Id && current?.State?.Running === false) {
-        await startAndVerifyContainer(agentId, plan.name).catch(() => undefined);
-        // The daemon may have removed the agent's route while it was stopped.
-        if (process.env.REV4A_DOMAIN?.trim()) {
-          void import('@/lib/domain-sync').then(({ syncDomainRoutes }) => syncDomainRoutes())
-            .catch(() => console.warn('[domain] Could not load Caddy sync.'));
+    else if (plan) {
+      let cleanupConfirmed = true;
+      if (backupPending) {
+        try { await cancelColdBackup(agentId, backupHelperId); }
+        catch {
+          cleanupConfirmed = false;
+          failure += ' Backup cleanup failed because Docker could not confirm the helper removal or restart.';
+        }
+      }
+      if (plan.container.State?.Running) {
+        const current = await inspectAgentContainer(agentId, AbortSignal.timeout(10_000)).catch(() => null);
+        if (!cleanupConfirmed || current?.Id !== plan.container.Id || await isColdBackupRunning(agentId, backupHelperId, 'retry').catch(() => true)) {
+          failure += ` Could not confirm a safe restart of the previous container. ${COLD_BACKUP_START_GUIDANCE}`;
+        } else if (current?.State?.Running === false) {
+          const started = await startAndVerifyContainer(agentId, plan.name, true);
+          if (started.ok && backupHelperId) releaseColdBackup(agentId, backupHelperId);
+          if (!started.ok) failure += ` The previous container did not come back: ${started.error}. ${COLD_BACKUP_START_GUIDANCE}`;
+          // The daemon may have removed the agent's route while it was stopped.
+          if (started.ok && process.env.REV4A_DOMAIN?.trim()) {
+            void import('@/lib/domain-sync').then(({ syncDomainRoutes }) => syncDomainRoutes())
+              .catch(() => console.warn('[domain] Could not load Caddy sync.'));
+          }
         }
       }
     }
     if (replacing && plan) invalidateAgentReads(plan.name);
     updateRestoreRow(id, { status: unresolved ? 'unresolved' : 'failed', phase: unresolved ? 'cleanup_unresolved' : replacing ? 'replacement_failed' : plan ? 'backup_failed' : 'preflight_failed', error: failure });
   } finally {
+    if (backupHelperId) releaseColdBackup(agentId, backupHelperId, true);
     if (plan && helperGone && !unresolved) await deleteRestoreSource(plan.directory);
   }
 }
@@ -277,7 +304,7 @@ export async function resolveAgentRestore(agentId: string, restoreId: number): P
   }
   running.add(agentId);
   try {
-    const agent = await inspectAgentContainer(agentId);
+    const agent = await inspectAgentContainer(agentId, AbortSignal.timeout(10_000));
     const filters = encodeURIComponent(JSON.stringify({ label: [`rev4a.restore.agent=${agentId}`, `rev4a.restore.id=${row.id}`] }));
     const labelled = async () => {
       const helpers = await dockerRequestJson<{ Id: string }[]>('GET', `/containers/json?all=true&filters=${filters}`, 10_000);
