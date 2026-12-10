@@ -1,50 +1,68 @@
 'use client';
 
-import type { ReactNode } from 'react';
+import { useEffect, useRef, type KeyboardEvent } from 'react';
 
 interface TabItem {
   label: string;
   active: boolean;
   onClick: () => void;
   count?: number | string;
+  id?: string;
+  'aria-controls'?: string;
 }
 
 interface TabsProps {
   items: TabItem[];
   className?: string;
+  variant?: 'fill' | 'scroll';
+  ariaLabel?: string;
 }
 
-export function Tabs({ items, className }: TabsProps) {
+export function Tabs({ items, className, variant = 'fill', ariaLabel }: TabsProps) {
+  const activeIndex = items.findIndex((item) => item.active);
+  const stripRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const strip = stripRef.current;
+    const active = strip?.children[activeIndex];
+    if (variant !== 'scroll' || !strip || !active) return;
+    const visible = strip.getBoundingClientRect();
+    const bounds = active.getBoundingClientRect();
+    if (bounds.left < visible.left) strip.scrollLeft += bounds.left - visible.left;
+    else if (bounds.right > visible.right) strip.scrollLeft += bounds.right - visible.right;
+  }, [activeIndex, variant]);
+
+  function moveFocus(event: KeyboardEvent<HTMLButtonElement>, index: number) {
+    if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+    event.preventDefault();
+    const buttons = event.currentTarget.parentElement?.querySelectorAll('button[role="tab"]');
+    const step = event.key === 'ArrowRight' ? 1 : -1;
+    const next = buttons?.[(index + step + items.length) % items.length];
+    if (next instanceof HTMLButtonElement) {
+      next.focus();
+      next.click();
+    }
+  }
+
   return (
     <div
-      style={{
-        display: 'flex',
-        gap: 0,
-        borderBottom: '1px solid var(--border)',
-        marginBottom: 20,
-      }}
-      className={className}
+      ref={stripRef}
+      className={['ui-tabs', `ui-tabs--${variant}`, className].filter(Boolean).join(' ')}
+      role="tablist"
+      aria-label={ariaLabel}
     >
-      {items.map((item) => (
+      {items.map((item, index) => (
         <button
           type="button"
-          key={item.label}
+          key={item.id ?? item.label}
+          id={item.id}
+          role="tab"
+          aria-selected={item.active}
+          aria-controls={item['aria-controls']}
+          tabIndex={index === Math.max(activeIndex, 0) ? 0 : -1}
           onClick={item.onClick}
-          style={{
-            background: 'transparent',
-            border: 'none',
-            borderBottom: item.active ? '2px solid var(--violet)' : '2px solid transparent',
-            color: item.active ? 'var(--violet)' : 'var(--text-dim)',
-            padding: '12px 16px',
-            fontSize: 13,
-            fontFamily: 'var(--font-mono-stack)',
-            cursor: 'pointer',
-            letterSpacing: '0.04em',
-            transition: 'color 0.12s, border-color 0.12s',
-            flex: 1,
-            fontWeight: item.active ? 600 : 400,
-            textTransform: 'capitalize',
-          }}
+          onKeyDown={(event) => moveFocus(event, index)}
+          className={`ui-tabs__tab${item.active ? ' ui-tabs__tab--active' : ''}`}
         >
           {item.label}
           {item.count !== undefined ? ` (${item.count})` : ''}

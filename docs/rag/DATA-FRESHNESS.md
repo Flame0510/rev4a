@@ -89,6 +89,23 @@ figures still on show are the last known ones, not live. The agent panel stands 
 down, and the Containers page clears its usage row rather than leave stale figures. A container
 still seen in Docker's list but without fresh statistics says "no data", not "stopped".
 
+## Spend and sessions (Agents list)
+
+The visible Agents list refreshes these figures every 15 seconds and when you return
+to the tab. The dollar amount is estimated spend for metered calls through the
+Rev4a provider proxy since midnight in the dashboard time zone. The estimate uses
+the Rev4a price catalogue. Unpriced models and calls with no usage data contribute
+zero. Subscription calls and the `assistant` and `unknown` buckets are excluded.
+If midnight is partway through a UTC hour, the whole starting hour is included.
+
+The daemon collects the sessions of each running agent in turn, so a change can
+take a few minutes to appear. The row shows the number running and the number of
+those that are sub-agents. A fresh zero is **idle**. If the last observation is
+missing or over ten minutes old, the row shows a dash. An agent with no session
+rows also shows a dash. Stopped agents show only positive spend. Hover over the
+figures to see when the dashboard refreshed them. The line dims when the last
+successful snapshot is over 60 seconds old.
+
 ## Agent costs (Costs page)
 
 **Update frequency:** every 5 minutes. The Rev4a daemon asks each running agent
@@ -153,9 +170,13 @@ about 27 s. Claude status is one read with a 40 s exec timeout. Read errors appe
 Retry button. Each provider's model list is cached for 10 minutes.
 
 The server caches quota results and failures for 3 minutes per account. The Subscriptions
-page and agent panel read usage every 60 s while visible and when the tab gets focus. The
-container list is cached for 5 s and the account-to-agent lookup for 60 s. The Claude login
-dialog polls the in-memory job every 2 s while it runs.
+page and Model tab's subscription line read usage every 60 s while visible and when the
+browser tab gets focus. **Agents → Overview** reads each connected account as soon as its
+connection check completes, then refreshes quota after 3 minutes while the browser tab is
+visible. When it becomes visible again, Overview refreshes once if the last read is due.
+Leaving Overview cancels its requests and timers. The container list is cached for 5 s and
+the account-to-agent lookup for 60 s. The Claude login dialog polls the in-memory job every
+2 s while it runs.
 
 **Refresh** sends `refresh=1` to bypass the quota cache. **Check again**, the automatic
 checks after **Open claude.ai**, and Claude model setup send `refresh=1&terms=1`.

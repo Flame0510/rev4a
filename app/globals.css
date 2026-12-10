@@ -903,6 +903,29 @@ body > .section-loader { min-height: 100%; }
 .ui-link { color: var(--violet); text-decoration: none; }
 .ui-link:hover { text-decoration: underline; }
 
+.ui-tabs {
+  display: flex;
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 20px;
+}
+.ui-tabs__tab {
+  background: transparent;
+  border: none;
+  border-bottom: 2px solid transparent;
+  color: var(--text-dim);
+  padding: 12px 16px;
+  font: 400 13px var(--font-mono-stack);
+  cursor: pointer;
+  letter-spacing: 0.04em;
+  transition: color 0.12s, border-color 0.12s;
+  text-transform: capitalize;
+}
+.ui-tabs__tab--active { border-bottom-color: var(--violet); color: var(--violet); font-weight: 600; }
+.ui-tabs__tab:focus-visible { outline: 1px solid var(--violet); outline-offset: -2px; }
+.ui-tabs--fill .ui-tabs__tab { flex: 1; }
+.ui-tabs--scroll { overflow-x: auto; overscroll-behavior-x: contain; }
+.ui-tabs--scroll .ui-tabs__tab { flex: 0 0 auto; white-space: nowrap; }
+
 .create-agent-page {
   width: 100%;
   max-width: 760px;
@@ -1896,6 +1919,7 @@ body > .section-loader { min-height: 100%; }
 .agent-card__hit:focus-visible { outline: 1px solid var(--violet-dim); outline-offset: -2px; }
 .agent-card__row,
 .agent-card__meta,
+.agent-card__live,
 .agent-card__model,
 .agent-card__chips { position: relative; pointer-events: none; }
 .agent-card__row { display: flex; align-items: center; gap: 10px; min-width: 0; }
@@ -1915,6 +1939,14 @@ body > .section-loader { min-height: 100%; }
 }
 .agent-card__meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; font-size: 11px; color: var(--text-dim); min-width: 0; }
 .agent-card__meta-item { overflow-wrap: anywhere; }
+.agent-card__live {
+  font-size: 11px;
+  color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.agent-card__live:not(.agent-card__live--stale) .agent-card__live-active { color: var(--violet); }
+.agent-card__live--stale { opacity: 0.7; }
 .agent-card__template {
   font-size: 10px;
   color: var(--violet);
@@ -1925,7 +1957,68 @@ body > .section-loader { min-height: 100%; }
 }
 .agent-card__model { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; font-size: 11px; color: var(--text-dim); min-width: 0; }
 .agent-card__chips { display: flex; flex-wrap: wrap; gap: 4px; }
+
+.agent-detail-scroll {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  background: var(--bg2);
+}
+.agent-panel { padding-bottom: 24px; }
+.agent-panel__header {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--bg2);
+  border-bottom: 1px solid var(--border);
+}
+.agent-panel__header:has(.ui-modal-overlay) { z-index: 9999; }
+.agent-panel__header-content,
+.agent-panel__content {
+  max-width: 880px;
+  margin-inline: auto;
+  padding: 12px 14px;
+}
+.agent-panel__header-content { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; column-gap: 10px; }
+.agent-panel__identity { min-width: 0; }
+.agent-panel__name { margin: 0; font-size: 16px; font-weight: 500; }
+.agent-panel__name,
+.agent-panel__container { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.agent-panel__meta { font-size: 11px; margin-top: 2px; overflow-wrap: anywhere; }
+.agent-panel__activity { grid-column: 2 / -1; margin-top: 4px; }
+.agent-panel__actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+.agent-panel__bullet { width: 10px; height: 10px; border-radius: 50%; flex-shrink: 0; background: var(--text-dim); }
+.agent-panel__bullet[data-state='running'] { background: var(--green); }
+.agent-panel__bullet:is([data-state='exited'], [data-state='dead']) { background: var(--red); }
+.agent-panel__bullet[data-state='paused'] { background: var(--yellow); }
+.agent-panel__bullet[data-state='restarting'] { background: var(--blue); }
+.agent-panel__content,
+.agent-panel__body:not([hidden]),
+.agent-overview { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+.agent-panel .ui-tabs { margin-bottom: 0; }
+.agent-panel__tabs { max-width: 880px; margin-inline: auto; padding: 0 14px; }
+.agent-panel__tabs .ui-tabs { border-bottom: none; }
+.agent-panel__subscription-link { justify-self: start; font-size: 12px; }
+
+.agent-model-summary { overflow-wrap: anywhere; }
+.agent-model-summary__fallback { opacity: 0.75; }
+.agent-model-summary__chip { font-size: 8px; padding: 1px 6px; }
+.agent-overview__block,
+.agent-overview__account { display: grid; gap: 8px; min-width: 0; overflow-wrap: anywhere; }
+.agent-overview__block { font-size: 12px; }
+.agent-overview__account + .agent-overview__account { border-top: 1px solid var(--border); padding-top: 8px; }
+.agent-overview__block :is(h3, p, ul) { margin: 0; }
+.agent-overview__block > :is(.ui-link, .ui-btn) { justify-self: start; }
+.agent-overview__row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
+.agent-overview__row .ui-spinner { width: 14px; height: 14px; }
+.agent-overview__issues { padding-inline-start: 16px; }
+
 @media (max-width: 767px) {
+  .agent-panel .ui-btn { min-height: 44px; }
+  .agent-panel__actions .ui-btn { min-width: 44px; }
   /* Touch targets: at least 44 px high for the switch and the action. */
   .agent-card__row { min-height: 44px; }
   .agent-card__control .ui-switch,

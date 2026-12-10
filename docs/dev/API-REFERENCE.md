@@ -1081,6 +1081,46 @@ limit of 500 pinned agents. A failed save returns 500.
 
 ---
 
+### `GET /api/agents/live-summary`
+
+Returns the Agents list's spend and session activity in one response. Requires a
+dashboard session cookie or Bearer token and sends `Cache-Control: no-store`.
+The server reuses a snapshot for up to five seconds within the same dashboard day.
+`X-Rev4a-Snapshot-Age` reports its age in milliseconds at response time.
+
+```json
+{
+  "asOf": 1796896800000,
+  "timezone": "Europe/Rome",
+  "dayStart": 1796857200000,
+  "costs": { "agent-1": { "today": 0.0065 } },
+  "sessions": {
+    "agent-1-container": { "running": 2, "subagents": 1, "lastActivityAt": 1796896680000, "seenAt": 1796896740000 }
+  }
+}
+```
+
+- `asOf` is the response snapshot time and `dayStart` is midnight in the dashboard
+  time zone. All response timestamps are Unix milliseconds. Session timestamps can
+  be `null`.
+- `costs` is keyed by `agentId`. `today` is an unrounded USD estimate for calls
+  metered by the provider proxy, using the Rev4a price catalogue. Calls with no
+  usage data or an unpriced model contribute zero. Subscription calls and the
+  `assistant` and `unknown` buckets are excluded. In zones with a non-whole-hour
+  offset, the total starts at the beginning of the UTC hour containing midnight.
+  An agent missing from an available cost map has zero metered spend.
+- `sessions` is keyed by container `name`. It counts rows with `status = 'running'`
+  and `gone_at IS NULL` that the daemon saw within ten minutes of `seenAt`.
+  `subagents` is the subset with `kind = 'subagent'` or a session key matching
+  `agent:%:subagent:%`. `lastActivityAt` is the largest activity timestamp (using
+  the start time if needed), and `seenAt` is the latest collector observation
+  among rows with `gone_at IS NULL`.
+  The daemon polls agents in turn, so results can lag by minutes. The list
+  displays a dash when `seenAt` is missing or more than ten minutes old. A
+  container with no session rows also shows a dash.
+- Each map is independently `null` if its source file or table is missing or
+  unreadable. An available source with no matching rows returns an empty object.
+
 ### `GET /api/agents/gateway`
 Whether each agent's Gateway has finished starting. Docker reports a container `running` at
 once; the Gateway inside needs seconds to minutes. The list route answers from Docker alone, so

@@ -1,14 +1,17 @@
 'use client';
 
-import { useEffect, useState, useMemo, useCallback, useRef } from 'react';
+import { useEffect, useState, useMemo, useCallback, useRef, type ComponentProps } from 'react';
 import { useRouter } from 'next/navigation';
+import Link from 'next/link';
 import { SkeletonLines } from '../components/Skeleton';
-import { Button, AgentCard, AgentStartDialog, Badge, ConfirmModal, FilterBar, Input, ListItemSeparator, Pill, Select, Surface, type AgentStartPrompt, type Tone } from '../components/ui';
+import { Accordion, Button, AgentCard, AgentStartDialog, Badge, ConfirmModal, FilterBar, Input, ListItemSeparator, Pill, Select, Surface, Switch, Tabs, type AgentStartPrompt, type Tone } from '../components/ui';
+import { showToast } from '../components/ui/Toast';
 import PasswordInput from '../components/PasswordInput';
 import ImageDownloadBanner from './ImageDownloadBanner';
 import ChannelManager from './ChannelManager';
 import ModelSection from './ModelSection';
 import ModelSetupModal from './ModelSetupModal';
+import AgentOverview, { AgentModelSummary, cardModelHealth, type AgentModelSummaryRow } from './AgentOverview';
 import CostSection from './CostSection';
 import { AgentSpendAlerts } from '../system/AgentSpendAlerts';
 import ResourceSection from './ResourceSection';
@@ -17,31 +20,22 @@ import CredentialsSection from './CredentialsSection';
 import PortsSection from './PortsSection';
 import BrowserAccessSection, { Elapsed, OpenControlUiButton, type GatewayState } from './BrowserAccessSection';
 import UpdateSection from './UpdateSection';
+import { useAgentsLive } from './useAgentsLive';
+import { formatAgentsLiveTitle, formatRunningSessions, formatSpendToday, isSpendFromToday, LIVE_SNAPSHOT_FRESH_MS } from '@/lib/agent-live';
 import { validatePortInput, type PortBindings } from '@/lib/agent-ports';
 import { agentPortsLabel, requestAgentLifecycle } from '@/lib/agent-start';
 import { needsModelSetup } from '@/lib/agent-model-setup';
 import {
-  hasFailingModelHealth, matchesSearch, needsAttention, parseAgentFilter, parseAgentSort, sortAgents,
+  matchesSearch, needsAttention, parseAgentFilter, parseAgentSort, sortAgents,
   type AgentFilter, type AgentSort,
 } from '@/lib/agent-list-order';
+import { AGENT_PANEL_TABS, agentPanelUrl, hasLegacyModelLink, parseAgentPanelTab, type AgentPanelTab } from '@/lib/agent-panel-tabs';
 import type { AgentListPrefs } from '@/lib/rev4a-settings';
 import { GATEWAY_POLL_STUCK_MS, skipGatewayTick } from '@/lib/gateway-state';
 import {
   InfoIcon, BracesIcon, KeyIcon, TrashIcon, TerminalIcon,
   LinkIcon, ArchiveIcon, RotateIcon, PackageIcon,
 } from '../components/Icons';
-
-/**
- * The model as the agent card shows it. A subscription model reads "<id> · ChatGPT" for a bare
- * `openai/<id>` and "<id> · Claude" for a bare `anthropic/<id>`: some ids also exist as paid
- * proxy models (`rev4a/openai/gpt-5.6-sol`, `rev4a/anthropic/...`), and the two would otherwise
- * look identical. A proxy model loses its `rev4a/` prefix, as before.
- */
-function modelLabel(ref: string): string {
-  if (ref.startsWith('openai/')) return `${ref.slice('openai/'.length)} · ChatGPT`;
-  if (ref.startsWith('anthropic/')) return `${ref.slice('anthropic/'.length)} · Claude`;
-  return ref.replace(/^rev4a\//, '');
-}
 
 /** Section header with an identifying icon. `danger` switches to the red palette. */
 function SectionHeader({ icon, label, danger = false }: { icon: React.ReactNode; label: string; danger?: boolean }) {
@@ -109,13 +103,6 @@ const AGENT_SORTS = [
 
 type AgentListChange = { sort: AgentSort } | { agentId: string; pinned: boolean };
 
-const STATUS_BULLET: Record<string, string> = {
-  running: '#22c55e',
-  exited: '#ef4444',
-  paused: '#f59e0b',
-  restarting: '#3b82f6',
-};
-
 function fmtCreated(created: string | null): string {
   if (!created) return '-';
   const ms = Date.now() - new Date(created).getTime();
@@ -150,6 +137,11 @@ function clearSetupParam() {
   const url = new URL(window.location.href);
   url.searchParams.delete('setup');
   window.history.replaceState(null, '', url);
+}
+
+function replaceAgentPanelUrl(agentId: string | null, tab: AgentPanelTab | null) {
+  const href = agentPanelUrl(window.location.href, agentId, tab);
+  window.history.replaceState(null, '', href);
 }
 
 /**
@@ -196,16 +188,17 @@ function compactPorts(ports: string): string {
 /** One agent's Gateway state from `/api/agents/gateway`. */
 type GatewayInfo = { state: GatewayState; startedAtMs: number | null; blocksOpen?: boolean };
 
-function cardModelHealth(row?: { primary: string | null; health: string }): string | undefined {
-  // Bare subscription models are intentionally outside the Rev4a catalogue.
-  return row?.primary?.startsWith('openai/') || row?.primary?.startsWith('anthropic/')
-    ? 'subscription'
-    : row?.health;
-}
+type AgentActivity = {
+  kind: 'backup' | 'restore' | 'recreate' | 'update' | 'edit';
+  file?: string | null;
+  version?: string | null;
+  percent?: number | null;
+};
 
 /** Shared agent list-item used in both mobile and desktop views. */
 function AgentListItem({
   agent,
+  live,
   loading,
   pinned,
   pinSaving,
@@ -224,6 +217,7 @@ function AgentListItem({
   onSetupModel,
 }: {
   agent: Agent;
+  live: ComponentProps<typeof AgentCard>['live'];
   loading: boolean;
   pinned: boolean;
   pinSaving: boolean;
@@ -233,14 +227,14 @@ function AgentListItem({
   onPinToggle: () => void;
   selected?: boolean;
   channelSummary: Record<string, { telegram: boolean }>;
-  modelSummary: Record<string, { primary: string | null; health: string; fallbackCount: number; firstFallback?: string | null }>;
+  modelSummary: Record<string, AgentModelSummaryRow>;
   /** Browsers waiting for approval, per agent. */
   deviceSummary: Record<string, { pending: number }>;
   /** Gateway readiness, per agent (STARTING / NOT READY chip, Open button). */
   gatewaySummary: Record<string, GatewayInfo>;
   /** Cold backup currently running, per agent (chip on the card). */
   /** The long operation in progress, per agent (chip on the card). */
-  backupSummary: Record<string, { kind: 'backup' | 'restore' | 'recreate' | 'update' | 'edit'; file?: string | null; version?: string | null; percent?: number | null }>;
+  backupSummary: Record<string, AgentActivity>;
   /** Any long operation running on this agent: the lifecycle toggle is disabled. */
   busy?: boolean;
   onClick: () => void;
@@ -249,48 +243,6 @@ function AgentListItem({
 }) {
   const row = modelSummary[agent.agentId];
   const modelMissing = needsModelSetup(row);
-  let model: React.ReactNode = null;
-  if (modelMissing) {
-    model = <Pill tone="warning" title="Connect a subscription or add an API key">No model</Pill>;
-  } else if (row && row.primary) {
-    const m = { ...row, primary: row.primary, health: cardModelHealth(row) };
-    // Tone follows what the operator has to do about it: red means the agent
-    // will fail on its next turn, amber means it still works on a retired name.
-    // The red states differ in remedy — pick another model for the first two,
-    // run Sync All on the Gateway page for OUT OF SYNC.
-    const failing = hasFailingModelHealth(m.health);
-    const tone = failing ? 'danger' : m.health === 'deprecated' ? 'warning' : undefined;
-    const chip = m.health === 'missing' ? 'NOT IN CATALOGUE'
-               : m.health === 'disabled' ? 'NOT ENABLED'
-               : m.health === 'out-of-sync' ? 'OUT OF SYNC'
-               : m.health === 'deprecated' ? 'DEPRECATED'
-               // Mirrors subscriptionChip() in lib/subscriptions-parse.js (tested there; that module
-               // evaluates code at load and stays out of the browser bundle): a subscription primary
-               // with no fallback goes silent at the usage limit, so it keeps the warning.
-               : m.health === 'subscription' ? (m.fallbackCount === 0 ? 'NO FALLBACK' : null)
-               : m.fallbackCount === 0 ? 'NO FALLBACK' : null;
-    model = (
-      <>
-        <span style={{ overflowWrap: 'anywhere' }}>
-          {modelLabel(m.primary)}
-          {/* Only the first fallback: a list here would drown the row, and the
-              full set is editable in the detail panel anyway. */}
-          {m.firstFallback && (
-            <span style={{ opacity: 0.75 }}>
-              {' ↳ '}{modelLabel(m.firstFallback)}
-              {m.fallbackCount > 1 && ` +${m.fallbackCount - 1}`}
-            </span>
-          )}
-        </span>
-        {chip && (
-          <Badge tone={(tone ?? 'neutral') as Tone}>
-            <span style={{ fontSize: 8, padding: '1px 6px' }}>{chip}</span>
-          </Badge>
-        )}
-      </>
-    );
-  }
-
   const pending = deviceSummary[agent.agentId]?.pending ?? 0;
   const b = backupSummary[agent.agentId];
   const activity = !b ? null
@@ -344,7 +296,8 @@ function AgentListItem({
         imageLabel(agent),
         compactPorts(agent.ports),
       ]}
-      model={model}
+      live={live}
+      model={modelMissing || row?.primary ? <AgentModelSummary row={row} /> : null}
       chips={chips}
       selected={selected}
       onSelect={onClick}
@@ -354,6 +307,10 @@ function AgentListItem({
 
 export default function AgentsPageClient() {
   const router = useRouter();
+  const live = useAgentsLive();
+  const liveTitle = live ? formatAgentsLiveTitle(live.snapshot, live.nowMs) : undefined;
+  const liveStale = live ? live.nowMs - live.snapshot.asOf > LIVE_SNAPSHOT_FRESH_MS : false;
+  const liveCosts = live && isSpendFromToday(live.snapshot, live.nowMs) ? live.snapshot.costs : null;
   // "+ New" navigates with router.push, which prefetches nothing: warm the route up front,
   // so the click shows Create Agent (or its loading frame) at once.
   useEffect(() => { router.prefetch('/agents/create'); }, [router]);
@@ -374,15 +331,18 @@ export default function AgentsPageClient() {
   const [prefsLoadError, setPrefsLoadError] = useState('');
   const [pinErrorId, setPinErrorId] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [panelTab, setPanelTab] = useState<AgentPanelTab>('overview');
+  const detailScrollRef = useRef<HTMLDivElement>(null);
   const [setupAgentId, setSetupAgentId] = useState<string | null>(null);
   const [scrollModelFor, setScrollModelFor] = useState<string | null>(null);
   const [modelRevisions, setModelRevisions] = useState<Record<string, number>>({});
   const [isMobile, setIsMobile] = useState(false);
   const [showList, setShowList] = useState(true);
   const [chSummary, setChSummary] = useState<Record<string, { telegram: boolean }>>({});
-  const [mdSummary, setMdSummary] = useState<Record<string, { primary: string | null; health: string; fallbackCount: number; firstFallback?: string | null }>>({});
+  const [mdSummary, setMdSummary] = useState<Record<string, AgentModelSummaryRow>>({});
+  const [modelSummaryLoaded, setModelSummaryLoaded] = useState(false);
   const [dvSummary, setDvSummary] = useState<Record<string, { pending: number }>>({});
-  const [bkSummary, setBkSummary] = useState<Record<string, { kind: 'backup' | 'restore' | 'recreate' | 'update' | 'edit'; file?: string | null; version?: string | null; percent?: number | null }>>({});
+  const [bkSummary, setBkSummary] = useState<Record<string, AgentActivity>>({});
   const [gwSummary, setGwSummary] = useState<Record<string, GatewayInfo>>({});
   // Which "Needs attention" inputs have answered at least once: until all three have, an empty
   // attention list means "still checking", never "nothing needs attention".
@@ -400,6 +360,7 @@ export default function AgentsPageClient() {
   const [imageReady, setImageReady] = useState(true);
   // Unknown status keeps the banner hidden while the agent list loads independently.
   const [providersConfigured, setProvidersConfigured] = useState<boolean | null>(null);
+  const [tokenOpen, setTokenOpen] = useState(false);
   const [gatewayToken, setGatewayToken] = useState('');
   const [tokenLoading, setTokenLoading] = useState(true);
   const [tokenSaving, setTokenSaving] = useState(false);
@@ -441,11 +402,14 @@ export default function AgentsPageClient() {
       if (!res.ok) return;
       const payload = await res.json();
       if (controller.signal.aborted) return;
-      const byId: Record<string, { primary: string | null; health: string; fallbackCount: number; firstFallback?: string | null }> = {};
+      const byId: Record<string, AgentModelSummaryRow> = {};
       for (const row of payload.agents ?? []) byId[row.agentId] = row;
       setMdSummary(byId);
       markChecked('model');
     } catch { /* badges are optional */ }
+    finally {
+      if (!controller.signal.aborted) setModelSummaryLoaded(true);
+    }
   }, [markChecked]);
 
   /**
@@ -485,7 +449,7 @@ export default function AgentsPageClient() {
       const res = await fetch('/api/agents/activity-summary');
       if (!res.ok || seq !== bkSummarySeq.current) return;
       const payload = await res.json();
-      const byId: Record<string, { kind: 'backup' | 'restore' | 'recreate' | 'update' | 'edit'; file?: string | null; version?: string | null; percent?: number | null }> = {};
+      const byId: Record<string, AgentActivity> = {};
       for (const row of payload.agents ?? []) byId[row.agentId] = row;
       setBkSummary(byId);
     } catch { /* badges are optional */ }
@@ -495,7 +459,7 @@ export default function AgentsPageClient() {
    * A long job just started from the detail panel. Shows its chip at once instead of
    * waiting for the next list poll, then lets `refreshBackupSummary()` confirm it.
    */
-  const notifyActivity = useCallback((agentId: string, kind: 'backup' | 'restore' | 'recreate' | 'update' | 'edit') => {
+  const notifyActivity = useCallback((agentId: string, kind: AgentActivity['kind']) => {
     setBkSummary((prev) => ({ ...prev, [agentId]: { kind } }));
     setGwBoostUntil(Date.now() + 20000);
     void refreshBackupSummary();
@@ -867,7 +831,9 @@ export default function AgentsPageClient() {
   useEffect(() => {
     if (selectedId && !agents.some((a) => a.agentId === selectedId)) {
       setSelectedId(null);
+      setScrollModelFor(null);
       setShowList(true);
+      replaceAgentPanelUrl(null, null);
     }
   }, [agents, selectedId]);
 
@@ -903,10 +869,14 @@ export default function AgentsPageClient() {
       // A remembered filter must not hide the row of the agent the link opens.
       setFilter('all');
       setSelectedId(hit.agentId);
-      if (isMobile) setShowList(false);
-      if (url.hash === '#model-section') setScrollModelFor(hit.agentId);
+      setShowList(false);
+      const legacyModel = hasLegacyModelLink(url);
+      const tab = legacyModel ? 'model' : parseAgentPanelTab(url.searchParams.get('tab'));
+      setPanelTab(tab);
+      if (legacyModel) setScrollModelFor(hit.agentId);
+      else replaceAgentPanelUrl(hit.agentId, tab);
     }
-  }, [agents, isMobile]);
+  }, [agents]);
 
   useEffect(() => {
     const agentId = setupDeepLink.current;
@@ -919,13 +889,17 @@ export default function AgentsPageClient() {
   }, [agents, mdSummary, selectedId]);
 
   useEffect(() => {
-    if (!scrollModelFor || scrollModelFor !== selectedId || loading || error || (isMobile && showList)) return;
-    const section = document.getElementById('model-section');
-    if (section) {
-      section.scrollIntoView({ block: 'start' });
-      setScrollModelFor(null);
-    }
-  }, [scrollModelFor, selectedId, loading, error, isMobile, showList]);
+    if (!scrollModelFor || scrollModelFor !== selectedId || panelTab !== 'model' || loading || error || (isMobile && showList)) return;
+    const scrollRegion = detailScrollRef.current;
+    const section = scrollRegion?.querySelector('#model-section');
+    const header = scrollRegion?.querySelector('.agent-panel__header');
+    if (!scrollRegion || !section || !header) return;
+    // Position the existing anchor below the sticky header, without moving the shell or list.
+    const offset = section.getBoundingClientRect().top - scrollRegion.getBoundingClientRect().top;
+    scrollRegion.scrollTop += offset - header.getBoundingClientRect().height;
+    setScrollModelFor(null);
+    replaceAgentPanelUrl(scrollModelFor, 'model');
+  }, [scrollModelFor, selectedId, panelTab, loading, error, isMobile, showList]);
 
   /** An agent was deleted: drop it optimistically, then reconcile with the server. */
   const handleAgentDeleted = useCallback((agentId: string) => {
@@ -944,17 +918,28 @@ export default function AgentsPageClient() {
     deepLinked.current = true;
   }
 
-  function selectAgent(agent: Agent) {
+  function selectAgent(agent: Agent, tab = panelTab) {
     cancelSetupDeepLink();
+    deepLinked.current = true;
     setScrollModelFor(null);
+    if (detailScrollRef.current && (selectedId !== agent.agentId || panelTab !== tab)) detailScrollRef.current.scrollTop = 0;
     setSelectedId(agent.agentId);
-    if (isMobile) setShowList(false);
+    setPanelTab(tab);
+    setShowList(false);
+    replaceAgentPanelUrl(agent.agentId, tab);
+  }
+
+  function changePanelTab(tab: AgentPanelTab) {
+    if (!selected || tab === panelTab) return;
+    selectAgent(selected, tab);
   }
 
   function backToList() {
     cancelSetupDeepLink();
     setScrollModelFor(null);
+    setSelectedId(null);
     setShowList(true);
+    replaceAgentPanelUrl(null, null);
   }
 
   const setupAgent = agents.find((agent) => agent.agentId === setupAgentId);
@@ -983,7 +968,7 @@ export default function AgentsPageClient() {
         modelSaved(setupAgent.agentId);
       }}
       onChoose={() => {
-        selectAgent(setupAgent);
+        selectAgent(setupAgent, 'model');
         setScrollModelFor(setupAgent.agentId);
         finishModelSetup(setupAgent.agentId);
         void refreshModelSummary();
@@ -998,9 +983,17 @@ export default function AgentsPageClient() {
     <DetailPanel
       key={selected.agentId}
       agent={selected}
-      busy={!!bkSummary[selected.agentId]}
+      tab={panelTab}
+      onTabChange={changePanelTab}
+      notices={isMobile && <>
+        <ImageDownloadBanner onImageReady={handleImageReady} />
+        {providersConfigured === false && <NoProviderBanner />}
+      </>}
+      activity={bkSummary[selected.agentId]}
       gateway={gwSummary[selected.agentId]}
-      modelMissing={needsModelSetup(mdSummary[selected.agentId])}
+      modelSummary={mdSummary[selected.agentId]}
+      modelSummaryLoaded={modelSummaryLoaded}
+      pendingBrowsers={dvSummary[selected.agentId]?.pending ?? 0}
       modelRevision={modelRevisions[selected.agentId] ?? 0}
       onSetupModel={() => openSetup(selected.agentId)}
       onDeleted={handleAgentDeleted}
@@ -1045,10 +1038,29 @@ export default function AgentsPageClient() {
   );
 
   function renderAgentRow(agent: Agent, isPinned: boolean) {
+    const running = agent.state === 'running';
+    const today = liveCosts && (Object.hasOwn(liveCosts, agent.agentId) ? liveCosts[agent.agentId].today : undefined);
+    const spend = formatSpendToday(today, running);
+    const sessions = live?.snapshot.sessions;
+    const sessionRow = sessions && Object.hasOwn(sessions, agent.name) ? sessions[agent.name] : null;
+    const activity = live ? formatRunningSessions(running, sessionRow, live.nowMs) : null;
     return (
       <AgentListItem
         key={agent.agentId}
         agent={agent}
+        live={running || spend ? {
+          title: activity?.title ? `${liveTitle}\n${activity.title}` : liveTitle,
+          stale: liveStale,
+          content: live ? (
+            <>
+              {spend}
+              {spend && activity ? ' · ' : null}
+              {activity && (
+                <span className={activity.active ? 'agent-card__live-active' : undefined}>{activity.text}</span>
+              )}
+            </>
+          ) : '…',
+        } : undefined}
         loading={lifecycleLoading === agent.agentId}
         pinned={pendingPin?.agentId === agent.agentId ? pendingPin.pinned : isPinned}
         pinSaving={pendingPin?.agentId === agent.agentId}
@@ -1087,10 +1099,7 @@ export default function AgentsPageClient() {
   );
 
   const tokenSection = (
-    <div style={{ padding: '10px 14px', borderBottom: '1px solid var(--border)', background: 'var(--bg2)', flexShrink: 0 }}>
-      <div style={{ fontSize: 10, letterSpacing: '0.06em', color: 'var(--violet)', marginBottom: 6, textTransform: 'uppercase' }}>
-        Gateway Token
-      </div>
+    <Accordion title="Gateway token" open={tokenOpen} onToggle={() => setTokenOpen((open) => !open)}>
       <div style={{ fontSize: 11, color: 'var(--text-dim)', marginBottom: 8, lineHeight: 1.4 }}>
         Shared token injected into all agent containers as OPENCLAW_GATEWAY_TOKEN. Agents use it to protect their OpenClaw Gateway.
       </div>
@@ -1112,7 +1121,7 @@ export default function AgentsPageClient() {
           {tokenStatus.message}
         </div>
       )}
-    </div>
+    </Accordion>
   );
 
   if (loading) {
@@ -1155,10 +1164,8 @@ export default function AgentsPageClient() {
             </Button>
             <span style={{ fontSize: 12, color: 'var(--violet)', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{selected.displayName || selected.name}</span>
           </div>
-          {/* One scrolling region: banners and the detail scroll together, the header stays put. */}
-          <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', overscrollBehavior: 'contain', WebkitOverflowScrolling: 'touch', paddingBottom: FLOATING_CLEARANCE }} data-testid="agent-detail-scroll">
-            <ImageDownloadBanner onImageReady={handleImageReady} />
-            {providersConfigured === false && <NoProviderBanner />}
+          {/* One scrolling region below Back, with the detail header sticky within it. */}
+          <div ref={detailScrollRef} className="agent-detail-scroll" style={{ paddingBottom: FLOATING_CLEARANCE }} data-testid="agent-detail-scroll">
             {detailPanel}
           </div>
         </div>
@@ -1208,10 +1215,10 @@ export default function AgentsPageClient() {
       {providersConfigured === false && <NoProviderBanner />}
       {tokenSection}
       <div style={{ flex: 1, display: 'flex', minHeight: 0 }}>
-        <div style={{ width: '38%', minWidth: 300, borderRight: '1px solid var(--border)', overflow: 'auto' }}>
+        <div style={{ width: 340, minWidth: 300, flexShrink: 0, borderRight: '1px solid var(--border)', overflow: 'auto' }}>
           {listRows}
         </div>
-        <div style={{ flex: 1, overflow: 'auto', background: 'var(--bg2)', padding: 16 }}>
+        <div ref={detailScrollRef} className="agent-detail-scroll">
           {detailPanel ?? (
             <div style={{ color: '#666', fontSize: 12, padding: 20 }}>Select an agent for details</div>
           )}
@@ -1544,12 +1551,17 @@ function EditBanner({ agentId, onChanged, ping }: { agentId: string; onChanged: 
 }
 
 function DetailPanel({
-  agent,
-  busy, gateway, modelMissing, modelRevision, onSetupModel, onDeleted, onChanged,
+  agent, tab, onTabChange, notices,
+  activity, gateway, modelSummary, modelSummaryLoaded, pendingBrowsers, modelRevision, onSetupModel, onDeleted, onChanged,
   onModelSaved, onAccessChanged, onActivity, onRestarted,
 }: {
   agent: Agent;
-  modelMissing: boolean;
+  tab: AgentPanelTab;
+  onTabChange: (tab: AgentPanelTab) => void;
+  notices?: React.ReactNode;
+  modelSummary?: AgentModelSummaryRow;
+  modelSummaryLoaded: boolean;
+  pendingBrowsers: number;
   modelRevision: number;
   onSetupModel: () => void;
   /** The agent is gone — the parent drops it from the list. */
@@ -1565,11 +1577,11 @@ function DetailPanel({
   /** A browser was approved, rejected or revoked — refresh the list badges. */
   onAccessChanged: () => void;
   /** A long job started here — show its chip at once (page-level notifyActivity). */
-  onActivity: (agentId: string, kind: 'backup' | 'restore' | 'recreate' | 'update' | 'edit') => void;
+  onActivity: (agentId: string, kind: AgentActivity['kind']) => void;
   /** The container was restarted from the panel — poll the Gateway state at once. */
   onRestarted: () => void;
-  /** This agent has a long operation running: its actions are disabled. */
-  busy: boolean;
+  /** This agent has a long operation running. */
+  activity?: AgentActivity;
   /** The Gateway state, once `/api/agents/gateway` has answered. */
   gateway?: GatewayInfo;
 }) {
@@ -1578,14 +1590,32 @@ function DetailPanel({
   const [showConfig, setShowConfig] = useState(false);
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [showEdit, setShowEdit] = useState(false);
+  const [restarting, setRestarting] = useState(false);
+  const restartingRef = useRef(false);
+  const [restartPrompt, setRestartPrompt] = useState<AgentStartPrompt | null>(null);
+  const mountedRef = useRef(false);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
   /** Bumped when an edit starts here, so the banner refetches at once. */
   const [editPing, setEditPing] = useState(0);
-  /** Bumped by the Backup section after a delete, restore or backup: the update section re-reads whether its rollback backup exists. */
-  const [backupsChanged, setBackupsChanged] = useState(0);
+  /** Request fresh rollback backup availability on entry and after a backup change. */
+  const [backupsChanged, setBackupsChanged] = useState(tab === 'maintenance' ? 1 : 0);
+  const [previousTab, setPreviousTab] = useState(tab);
+  if (tab !== previousTab) {
+    setPreviousTab(tab);
+    if (tab === 'maintenance') setBackupsChanged((n) => n + 1);
+  }
 
-  // Safe to resolve during render: this panel only mounts once the agent list has
-  // been fetched client-side, so it never runs in a server render. The helper
-  // guards for a missing `window` regardless.
+  const modelMissing = needsModelSetup(modelSummary);
+  const busy = Boolean(activity);
+  const activityLabel = !activity ? null
+    : activity.kind === 'backup' ? (activity.percent == null ? 'Backing up…' : `Backup ${activity.percent}%`)
+    : activity.kind === 'restore' ? 'Restoring…'
+    : activity.kind === 'recreate' ? 'Recreating…'
+    : activity.kind === 'edit' ? 'Editing…'
+    : 'Updating…';
 
   const handleDelete = async () => {
     setDeleting(true);
@@ -1608,148 +1638,278 @@ function DetailPanel({
     }
   };
 
-  return (
-    <div style={{ display: 'grid', gap: 12, maxWidth: 600, margin: '16px auto', paddingBottom: 24 }}>
-      {modelMissing && (
-        <Surface compact tone="warning">
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-            <span>No model. Connect a subscription or add an API key.</span>
-            <ConnectSubscriptionButton onClick={onSetupModel} />
-          </div>
-        </Surface>
-      )}
-      {/* Status */}
-      <div style={{ border: '1px solid var(--border)', borderRadius: 0, background: 'var(--bg)', padding: '14px 16px' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 10 }}>
-          <span style={{ width: 12, height: 12, borderRadius: '50%', flexShrink: 0, background: STATUS_BULLET[agent.state] || '#888' }} />
-          <div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-              <span style={{ fontSize: 16, fontWeight: 500 }}>{agent.displayName || agent.name}</span>
-              <Button variant="primary" size="sm" disabled={busy} onClick={() => setShowEdit(true)} title={busy ? 'An operation is running on this agent' : 'Edit agent settings'}>
-                ✎
-              </Button>
+  // The POST and its port choice belong to the panel, so switching tabs keeps both alive.
+  async function handleRestart() {
+    if (restartingRef.current || restartPrompt) return;
+    restartingRef.current = true;
+    setRestarting(true);
+    const name = agent.displayName || agent.name;
+    try {
+      const res = await fetch(`/api/agents/${encodeURIComponent(agent.agentId)}/restart`, { method: 'POST' });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.success) {
+        onRestarted();
+        if (mountedRef.current) showToast('Container restarted', 'success');
+      } else if (res.status === 409 && data?.code === 'ports_differ' && mountedRef.current) {
+        setRestartPrompt({ agentId: agent.agentId, name, hostIp: agent.controlUiHostIp, setting: data.setting });
+      } else {
+        showToast(`Restart failed for ${name}. ${data?.error || 'Could not restart the container.'}`, 'error');
+      }
+    } catch (error) {
+      showToast(`Restart failed for ${name}. ${(error as Error).message || 'Network error'}`, 'error');
+    } finally {
+      restartingRef.current = false;
+      if (mountedRef.current) setRestarting(false);
+    }
+  }
+
+  function selectOverviewLink(nextTab: AgentPanelTab) {
+    onTabChange(nextTab);
+    document.getElementById(`agent-tab-${nextTab}`)?.focus();
+  }
+
+  function renderTab() {
+    switch (tab) {
+      case 'overview':
+        return (
+          <AgentOverview
+            agent={agent}
+            model={modelSummary}
+            modelSummaryLoaded={modelSummaryLoaded}
+            modelRevision={modelRevision}
+            activityLabel={activityLabel}
+            image={imageLabel(agent)}
+            ports={compactPorts(agent.ports)}
+            gatewayState={gateway?.state}
+            pendingBrowsers={pendingBrowsers}
+            onTabChange={selectOverviewLink}
+          />
+        );
+      case 'model':
+        return (
+          <>
+            {/* Model - primary + fallbacks (moved here from the Gateway page) */}
+            <div style={{ border: '1px solid var(--border)', borderRadius: 0, background: 'var(--bg)', overflow: 'hidden' }}>
+              <SectionHeader icon={<BracesIcon size={12} />} label="MODEL" />
+              <ModelSection key={modelRevision} agentId={agent.agentId} onSaved={onModelSaved} agentBusy={busy} />
             </div>
-            <div style={{ fontSize: 11, color: '#666', marginTop: 2 }}>{agent.name}</div>
-            <div style={{ fontSize: 11, color: '#888', marginTop: 2 }}>{agent.status}</div>
+            <Link href="/subscriptions" className="ui-link agent-panel__subscription-link">Manage subscriptions</Link>
+          </>
+        );
+      case 'access':
+        return (
+          <>
+            {/* Channels - Telegram */}
+            <ChannelSection agentId={agent.agentId} displayName={agent.displayName || agent.name} modelMissing={modelMissing} />
+
+            {/* Browser access - open the Control UI, approve and revoke browsers */}
+            <div style={{ border: '1px solid var(--border)', borderRadius: 0, background: 'var(--bg)', overflow: 'hidden' }}>
+              <SectionHeader icon={<KeyIcon size={12} />} label="BROWSER ACCESS" />
+              <div style={{ padding: '12px 14px' }}>
+                {(modelMissing || (agent.state === 'running' && agent.controlPort)) && (
+                  <div style={{ marginBottom: 8 }}>
+                    {modelMissing ? <ConnectSubscriptionButton onClick={onSetupModel} /> : (
+                      <OpenControlUiButton agentId={agent.agentId} hostIp={agent.controlUiHostIp} publicUrl={agent.domainConfigured === false ? undefined : agent.publicUrl} label="Open Control UI ↗" gateway={gateway?.state} blocksOpen={gateway?.blocksOpen} />
+                    )}
+                    {gateway?.state === 'starting' && (
+                      <div style={{ fontSize: 11, color: 'var(--text-dim)', marginTop: 6 }}>Gateway starting… <Elapsed startedAtMs={gateway.startedAtMs} /></div>
+                    )}
+                    {gateway?.state === 'not_ready' && (
+                      <div style={{ fontSize: 11, color: 'var(--text-dim)', marginTop: 6 }}>Gateway not ready after 10 minutes</div>
+                    )}
+                  </div>
+                )}
+                <BrowserAccessSection agentId={agent.agentId} running={agent.state === 'running'} modelMissing={modelMissing} onChanged={onAccessChanged} />
+              </div>
+            </div>
+
+            <PortsSection agentId={agent.agentId} bindings={agent.portBindings} running={agent.state === 'running'} gateway={gateway?.state} blocksOpen={gateway?.blocksOpen} modelMissing={modelMissing} />
+
+            {/* Credentials - switched on for this agent */}
+            <IntegrationSection agentName={agent.name} />
+          </>
+        );
+      case 'resources':
+        return (
+          <>
+            {/* Costs - what this agent spent, as its own OpenClaw priced it */}
+            <div style={{ border: '1px solid var(--border)', borderRadius: 0, background: 'var(--bg)', overflow: 'hidden' }}>
+              <SectionHeader icon={<BracesIcon size={12} />} label="COSTS" />
+              <CostSection container={agent.name} />
+              <AgentSpendAlerts container={agent.name} agentId={agent.agentId} />
+            </div>
+
+            {/* Resources - what this agent's container consumes (history on the System page) */}
+            <div style={{ border: '1px solid var(--border)', borderRadius: 0, background: 'var(--bg)', overflow: 'hidden' }}>
+              <SectionHeader icon={<BracesIcon size={12} />} label="RESOURCES" />
+              <ResourceSection
+                container={agent.name}
+                agentId={agent.agentId}
+                openclawVersion={agent.openclawVersion}
+                agentBusy={busy}
+                onStarted={() => { setEditPing(Date.now()); onActivity(agent.agentId, 'edit'); }}
+              />
+            </div>
+
+            {/* System packages - what the agent installed with apt and whether the last restore brought it back */}
+            <div style={{ border: '1px solid var(--border)', borderRadius: 0, background: 'var(--bg)', overflow: 'hidden' }}>
+              <SectionHeader icon={<BracesIcon size={12} />} label="SYSTEM PACKAGES" />
+              <PackagesSection agentId={agent.agentId} />
+            </div>
+          </>
+        );
+      case 'maintenance':
+        return (
+          <>
+            {/* OpenClaw version and the Update action */}
+            <div style={{ marginBottom: 12, border: '1px solid var(--border)', borderRadius: 0, background: 'var(--bg)', overflow: 'hidden' }}>
+              <SectionHeader icon={<RotateIcon size={12} />} label="OPENCLAW VERSION" />
+              <div style={{ padding: '12px 14px' }}>
+                <UpdateSection backupsChanged={backupsChanged} agentId={agent.agentId} displayName={agent.displayName || agent.name} running={agent.state === 'running'} onChanged={onChanged} onStarted={() => onActivity(agent.agentId, 'update')} />
+              </div>
+            </div>
+
+            {/* Backup - persistent volume backup & restore */}
+            <BackupSection agentName={agent.name} agentId={agent.agentId} agentBusy={busy} onChanged={() => setBackupsChanged((n) => n + 1)} onStarted={(kind) => onActivity(agent.agentId, kind)} />
+
+            {/* Restart */}
+            <RestartSection restarting={restarting} disabled={busy || !!restartPrompt} onRestart={handleRestart} />
+
+            <RecreateSection portsDiffer={agent.portsDiffer} hostIp={agent.controlUiHostIp} agentRunning={agent.state === 'running'} agentName={agent.name} displayName={agent.displayName || agent.name} agentBusy={busy} newBuildVersion={agent.newBuildAvailable ? agent.openclawVersion ?? null : null} onRecreated={onChanged} onStarted={() => onActivity(agent.agentId, 'recreate')} />
+          </>
+        );
+      case 'info':
+        return (
+          <>
+            {/* Properties */}
+            <div style={{ border: '1px solid var(--border)', borderRadius: 0, background: 'var(--bg)', overflow: 'hidden' }}>
+              <SectionHeader icon={<InfoIcon size={12} />} label="PROPERTIES" />
+              {([
+                ['Display Name', agent.displayName || agent.name],
+                ['Agent ID', agent.agentId],
+                ['Container', agent.name],
+                ['Image', agent.image],
+                ['Tag', agent.imageTag],
+                ['OpenClaw', agent.openclawVersion || 'unknown'],
+                ['Template', agent.template || '-'],
+                ['State', agent.state],
+                ['Ports', agent.ports || '-'],
+                ['Internal IP', agent.ip || '-'],
+                ['Created', fmtCreated(agent.created)],
+              ] as const).map(([label, value]) => (
+                <div key={label} style={{ display: 'flex', justifyContent: 'space-between', padding: '7px 14px', borderBottom: '1px solid var(--border)', fontSize: 12 }}>
+                  <span style={{ color: '#888' }}>{label}</span>
+                  <span style={{ color: 'var(--text)', textAlign: 'right', maxWidth: '60%', wordBreak: 'break-word' }}>{value}</span>
+                </div>
+              ))}
+            </div>
+
+            {/* Config - View openclaw.json */}
+            <div style={{ border: '1px solid var(--border)', borderRadius: 0, background: 'var(--bg)', overflow: 'hidden' }}>
+              <SectionHeader icon={<BracesIcon size={12} />} label="CONFIG" />
+              <div style={{ padding: '12px 14px' }}>
+                <Button variant="secondary" size="sm" onClick={() => setShowConfig(true)}>
+                  View openclaw.json
+                </Button>
+                <div style={{ fontSize: 10, color: '#666', marginTop: 6 }}>
+                  Inspect the full container config - providers, models, auth mode.
+                </div>
+              </div>
+            </div>
+
+            {/* Env */}
+            {agent.env.length > 0 && (
+              <div style={{ border: '1px solid var(--border)', borderRadius: 0, background: 'var(--bg)', overflow: 'hidden' }}>
+                <SectionHeader icon={<TerminalIcon size={12} />} label="ENV (AGENT_ / MODEL_)" />
+                {agent.env.map((e) => (
+                  <div key={e} style={{ padding: '6px 14px', borderBottom: '1px solid var(--border)', fontSize: 11, color: '#aaa', fontFamily: 'var(--font-mono-stack)' }}>
+                    {e.split('=').map((v, i) => i === 1 && v.length > 0 ? `${v.slice(0, 20)}${v.length > 20 ? '...' : ''}` : v).join('=')}
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {/* Delete */}
+            <div style={{ border: '1px solid rgba(239,68,68,0.3)', borderRadius: 0, background: 'rgba(239,68,68,0.04)', overflow: 'hidden' }}>
+              <SectionHeader icon={<TrashIcon size={12} />} label="DANGER ZONE" danger />
+              <div style={{ padding: '12px 14px' }}>
+                <div style={{ fontSize: 11, color: '#888', marginBottom: 8 }}>
+                  Permanently delete this agent: container, persistent volume, and all backups. This cannot be undone.
+                </div>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  <Button variant="danger" size="sm" loading={deleting} onClick={() => setShowDeleteConfirm(true)}>
+                    {deleting ? 'Deleting...' : 'Delete Agent'}
+                  </Button>
+                </div>
+              </div>
+            </div>
+          </>
+        );
+    }
+  }
+
+  return (
+    <div className="agent-panel">
+      <header className="agent-panel__header">
+        <div className="agent-panel__header-content">
+          <span className="agent-panel__bullet" data-state={agent.state} aria-hidden="true" />
+          <div className="agent-panel__identity">
+            <h2 className="agent-panel__name" title={agent.displayName || agent.name}>{agent.displayName || agent.name}</h2>
+            <div className="agent-panel__meta agent-panel__container ui-muted" title={agent.name}>{agent.name}</div>
+            <div className="agent-panel__meta ui-muted">
+              {agent.status || agent.state}{agent.openclawVersion && ` · OpenClaw ${agent.openclawVersion}`}
+            </div>
           </div>
-          {agent.template && (
-            <span style={{ marginLeft: 'auto', fontSize: 10, background: 'rgba(146,91,252,0.12)', color: 'var(--violet)', padding: '3px 8px', borderRadius: 0, border: '1px solid rgba(146,91,252,0.25)' }}>
-              template: {agent.template}
-            </span>
-          )}
+          <div className="agent-panel__actions">
+            {modelMissing ? <ConnectSubscriptionButton onClick={onSetupModel} />
+              : agent.state === 'running' && agent.controlPort ? <OpenControlUiButton agentId={agent.agentId} hostIp={agent.controlUiHostIp} publicUrl={agent.domainConfigured === false ? undefined : agent.publicUrl} stopPropagation gateway={gateway?.state} blocksOpen={gateway?.blocksOpen} /> : null}
+            <Button type="button" variant="primary" size="sm" disabled={busy} onClick={() => setShowEdit(true)} aria-label="Edit agent settings" title={busy ? 'An operation is running on this agent' : 'Edit agent settings'}>
+              ✎
+            </Button>
+          </div>
+          {activityLabel && <div className="agent-panel__activity" role="status"><Pill>{activityLabel}</Pill></div>}
         </div>
-      </div>
+        {/* The tab bar is part of the sticky header, so it stays reachable while a long tab scrolls. */}
+        <div className="agent-panel__tabs">
+          <Tabs
+            ariaLabel="Agent details"
+            variant="scroll"
+            items={AGENT_PANEL_TABS.map(({ key, label }) => ({
+              label, active: key === tab, id: `agent-tab-${key}`,
+              'aria-controls': `agent-panel-${key}`, onClick: () => onTabChange(key),
+            }))}
+          />
+        </div>
+      </header>
+      <div className="agent-panel__content">
+        {notices}
+        {modelMissing && (
+          <Surface compact tone="warning">
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <span>No model. Connect a subscription or add an API key.</span>
+              <ConnectSubscriptionButton onClick={onSetupModel} />
+            </div>
+          </Surface>
+        )}
 
-      {/* Rename / ports rebuild, resumed on mount */}
-      <EditBanner agentId={agent.agentId} onChanged={onChanged} ping={editPing} />
-
-      {/* Properties */}
-      <div style={{ border: '1px solid var(--border)', borderRadius: 0, background: 'var(--bg)', overflow: 'hidden' }}>
-        <SectionHeader icon={<InfoIcon size={12} />} label="PROPERTIES" />
-        {([
-          ['Display Name', agent.displayName || agent.name],
-          ['Agent ID', agent.agentId],
-          ['Container', agent.name],
-          ['Image', agent.image],
-          ['Tag', agent.imageTag],
-          ['OpenClaw', agent.openclawVersion || 'unknown'],
-          ['Template', agent.template || '-'],
-          ['State', agent.state],
-          ['Ports', agent.ports || '-'],
-          ['Internal IP', agent.ip || '-'],
-          ['Created', fmtCreated(agent.created)],
-        ] as const).map(([label, value]) => (
-          <div key={label} style={{ display: 'flex', justifyContent: 'space-between', padding: '7px 14px', borderBottom: '1px solid var(--border)', fontSize: 12 }}>
-            <span style={{ color: '#888' }}>{label}</span>
-            <span style={{ color: 'var(--text)', textAlign: 'right', maxWidth: '60%', wordBreak: 'break-word' }}>{value}</span>
+        {/* Rename / ports rebuild, resumed on mount */}
+        <EditBanner agentId={agent.agentId} onChanged={onChanged} ping={editPing} />
+        {deleting && <div role="status"><Surface compact>Deleting…</Surface></div>}
+        {deleteError && <div role="alert"><Surface compact tone="danger">{deleteError}</Surface></div>}
+        {AGENT_PANEL_TABS.map(({ key }) => (
+          <div key={key} className="agent-panel__body" id={`agent-panel-${key}`} role="tabpanel" aria-labelledby={`agent-tab-${key}`} hidden={key !== tab} tabIndex={0}>
+            {key === tab ? renderTab() : null}
           </div>
         ))}
       </div>
-
-      {/* Channels - Telegram */}
-      <ChannelSection agentId={agent.agentId} displayName={agent.displayName || agent.name} modelMissing={modelMissing} />
-
-      {/* Browser access - open the Control UI, approve and revoke browsers */}
-      <div style={{ border: '1px solid var(--border)', borderRadius: 0, background: 'var(--bg)', overflow: 'hidden' }}>
-        <SectionHeader icon={<KeyIcon size={12} />} label="BROWSER ACCESS" />
-        <div style={{ padding: '12px 14px' }}>
-          {(modelMissing || (agent.state === 'running' && agent.controlPort)) && (
-            <div style={{ marginBottom: 8 }}>
-              {modelMissing ? <ConnectSubscriptionButton onClick={onSetupModel} /> : (
-                <OpenControlUiButton agentId={agent.agentId} hostIp={agent.controlUiHostIp} publicUrl={agent.domainConfigured === false ? undefined : agent.publicUrl} label="Open Control UI ↗" gateway={gateway?.state} blocksOpen={gateway?.blocksOpen} />
-              )}
-              {gateway?.state === 'starting' && (
-                <div style={{ fontSize: 11, color: 'var(--text-dim)', marginTop: 6 }}>Gateway starting… <Elapsed startedAtMs={gateway.startedAtMs} /></div>
-              )}
-              {gateway?.state === 'not_ready' && (
-                <div style={{ fontSize: 11, color: 'var(--text-dim)', marginTop: 6 }}>Gateway not ready after 10 minutes</div>
-              )}
-            </div>
-          )}
-          <BrowserAccessSection agentId={agent.agentId} running={agent.state === 'running'} modelMissing={modelMissing} onChanged={onAccessChanged} />
-        </div>
-      </div>
-
-      <PortsSection agentId={agent.agentId} bindings={agent.portBindings} running={agent.state === 'running'} gateway={gateway?.state} blocksOpen={gateway?.blocksOpen} modelMissing={modelMissing} />
-
-      {/* Model - primary + fallbacks (moved here from the Gateway page) */}
-      <div style={{ border: '1px solid var(--border)', borderRadius: 0, background: 'var(--bg)', overflow: 'hidden' }}>
-        <SectionHeader icon={<BracesIcon size={12} />} label="MODEL" />
-        <ModelSection key={modelRevision} agentId={agent.agentId} onSaved={onModelSaved} agentBusy={busy} />
-      </div>
-
-      {/* Costs - what this agent spent, as its own OpenClaw priced it */}
-      <div style={{ border: '1px solid var(--border)', borderRadius: 0, background: 'var(--bg)', overflow: 'hidden' }}>
-        <SectionHeader icon={<BracesIcon size={12} />} label="COSTS" />
-        <CostSection container={agent.name} />
-        <AgentSpendAlerts container={agent.name} agentId={agent.agentId} />
-      </div>
-
-      {/* Resources - what this agent's container consumes (history on the System page) */}
-      <div style={{ border: '1px solid var(--border)', borderRadius: 0, background: 'var(--bg)', overflow: 'hidden' }}>
-        <SectionHeader icon={<BracesIcon size={12} />} label="RESOURCES" />
-        <ResourceSection
-          container={agent.name}
-          agentId={agent.agentId}
-          openclawVersion={agent.openclawVersion}
-          agentBusy={busy}
-          onStarted={() => { setEditPing(Date.now()); onActivity(agent.agentId, 'edit'); }}
-        />
-      </div>
-
-      {/* System packages - what the agent installed with apt and whether the last restore brought it back */}
-      <div style={{ border: '1px solid var(--border)', borderRadius: 0, background: 'var(--bg)', overflow: 'hidden' }}>
-        <SectionHeader icon={<BracesIcon size={12} />} label="SYSTEM PACKAGES" />
-        <PackagesSection agentId={agent.agentId} />
-      </div>
-
-      {/* Config - View openclaw.json */}
-      <div style={{ border: '1px solid var(--border)', borderRadius: 0, background: 'var(--bg)', overflow: 'hidden' }}>
-        <SectionHeader icon={<BracesIcon size={12} />} label="CONFIG" />
-        <div style={{ padding: '12px 14px' }}>
-          <Button variant="secondary" size="sm" onClick={() => setShowConfig(true)}>
-            View openclaw.json
-          </Button>
-          <div style={{ fontSize: 10, color: '#666', marginTop: 6 }}>
-            Inspect the full container config - providers, models, auth mode.
-          </div>
-        </div>
-      </div>
-
-      {/* Credentials - switched on for this agent */}
-      <IntegrationSection agentName={agent.name} />
-
-      {/* Restart */}
-      <RestartSection agentName={agent.agentId} displayName={agent.displayName || agent.name} hostIp={agent.controlUiHostIp} agentBusy={busy} onRestarted={onRestarted} />
-
-      {/* Backup - persistent volume backup & restore */}
-      <BackupSection agentName={agent.name} agentId={agent.agentId} agentBusy={busy} onChanged={() => setBackupsChanged((n) => n + 1)} onStarted={(kind) => onActivity(agent.agentId, kind)} />
-
       {/* Config modal */}
       {showConfig && <ConfigModal agent={agent} onClose={() => setShowConfig(false)} />}
 
       {/* Edit agent modal */}
       {showEdit && <EditAgentModal agent={agent} onClose={() => setShowEdit(false)} onSaved={onChanged} onStarted={() => { setEditPing(Date.now()); onActivity(agent.agentId, 'edit'); }} />}
+
+      {restartPrompt && <AgentStartDialog prompt={restartPrompt} onClose={() => setRestartPrompt(null)}
+        onStarted={onRestarted} onComplete={() => { setRestartPrompt(null); onRestarted(); }} />}
 
       {/* Delete confirmation */}
       <ConfirmModal
@@ -1762,46 +1922,6 @@ function DetailPanel({
         cancelLabel="Cancel"
         tone="danger"
       />
-
-      {/* Recreate */}
-      {/* OpenClaw version and the Update action */}
-      <div style={{ marginBottom: 12, border: '1px solid var(--border)', borderRadius: 0, background: 'var(--bg)', overflow: 'hidden' }}>
-        <SectionHeader icon={<RotateIcon size={12} />} label="OPENCLAW VERSION" />
-        <div style={{ padding: '12px 14px' }}>
-          <UpdateSection backupsChanged={backupsChanged} agentId={agent.agentId} displayName={agent.displayName || agent.name} running={agent.state === 'running'} onChanged={onChanged} onStarted={() => onActivity(agent.agentId, 'update')} />
-        </div>
-      </div>
-      <RecreateSection portsDiffer={agent.portsDiffer} hostIp={agent.controlUiHostIp} agentRunning={agent.state === 'running'} agentName={agent.name} displayName={agent.displayName || agent.name} agentBusy={busy} newBuildVersion={agent.newBuildAvailable ? agent.openclawVersion ?? null : null} onRecreated={onChanged} onStarted={() => onActivity(agent.agentId, 'recreate')} />
-
-      {/* Delete */}
-      <div style={{ border: '1px solid rgba(239,68,68,0.3)', borderRadius: 0, background: 'rgba(239,68,68,0.04)', overflow: 'hidden' }}>
-        <SectionHeader icon={<TrashIcon size={12} />} label="DANGER ZONE" danger />
-        <div style={{ padding: '12px 14px' }}>
-          <div style={{ fontSize: 11, color: '#888', marginBottom: 8 }}>
-            Permanently delete this agent: container, persistent volume, and all backups. This cannot be undone.
-          </div>
-          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-            <Button variant="danger" size="sm" loading={deleting} onClick={() => setShowDeleteConfirm(true)}>
-              {deleting ? 'Deleting...' : 'Delete Agent'}
-            </Button>
-          </div>
-          {deleteError && (
-            <div style={{ fontSize: 11, color: '#ef4444', marginTop: 6 }}>{deleteError}</div>
-          )}
-        </div>
-      </div>
-
-      {/* Env */}
-      {agent.env.length > 0 && (
-        <div style={{ border: '1px solid var(--border)', borderRadius: 0, background: 'var(--bg)', overflow: 'hidden' }}>
-          <SectionHeader icon={<TerminalIcon size={12} />} label="ENV (AGENT_ / MODEL_)" />
-          {agent.env.map((e) => (
-            <div key={e} style={{ padding: '6px 14px', borderBottom: '1px solid var(--border)', fontSize: 11, color: '#aaa', fontFamily: 'var(--font-mono-stack)' }}>
-              {e.split('=').map((v, i) => i === 1 && v.length > 0 ? `${v.slice(0, 20)}${v.length > 20 ? '...' : ''}` : v).join('=')}
-            </div>
-          ))}
-        </div>
-      )}
     </div>
   );
 }
@@ -2343,49 +2463,9 @@ function BackupSection({ agentName, agentId, agentBusy, onStarted, onChanged }: 
 
 /* ─── Restart section - simple container restart ─── */
 
-function RestartSection({ agentName, displayName, hostIp, agentBusy, onRestarted }: {
-  agentName: string; displayName: string; hostIp?: string | null; agentBusy?: boolean; onRestarted: () => void;
+function RestartSection({ restarting, disabled, onRestart }: {
+  restarting: boolean; disabled: boolean; onRestart: () => void;
 }) {
-  const [restarting, setRestarting] = useState(false);
-  const restartingRef = useRef(false);
-  const abortRef = useRef<AbortController | null>(null);
-  const [startPrompt, setStartPrompt] = useState<AgentStartPrompt | null>(null);
-  const [toast, setToast] = useState<string | null>(null);
-
-  useEffect(() => () => { abortRef.current?.abort(); }, []);
-
-  const showToast = (msg: string) => {
-    setToast(msg);
-    setTimeout(() => setToast(null), 5000);
-  };
-
-  const handleRestart = async () => {
-    if (restartingRef.current || startPrompt) return;
-    restartingRef.current = true;
-    setRestarting(true);
-    abortRef.current?.abort();
-    const controller = new AbortController();
-    abortRef.current = controller;
-    try {
-      const res = await fetch(`/api/agents/${encodeURIComponent(agentName)}/restart`, { method: 'POST', signal: controller.signal });
-      const data = await res.json();
-      if (controller.signal.aborted) return;
-      if (res.status === 409 && data.code === 'ports_differ') {
-        setStartPrompt({ agentId: agentName, name: displayName, hostIp, setting: data.setting });
-      } else if (res.ok && data.success) {
-        showToast('Container restarted');
-        onRestarted();
-      } else {
-        showToast(data.error || 'Restart failed');
-      }
-    } catch (e: unknown) {
-      if (!controller.signal.aborted && (e as Error).name !== 'AbortError') showToast((e as Error).message || 'Network error');
-    } finally {
-      restartingRef.current = false;
-      if (!controller.signal.aborted) setRestarting(false);
-    }
-  };
-
   return (
     <div style={{ border: '1px solid var(--border)', borderRadius: 0, background: 'var(--bg)', overflow: 'hidden' }}>
       <SectionHeader icon={<RotateIcon size={12} />} label="RESTART" />
@@ -2393,17 +2473,10 @@ function RestartSection({ agentName, displayName, hostIp, agentBusy, onRestarted
         <div style={{ fontSize: 11, color: '#888', marginBottom: 8 }}>
           Restart the container without losing any data.
         </div>
-        <Button variant="secondary" size="sm" loading={restarting} disabled={restarting || !!startPrompt || !!agentBusy} onClick={handleRestart}>
+        <Button variant="secondary" size="sm" loading={restarting} disabled={restarting || disabled} onClick={onRestart}>
           {restarting ? 'Restarting…' : 'Restart Container'}
         </Button>
       </div>
-      {startPrompt && <AgentStartDialog prompt={startPrompt} onClose={() => setStartPrompt(null)}
-        onStarted={onRestarted} onComplete={() => { setStartPrompt(null); onRestarted(); }} />}
-      {toast && (
-        <div style={{ padding: '8px 14px', borderTop: '1px solid var(--border)', fontSize: 11, color: '#22c55e' }}>
-          {toast}
-        </div>
-      )}
     </div>
   );
 }
@@ -2443,6 +2516,7 @@ function RecreateSection({ agentName, displayName, agentBusy, portsDiffer, hostI
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const seenDone = useRef(false);
+  const aliveRef = useRef(false);
 
   const showToast = (msg: string) => {
     setToast(msg);
@@ -2460,6 +2534,7 @@ function RecreateSection({ agentName, displayName, agentBusy, portsDiffer, hostI
   /* Poll the job every 2s while it runs. The job is recorded in `agent_recreates`
      and the steps run in the Rev4a process, so a reload resumes from the row. */
   const startPolling = useCallback(() => {
+    if (!aliveRef.current) return;
     stopPolling();
     let fetching = false;
     pollRef.current = setInterval(async () => {
@@ -2497,6 +2572,7 @@ function RecreateSection({ agentName, displayName, agentBusy, portsDiffer, hostI
 
   /* On mount: pick up a recreate that is already running. */
   useEffect(() => {
+    aliveRef.current = true;
     let alive = true;
     abortRef.current?.abort();
     const controller = new AbortController();
@@ -2518,7 +2594,7 @@ function RecreateSection({ agentName, displayName, agentBusy, portsDiffer, hostI
         }
       } catch { /* ignore */ }
     })();
-    return () => { alive = false; stopPolling(); };
+    return () => { alive = false; aliveRef.current = false; stopPolling(); };
   }, [agentName, startPolling, stopPolling]);
 
   const handleRecreate = async () => {
@@ -2533,17 +2609,18 @@ function RecreateSection({ agentName, displayName, agentBusy, portsDiffer, hostI
       const res = await fetch(`/api/agents/${agentName}/recreate`, { method: 'POST' });
       const data = await res.json();
       if (res.status === 202 && data.started) {
+        onStarted?.();
+        if (!aliveRef.current) return;
         seenDone.current = false;
         setJob({ status: 'backing_up', image: null, backupFile: null, backupPercent: null, error: null });
-        onStarted?.();
         startPolling();
-      } else {
+      } else if (aliveRef.current) {
         setError(data.error || 'Recreate failed');
       }
     } catch (e: unknown) {
-      setError((e as Error).message || 'Network error');
+      if (aliveRef.current) setError((e as Error).message || 'Network error');
     }
-    setStarting(false);
+    if (aliveRef.current) setStarting(false);
   };
 
   const running = job !== null;

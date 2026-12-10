@@ -31,7 +31,7 @@ All shared UI primitives live in `app/components/ui/` and are exported from `app
 | `Modal` | `Modal.tsx` | Overlay modal, Escape-to-close, ReactNode title, maxWidth prop, `type="button"` on close. |
 | `Toast` | `Toast.tsx` | Lightweight toast notification with auto-dismiss (4s), `success` / `error` variants. |
 | `LoadingSpinner` | `LoadingSpinner.tsx` | Inline (`compact`, spinner + label in a row, the label wraps and the spinner never shrinks) or fullscreen spinner. Built on the shared `.ui-spinner` classes. |
-| `Tabs` | `Tabs.tsx` | Tab navigation bar with optional count badges. |
+| `Tabs` | `Tabs.tsx` | `items` takes `label`, `active`, and `onClick`, with optional `count`, `id`, and `aria-controls`. The tablist accepts `ariaLabel` and `className`, and Left/Right moves focus and selects the adjacent tab. `variant="fill"` (default) divides the row among the tabs. `variant="scroll"` keeps natural widths, scrolls horizontally, and reveals the selected tab. |
 | `ItemList` / `ListContainer` / `ListItem` / `ListItemSeparator` | `ItemList.tsx` | List primitives for sidebar/panel item lists. ItemList accepts read-only `{ id, content, action }` rows as a semantic ul/li, with a separate action slot so buttons are never nested. |
 | `AgentCard` | `AgentCard.tsx` | One agent in the Agents list: line 1 status `Switch` + display name (CSS ellipsis, never sliced in JS, so emoji stay whole) + an `action` slot (Open Control UI); line 2 muted meta (template pill, image, ports); line 3 `model` (+ its chip); `chips` wrap in one row. With `onPinToggle`, a pin `Button` (`aria-pressed`, filled violet when `pinned`, `pinSaving` spinner, `pinDisabled`) sits between the name and the action, in the same place on every card. **Exception to the rule that a persistent on/off is a `Switch`**, decided by the maintainer on 2026-12-10: a second switch on every row next to the running switch would be ambiguous, and a pin is expected as a one-click icon in the list. It is a `div`, not a button around buttons: a transparent button (`.agent-card__hit`) covers the card and selects it, and the switch and the action sit above it, so touching them never opens the detail. `selected` gives a violet left rule and `#1a1030` fill (desktop split view). Touch targets are at least 44 px high under 768 px. Styles: `.agent-card` family in `globals.css`. |
 | `FilterBar<T extends string>` | `FilterBar.tsx` | Wrapping group of shared filter buttons. The caller's string union types the option values, active value, change handler and optional counts. |
@@ -112,11 +112,11 @@ A 409 with code `ports_differ` opens AgentStartDialog without another mutation. 
 409s retain their own error. The dialog stays mounted across agent selection and mobile list/detail
 navigation; completion refreshes the list and boosts gateway polling. A ref guards initial double
 clicks, and the list refresh aborts its previous fetch before replacing ports/state.
-The panel's RestartSection posts to the guarded `/restart` route and opens this same reusable
-AgentStartDialog on `ports_differ`. It supplies the agent id, display name and actual binding;
-its request is abortable on unmount and a ref blocks duplicate clicks. The dialog's explicit
-choices use lifecycle Start, since the refused container was stopped. A running restart still
-uses `/restart` and retains its success response.
+The detail panel owns the guarded `/restart` request and blocks duplicate clicks with a ref.
+Switching tabs preserves a pending restart, and a successful response boosts Gateway polling.
+A `ports_differ` response opens the reusable AgentStartDialog with the agent ID, display name and
+actual binding. Its choices use lifecycle Start for the stopped container. Other failures use the
+shared toast so they remain visible after a tab change.
 Both card and panel use a warning Pill only for `portsDiffer`. In the panel it sits beside the
 existing Recreate confirmation trigger for a running agent; a stopped mismatch has only the pill.
 An empty setting produces neither prompt nor pill. Recreate's existing persisted job remains the
@@ -212,6 +212,20 @@ Rules:
 
 The page applies search, filters and ordering in `app/agents/PageClient.tsx` using `lib/agent-list-order.ts`. Filter counts cover the full fleet. **Needs attention** reads the model, browser-approval and Gateway summaries; until each of the three has answered once, an empty attention list says "Still checking which agents need attention…" instead of "No agents need attention". A failed first load of the saved order and pins shows its own message, cleared by the next successful save. The filter lives in browser storage under `rev4a.agents.filter`, and the search lasts for the current page visit. The list displays by name while its server preferences load from `GET /api/settings/agent-list`. A successful pin change from a row's pin button updates the groups (a failed one shows PIN NOT SAVED on that row), and the rows use the stable `agentId` as their React key across sorting and recreates.
 
+`useAgentsLive` polls `GET /api/agents/live-summary` independently every 15 seconds while the document is visible and refreshes on return to the tab. A tick skips a pending request younger than 30 seconds. At 30 seconds or later, the next tick aborts and retries it. Hiding or unmounting the page cancels the request. If a request fails, the last response keeps aging and its live line dims after 60 seconds. A successful response may mark either source unavailable. The page joins proxy spend by `agentId` and session activity by container `name`. It hides retained spend at the next local midnight and uses a dash when the session reading is missing, including agents with no session rows, or older than ten minutes.
+
+`AgentCard` accepts optional `live` content, a tooltip and a stale flag. The dedicated line sits below the meta line, uses left-aligned tabular numbers, and wraps on narrow cards. Running agents reserve the line with a muted ellipsis until the first response. Stopped agents show it only when their estimated spend is positive. Both lines sit outside the selection button. The live line passes pointer events to that button, which carries the freshness tooltip and references the line through `aria-describedby`.
+
+### Agent detail panel
+
+The desktop split has a fixed 340 px list and a detail scroll region with content capped at 880 px. On phones the same detail panel sits inside its own scroll region under the Back bar. The agent identity, main actions, active job status and the tab bar (`Tabs` `scroll` variant) remain in the sticky header, so another tab is one click away while a long tab scrolls. The no-model notice, `EditBanner` and delete feedback sit at the top of the content, above every tab panel. The Config, Edit, Delete and restart port-choice dialogs live outside the tab panels. Restart completes at the detail panel level, so a tab change preserves the request and its outcome. **Gateway token** uses a closed-by-default `Accordion` above the desktop split and inside the mobile list scroll.
+
+`lib/agent-panel-tabs.ts` defines the six tab keys and the relative URL builder. `PageClient` reads `/agents?agent=<id>&tab=<key>` once on entry, defaults missing or invalid tabs to `overview`, and uses `history.replaceState` on selection and tab changes. Selecting another agent preserves the current tab. Back on a phone clears `agent` and `tab`. Legacy `#model-section` and `setup=1` links select Model and scroll to the existing anchor after it mounts. The URL keeps unrelated query parameters and fragments and clears the legacy model fragment after use.
+
+Tabs mount only their active section content. The panel remains keyed by agent ID. Maintenance keeps `BackupSection` and `UpdateSection` together with their `backupsChanged` counter, and job-backed sections can resume from server state when reopened.
+
+`AgentOverview.tsx` composes read-only `Surface`, `PropertyList` and full `UsageWindowRow` displays using the list's model, activity, device, readiness and image data. It shares the card's model and fallback display and shows loading feedback until the first model summary read settles. Active jobs and container failures link to **Maintenance**, which requests fresh rollback backup availability on entry. `useAgentSubscriptions` reads provider connections independently for the running agent, then reads each connected account's usage in the background. It refreshes quota every three minutes while the page is visible and refreshes once on return if the last read is due. It cancels requests and timers on cleanup and reports unsupported versions as unavailable. Overview has no cost or CPU polling.
+
 ## Workspace page
 
 `/workspace` (`app/workspace/WorkspaceClient.tsx`, with the tree in `app/workspace/Tree.tsx` and the URL helpers in `app/workspace/url-state.ts`) browses and edits the files of one agent container, under `/root/.openclaw/workspace/` (paths are shown relative to it). There is no host ("Local") workspace: the selector lists agent containers only, and an agent that is not running is listed as "<name> (stopped)".
@@ -294,7 +308,7 @@ When the create catalogue offers models, the wizard uses a shared `Select` and a
 visit and after **Create Another**. Turning it on disables the picker while
 retaining its selection. With the switch on or the catalogue empty, the wizard
 sends `noModel: true` and omits `model` and `fallbacks`. **Set up the model**
-opens `/agents?agent=<id>&setup=1`. The Agents page consumes the
+opens `/agents?agent=<id>&setup=1` on the Model tab. The Agents page consumes the
 setup parameter once the target is listed and its model summary is known.
 It opens the dialog for `health: 'unset'` and drops the parameter if the
 target is absent from the first three agent lists. The same model status
