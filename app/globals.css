@@ -1896,6 +1896,7 @@ body > .section-loader { min-height: 100%; }
 .agent-card__hit:focus-visible { outline: 1px solid var(--violet-dim); outline-offset: -2px; }
 .agent-card__row,
 .agent-card__meta,
+.agent-card__live,
 .agent-card__model,
 .agent-card__chips { position: relative; pointer-events: none; }
 .agent-card__row { display: flex; align-items: center; gap: 10px; min-width: 0; }
@@ -1915,6 +1916,14 @@ body > .section-loader { min-height: 100%; }
 }
 .agent-card__meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; font-size: 11px; color: var(--text-dim); min-width: 0; }
 .agent-card__meta-item { overflow-wrap: anywhere; }
+.agent-card__live {
+  font-size: 11px;
+  color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.agent-card__live:not(.agent-card__live--stale) .agent-card__live-active { color: var(--violet); }
+.agent-card__live--stale { opacity: 0.7; }
 .agent-card__template {
   font-size: 10px;
   color: var(--violet);

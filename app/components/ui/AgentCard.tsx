@@ -1,6 +1,6 @@
 'use client';
 
-import type { ReactNode } from 'react';
+import { useId, type ReactNode } from 'react';
 import { Button } from './Button';
 import { Switch } from './Switch';
 
@@ -31,7 +31,9 @@ interface AgentCardProps {
   action?: ReactNode;
   /** Line 2, muted: image, ports. Falsy entries are skipped. */
   meta?: ReactNode[];
-  /** Line 3: the model and its chips. */
+  /** Read-only activity on its own line, with an optional tooltip on the selection button. */
+  live?: { content: ReactNode; title?: string; stale?: boolean };
+  /** The model and its chips. */
   model?: ReactNode;
   /** Status chips (operation, channel, browsers waiting): one wrapping row. */
   chips?: ReactNode;
@@ -42,8 +44,8 @@ interface AgentCardProps {
 }
 
 /**
- * AgentCard: one agent in the Agents list. Three lines: status switch + name + action,
- * muted meta, model. Status chips wrap in one row below.
+ * AgentCard: one agent in the Agents list. Status switch + name + action, then muted
+ * meta, optional live activity, and model. Status chips wrap in one row below.
  *
  * The card is not a button around other buttons (invalid HTML): a transparent
  * button covers the whole card and selects it, and the switch and the action sit
@@ -63,11 +65,13 @@ export function AgentCard({
   onToggle,
   action,
   meta,
+  live,
   model,
   chips,
   selected = false,
   onSelect,
 }: AgentCardProps) {
+  const liveId = useId();
   const metaItems = (meta ?? []).filter((m) => m !== null && m !== undefined && m !== false && m !== '');
   return (
     <div className={`agent-card${selected ? ' agent-card--selected' : ''}`}>
@@ -77,6 +81,8 @@ export function AgentCard({
         onClick={onSelect}
         aria-label={`Open ${name}`}
         aria-current={selected || undefined}
+        aria-describedby={live ? liveId : undefined}
+        title={live?.title}
       />
       <div className="agent-card__row">
         <span className="agent-card__control">
@@ -116,6 +122,11 @@ export function AgentCard({
         <div className="agent-card__meta">
           {template && <span className="agent-card__template">{template}</span>}
           {metaItems.map((m, i) => <span key={i} className="agent-card__meta-item">{m}</span>)}
+        </div>
+      )}
+      {live && (
+        <div className={`agent-card__live${live.stale ? ' agent-card__live--stale' : ''}`} id={liveId}>
+          {live.content}
         </div>
       )}
       {model && <div className="agent-card__model">{model}</div>}
