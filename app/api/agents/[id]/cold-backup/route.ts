@@ -49,7 +49,12 @@ export async function DELETE(request: NextRequest, ctx: Ctx): Promise<NextRespon
   const denied = await requireAuthJWT(request); if (denied) return denied as NextResponse;
   const id = await agentId(ctx);
   if (id instanceof NextResponse) return id;
-  const cancelled = await cancelColdBackup(id);
+  let cancelled: boolean;
+  try {
+    cancelled = await cancelColdBackup(id);
+  } catch (e) {
+    return NextResponse.json({ error: `Could not cancel the backup: ${(e as Error).message}` }, { status: 502 });
+  }
   return cancelled
     ? NextResponse.json({ cancelled: true })
     : NextResponse.json({ error: 'No backup of this agent is running' }, { status: 409 });

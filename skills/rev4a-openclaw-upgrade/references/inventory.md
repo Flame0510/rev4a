@@ -395,7 +395,7 @@ Rev4a's Gateway CLI calls use `gatewayCliArgv` or `gatewayShellScript` (`lib/gat
 | 3 restarts | `lib/agent-update-resolution.ts:44-45` | Crash-loop detection |
 | 5 min | `lib/agent-update.ts:390` | Rollback readiness |
 | 60 min | `lib/agent-update.ts:389` | Restore |
-| 30 min | `lib/agent-update.ts:54`; `lib/agent-recreate.ts:34` | Cold backup wait |
+| 10 min without progress (30 min while measuring), 6 h ceiling | `lib/cold-backup.ts` `waitForColdBackup`; callers `lib/agent-update.ts`, `lib/agent-recreate.ts` | Cold backup wait (BUG-74) |
 | 5 min | `lib/agent-update-resolution.ts:249` | Resolution re-check |
 | 30 s | `lib/agent-images.ts:175` | `openclaw --version` for unlabelled images |
 | 5 min | `lib/agent-images.ts:150` | Unknown-version cache |

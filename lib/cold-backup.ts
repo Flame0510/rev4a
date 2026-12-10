@@ -23,7 +23,7 @@ import { isValidAgentId } from '@/lib/container';
 import { runDocker } from '@/lib/agent-images';
 import { BACKUPS_DIR, ensureBackupsDir } from '@/lib/rev4a-paths';
 import { BACKUP_VOLUME, removeDirFile } from '@/lib/backups';
-import { helperOwnerEnv } from '@/lib/backups-volume';
+import { helperOwnerEnv, isDockerNotFound } from '@/lib/backups-volume';
 import { HELPER_PREFIX, LABEL_AGENT, LABEL_KIND } from '@/lib/backup-helper';
 
 const execFileAsync = promisify(execFile);
@@ -37,6 +37,8 @@ const LABEL_STARTED = 'rev4a.backup.started-at';
 const TAR_RECORD_BYTES = 10_240;
 const CHECKPOINT_RECORDS = 2_000;
 const WATCH_MS = 3_000;
+const HELPER_INSPECT_MS = 5_000;
+const CANCEL_TIMEOUT_MS = 60_000;
 
 export type ColdBackupKind = 'manual' | 'preupdate' | 'prerecreate';
 
@@ -51,6 +53,7 @@ export interface ColdBackupState {
   totalBytes: number | null;
   /** Uncompressed bytes archived so far. */
   doneBytes: number | null;
+  phase?: 'archiving' | 'verifying';
   percent: number | null;
   /** Archive size once complete. */
   archiveBytes: number | null;
@@ -80,7 +83,8 @@ const SCRIPT = [
   'NEED=$(( ${TOTAL:-0} * 6 / 10 ))',
   'if [ "$AVAIL" -lt "$NEED" ]; then echo "REV4A error not enough space in the backups folder: about $NEED bytes needed, $AVAIL free"; exit 3; fi',
   `if ! tar -czf "$P" --exclude=.npm/_cacache --checkpoint=${CHECKPOINT_RECORDS} --checkpoint-action=echo='REV4A progress %u' -C /source . ; then rm -f "$P"; echo "REV4A error tar failed"; exit 4; fi`,
-  'if ! tar -tzf "$P" > /tmp/rev4a-list || ! grep -qx "./.openclaw/openclaw.json" /tmp/rev4a-list; then rm -f "$P"; echo "REV4A error verification failed: the archive does not read back or holds no .openclaw/openclaw.json"; exit 5; fi',
+  'echo "REV4A verifying"',
+  `if ! tar -tzf "$P" --checkpoint=${CHECKPOINT_RECORDS} --checkpoint-action=echo='REV4A verify %u' > /tmp/rev4a-list || ! grep -qx "./.openclaw/openclaw.json" /tmp/rev4a-list; then rm -f "$P"; echo "REV4A error verification failed: the archive does not read back or holds no .openclaw/openclaw.json"; exit 5; fi`,
   // The helper runs as root: give the archive to Rev4a's own user (OWNER=uid:gid) so Rev4a can list and
   // delete it with plain file calls, and keep it private (600).
   'mv "$P" "/backup/$FILE"',
@@ -90,29 +94,35 @@ const SCRIPT = [
 ].join('\n');
 
 interface HelperInspect {
-  Id?: string;
+  Id: string;
   State?: { Running?: boolean; ExitCode?: number; StartedAt?: string; FinishedAt?: string };
-  Config?: { Labels?: Record<string, string> };
+  Config?: { Cmd?: string[]; Labels?: Record<string, string> };
 }
 
-async function inspectHelper(agentId: string): Promise<HelperInspect | null> {
+async function inspectBackupContainer(nameOrId: string, timeoutMs = HELPER_INSPECT_MS): Promise<HelperInspect | null> {
   try {
-    const info = await dockerFetch<HelperInspect>('GET', `/containers/${helperName(agentId)}/json`);
-    return typeof info?.Id === 'string' ? info : null;
-  } catch {
-    return null;
+    const info = await dockerFetch<HelperInspect>('GET', `/containers/${encodeURIComponent(nameOrId)}/json`, timeoutMs, AbortSignal.timeout(timeoutMs));
+    if (!info?.Id || typeof info.State?.Running !== 'boolean') throw new Error('Docker did not return the backup helper state');
+    return info;
+  } catch (e) {
+    if (isDockerNotFound(e)) return null;
+    throw e;
   }
 }
 
+function inspectHelper(agentId: string): Promise<HelperInspect | null> {
+  return inspectBackupContainer(helperName(agentId)).catch(() => null);
+}
+
 /** Whether a cold backup of this agent is running (its helper exists). */
-export async function isColdBackupRunning(agentId: string): Promise<boolean> {
-  const helper = await inspectHelper(agentId);
+export async function isColdBackupRunning(agentId: string, requireConfirmation = false): Promise<boolean> {
+  const helper = await (requireConfirmation ? inspectBackupContainer(helperName(agentId)) : inspectHelper(agentId));
   return !!helper?.State?.Running;
 }
 
-async function helperLog(agentId: string): Promise<string> {
+async function helperLog(helperId: string): Promise<string> {
   try {
-    const { stdout, stderr } = await execFileAsync('docker', ['logs', '--tail', '400', helperName(agentId)], {
+    const { stdout, stderr } = await execFileAsync('docker', ['logs', '--tail', '400', helperId], {
       encoding: 'utf-8',
       timeout: 15_000,
       maxBuffer: 4 * 1024 * 1024,
@@ -126,6 +136,8 @@ async function helperLog(agentId: string): Promise<string> {
 function parseLog(log: string) {
   let totalBytes: number | null = null;
   let doneBytes: number | null = null;
+  let verifyCheckpoint: number | null = null;
+  let phase: ColdBackupState['phase'];
   let archiveBytes: number | null = null;
   let error: string | null = null;
   for (const raw of log.split('\n')) {
@@ -133,18 +145,24 @@ function parseLog(log: string) {
     if (at === -1) continue;
     const [kind, ...rest] = raw.slice(at + 6).trim().split(' ');
     const value = rest.join(' ');
-    if (kind === 'total') totalBytes = Number(value) || null;
-    else if (kind === 'progress') doneBytes = (Number(value) || 0) * TAR_RECORD_BYTES;
-    else if (kind === 'done') archiveBytes = Number(value) || null;
+    if (kind === 'total') {
+      totalBytes = Number(value) || null;
+      phase ??= 'archiving';
+    } else if (kind === 'progress') {
+      doneBytes = (Number(value) || 0) * TAR_RECORD_BYTES;
+      phase ??= 'archiving';
+    } else if (kind === 'verifying' || kind === 'verify') {
+      phase = 'verifying';
+      if (kind === 'verify') verifyCheckpoint = Number(value) || null;
+    } else if (kind === 'done') archiveBytes = Number(value) || null;
     else if (kind === 'error') error = value;
   }
   const percent = totalBytes && doneBytes !== null ? Math.min(99, Math.round((doneBytes / totalBytes) * 100)) : null;
-  return { totalBytes, doneBytes, archiveBytes, error, percent };
+  return { totalBytes, doneBytes, verifyCheckpoint, phase, archiveBytes, error, percent };
 }
 
-function stateFrom(agentId: string, helper: HelperInspect, log: string, status: ColdBackupState['status']): ColdBackupState {
+function stateFrom(agentId: string, helper: HelperInspect, parsed: ReturnType<typeof parseLog>, status: ColdBackupState['status']): ColdBackupState {
   const labels = helper.Config?.Labels ?? {};
-  const parsed = parseLog(log);
   const finished = helper.State?.FinishedAt && !helper.State.FinishedAt.startsWith('0001') ? Date.parse(helper.State.FinishedAt) : null;
   return {
     agentId,
@@ -155,6 +173,7 @@ function stateFrom(agentId: string, helper: HelperInspect, log: string, status: 
     finishedAtMs: status === 'running' ? null : finished,
     totalBytes: parsed.totalBytes,
     doneBytes: parsed.doneBytes,
+    phase: parsed.phase,
     percent: status === 'succeeded' ? 100 : parsed.percent,
     archiveBytes: parsed.archiveBytes,
     error: status === 'failed' ? parsed.error ?? `backup helper exited with code ${helper.State?.ExitCode ?? '?'}` : null,
@@ -165,6 +184,7 @@ function stateFrom(agentId: string, helper: HelperInspect, log: string, status: 
 const finished = new Map<string, ColdBackupState>();
 /** Finishing in flight, so concurrent status reads finish a job once. */
 const finishing = new Map<string, Promise<ColdBackupState>>();
+const cancelling = new Map<string, Promise<boolean>>();
 const watching = new Set<string>();
 
 async function startAgentIfItWasRunning(labels: Record<string, string>, agentId: string): Promise<void> {
@@ -181,7 +201,7 @@ async function removePartial(file: string): Promise<void> {
   await runDocker(
     ['run', '--rm', '-v', `${BACKUPS_DIR}:/backup`, '-e', `FILE=${file}`, 'alpine', 'sh', '-c', 'rm -f "/backup/$FILE.partial"'],
     { timeoutMs: 60_000 },
-  ).catch(() => {});
+  );
 }
 
 /** Finish an exited job: record its result, start the agent if it was running, remove the helper. */
@@ -189,13 +209,13 @@ async function finishJob(agentId: string, helper: HelperInspect): Promise<ColdBa
   const inFlight = finishing.get(agentId);
   if (inFlight) return inFlight;
   const job = (async () => {
-    const log = await helperLog(agentId);
+    const log = await helperLog(helper.Id);
     const ok = helper.State?.ExitCode === 0 && /REV4A done \d+/.test(log);
-    const state = stateFrom(agentId, helper, log, ok ? 'succeeded' : 'failed');
+    const state = stateFrom(agentId, helper, parseLog(log), ok ? 'succeeded' : 'failed');
     const labels = helper.Config?.Labels ?? {};
-    if (!ok) await removePartial(state.file);
+    if (!ok) await removePartial(state.file).catch((e) => console.warn(`[cold-backup] ${agentId}: could not remove the partial archive: ${e.message}`));
     await startAgentIfItWasRunning(labels, agentId);
-    await runDocker(['rm', '-f', helperName(agentId)], { timeoutMs: 30_000 }).catch(() => {});
+    await runDocker(['rm', '-f', helper.Id], { timeoutMs: 30_000 }).catch(() => {});
     finished.set(agentId, state);
     return state;
   })();
@@ -209,10 +229,28 @@ async function finishJob(agentId: string, helper: HelperInspect): Promise<ColdBa
 
 /** Current or last cold backup of an agent; finishes the job when its helper has exited. */
 export async function coldBackupStatus(agentId: string): Promise<ColdBackupState | null> {
-  const helper = await inspectHelper(agentId);
-  if (!helper) return finishing.get(agentId) ?? finished.get(agentId) ?? null;
-  if (helper.State?.Running) return stateFrom(agentId, helper, await helperLog(agentId), 'running');
-  return finishJob(agentId, helper);
+  return (await observeColdBackup(agentId)).state;
+}
+
+/** Old helpers have a silent read-back phase. Their script is fixed when Docker creates them. */
+function reportsVerification(helper: HelperInspect): boolean {
+  return helper.Config?.Cmd?.some((arg) => arg.includes('REV4A verifying')) ?? false;
+}
+
+async function observeColdBackup(agentId: string, requireConfirmation = false) {
+  const helper = await (requireConfirmation ? inspectBackupContainer(helperName(agentId)) : inspectHelper(agentId));
+  const cancellation = cancelling.get(agentId);
+  if (cancellation) {
+    // Keep polling if cancellation fails and the helper still exists.
+    try { if (await cancellation) return { state: finished.get(agentId) ?? null }; } catch { /* read the helper below */ }
+  }
+  if (!helper) return { state: await (finishing.get(agentId) ?? finished.get(agentId) ?? null) };
+  if (!helper.State?.Running) return { state: await finishJob(agentId, helper) };
+  const progress = parseLog(await helperLog(helper.Id));
+  return {
+    state: stateFrom(agentId, helper, progress, 'running'), verifyCheckpoint: progress.verifyCheckpoint,
+    reportsVerification: reportsVerification(helper), helperId: helper.Id,
+  };
 }
 
 /** Polls a running job until it finishes, so the agent restarts even when nobody reads its status. */
@@ -340,33 +378,106 @@ export async function startColdBackup(
   return { file };
 }
 
-/** Cancel a running backup: the partial archive is removed and the agent restarted if it was running. */
-export async function cancelColdBackup(agentId: string): Promise<boolean> {
-  const helper = await inspectHelper(agentId);
-  if (!helper?.State?.Running) return false;
-  const labels = helper.Config?.Labels ?? {};
-  await runDocker(['rm', '-f', helperName(agentId)], { timeoutMs: 30_000 }).catch(() => {});
-  await removePartial(labels[LABEL_FILE] ?? '');
-  await startAgentIfItWasRunning(labels, agentId);
-  finished.set(agentId, { ...stateFrom(agentId, helper, '', 'failed'), error: 'cancelled', finishedAtMs: Date.now() });
-  return true;
+async function waitForHelperRemoval(helperId: string, deadline: number): Promise<void> {
+  for (;;) {
+    const remaining = Math.floor(deadline - performance.now());
+    if (remaining <= 0) throw new Error('Docker did not confirm removal of the cold backup helper within 60 seconds');
+    const current = await inspectBackupContainer(helperId, Math.min(HELPER_INSPECT_MS, remaining)).catch(() => undefined);
+    if (current === null) return;
+    await new Promise((resolve) => setTimeout(resolve, Math.min(1_000, Math.max(0, deadline - performance.now()))));
+  }
 }
+
+/** Cancel a running backup: the partial archive is removed and the agent restarted if it was running. */
+export async function cancelColdBackup(agentId: string, expectedHelperId?: string): Promise<boolean> {
+  const inFlight = cancelling.get(agentId);
+  if (inFlight) return inFlight;
+  const job = (async () => {
+    const deadline = performance.now() + CANCEL_TIMEOUT_MS;
+    const helper = await inspectBackupContainer(helperName(agentId));
+    if (!helper || (expectedHelperId && helper.Id !== expectedHelperId)) return false;
+    if (!helper.State?.Running) {
+      await finishJob(agentId, helper);
+      await waitForHelperRemoval(helper.Id, deadline);
+      return false;
+    }
+
+    try {
+      await runDocker(['rm', '-f', helper.Id], { timeoutMs: 30_000 });
+    } catch {
+      // Docker may have accepted the removal even if the CLI timed out. Only
+      // a successful removal or a confirmed 404 permits the agent to start.
+      await waitForHelperRemoval(helper.Id, deadline);
+    }
+
+    const labels = helper.Config?.Labels ?? {};
+    // The helper is confirmed gone: a leftover .partial is harmless to the agent, so a failed
+    // removal is logged and never keeps the agent down.
+    try {
+      await removePartial(labels[LABEL_FILE] ?? '');
+    } catch (e) {
+      console.warn(`[cold-backup] ${agentId}: could not remove the partial archive ${labels[LABEL_FILE] ?? ''}.partial: ${(e as Error).message}`);
+    }
+    await startAgentIfItWasRunning(labels, agentId);
+    finished.set(agentId, { ...stateFrom(agentId, helper, parseLog(''), 'failed'), error: 'cancelled', finishedAtMs: Date.now() });
+    return true;
+  })();
+  cancelling.set(agentId, job);
+  try {
+    return await job;
+  } finally {
+    cancelling.delete(agentId);
+  }
+}
+
+/** Stall window while the helper is still measuring the volume (no checkpoint output yet). */
+const MEASURING_STALL_MS = 30 * 60_000;
 
 /** Wait for a job to finish, reporting progress. Resolves with the final state. */
 export async function waitForColdBackup(
   agentId: string,
-  opts: { onProgress?: (state: ColdBackupState) => void; pollMs?: number; timeoutMs?: number } = {},
+  opts: { onProgress?: (state: ColdBackupState) => void; pollMs?: number; timeoutMs?: number; stallMs?: number } = {},
 ): Promise<ColdBackupState> {
-  const deadline = opts.timeoutMs ? Date.now() + opts.timeoutMs : null;
+  const started = performance.now();
+  let lastProgressAt = started;
+  let marker = { doneBytes: 0, verifyCheckpoint: 0, phase: undefined as ColdBackupState['phase'], totalBytes: null as number | null };
+  let legacyHelper = false;
   for (;;) {
-    const state = await coldBackupStatus(agentId);
-    if (!state) throw new Error('The backup job disappeared');
-    if (state.status !== 'running') return state;
-    opts.onProgress?.(state);
-    if (deadline && Date.now() >= deadline) {
-      // The helper is stuck: say so instead of hanging the caller (and the agent's
-      // busy lock) forever. The job is left alone — an operator can cancel it.
-      throw new Error(`The cold backup did not finish within ${Math.round(opts.timeoutMs! / 60_000)} minutes`);
+    // A transient Docker read failure provides no progress evidence. Retain the
+    // last observation and keep the deadlines running for lifecycle waits.
+    const observation = opts.stallMs ? await observeColdBackup(agentId, true).catch(() => undefined)
+      : await observeColdBackup(agentId);
+    const state = observation?.state;
+    if (observation && !state) throw new Error('The backup job disappeared');
+    if (state && state.status !== 'running') return state;
+    if (state) opts.onProgress?.(state);
+
+    const now = performance.now();
+    if (opts.timeoutMs && now - started >= opts.timeoutMs) {
+      const duration = opts.stallMs ? `${opts.timeoutMs / 3_600_000} hours` : `${Math.round(opts.timeoutMs / 60_000)} minutes`;
+      throw new Error(`The cold backup did not finish within ${duration}`);
+    }
+    if (observation?.reportsVerification !== undefined) legacyHelper = !observation.reportsVerification;
+    if (opts.stallMs && !legacyHelper) {
+      // A quiet du gets the initial window. Dropped logs and a rolling log tail
+      // must not erase a checkpoint or take the helper back to an earlier phase.
+      const next = {
+        doneBytes: Math.max(marker.doneBytes, state?.doneBytes ?? 0),
+        verifyCheckpoint: Math.max(marker.verifyCheckpoint, observation?.verifyCheckpoint ?? 0),
+        phase: marker.phase === 'verifying' ? marker.phase : state?.phase ?? marker.phase,
+        totalBytes: state?.totalBytes ?? marker.totalBytes,
+      };
+      if (next.doneBytes !== marker.doneBytes || next.verifyCheckpoint !== marker.verifyCheckpoint
+        || next.phase !== marker.phase || next.totalBytes !== marker.totalBytes) {
+        lastProgressAt = now;
+        marker = next;
+      }
+      // Measuring the volume (du) prints nothing until it ends: give it a longer window.
+      const measuring = marker.totalBytes === null && marker.doneBytes === 0 && marker.verifyCheckpoint === 0 && marker.phase === undefined;
+      const window = measuring ? Math.max(opts.stallMs, MEASURING_STALL_MS) : opts.stallMs;
+      if (now - lastProgressAt >= window) {
+        throw new Error(`The cold backup made no progress for ${window / 60_000} minutes`);
+      }
     }
     await new Promise((r) => setTimeout(r, opts.pollMs ?? 2_000));
   }
@@ -389,7 +500,24 @@ export async function listRunningColdBackups(): Promise<string[]> {
 /** At startup: finish helpers that exited while Rev4a was down, and watch the ones still running. */
 export async function reconcileColdBackups(): Promise<void> {
   for (const agentId of await listColdBackupHelpers()) {
-    const state = await coldBackupStatus(agentId).catch(() => null);
-    if (state?.status === 'running') watch(agentId);
+    const observation = await observeColdBackup(agentId).catch(() => null);
+    if (observation?.state?.status !== 'running') continue;
+    watch(agentId);
+    if (observation.reportsVerification === false && observation.state.kind !== 'manual' && observation.helperId) {
+      void cancelLegacyBackupOfRunningAgent(agentId, observation.helperId).catch((e) => {
+        console.warn(`[cold-backup] ${agentId}: could not reconcile the previous release's backup helper: ${e.message}`);
+      });
+    }
+  }
+}
+
+/** A previous release could restart the agent while its timed-out backup still read the volume. */
+async function cancelLegacyBackupOfRunningAgent(agentId: string, helperId: string): Promise<void> {
+  const name = await agentContainerName(agentId);
+  if (!name) return;
+  const agent = await dockerFetch<ContainerInspect>('GET', `/containers/${encodeURIComponent(name)}/json`, HELPER_INSPECT_MS, AbortSignal.timeout(HELPER_INSPECT_MS));
+  if (!agent?.State?.Running) return;
+  if (await cancelColdBackup(agentId, helperId)) {
+    console.warn(`[cold-backup] ${agentId}: cancelled a backup from the previous release because the agent had already restarted`);
   }
 }

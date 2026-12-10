@@ -33,8 +33,8 @@ import {
   runDocker,
 } from '@/lib/agent-images';
 import { backupMountSource, locateBackup } from '@/lib/backups-volume';
-import { coldBackupStatus, isColdBackupRunning, startColdBackup, waitForColdBackup } from '@/lib/cold-backup';
-import { inspectAgentContainer, recreateAgentContainer, startAndVerifyContainer, type AgentContainerInspect } from '@/lib/agent-recreate';
+import { cancelColdBackup, coldBackupStatus, isColdBackupRunning, startColdBackup, waitForColdBackup } from '@/lib/cold-backup';
+import { inspectAgentContainer, recreateAgentContainer, startAndVerifyContainerAfterBackup as startAndVerifyContainer, type AgentContainerInspect } from '@/lib/agent-recreate';
 import { applyRuntimeConfig } from '@/lib/agent-setup';
 import { probeGateway, waitForGatewayReady } from '@/lib/agent-readiness';
 import { patchRev4aProvider } from '@/app/api/gateway/sync';
@@ -55,8 +55,6 @@ import { acquireAgentResourcePreflight } from '@/lib/agent-resource-preflight';
 
 /** A migration runs `doctor --fix` before the Gateway starts; allow for large state. */
 const MIGRATION_READY_TIMEOUT_MS = 10 * 60 * 1000;
-/** A cold backup of a 13 GB volume takes ~8 minutes; anything past this is stuck. */
-const COLD_BACKUP_WAIT_TIMEOUT_MS = 30 * 60 * 1000;
 
 export class UpdateRefusedError extends Error {}
 
@@ -246,6 +244,7 @@ async function runUpdateStart(agentId: string, requestedVersion?: string): Promi
 
 async function runUpdate(id: number, agentId: string, name: string, fromVersion: string, toVersion: string): Promise<void> {
   let stopped = false;
+  let backupPending = false;
   try {
     // Docker can report running long before the Gateway accepts CLI calls. Keep the
     // row pending and leave the agent untouched until startup has finished.
@@ -266,8 +265,10 @@ async function runUpdate(id: number, agentId: string, name: string, fromVersion:
 
     const { file } = await startColdBackup(agentId, { kind: 'preupdate', label: fromVersion, leaveStopped: true });
     stopped = true;
+    backupPending = true;
     updateRow(id, { backup_file: file });
-    const backup = await waitForColdBackup(agentId, { timeoutMs: COLD_BACKUP_WAIT_TIMEOUT_MS });
+    const backup = await waitForColdBackup(agentId, { stallMs: 10 * 60_000, timeoutMs: 6 * 60 * 60_000 });
+    backupPending = false;
     if (backup.status !== 'succeeded') throw new Error(`The pre-update backup failed: ${backup.error ?? 'unknown error'}`);
 
     updateRow(id, { status: 'migrating' });
@@ -318,10 +319,14 @@ async function runUpdate(id: number, agentId: string, name: string, fromVersion:
       .then((removed) => { if (removed.length) console.log(`[agent:update] removed unused agent images: ${removed.join(', ')}`); })
       .catch((err: unknown) => console.warn('[agent:update] image cleanup failed:', (err as Error).message));
   } catch (e) {
-    // A failure before the recreate leaves the old container stopped by the backup:
-    // start it again, so a failed update never leaves the agent down. When it does not
-    // come back the failure text says so — a container that is "running" with no network
-    // is not an agent the operator can use.
+    if (backupPending) {
+      try { await cancelColdBackup(agentId); } catch (cancelError) {
+        updateRow(id, { status: 'failed', error: `${shortError(e)}; the agent was left stopped because backup cleanup failed: ${shortError(cancelError)}. When no backup of this agent is running any more (cancel it from the agent panel if it is), start the agent from its panel.` });
+        return;
+      }
+    }
+    // Recover the old container once the backup is safe to leave behind. Report
+    // a failed restart, including a container that starts without its network.
     if (stopped) {
       const container = await inspectAgentContainer(agentId).catch(() => null);
       const containerName = container?.Name?.replace(/^\//, '');
@@ -385,8 +390,12 @@ export async function recoverInterruptedUpdates(): Promise<number> {
         continue;
       }
     }
-    const started = await startAndVerifyContainer(agentId, name);
-    if (!started.ok) console.warn(`[agent:update] ${agentId} did not come back after an interrupted update: ${started.error}`);
+    const restart = startAndVerifyContainer(agentId, name).then((started) => {
+      if (!started.ok) console.warn(`[agent:update] ${agentId} did not come back after an interrupted update: ${started.error}`);
+    });
+    // An older helper may still be verifying for hours. Recovery must not delay startup.
+    if (status === 'backing_up') void restart.catch((e) => console.warn(`[agent:update] ${agentId}: ${shortError(e)}`));
+    else await restart;
   }
   return interrupted;
 }

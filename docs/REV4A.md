@@ -1,6 +1,6 @@
 # Rev4a — VPS Dashboard
 
-> **Last updated:** 2026-12-09
+> **Last updated:** 2026-12-10
 
 A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
@@ -12,6 +12,8 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 ---
 
 ## Unreleased
+
+- Updates and Recreates of large agents no longer fail when the pre-update backup takes longer than 30 minutes: Rev4a stops only when the backup makes no progress for 10 minutes (30 minutes while it measures the volume; 6 hours at most), and then stops the backup before starting the agent again.
 
 ## 1.42.0 — Public dev ports in Domain mode, safer Domain setup, ChatGPT Connect after a token rotation
 
