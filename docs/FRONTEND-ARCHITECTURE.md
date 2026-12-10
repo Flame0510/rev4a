@@ -1,6 +1,6 @@
 # Rev4a Frontend Architecture
 
-> **Last updated:** 2026-12-09
+> **Last updated:** 2026-12-10
 
 ## Layering
 
@@ -210,7 +210,7 @@ Rules:
 
 ## Agents list
 
-The page applies search, filters and ordering in `app/agents/PageClient.tsx` using `lib/agent-list-order.ts`. Filter counts cover the full fleet. The filter lives in browser storage under `rev4a.agents.filter`, and the search lasts for the current page visit. The list displays by name while its server preferences load from `GET /api/settings/agent-list`. A successful pin change from a row's pin button updates the groups (a failed one shows PIN NOT SAVED on that row), and the rows use the stable `agentId` as their React key across sorting and recreates.
+The page applies search, filters and ordering in `app/agents/PageClient.tsx` using `lib/agent-list-order.ts`. Filter counts cover the full fleet. **Needs attention** reads the model, browser-approval and Gateway summaries; until each of the three has answered once, an empty attention list says "Still checking which agents need attention…" instead of "No agents need attention". A failed first load of the saved order and pins shows its own message, cleared by the next successful save. The filter lives in browser storage under `rev4a.agents.filter`, and the search lasts for the current page visit. The list displays by name while its server preferences load from `GET /api/settings/agent-list`. A successful pin change from a row's pin button updates the groups (a failed one shows PIN NOT SAVED on that row), and the rows use the stable `agentId` as their React key across sorting and recreates.
 
 ## Workspace page
 

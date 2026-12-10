@@ -33,8 +33,8 @@ import {
   runDocker,
 } from '@/lib/agent-images';
 import { backupMountSource, locateBackup } from '@/lib/backups-volume';
-import { cancelColdBackup, coldBackupStatus, isColdBackupRunning, startColdBackup, waitForColdBackup } from '@/lib/cold-backup';
-import { inspectAgentContainer, recreateAgentContainer, startAndVerifyContainerAfterBackup as startAndVerifyContainer, type AgentContainerInspect } from '@/lib/agent-recreate';
+import { COLD_BACKUP_START_GUIDANCE, cancelColdBackup, coldBackupStatus, isColdBackupRunning, releaseColdBackup, startColdBackup, waitForColdBackup } from '@/lib/cold-backup';
+import { inspectAgentContainer, recreateAgentContainer, startAndVerifyContainer as restartPreviousContainer, startAndVerifyContainerAfterBackup as startAndVerifyContainer, type AgentContainerInspect } from '@/lib/agent-recreate';
 import { applyRuntimeConfig } from '@/lib/agent-setup';
 import { probeGateway, waitForGatewayReady } from '@/lib/agent-readiness';
 import { patchRev4aProvider } from '@/app/api/gateway/sync';
@@ -127,7 +127,7 @@ async function cronJobIdentities(container: string): Promise<CronJobIdentity[] |
 
 /** The agent container as Docker reports it; null when it is gone, a thrown error when it cannot be inspected. */
 async function containerState(agentId: string): Promise<ContainerState | null> {
-  const container = await inspectAgentContainer(agentId);
+  const container = await inspectAgentContainer(agentId, AbortSignal.timeout(10_000));
   if (!container) return null;
   const state = container.State;
   return { running: state?.Running === true, status: state?.Status ?? (state?.Running ? 'running' : 'exited'), restartCount: Number((container as { RestartCount?: number }).RestartCount ?? 0) || 0 };
@@ -203,7 +203,7 @@ export async function startAgentUpdate(agentId: string, requestedVersion?: strin
 }
 
 async function runUpdateStart(agentId: string, requestedVersion?: string): Promise<number> {
-  const container = await inspectAgentContainer(agentId);
+  const container = await inspectAgentContainer(agentId, AbortSignal.timeout(10_000));
   if (!container) throw new UpdateRefusedError(`No container found with AGENT_ID '${agentId}'`);
   if (!container.State?.Running) throw new UpdateRefusedError('Start the agent before updating it: its data is counted while it runs');
   const name = (container.Name ?? '').replace(/^\//, '');
@@ -245,11 +245,12 @@ async function runUpdateStart(agentId: string, requestedVersion?: string): Promi
 async function runUpdate(id: number, agentId: string, name: string, fromVersion: string, toVersion: string): Promise<void> {
   let stopped = false;
   let backupPending = false;
+  let helperId: string | undefined;
   try {
     // Docker can report running long before the Gateway accepts CLI calls. Keep the
     // row pending and leave the agent untouched until startup has finished.
     const ready = await waitForGatewayReady(name, 300_000);
-    if (!ready || !(await inspectAgentContainer(agentId))?.State?.Running) {
+    if (!ready || !(await inspectAgentContainer(agentId, AbortSignal.timeout(10_000)))?.State?.Running) {
       throw new Error("The agent's Gateway did not finish starting within 5 minutes; nothing was stopped or backed up. Wait until the agent is ready and try again.");
     }
     let jobs = await cronJobIdentities(name);
@@ -263,18 +264,22 @@ async function runUpdate(id: number, agentId: string, name: string, fromVersion:
     };
     updateRow(id, { baseline_json: JSON.stringify(baseline), status: 'backing_up' });
 
-    const { file } = await startColdBackup(agentId, { kind: 'preupdate', label: fromVersion, leaveStopped: true });
+    const started = await startColdBackup(agentId, { kind: 'preupdate', label: fromVersion, leaveStopped: true });
+    const { file } = started;
+    helperId = started.helperId;
     stopped = true;
     backupPending = true;
     updateRow(id, { backup_file: file });
-    const backup = await waitForColdBackup(agentId, { stallMs: 10 * 60_000, timeoutMs: 6 * 60 * 60_000 });
+    const backup = await waitForColdBackup(agentId, { expectedHelperId: helperId });
     backupPending = false;
     if (backup.status !== 'succeeded') throw new Error(`The pre-update backup failed: ${backup.error ?? 'unknown error'}`);
 
     updateRow(id, { status: 'migrating' });
-    const container = await inspectAgentContainer(agentId);
+    const container = await inspectAgentContainer(agentId, AbortSignal.timeout(10_000));
     if (!container) throw new Error('The agent container disappeared during the update');
-    await recreateAgentContainer(agentId, container, localImageRef(toVersion));
+    if (await isColdBackupRunning(agentId, helperId, 'retry')) throw new Error('Could not confirm the backup helper is gone before updating the agent');
+    await recreateAgentContainer(agentId, container, localImageRef(toVersion), { backupHelperId: helperId });
+    if (helperId) releaseColdBackup(agentId, helperId);
     stopped = false;
 
     // A slow start (a large migration) is not a failure: after the first window Rev4a keeps
@@ -320,7 +325,7 @@ async function runUpdate(id: number, agentId: string, name: string, fromVersion:
       .catch((err: unknown) => console.warn('[agent:update] image cleanup failed:', (err as Error).message));
   } catch (e) {
     if (backupPending) {
-      try { await cancelColdBackup(agentId); } catch (cancelError) {
+      try { await cancelColdBackup(agentId, helperId); } catch (cancelError) {
         updateRow(id, { status: 'failed', error: `${shortError(e)}; the agent was left stopped because backup cleanup failed: ${shortError(cancelError)}. When no backup of this agent is running any more (cancel it from the agent panel if it is), start the agent from its panel.` });
         return;
       }
@@ -328,19 +333,26 @@ async function runUpdate(id: number, agentId: string, name: string, fromVersion:
     // Recover the old container once the backup is safe to leave behind. Report
     // a failed restart, including a container that starts without its network.
     if (stopped) {
-      const container = await inspectAgentContainer(agentId).catch(() => null);
+      const container = await inspectAgentContainer(agentId, AbortSignal.timeout(10_000)).catch(() => null);
       const containerName = container?.Name?.replace(/^\//, '');
-      if (containerName && !container?.State?.Running) {
-        const started = await startAndVerifyContainer(agentId, containerName);
+      if (!containerName || containerName !== name || await isColdBackupRunning(agentId, helperId)) {
+        updateRow(id, { status: 'failed', error: `${shortError(e)}. Could not confirm a safe restart of the previous container. ${COLD_BACKUP_START_GUIDANCE}` });
+        return;
+      }
+      if (!container?.State?.Running) {
+        const started = await restartPreviousContainer(agentId, containerName, true);
         if (!started.ok) {
-          const note = `the previous container did not come back: ${started.error}`;
+          const note = `the previous container did not come back: ${started.error}. ${COLD_BACKUP_START_GUIDANCE}`;
           const message = shortError(e);
           updateRow(id, { status: 'failed', error: `${message}; ${note}` });
           return;
         }
       }
     }
+    if (helperId) releaseColdBackup(agentId, helperId);
     updateRow(id, { status: 'failed', error: shortError(e) });
+  } finally {
+    if (helperId) releaseColdBackup(agentId, helperId, true);
   }
 }
 
@@ -372,31 +384,34 @@ function shortError(e: unknown): string {
  */
 export async function recoverInterruptedUpdates(): Promise<number> {
   const rows = activeUpdateRows();
+  const jobs = new Map(rows.map(({ id, agentId }) => [id, latestUpdate(agentId)]));
   // Always clear stale repair reservations, even without an interrupted update.
   // A repair never owns container power state and must not add restart candidates.
   const interrupted = markInterruptedUpdates();
-  for (const { id, agentId, status, fromVersion } of rows) {
-    const container = await inspectAgentContainer(agentId).catch(() => null);
+  await Promise.all(rows.map(async ({ id, agentId, status, fromVersion }) => {
+    const container = await inspectAgentContainer(agentId, 'startup-recovery').catch((error) => {
+      console.warn(`[agent:update] ${agentId}: could not inspect the previous container for recovery: ${shortError(error)}. ${COLD_BACKUP_START_GUIDANCE}`);
+      return null;
+    });
     const name = container?.Name?.replace(/^\//, '');
-    if (!container || !name || container.State?.Running) continue;
+    if (!container || !name || container.State?.Running) return;
     if (status === 'rolling_back') {
-      // Bounded as a whole (the image listing and any per-image inspection): startup must
-      // never hang here. Unknown counts as "not the previous version": the agent stays stopped.
+      // Bounded as a whole. Unknown counts as a version mismatch.
       const lookup = listLocalAgentImages({ timeoutMs: 5_000 })
         .then((images) => containerOpenClawVersion({ id: container.Id, name, imageId: container.Image ?? '', running: false }, images));
       if (!(await rollbackVersionMatches(fromVersion, lookup))) {
-        // The row keeps the standard interrupted-rollback text the panel recognises (Roll back is offered).
         console.warn(`[agent:update] ${agentId}: a rollback (row ${id}) was interrupted by a Rev4a restart; the agent stays stopped instead of starting another OpenClaw version on the restored data. Use Roll back in its OPENCLAW VERSION section if it is offered (it needs the pre-update backup and its previous version).`);
-        continue;
+        return;
       }
     }
-    const restart = startAndVerifyContainer(agentId, name).then((started) => {
-      if (!started.ok) console.warn(`[agent:update] ${agentId} did not come back after an interrupted update: ${started.error}`);
+    const job = status === 'backing_up' ? jobs.get(id) : undefined;
+    const restart = startAndVerifyContainer(agentId, name, job?.backup_file ?? null,
+      job ? { kind: 'preupdate', startedAtMs: job.started_at } : undefined).then((started) => {
+      if (!started.ok) console.warn(`[agent:update] ${agentId} did not come back after an interrupted update: ${started.error}. ${COLD_BACKUP_START_GUIDANCE}`);
     });
-    // An older helper may still be verifying for hours. Recovery must not delay startup.
     if (status === 'backing_up') void restart.catch((e) => console.warn(`[agent:update] ${agentId}: ${shortError(e)}`));
     else await restart;
-  }
+  }));
   return interrupted;
 }
 
@@ -507,7 +522,7 @@ async function runRollbackStart(agentId: string): Promise<number> {
   }
   if (!exists) throw new UpdateRefusedError(`The pre-update backup ${row.backup_file} no longer exists`);
   forgetBackupAvailability(agentId);
-  const container = await inspectAgentContainer(agentId);
+  const container = await inspectAgentContainer(agentId, AbortSignal.timeout(10_000));
   if (!container) throw new UpdateRefusedError(`No container found with AGENT_ID '${agentId}'`);
 
   // A rollback clears any earlier resolution: if it is cut off, the row is red again with Roll back.
@@ -815,7 +830,7 @@ export async function agentUpdateView(agentId: string): Promise<AgentUpdateView 
   const backupAvailable = row.backup_file && (offersRollback(panel, active) || offersRollbackAnyway(panel, active))
     ? await backupAvailability(agentId, row.backup_file)
     : null;
-  if (row.status === 'backing_up') backupPercent = (await coldBackupStatus(agentId))?.percent ?? null;
+  if (row.status === 'backing_up') backupPercent = (await coldBackupStatus(agentId).catch(() => null))?.percent ?? null;
   return {
     id: row.id,
     agentId: row.agent_id,

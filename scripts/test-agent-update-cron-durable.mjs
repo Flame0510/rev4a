@@ -30,7 +30,7 @@ const updates = load('lib/agent-update-state.ts', {
   '@/lib/agent-update-resolution': {}, '@/lib/agent-update-cron': {},
 });
 busy = load('lib/agent-busy.ts', {
- '@/lib/cold-backup': { isColdBackupRunning: async id => coldBackups.has(id) },
+ '@/lib/cold-backup': { isColdBackupClaimed: () => false, isColdBackupRunning: async id => coldBackups.has(id) },
  '@/lib/agent-update-state': updates,
  '@/lib/agent-recreate-state': { isRecreateActive: () => false },
  '@/lib/agent-restore-state': { isRestoreActive: () => false },

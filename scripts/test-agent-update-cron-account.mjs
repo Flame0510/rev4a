@@ -89,7 +89,8 @@ await test('actual Update records account-adoption failure as a successful updat
   const run=ast.statements.find(n=>ts.isFunctionDeclaration(n)&&n.name?.text==='runUpdate');
   const compiled=ts.transpileModule(run.getText(ast)+';this.runUpdate=runUpdate;', {compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText;
   const writes=[];let verified=false;let attempts=0;
-  const context={console,cronJobIdentities:async()=>[],cronNames:()=>[],countTranscripts:async()=>({}),updateRow:(_id,v)=>writes.push(v),startColdBackup:async()=>({file:'backup'}),waitForColdBackup:async()=>({status:'succeeded'}),
+  const context={console,AbortSignal,cronJobIdentities:async()=>[],cronNames:()=>[],countTranscripts:async()=>({}),updateRow:(_id,v)=>writes.push(v),startColdBackup:async()=>({file:'backup'}),waitForColdBackup:async()=>({status:'succeeded'}),
+    isColdBackupRunning:async()=>false,
     COLD_BACKUP_WAIT_TIMEOUT_MS:1,MIGRATION_READY_TIMEOUT_MS:1,DEFAULT_FINISH_TIMINGS:{},waitForGatewayReady:async()=>true,inspectAgentContainer:async()=>({State:{Running:true}}),localImageRef:v=>v,recreateAgentContainer:async()=>{},
     finishAfterRecreate:async ports=>{await ports.verify();verified=true;},verifyNow:async()=>({verification:{ok:true}}),verifyJsonForStore:()=>null,
     adoptCronInferenceAccount:async(...args)=>{assert.equal(args[3],1);assert.equal(verified,true);attempts++;throw Error('controlled failure');},pruneAgentImages:async()=>[],shortError:e=>e.message};
@@ -154,6 +155,7 @@ async function startupFixture({ startingProbes = 0, cronReplies = ['[]'], stopAt
     updateRow: (_id, values) => Object.assign(row, values),
     startColdBackup: async () => { events.push('backup', 'stop'); return { file: 'backup' }; },
     waitForColdBackup: async () => ({ status: 'succeeded' }),
+    AbortSignal, isColdBackupRunning: async () => false,
     COLD_BACKUP_WAIT_TIMEOUT_MS: 1, MIGRATION_READY_TIMEOUT_MS: 1, DEFAULT_FINISH_TIMINGS: {},
     localImageRef: v => v, recreateAgentContainer: async () => { events.push('recreate'); },
     finishAfterRecreate: async ports => { await ports.onVerifying(); await ports.verify(); },

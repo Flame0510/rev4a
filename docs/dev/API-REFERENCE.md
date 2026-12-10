@@ -1549,7 +1549,7 @@ folder by the server; a file `fs` may not delete falls back to one helper contai
 Cold backup of the agent's volume (`lib/cold-backup.ts`). Returns `202` once the job
 has started; the work continues in a helper container, `rev4a-backup-<id>`.
 
-1. The agent is stopped (`docker stop -t 30`, 45 s CLI deadline, kill as a fallback)
+1. Rev4a creates the helper without starting it. The agent is then stopped (`docker stop -t 30`, 45 s CLI deadline, kill as a fallback)
    if it runs. This policy is unchanged for manual and pre-operation cold backups.
 2. The helper, started from the agent's own image, measures the volume (`du`),
    refuses when the backups folder has less free space than about 60% of it, and writes
@@ -1559,20 +1559,22 @@ has started; the work continues in a helper container, `rev4a-backup-<id>`.
    find `.openclaw/openclaw.json` before the helper renames it to `.tar.gz`.
 4. The agent is started again if it was running.
 
-The job's state is the helper container and its labels, so it survives a Rev4a
-restart: at startup, `reconcileColdBackups()` finishes helpers that exited and keeps
-watching the rest.
+The helper labels record the agent's previous power state and whether a lifecycle job
+owns the handoff. Startup checks surviving helpers and pending agent restarts in the
+background.
 
-While it runs, `POST restore`, `POST recreate`, `POST lifecycle`,
+While a backup runs or cleanup is pending, or Docker cannot confirm the helper state,
+`POST restore`, `POST recreate`, `POST lifecycle`,
 `PATCH` and `DELETE /api/agents/[id]` answer `409`, and the provider sync skips the
 agent, reporting it in `sync.failed`.
 
 **Auth:** browser cookie or bearer token
 
-**Response (202):** `{ "started": true, "file": "agent-agent_9253eee3-cold-2026-09-16_000607123.tar.gz" }`
+**Response (202):** `{ "started": true, "helperId": "<Docker container ID>", "file": "agent-agent_9253eee3-cold-2026-09-16_000607123.tar.gz" }`
 
 **Errors:** `404` no container or no volume; `409` a backup of this agent is already
-running; `500` the helper could not start (the agent is started again if it was running).
+running or its state could not be confirmed. `500` the helper could not start. If
+cleanup or the agent restart could not be confirmed, the error gives recovery steps.
 
 ### `GET /api/agents/[id]/cold-backup`
 The running or last job; `{ "backup": null }` when there is none since Rev4a started.
@@ -1581,6 +1583,7 @@ The running or last job; `{ "backup": null }` when there is none since Rev4a sta
 {
   "backup": {
     "agentId": "agent_9253eee3", "status": "running", "kind": "manual",
+    "helperId": "<Docker container ID>",
     "file": "agent-agent_9253eee3-cold-2026-09-16_000607123.tar.gz",
     "startedAtMs": 1789524367123, "finishedAtMs": null,
     "totalBytes": 2023456789, "doneBytes": 812400000, "percent": 40, "phase": "archiving",
@@ -1591,13 +1594,22 @@ The running or last job; `{ "backup": null }` when there is none since Rev4a sta
 
 `status` is `running`, `succeeded` or `failed`; `error` is `cancelled` for a cancelled job.
 `phase` is `archiving` or `verifying` when reported by the helper and may be absent.
+Returns `502` when Docker cannot confirm the backup status or finish cleanup.
+The Backup panel retries this read at its two-second polling interval even if the first request fails.
 
 ### `DELETE /api/agents/[id]/cold-backup`
 Cancel the running job: the helper is removed, the partial archive deleted (a failed
-deletion is logged) and the agent started again if it was running. A failed or cancelled
-job leaves no finished archive. `409` when nothing is running. If Docker cannot confirm the
-helper's removal, the answer is `502` `{ "error": "Could not cancel the backup: …" }` and Rev4a
-leaves the agent stopped.
+deletion is logged) and the agent started again if it was running. If Cancel arrives after
+the rename, Rev4a keeps the finished archive. Returns `409` when nothing is running or
+the selected backup already finished. Returns `502` with an error when cleanup or the
+restart fails to complete within its deadline. If Docker cannot confirm helper removal,
+Rev4a leaves the agent stopped. Once Docker answers, check Agents > Backups, cancel
+any remaining backup and start the agent from its panel.
+
+Pass `?helperId=<Docker container ID>` from GET or POST to cancel the selected helper.
+If a different helper has taken its place, the API leaves it alone and returns `409`
+with “The backup changed; reload the page”. Clients omitting `helperId` cancel the
+currently observed helper.
 
 ---
 
@@ -1610,7 +1622,10 @@ Authentication: browser cookie or bearer token.
 2. Pin the source privately on the backups filesystem and validate archive, config, core SQLite/WAL integrity
    and compatibility with the agent's actual image. Failure leaves the running agent and volume untouched.
 3. Take a cold recovery backup using the existing manual cold-backup filename format. Record it before clearing.
-4. Extract only the pinned source, start the container and wait for Gateway `/startupz` readiness before `done`.
+   The safety backup allows 30 minutes to measure the volume, 10 minutes between checkpoints thereafter,
+   and up to 6 hours in total. On failure, cancel the identified helper, clean its partial archive
+   and restore the previous running state once Docker confirms cleanup.
+4. Extract only the pinned source with a 30-minute extraction limit, start the container and wait for Gateway `/startupz` readiness before `done`.
 
 Unknown targets, corrupt evidence and incompatibility fail preflight explicitly. A versioned archive
 must not have a newer config version or exceed the target's core schema ceilings. A metadata-free
@@ -1626,7 +1641,8 @@ names its helper. It makes no Docker cleanup calls and there is no periodic scan
 history. Operators confirm `POST /restore/resolve` in Agents > Backups to remove only containers
 with that restore's labels. The agent and cold-backup helpers are left untouched. Docker errors
 keep the unresolved reservation; a resolve finding no labelled container releases it. Interrupted
-jobs require review; startup does not automatically extract or restart possibly changed data.
+jobs require review. Cold-backup recovery can restart an agent interrupted during its
+safety backup before extraction begins. Startup leaves possibly changed data for review.
 An abrupt termination can retain a private `.rev4a-restore-source-*` directory for controlled cleanup.
 
 Additional disk space is needed for the pinned compressed source, selected inspection files and cold
@@ -2480,7 +2496,7 @@ being swallowed.
 - If Docker cannot be reached the file is still written and the answer is `502 { success: false, error: "Docker is not reachable: …" }`; when some containers failed, `success` is `false` and `error` summarizes them (the page shows it)
 - Writes the token file (`/root/.agent-token`, mode 0600, replaced atomically) into every running container with `AGENT_ID` label. The token is sent on stdin to a constant script, so the write never puts it in host or container argv (the gateway process itself receives it in `OPENCLAW_GATEWAY_TOKEN` from the image entrypoint, `agent-templates/base-image/entrypoint.sh`, not as `--token`; images built before SEC-13 and agents whose `openclaw.json` sets `gateway.auth` still use `--token`); every `error` returned (per container and the outer one) has the token replaced with `***`
 - Checks the running agent's temporary token file against the expected UTF-8 byte count, including the final newline. A mismatch leaves the previous token file in place and reports the agent as failed.
-- Restarts each container so the entrypoint reads the new token from `/root/.agent-token`, falling back to the container's `OPENCLAW_GATEWAY_TOKEN` when the file is absent. If the file write succeeds but the restart fails, the Agents page lists the agent as failed and Gateway CLI calls fail until it restarts because the Gateway still has the old token in memory while the file holds the new one.
+- Uses the same lifecycle admission as Start and keeps the agent claimed through the token write and restart. The entrypoint reads the new token from `/root/.agent-token`, falling back to the container's `OPENCLAW_GATEWAY_TOKEN` when the file is absent. If the file write succeeds but the restart fails, the Agents page lists the agent as failed and Gateway CLI calls fail until it restarts because the Gateway still has the old token in memory while the file holds the new one.
 - Stopped (exited, created) containers: writes `/root/.agent-token` (0600) with `docker cp` from a private host temp dir that is removed afterwards; the token never appears in argv. A directory or symlink at that path is reported as failed and never written through. An agent that started between the listing and the write is then updated like a running one (write + restart). `success` stays true when agents were only skipped; the page lists restarted, stopped, skipped and failed agents, says that agents not updated still accept the old token, and keeps that warning until the next save. At startup (since 1.30.1) Rev4a gives the saved token to every stopped agent still on another one (volume file, else environment), under the same token lock; idempotent, logged
 
 ---

@@ -1020,6 +1020,7 @@ test('DELETE bounds both preference cleanup and route removal and continues on f
       '@/lib/rev4a-settings': { forgetAgentPin: () => {} },
       '@/lib/credentials/assignments': { deleteAssignmentsForAgent: () => 0 },
       '@/lib/backups-volume': { deleteAgentBackups: async () => [] },
+      '@/lib/cold-backup': { removeColdBackupRestart() {} },
       '@/lib/domain-sync': { syncDomainRoutes: async name => {
         assert.equal(name, 'fixture');
         effects.push('sync');

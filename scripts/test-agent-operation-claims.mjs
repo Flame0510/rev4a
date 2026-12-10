@@ -42,7 +42,7 @@ function rollbackStarter(row, backup, onRun = () => {}) {
   }).outputText;
   const module = { exports: {} }; const running = new Set();
   class UpdateRefusedError extends Error {}
-  vm.runInNewContext(code, { module, exports: module.exports, process: { env: {} }, running, UpdateRefusedError, isValidAgentId: () => true,
+  vm.runInNewContext(code, { module, exports: module.exports, process: { env: {} }, AbortSignal, running, UpdateRefusedError, isValidAgentId: () => true,
     agentBusyReason: async () => null, latestUpdate: () => row,
     ROLLBACK_FROM: ['done', 'failed', 'interrupted', 'rollback_failed'], isSupportedVersion: () => true,
     backupFileExists: backup, forgetBackupAvailability() {}, inspectAgentContainer: async () => ({}),
@@ -88,7 +88,7 @@ try {
     let finish;
     const pending = new Promise((resolve) => { finish = resolve; });
     const busy = load('lib/agent-busy.ts', {
-      '@/lib/cold-backup': { isColdBackupRunning: () => pending },
+      '@/lib/cold-backup': { isColdBackupClaimed: () => false, isColdBackupRunning: () => pending },
       '@/lib/agent-update-state': { isUpdateActive: () => active },
       '@/lib/agent-recreate-state': { isRecreateActive: () => false },
       '@/lib/agent-restore-state': { isRestoreActive: () => false },
@@ -157,7 +157,7 @@ try {
   await test('Start checks claims inside a short transaction and runs its Docker command outside it, never blocking other writers', async () => {
     const operation = load('lib/agent-operation.ts', {
       '@/lib/db': { openDb: () => new Database(file) },
-      '@/lib/agent-busy': { agentBusyReason: async () => null, currentBusyReason: () => null },
+      '@/lib/agent-busy': { agentBusyReason: async () => null, currentBusyReason: () => null, holdAgentOperation: () => () => {} },
     });
     const fastFactory = load('lib/agent-job-state.ts', {
       '@/lib/db': { openDb: () => new Database(file, { timeout: 1 }) },

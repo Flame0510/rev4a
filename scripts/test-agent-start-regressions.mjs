@@ -10,7 +10,7 @@ function load(file, deps = {}, globals = {}) {
   const source = fs.readFileSync(file, 'utf8');
   const module = { exports: {} };
   const code = ts.transpileModule(source, { fileName: file, compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
-  vm.runInNewContext(code, { module, exports: module.exports, console: { log() {}, warn() {}, error() {} }, process,
+  vm.runInNewContext(code, { module, exports: module.exports, console: { log() {}, warn() {}, error() {} }, process, AbortSignal, performance,
     require: name => { if (name === '@/lib/agent-read-cache' && !(name in deps)) return { invalidate() {}, invalidatePrefix() {}, invalidateAgentReadKind() {}, invalidateAgentReads() {}, cachedAgentRead: (_key, _ttl, load) => load() }; assert.ok(name in deps, `Unexpected dependency ${name}`); return deps[name]; }, ...globals });
   return module.exports;
 }
@@ -21,7 +21,10 @@ for (const table of ['agent_upgrades', 'agent_recreates', 'agent_restores', 'age
 }
 const connection = { prepare: db.prepare.bind(db), transaction: db.transaction.bind(db), close() {} };
 let busy = null, syncBusy = null, inspectHook, probeHook, commands, recreates, state, ip, setting, settingReads;
-const busyDeps = { agentBusyReason: async () => { probeHook?.(); return busy; }, currentBusyReason: () => syncBusy };
+const busyDeps = {
+  agentBusyReason: async () => { probeHook?.(); return busy; },
+  currentBusyReason: () => syncBusy, holdAgentOperation: () => () => {},
+};
 const operations = load('lib/agent-operation.ts', { '@/lib/db': { openDb: () => connection }, '@/lib/agent-busy': busyDeps });
 function reset() {
   for (const table of ['agent_upgrades', 'agent_recreates', 'agent_restores', 'agent_edits']) db.exec(`DELETE FROM ${table}`);
@@ -103,14 +106,14 @@ for (const wasRunning of [false, true]) for (const failure of ['backup', 'addres
   let finalRow; const dockerCommands = []; const inserts = [];
   const worker = load('lib/agent-recreate.ts', {
     '@/lib/docker-socket': { dockerFetch: async (_method, url) => url.startsWith('/containers/json') ? (container ? [{ Id: container.Id }] : []) : container },
-    '@/lib/agent-images': { resolveRecreateImage: async () => 'image', runDocker: async argv => { dockerCommands.push(plain(argv)); if (argv[0] === 'rm') container = null; if (argv[0] === 'run') throw new Error('run failed'); } },
+    '@/lib/agent-images': { resolveRecreateImage: async () => 'image', runDocker: async argv => { dockerCommands.push(plain(argv)); if (argv[0] === 'start') container.State.Running = true; if (argv[0] === 'rm') container = null; if (argv[0] === 'run') throw new Error('run failed'); } },
     '@/lib/agent-ports': rules, '@/lib/agent-ports-server': { agentPortsHostIp: () => '127.0.0.1', assertPortArgsHostIps: () => { if (failure === 'address') throw new Error('address disappeared'); }, getHostPortHolders: async () => new Map(), describeHolder: () => '' },
     '@/lib/agent-setup': { getMountFlags: () => [], applyRuntimeConfig: async () => {} }, '@/lib/container': { isValidAgentId: () => true },
     '@/lib/backups-volume': { pruneBackups: async () => [] },
-    '@/lib/cold-backup': { startColdBackup: async () => { container.State.Running = false; return { file: 'backup' }; }, waitForColdBackup: async () => ({ status: failure === 'backup' ? 'failed' : 'succeeded', error: 'backup failed' }) },
+    '@/lib/cold-backup': { isColdBackupRunning: async () => false, releaseColdBackup() {}, startColdBackup: async () => { container.State.Running = false; return { file: 'backup' }; }, waitForColdBackup: async () => ({ status: failure === 'backup' ? 'failed' : 'succeeded', error: 'backup failed' }) },
     '@/lib/agent-readiness': { waitForGatewayReady: async () => true }, '@/app/api/gateway/sync': { patchRev4aProvider: async () => {} },
     '@/lib/agent-recreate-state': { insertRecreate: (...args) => { inserts.push(args); return 73; }, updateRecreateRow: (_id, row) => { if (row.status === 'failed') finalRow = plain(row); } },
-    '@/lib/agent-busy': { agentBusyReason: async () => null }, '@/lib/agent-memory-limit': { rebuildLimitArgs: () => [] },
+    '@/lib/agent-busy': { agentBusyReason: async () => null, currentBusyReason: () => null }, '@/lib/agent-memory-limit': { rebuildLimitArgs: () => [] },
     '@/lib/agent-stop': { removeAgentContainer: async () => { container = null; } },
   });
   if (wasRunning) await worker.startAgentRecreate('agent_fixture');
@@ -137,10 +140,10 @@ for (const [persisted, expectStart] of [[0, false], [1, true], [null, true]]) {
     '@/lib/agent-ports': rules, '@/lib/agent-ports-server': { agentPortsHostIp: () => null, assertPortArgsHostIps: () => {}, getHostPortHolders: async () => new Map(), describeHolder: () => '' },
     '@/lib/agent-setup': { getMountFlags: () => [], applyRuntimeConfig: async () => {} }, '@/lib/container': { isValidAgentId: () => true },
     '@/lib/backups-volume': { pruneBackups: async () => [] },
-    '@/lib/cold-backup': { isColdBackupRunning: async () => false, waitForColdBackup: async () => null, startColdBackup: async () => ({}), coldBackupStatus: () => null },
+    '@/lib/cold-backup': { recoverColdBackup: async () => {}, withColdBackupRestart: (_id, _container, start, check) => { check(); return start(); }, isColdBackupRunning: async () => false, waitForColdBackup: async () => null, startColdBackup: async () => ({}), coldBackupStatus: () => null },
     '@/lib/agent-readiness': { waitForGatewayReady: async () => true }, '@/app/api/gateway/sync': { patchRev4aProvider: async () => {} },
     '@/lib/agent-recreate-state': { activeRecreateAgentIds: () => new Set(['agent_fixture']), latestRecreate: () => ({ was_running: persisted }), markInterruptedRecreates: () => 1, insertRecreate: () => 1, updateRecreateRow: () => {} },
-    '@/lib/agent-busy': { agentBusyReason: async () => null }, '@/lib/agent-memory-limit': { rebuildLimitArgs: () => [] },
+    '@/lib/agent-busy': { agentBusyReason: async () => null, currentBusyReason: () => null }, '@/lib/agent-memory-limit': { rebuildLimitArgs: () => [] },
     '@/lib/agent-stop': { removeAgentContainer: async () => {} },
   });
   assert.equal(await worker.recoverInterruptedRecreates(), 1);

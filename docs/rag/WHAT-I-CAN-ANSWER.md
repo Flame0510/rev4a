@@ -102,7 +102,7 @@ ChatGPT or Claude subscriptions without a Gateway key.
 - "What are credentials in Rev4a?"
 - "What is an agent template?"
 - "What happens when I recreate an agent?"
-- "How do agent backups work?"
+- "How do agent backups work, and what should I do if Cancel cannot confirm cleanup?"
 - "What is an agent persistent volume?"
 - "What is the first-run wizard?"
 - "What is the Provider Gateway proxy?"
