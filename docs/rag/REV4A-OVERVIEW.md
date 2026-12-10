@@ -1,6 +1,6 @@
 # What is Rev4a?
 
-> **Last updated:** 2026-12-09
+> **Last updated:** 2026-12-10
 
 Rev4a is the control panel for your AI agent infrastructure. It shows you everything your agents are doing, how much they cost, and whether the system is healthy — all in one dashboard.
 
@@ -294,7 +294,7 @@ An agent is an AI assistant that runs tasks autonomously. Each agent has:
 - A workspace with its memory files and configuration
 - Sessions — each time an agent does work, it creates a session
 - A Docker container with a persistent data volume
-- Backups that can be created, restored, and managed from the Agents page
+- Backups that can be created, restored, and managed from the Agents page. Update, Recreate and Restore safety backups can run past 30 minutes while making progress. If Cancel reports unconfirmed Docker cleanup, check for a remaining backup before starting the agent.
 
 ## What is a "session"?
 

@@ -4,7 +4,7 @@ import { useEffect, useState, useMemo, useCallback, useRef, type ComponentProps 
 import { useRouter } from 'next/navigation';
 import Link from 'next/link';
 import { SkeletonLines } from '../components/Skeleton';
-import { Accordion, Button, AgentCard, AgentStartDialog, Badge, ConfirmModal, FilterBar, Input, ListItemSeparator, Pill, Select, Surface, Switch, Tabs, type AgentStartPrompt } from '../components/ui';
+import { Accordion, Button, AgentCard, AgentStartDialog, Badge, ConfirmModal, FilterBar, Input, ListItemSeparator, Pill, Select, Surface, Switch, Tabs, type AgentStartPrompt, type Tone } from '../components/ui';
 import { showToast } from '../components/ui/Toast';
 import PasswordInput from '../components/PasswordInput';
 import ImageDownloadBanner from './ImageDownloadBanner';
@@ -326,6 +326,9 @@ export default function AgentsPageClient() {
   const [savingListChange, setSavingListChange] = useState<AgentListChange | null>(null);
   const prefsSaveRef = useRef<AbortController | null>(null);
   const [sortError, setSortError] = useState('');
+  // Kept apart from sortError: a failed first load is not a failed sort save, and any later
+  // successful save proves the server answers again.
+  const [prefsLoadError, setPrefsLoadError] = useState('');
   const [pinErrorId, setPinErrorId] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [panelTab, setPanelTab] = useState<AgentPanelTab>('overview');
@@ -341,6 +344,12 @@ export default function AgentsPageClient() {
   const [dvSummary, setDvSummary] = useState<Record<string, { pending: number }>>({});
   const [bkSummary, setBkSummary] = useState<Record<string, AgentActivity>>({});
   const [gwSummary, setGwSummary] = useState<Record<string, GatewayInfo>>({});
+  // Which "Needs attention" inputs have answered at least once: until all three have, an empty
+  // attention list means "still checking", never "nothing needs attention".
+  const [attentionChecked, setAttentionChecked] = useState({ model: false, devices: false, gateway: false });
+  const markChecked = useCallback((key: 'model' | 'devices' | 'gateway') => {
+    setAttentionChecked((prev) => (prev[key] ? prev : { ...prev, [key]: true }));
+  }, []);
   /** Poll the Gateway state every 3 s until this time (an agent was just started here). */
   const [gwBoostUntil, setGwBoostUntil] = useState(0);
   const gwAbortRef = useRef<AbortController | null>(null);
@@ -396,11 +405,12 @@ export default function AgentsPageClient() {
       const byId: Record<string, AgentModelSummaryRow> = {};
       for (const row of payload.agents ?? []) byId[row.agentId] = row;
       setMdSummary(byId);
+      markChecked('model');
     } catch { /* badges are optional */ }
     finally {
       if (!controller.signal.aborted) setModelSummaryLoaded(true);
     }
-  }, []);
+  }, [markChecked]);
 
   /**
    * Refresh the "browser waiting" badges. Shared by the poll and by an approve,
@@ -425,8 +435,9 @@ export default function AgentsPageClient() {
         }
         return next;
       });
+      markChecked('devices');
     } catch { /* badges are optional */ }
-  }, []);
+  }, [markChecked]);
 
   /**
    * Refresh the activity chips (`BACKUP nn%`, `RESTORING`, `RECREATING`, `EDITING`, `UPDATING`)
@@ -492,7 +503,7 @@ export default function AgentsPageClient() {
         setPinnedIds(prefs.pinned);
       } catch {
         // The list renders with the defaults; say so, or a saved order and pins would silently look lost.
-        if (!controller.signal.aborted) setSortError('Could not load the saved order and pins.');
+        if (!controller.signal.aborted) setPrefsLoadError('Could not load the saved order and pins.');
       } finally {
         if (!controller.signal.aborted) setPrefsReady(true);
       }
@@ -542,6 +553,7 @@ export default function AgentsPageClient() {
       const prefs: AgentListPrefs = await res.json();
       if (!controller.signal.aborted) {
         setPinnedIds(prefs.pinned);
+        setPrefsLoadError('');
         // Keep a locally chosen order after a failed sort save, even when a pin saves later.
         if ('sort' in change || !sortError) setSort(prefs.sort);
       }
@@ -579,6 +591,7 @@ export default function AgentsPageClient() {
       if (!data || typeof data.agents !== 'object' || !data.agents) throw new Error('Invalid response');
       gwFailures.current = 0;
       setGwSummary(data.agents);
+      markChecked('gateway');
     } catch (e: any) {
       if (e?.name === 'AbortError') return;
       if (++gwFailures.current >= 3) setGwSummary((prev) => (Object.keys(prev).length ? {} : prev));
@@ -586,7 +599,7 @@ export default function AgentsPageClient() {
       // Only the newest request owns the flag: an aborted older one must not clear it.
       if (gwAbortRef.current === controller) gwInFlight.current = null;
     }
-  }, []);
+  }, [markChecked]);
 
   /** An agent was just (re)started from this page: poll fast for a while and look at once. */
   const boostGateway = useCallback(() => {
@@ -1020,7 +1033,7 @@ export default function AgentsPageClient() {
           onChange={(event) => void saveListChange({ sort: parseAgentSort(event.target.value) })}
         />
       </div>
-      {sortError && <div className="agents-list-error" role="alert">{sortError}</div>}
+      {(sortError || prefsLoadError) && <div className="agents-list-error" role="alert">{sortError || prefsLoadError}</div>}
     </div>
   );
 
@@ -1078,7 +1091,9 @@ export default function AgentsPageClient() {
   ] : (
     <div className="agents-list-empty">
       {query.trim() && filterCounts[filter] > 0 ? `No agents match "${query.trim()}"`
-        : filter === 'attention' && agents.length > 0 ? 'No agents need attention'
+        : filter === 'attention' && agents.length > 0
+          ? (attentionChecked.model && attentionChecked.devices && attentionChecked.gateway
+            ? 'No agents need attention' : 'Still checking which agents need attention…')
         : 'No agents found'}
     </div>
   );
@@ -1926,6 +1941,7 @@ function IntegrationSection({ agentName }: { agentName: string }) {
 
 interface ColdBackupJob {
   status: 'running' | 'succeeded' | 'failed';
+  helperId: string;
   file: string;
   kind?: string;
   percent: number | null;
@@ -2010,12 +2026,16 @@ function BackupSection({ agentName, agentId, agentBusy, onStarted, onChanged }: 
 
   /* Poll a running job every 2s until it finishes; the job lives in Docker
      (a detached helper container), so this resumes cleanly after a reload. */
-  const startPolling = useCallback(() => {
+  const startPolling = useCallback((discovering = false) => {
     const generation = lifecycleRef.current.generation;
-    if (!isCurrent(generation)) return;
+    if (!isCurrent(generation) || (discovering && pollRef.current !== null)) return;
     stopPolling();
+    // A slow status read (Docker busy) must be allowed to finish: a tick that finds the previous
+    // read still in flight is skipped instead of aborting it, or no answer would ever arrive.
+    let inFlight = false;
     pollRef.current = setInterval(async () => {
-      if (!isCurrent(generation)) return;
+      if (!isCurrent(generation) || inFlight) return;
+      inFlight = true;
       pollAbortRef.current?.abort();
       const controller = new AbortController();
       pollAbortRef.current = controller;
@@ -2026,16 +2046,19 @@ function BackupSection({ agentName, agentId, agentBusy, onStarted, onChanged }: 
         if (!isCurrent(generation) || pollAbortRef.current !== controller || controller.signal.aborted) return;
         const job: ColdBackupJob | null = data.backup ?? null;
         if (job?.status === 'running') {
+          discovering = false;
           setBackup(job);
           return;
         }
         stopPolling();
+        if (discovering) return;
         setBackup(null);
         if (job?.status === 'succeeded') showToast('Backup completed: ' + job.file);
         else if (job?.status === 'failed') showToast('Backup failed: ' + (job.error ?? 'unknown error'), 'error');
         await loadBackups();
         if (isCurrent(generation)) onChanged?.();
       } catch { /* aborted or transient network error — the next tick retries */ }
+      finally { inFlight = false; }
     }, 2000);
   }, [agentName, isCurrent, loadBackups, stopPolling]);
 
@@ -2097,15 +2120,21 @@ function BackupSection({ agentName, agentId, agentBusy, onStarted, onChanged }: 
           }
         }
         if (!isCurrent(generation)) return;
-        const res = await fetch(`/api/agents/${agentName}/cold-backup`, { signal: controller.signal });
-        if (res.ok && isCurrent(generation)) {
+        try {
+          const res = await fetch(`/api/agents/${agentName}/cold-backup`, { signal: controller.signal });
+          if (!isCurrent(generation)) return;
+          if (!res.ok) {
+            startPolling(true);
+            return;
+          }
           const data = await res.json();
           if (!isCurrent(generation)) return;
           if (data.backup?.status === 'running') {
             setBackup(data.backup);
             startPolling();
-            return;
           }
+        } catch {
+          if (isCurrent(generation)) startPolling(true);
         }
       } catch { /* ignore */ }
     })();
@@ -2127,7 +2156,7 @@ function BackupSection({ agentName, agentId, agentBusy, onStarted, onChanged }: 
       const data = await res.json();
       if (!isCurrent(generation)) return;
       if (res.status === 202 && data.started) {
-        setBackup({ status: 'running', file: data.file, percent: null, error: null });
+        setBackup({ status: 'running', helperId: data.helperId, file: data.file, percent: null, error: null });
         onStarted?.('backup');
         startPolling();
       } else {
@@ -2141,11 +2170,18 @@ function BackupSection({ agentName, agentId, agentBusy, onStarted, onChanged }: 
   };
 
   const handleCancelBackup = async () => {
+    if (!backup) return;
+    // A server older than this page (a rollback with the tab left open) sends no helper id:
+    // say what to do instead of a button that silently does nothing.
+    if (!backup.helperId) {
+      showToast('Reload the page to cancel this backup.', 'error');
+      return;
+    }
     const claim = beginAction({ kind: 'cancelling' });
     if (!claim) return;
     const { generation } = claim;
     try {
-      const res = await fetch(`/api/agents/${agentName}/cold-backup`, { method: 'DELETE' });
+      const res = await fetch(`/api/agents/${agentName}/cold-backup?helperId=${encodeURIComponent(backup.helperId)}`, { method: 'DELETE' });
       const data = await res.json().catch(() => ({}));
       if (!isCurrent(generation)) return;
       if (!res.ok) {

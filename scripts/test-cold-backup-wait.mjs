@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 /** Cold backup progress and lifecycle recovery with a fake clock and Docker. */
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
+import path from 'node:path';
 import vm from 'node:vm';
 import ts from 'typescript';
 
@@ -34,6 +36,8 @@ function harness(sample, { legacy = false, removal = 'normal', agentRunning = fa
   let removed = false;
   let removalRequested = false;
   let pollingAfterRemoval = 0;
+  const records = new Map();
+  const missingFile = () => Object.assign(new Error('missing file'), { code: 'ENOENT' });
   const events = [];
   const warnings = [];
   const getState = () => {
@@ -50,12 +54,23 @@ function harness(sample, { legacy = false, removal = 'normal', agentRunning = fa
     },
     console: { warn: (warning) => warnings.push(warning) },
     require: (specifier) => ({
+      'node:crypto': { randomUUID },
+      'node:path': path,
+      'node:fs': {
+        readFileSync: (file) => { if (!records.has(file)) throw missingFile(); return records.get(file); },
+        writeFileSync: (file, value) => records.set(file, value),
+        renameSync: (from, to) => { records.set(to, records.get(from)); records.delete(from); },
+        unlinkSync: (file) => records.delete(file),
+        readdirSync: () => [],
+      },
+      '@/lib/container': { isValidAgentId: () => true },
+      '@/lib/rev4a-paths': { BACKUPS_DIR: '/backups', ensureBackupsDir() {} },
       util: { promisify: () => async () => ({ stdout: getState().log, stderr: '' }) },
       '@/lib/backup-helper': { HELPER_PREFIX: 'rev4a-backup-', LABEL_AGENT: 'rev4a.backup.agent', LABEL_KIND: 'rev4a.backup.kind' },
-      '@/lib/backups': { removeDirFile: (path) => { events.push(['unlink', path]); return partial; } },
+      '@/lib/backups': { dirHasBackup: () => false, removeDirFile: (path) => { events.push(['unlink', path]); return partial; } },
       '@/lib/backups-volume': { isDockerNotFound: (error) => /^Docker error 404\b/.test(error.message) },
       '@/lib/docker-socket': { dockerFetch: async (_method, path) => {
-        if (path.includes('rev4a.backup.agent')) return removed ? [] : [{ Labels: { 'rev4a.backup.agent': agentId } }];
+        if (path.includes('rev4a.backup.agent')) return removed ? [] : [{ Id: backupId, Labels: { 'rev4a.backup.agent': agentId } }];
         if (path.startsWith('/containers/json?')) return [{ Names: ['/fixture'] }];
         if (path === '/containers/fixture/json') return { State: { Running: agentRunning } };
         assert.ok([`/containers/${name}/json`, `/containers/${backupId}/json`].includes(path), path);
@@ -69,13 +84,14 @@ function harness(sample, { legacy = false, removal = 'normal', agentRunning = fa
           Id: backupId, State: { Running: getState().running, ExitCode: 0 },
           Config: {
             Cmd: ['-c', legacy ? 'old script' : 'echo "REV4A verifying"'],
-            Labels: { 'rev4a.backup.file': file, 'rev4a.backup.kind': 'preupdate', 'rev4a.backup.prev-state': previousState },
+            Labels: { 'rev4a.backup.agent': agentId, 'rev4a.backup.file': file, 'rev4a.backup.kind': 'preupdate', 'rev4a.backup.prev-state': previousState },
           },
         };
       } },
       '@/lib/agent-images': { runDocker: async (argv) => {
         events.push(Array.from(argv));
         if (argv[0] === 'run' && partial === 'denied') throw new Error('Unable to find image alpine:latest locally');
+        if (argv[0] === 'start') agentRunning = true;
         if (argv[0] !== 'rm') return;
         assert.equal(argv[2], backupId);
         removalRequested = true;
@@ -166,7 +182,9 @@ await test('startup recovery waits for a legacy helper to finish before starting
   const h = harness((time) => time >= 33 ? done() : progress(4000), { legacy: true });
   const recovery = load('lib/agent-recreate.ts', {
     ...h.backup,
-    waitForColdBackup: (id, opts) => h.backup.waitForColdBackup(id, { ...opts, pollMs: minute }),
+    recoverColdBackup: (id) => h.backup.waitForColdBackup(id, limits),
+    withColdBackupRestart: (_id, _container, start, check) => { check(); return start(); },
+    currentBusyReason: () => null,
     inspectAgentContainer: async () => ({ Id: 'original', Name: '/fixture', State: { Running: false } }),
     startAndVerifyContainer: async () => { h.events.push(['start agent']); return { ok: true }; },
   }, ['startAndVerifyContainerAfterBackup']);
@@ -204,15 +222,18 @@ for (const operation of ['Update', 'Recreate']) {
       let agentRunning = true;
       const start = () => { h.events.push(['start agent']); agentRunning = true; return { ok: true }; };
       const globals = {
-        startColdBackup: async () => { agentRunning = false; return { file }; },
+        startColdBackup: async () => { agentRunning = false; return { file, helperId: backupId }; },
+        releaseColdBackup() {},
+        isColdBackupRunning: h.backup.isColdBackupRunning,
+        COLD_BACKUP_PROGRESS_LIMITS: limits,
         waitForColdBackup: (id, opts) => {
-          assert.equal(opts.stallMs, limits.stallMs);
-          assert.equal(opts.timeoutMs, limits.timeoutMs);
+          assert.equal(opts.expectedHelperId, backupId);
           return h.backup.waitForColdBackup(id, { ...opts, pollMs: minute });
         },
         cancelColdBackup: h.backup.cancelColdBackup,
         inspectAgentContainer: async () => ({ Id: 'original', Name: '/fixture', State: { Running: agentRunning } }),
         startAndVerifyContainer: async () => start(),
+        restartPreviousContainer: async () => start(),
         runDocker: async ([cmd]) => { assert.equal(cmd, 'start'); start(); },
         updateRow: (_id, row) => rows.push(row),
         updateRecreateRow: (_id, row) => rows.push(row),
@@ -253,7 +274,9 @@ await test('a stalled Recreate admitted on a stopped agent removes the partial a
   const h = harness(() => '');
   const rows = [];
   const recreate = load('lib/agent-recreate.ts', {
-    startColdBackup: async () => ({ file }),
+    startColdBackup: async () => ({ file, helperId: backupId }),
+    releaseColdBackup() {},
+    COLD_BACKUP_PROGRESS_LIMITS: limits,
     waitForColdBackup: (id, opts) => h.backup.waitForColdBackup(id, { ...opts, pollMs: minute }),
     cancelColdBackup: h.backup.cancelColdBackup,
     updateRecreateRow: (_id, row) => rows.push(row),

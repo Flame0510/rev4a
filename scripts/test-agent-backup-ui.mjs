@@ -1,11 +1,15 @@
 #!/usr/bin/env node
 /** Production BackupSection callbacks with controlled responses/hooks; no browser, timers or transport. */
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import vm from 'node:vm';
 import ts from 'typescript';
 
-const source = fs.readFileSync(new URL('../app/agents/PageClient.tsx', import.meta.url), 'utf8');
+const file = 'app/agents/PageClient.tsx';
+const base = process.env.BUG75_BASE_REF;
+const source = base ? execFileSync('git', ['show', `${base === ':' ? '' : base}:${file}`], { encoding: 'utf8' })
+  : fs.readFileSync(new URL('../' + file, import.meta.url), 'utf8');
 const parsed = ts.createSourceFile('PageClient.tsx', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
 const section = parsed.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'BackupSection');
 assert.ok(section?.body);
@@ -46,9 +50,10 @@ function harness() {
   let fetcher = defaultFetch;
   const context = {
     module, AbortController, encodeURIComponent, agentName: 'fixture-container', agentId: 'agent_fixture', restoreConfirm: null,
+    backup: { status: 'running', helperId: 'selected-helper' },
     useRef: current => ({ current }), useCallback: fn => fn, useEffect: fn => { effect = fn; },
     fetch: (...args) => { calls.push(args); return fetcher(...args); },
-    setInterval: fn => { const id = ++nextTimer; intervals.set(id, fn); return id; },
+    setInterval: (fn, delay) => { assert.equal(delay, 2_000); const id = ++nextTimer; intervals.set(id, fn); return id; },
     clearInterval: id => intervals.delete(id),
     setTimeout: fn => { const id = ++nextTimer; timeouts.set(id, fn); return id; },
     onStarted: kind => events.push({ kind: 'started', value: kind }),
@@ -78,6 +83,43 @@ const noLateWork = h => {
   assert.equal(h.intervals.size, 0, 'A stale completion started polling');
   assert.equal(h.timeouts.size, 0, 'A stale completion scheduled a toast');
 };
+
+await test('R3.5: an initial backup status 502 retries on the two-second interval and discovers Cancel', async () => {
+  const h = harness();
+  let reads = 0;
+  const job = { status: 'running', helperId: 'running-helper', file: 'fixture.tar.gz' };
+  h.fetch = async url => url.endsWith('/cold-backup')
+    ? (++reads <= 2 ? response({}, 502) : response({ backup: job }))
+    : response({ restore: null, backups: [] });
+  await h.mount();
+  assert.equal(h.state.Backup, null);
+  assert.equal(h.intervals.size, 1);
+  const [poll] = h.intervals.values();
+  await poll();
+  assert.equal(h.state.Backup, null);
+  await poll();
+  assert.equal(h.state.Backup.helperId, job.helperId);
+  assert.equal(reads, 3);
+  h.unmount();
+  assert.equal(h.intervals.size, 0);
+});
+
+await test('R3.5: late discovery failure leaves polling for a newly started backup in place', async () => {
+  const h = harness();
+  const discovery = deferred();
+  h.fetch = async (url, options) => {
+    if (!url.endsWith('/cold-backup')) return response({ restore: null, backups: [] });
+    if (options?.method === 'POST') return response({ started: true, file: 'fixture.tar.gz' }, 202);
+    return discovery.promise;
+  };
+  await h.mount();
+  await h.api.handleBackup();
+  const [poll] = h.intervals.values();
+  discovery.resolve(response({}, 502));
+  await settle();
+  assert.deepEqual([...h.intervals.values()], [poll]);
+  h.unmount();
+});
 
 await test('an older parsed backup list cannot replace a completed newer refresh', async () => {
   const h = harness(); await h.mount();
@@ -214,6 +256,7 @@ await test('an older mount completion cannot release a newer mount action claim'
   const current = deferred(); h.fetch = () => current.promise;
   const second = h.api.handleCancelBackup(); const owner = h.api.actionRef.current;
   assert.ok(owner); assert.equal(h.state.Busy.kind, 'cancelling');
+  assert.equal(h.calls[0][0], '/api/agents/fixture-container/cold-backup?helperId=selected-helper');
   old.resolve(response({ started: true, file: 'old.tar.gz' }, 202)); await first;
   assert.equal(h.api.actionRef.current, owner); assert.equal(h.state.Busy.kind, 'cancelling');
   await h.api.handleBackup(); assert.equal(h.calls.length, 1, 'Stale completion unlocked a competing action');

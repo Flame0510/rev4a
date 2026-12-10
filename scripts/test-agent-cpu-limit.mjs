@@ -409,7 +409,7 @@ test('CPU API validates before writes, updates live under a claim and uses an ed
 
 test('live CPU writes and lifecycle preflight exclude each other before Docker inspect', async () => {
   const busy = load('lib/agent-busy.ts', {
-    '@/lib/cold-backup': { isColdBackupRunning: async () => false },
+    '@/lib/cold-backup': { isColdBackupClaimed: () => false, isColdBackupRunning: async () => false },
     '@/lib/agent-update-state': { isUpdateActive: () => false },
     '@/lib/agent-recreate-state': { isRecreateActive: () => false },
     '@/lib/agent-restore-state': { isRestoreActive: () => false },

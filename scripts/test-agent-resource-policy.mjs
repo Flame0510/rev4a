@@ -172,7 +172,7 @@ function load(file, mocks, extra = {}) {
   const context = { exports: {}, require: (id) => {
     if (Object.hasOwn(mocks, id)) return mocks[id];
     throw new Error(`Unmocked dependency: ${id}`);
-  }, console: { log() {}, warn() {}, error() {} }, setTimeout, clearTimeout, process: { env: {}, cwd: () => root }, Buffer, ...extra };
+  }, console: { log() {}, warn() {}, error() {} }, setTimeout, clearTimeout, process: { env: {}, cwd: () => root }, Buffer, AbortSignal, ...extra };
   vm.runInNewContext(source, context, { filename: full });
   return context.exports;
 }

@@ -16,11 +16,11 @@ import { getHostPortHolders, describeHolder, agentPortsHostIp, assertPortArgsHos
 import { getMountFlags, applyRuntimeConfig } from '@/lib/agent-setup';
 import { isValidAgentId } from '@/lib/container';
 import { pruneBackups } from '@/lib/backups-volume';
-import { cancelColdBackup, coldBackupStatus, isColdBackupRunning, startColdBackup, waitForColdBackup } from '@/lib/cold-backup';
+import { COLD_BACKUP_START_GUIDANCE, cancelColdBackup, coldBackupStatus, isColdBackupRunning, recoverColdBackup, releaseColdBackup, settleColdBackupStart, startColdBackup, waitForColdBackup, withColdBackupRestart } from '@/lib/cold-backup';
 import { waitForGatewayReady } from '@/lib/agent-readiness';
 import { patchRev4aProvider } from '@/app/api/gateway/sync';
 import { activeRecreateAgentIds, insertRecreate, isRecreateActive, latestRecreate, markInterruptedRecreates, updateRecreateRow, type AgentRecreateRow } from '@/lib/agent-recreate-state';
-import { agentBusyReason } from '@/lib/agent-busy';
+import { agentBusyReason, currentBusyReason } from '@/lib/agent-busy';
 import { rebuildLimitArgs } from '@/lib/agent-memory-limit';
 import type { CpuHostConfig } from '@/lib/agent-cpu-limit';
 import { removeAgentContainer } from '@/lib/agent-stop';
@@ -63,7 +63,8 @@ export interface AgentContainerInspect {
 }
 
 /** The container carrying `AGENT_ID=<agentId>`, inspected; null when there is none. */
-export async function inspectAgentContainer(agentId: string, signal?: AbortSignal): Promise<AgentContainerInspect | null> {
+export async function inspectAgentContainer(agentId: string, signal?: AbortSignal | 'startup-recovery'): Promise<AgentContainerInspect | null> {
+  if (signal === 'startup-recovery') return inspectAgentForRecovery(agentId);
   const filters = encodeURIComponent(JSON.stringify({ label: [`AGENT_ID=${agentId}`] }));
   const list = await dockerFetch<{ Id?: string }[]>('GET', `/containers/json?all=true&filters=${filters}`, undefined, signal);
   const id = Array.isArray(list) ? list[0]?.Id : undefined;
@@ -77,13 +78,13 @@ export async function inspectAgentContainer(agentId: string, signal?: AbortSigna
  * `running` while its network endpoint failed to attach — the state a failed port bind
  * leaves behind — which would otherwise pass as a successful start.
  */
-export async function startAndVerifyContainer(agentId: string, name: string): Promise<{ ok: true } | { ok: false; error: string }> {
+export async function startAndVerifyContainer(agentId: string, name: string, afterBackup = false): Promise<{ ok: true } | { ok: false; error: string }> {
   try {
     await runDocker(['start', name], { timeoutMs: 60_000 });
   } catch (e) {
-    return { ok: false, error: shortDockerError(e) };
+    if (!afterBackup || !(await settleColdBackupStart(e))) return { ok: false, error: shortDockerError(e) };
   }
-  const after = await inspectAgentContainer(agentId).catch(() => null);
+  const after = await inspectAgentContainer(agentId, AbortSignal.timeout(10_000)).catch(() => null);
   if (!after?.State?.Running) return { ok: false, error: 'the container is not running' };
   if (Object.keys(after.NetworkSettings?.Networks ?? {}).length === 0) {
     return { ok: false, error: 'the container came up without a network (one of its ports is taken by another container)' };
@@ -92,23 +93,37 @@ export async function startAndVerifyContainer(agentId: string, name: string): Pr
 }
 
 /** Recover an interrupted lifecycle job without starting the agent during its backup. */
-export async function startAndVerifyContainerAfterBackup(agentId: string, name: string): ReturnType<typeof startAndVerifyContainer> {
+export async function startAndVerifyContainerAfterBackup(
+  agentId: string, name: string, expectedFile?: string | null, interruptedJob?: Parameters<typeof recoverColdBackup>[2],
+): ReturnType<typeof startAndVerifyContainer> {
   try {
-    if (await isColdBackupRunning(agentId, true)) {
-      try {
-        await waitForColdBackup(agentId, { stallMs: 10 * 60_000, timeoutMs: 6 * 60 * 60_000 });
-      } catch (e) {
-        await cancelColdBackup(agentId);
-        console.warn(`[cold-backup] ${agentId}: stopped an interrupted backup: ${shortError(e)}`);
-      }
-      const current = await inspectAgentContainer(agentId);
-      if (current?.Name?.replace(/^\//, '') !== name) return { ok: false, error: 'the original container disappeared during backup recovery' };
-      if (current.State?.Running) return { ok: true };
-    }
+    await recoverColdBackup(agentId, expectedFile, interruptedJob);
+    const current = await inspectAgentContainer(agentId, AbortSignal.timeout(10_000));
+    if (current?.Name?.replace(/^\//, '') !== name) return { ok: false, error: 'the original container disappeared during backup recovery' };
+    if (current.State?.Running) return { ok: true };
+    return await withColdBackupRestart(agentId, current.Id ?? name, () => startAndVerifyContainer(agentId, name, true), () => {
+      const busy = currentBusyReason(agentId, { ownsBackupRecovery: true, includePreparing: true });
+      if (busy) throw new Error(busy);
+    });
   } catch (e) {
-    return { ok: false, error: `could not safely finish the cold backup: ${shortError(e)}` };
+    return { ok: false, error: `could not safely finish the cold backup: ${shortError(e)}. ${COLD_BACKUP_START_GUIDANCE}` };
   }
-  return startAndVerifyContainer(agentId, name);
+}
+
+/** Docker may still be coming up when the interrupted rows are marked. */
+async function inspectAgentForRecovery(agentId: string): Promise<AgentContainerInspect | null> {
+  const deadline = performance.now() + 120_000;
+  let delay = 1_000;
+  for (;;) {
+    try {
+      return await inspectAgentContainer(agentId, AbortSignal.timeout(Math.max(1, Math.min(10_000, Math.floor(deadline - performance.now())))));
+    } catch (error) {
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) throw error;
+      await new Promise((resolve) => setTimeout(resolve, Math.min(delay, remaining)));
+      delay = Math.min(delay * 2, 10_000);
+    }
+  }
 }
 
 /** A docker failure carries a whole stack trace; the first line is the useful part. */
@@ -149,7 +164,7 @@ export async function recreateAgentContainer(
   agentId: string,
   container: AgentContainerInspect,
   image: string,
-  opts: { env?: Record<string, string>; portArgs?: string[]; memoryLimitMb?: number | null; cpuLimitCores?: number | null; gracefulStop?: boolean; onWarning?: (message: string) => void } = {},
+  opts: { env?: Record<string, string>; portArgs?: string[]; memoryLimitMb?: number | null; cpuLimitCores?: number | null; gracefulStop?: boolean; onWarning?: (message: string) => void; backupHelperId?: string } = {},
 ): Promise<void> {
   // A running container carries its attached networks; a container whose network
   // endpoint was lost (or one inspected while detached) reports none, so the mode it
@@ -240,6 +255,13 @@ export async function recreateAgentContainer(
 
   // Update and Rollback retain their previous removal policy. Only the claimed
   // Edit (including memory-limit removal) and Recreate jobs opt into this stop.
+  const checkBackup = async (removed = false) => {
+    // After removal, retry but finish the rebuild if Docker still cannot answer the read.
+    if (opts.backupHelperId && await isColdBackupRunning(agentId, opts.backupHelperId, removed ? 'rebuild' : 'retry')) {
+      throw new Error(`Could not confirm the backup helper is gone. ${COLD_BACKUP_START_GUIDANCE}`);
+    }
+  };
+  await checkBackup();
   if (opts.gracefulStop) await removeAgentContainer(agentId, container.Id, opts.onWarning);
   else await runDocker(['rm', '-f', oldName], { timeoutMs: 60_000 });
 
@@ -273,6 +295,7 @@ export async function recreateAgentContainer(
       throw error;
     });
 
+  await checkBackup(true);
   try {
     await runReplacement(image);
   } catch (first) {
@@ -292,6 +315,7 @@ export async function recreateAgentContainer(
       await runDocker(['rm', '-f', agentId], { timeoutMs: 60_000 }).catch(() => {});
       throw choice;
     }
+    await checkBackup(true);
     try {
       await runReplacement(retryImage, true);
     } catch (second) {
@@ -335,12 +359,13 @@ export async function startAgentRecreate(agentId: string): Promise<number> {
     const busy = await agentBusyReason(agentId, { lifecycleClaim: running });
     if (busy) throw new RecreateRefusedError(busy);
 
-    const container = await inspectAgentContainer(agentId);
+    const container = await inspectAgentContainer(agentId, AbortSignal.timeout(10_000));
     if (!container) throw new RecreateRefusedError(`No container found with AGENT_ID '${agentId}'`);
     // Refuse before any state is written when the image cannot be resolved.
     const image = await resolveRecreateImage(container);
 
-    const busyAfterReads = await agentBusyReason(agentId);
+    // The job's own claim must be excluded here too, or every Recreate refuses itself.
+    const busyAfterReads = await agentBusyReason(agentId, { lifecycleClaim: running });
     if (busyAfterReads) throw new RecreateRefusedError(busyAfterReads);
 
     const wasRunning = container.State?.Running === true;
@@ -367,6 +392,7 @@ export async function startAgentRecreate(agentId: string): Promise<number> {
 async function runRecreate(id: number, agentId: string, image: string, wasRunning: boolean, originalContainerId?: string): Promise<void> {
   let stoppedByBackup = false;
   let backupPending = false;
+  let helperId: string | undefined;
   let warning: string | null = null;
   // Best effort: a failed write of the warning must not change what Recreate does next.
   const onWarning = (message: string) => {
@@ -374,7 +400,7 @@ async function runRecreate(id: number, agentId: string, image: string, wasRunnin
     try { updateRecreateRow(id, { error: warning }); } catch (e) { console.warn(`[agent:recreate] could not save the warning: ${String((e as Error | null)?.message ?? e)}`); }
   };
   try {
-    const { file } = await startColdBackup(agentId, {
+    const started = await startColdBackup(agentId, {
       kind: 'prerecreate', leaveStopped: true,
       onStopOutcome: (outcome) => {
         if (outcome === 'stopped') return;
@@ -383,17 +409,21 @@ async function runRecreate(id: number, agentId: string, image: string, wasRunnin
         onWarning(message);
       },
     });
+    const { file } = started;
+    helperId = started.helperId;
     stoppedByBackup = true;
     backupPending = true;
     updateRecreateRow(id, { backup_file: file });
-    const backup = await waitForColdBackup(agentId, { stallMs: 10 * 60_000, timeoutMs: 6 * 60 * 60_000 });
+    const backup = await waitForColdBackup(agentId, { expectedHelperId: helperId });
     backupPending = false;
     if (backup.status !== 'succeeded') throw new Error(`The pre-recreate backup failed: ${backup.error ?? 'unknown error'}`);
 
     updateRecreateRow(id, { status: 'recreating' });
-    const container = await inspectAgentContainer(agentId);
+    const container = await inspectAgentContainer(agentId, AbortSignal.timeout(10_000));
     if (!container) throw new Error('The agent container disappeared during the recreate');
-    await recreateAgentContainer(agentId, container, image, { gracefulStop: true, onWarning });
+    if (await isColdBackupRunning(agentId, helperId, 'retry')) throw new Error('Could not confirm the backup helper is gone before recreating the agent');
+    await recreateAgentContainer(agentId, container, image, { gracefulStop: true, onWarning, backupHelperId: helperId });
+    if (helperId) releaseColdBackup(agentId, helperId);
     stoppedByBackup = false;
 
     if (!(await waitForGatewayReady(agentId, RECREATE_READY_TIMEOUT_MS))) {
@@ -416,7 +446,7 @@ async function runRecreate(id: number, agentId: string, image: string, wasRunnin
       .catch((err: unknown) => console.warn('[agent:recreate] backup cleanup failed:', (err as Error).message));
   } catch (e) {
     if (backupPending) {
-      try { await cancelColdBackup(agentId); } catch (cancelError) {
+      try { await cancelColdBackup(agentId, helperId); } catch (cancelError) {
         const error = `${shortError(e)}; the agent was left stopped because backup cleanup failed: ${shortError(cancelError)}. When no backup of this agent is running any more (cancel it from the agent panel if it is), start the agent from its panel.`;
         updateRecreateRow(id, { status: 'failed', error: [error, warning].filter(Boolean).join('; ') });
         return;
@@ -426,15 +456,19 @@ async function runRecreate(id: number, agentId: string, image: string, wasRunnin
     // from a stopped agent must never start its old, potentially public bindings.
     // A replacement left by a failed run is not the old container to recover.
     if (stoppedByBackup && wasRunning) {
-      const container = await inspectAgentContainer(agentId).catch(() => null);
+      const container = await inspectAgentContainer(agentId, AbortSignal.timeout(10_000)).catch(() => null);
       const name = container?.Name?.replace(/^\//, '');
-      if (name && container?.Id === originalContainerId && !container?.State?.Running) {
-        await runDocker(['start', name], { timeoutMs: 60_000 }).catch(() => {});
-      } else if (!container) {
-        console.error(`[agent:recreate] ${agentId}: the container is gone after the failed rebuild; run Recreate again`);
+      if (!name || container?.Id !== originalContainerId || await isColdBackupRunning(agentId, helperId)) {
+        warning = [warning, 'Could not confirm a safe restart of the previous container.', COLD_BACKUP_START_GUIDANCE].filter(Boolean).join(' ');
+      } else if (!container?.State?.Running) {
+        const started = await startAndVerifyContainer(agentId, name, true);
+        if (!started.ok) warning = [warning, started.error, COLD_BACKUP_START_GUIDANCE].filter(Boolean).join(' ');
+        else if (helperId) releaseColdBackup(agentId, helperId);
       }
     }
     updateRecreateRow(id, { status: 'failed', error: [shortError(e), warning].filter(Boolean).join('; ') });
+  } finally {
+    if (helperId) releaseColdBackup(agentId, helperId, true);
   }
 }
 
@@ -487,22 +521,28 @@ export async function recoverInterruptedRecreates(): Promise<number> {
   const ids = activeRecreateAgentIds();
   if (ids.size === 0) return 0;
   // Read before the rows are marked: a job admitted on a stopped agent (Move and start) must leave it stopped.
-  const wasRunning = new Map([...ids].map((agentId) => [agentId, latestRecreate(agentId)?.was_running ?? null]));
+  const jobs = new Map([...ids].map((agentId) => [agentId, latestRecreate(agentId)]));
   const interrupted = markInterruptedRecreates();
-  for (const agentId of ids) void finishInterruptedRecreate(agentId, wasRunning.get(agentId) ?? null);
+  for (const agentId of ids) {
+    const job = jobs.get(agentId) ?? null;
+    void finishInterruptedRecreate(agentId, job).catch((error) =>
+      console.warn(`[agent:recreate] ${agentId}: recovery failed: ${shortError(error)}. ${COLD_BACKUP_START_GUIDANCE}`));
+  }
   return interrupted;
 }
 
-async function finishInterruptedRecreate(agentId: string, wasRunning: number | null): Promise<void> {
-  if (wasRunning === 0) {
+async function finishInterruptedRecreate(agentId: string, job: ReturnType<typeof latestRecreate>): Promise<void> {
+  if (job?.was_running === 0) {
     console.warn(`[agent:recreate] ${agentId}: recreate interrupted by a restart; the agent was stopped before it, so it stays stopped`);
     return;
   }
-  const container = await inspectAgentContainer(agentId).catch(() => null);
+  const container = await inspectAgentForRecovery(agentId);
   const name = container?.Name?.replace(/^\//, '');
-  if (!name || container?.State?.Running) return;
-  const started = await startAndVerifyContainerAfterBackup(agentId, name);
-  if (!started.ok) console.warn(`[agent:recreate] ${agentId} did not come back after an interrupted recreate: ${started.error}`);
+  if (!name) throw new Error('The previous agent container could not be found');
+  if (container?.State?.Running) return;
+  const started = await startAndVerifyContainerAfterBackup(agentId, name, job?.backup_file ?? null,
+    job ? { kind: 'prerecreate', startedAtMs: job.started_at } : undefined);
+  if (!started.ok) console.warn(`[agent:recreate] ${agentId} did not come back after an interrupted recreate: ${started.error}. ${COLD_BACKUP_START_GUIDANCE}`);
 }
 
 // ── Prerecreate retention ────────────────────────────────────────────────────
