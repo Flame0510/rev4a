@@ -1264,7 +1264,7 @@ const sessionStmts = agentSessionsDdl ? {
   storedContainers: db.prepare('SELECT DISTINCT container FROM agent_sessions WHERE gone_at IS NULL'),
 } : null;
 
-/** container -> { due, failures, anyRunning, lastError, smallPagesUntil, fallbackLogged, cronReadAt: Map<jobId, marker>, cronFailed: Map<jobId, { at, failures }>, cronDue } */
+/** container -> { due, failures, anyRunning, lastError, smallPagesUntil, smallPagesStreak, fallbackLogged, cronReadAt: Map<jobId, marker>, cronFailed: Map<jobId, { at, failures }>, cronDue } */
 const sessionAgents = new Map();
 let sessionsRunning = false;
 let sessionsTimer = null;
@@ -1439,7 +1439,7 @@ async function collectSessions() {
     for (const agent of agents) {
       let state = sessionAgents.get(agent.container);
       if (!state) {
-        state = { due: 0, failures: 0, anyRunning: false, lastError: null, smallPagesUntil: 0, fallbackLogged: false, cronReadAt: new Map(), cronFailed: new Map(), cronDue: 0 };
+        state = { due: 0, failures: 0, anyRunning: false, lastError: null, smallPagesUntil: 0, smallPagesStreak: 0, fallbackLogged: false, cronReadAt: new Map(), cronFailed: new Map(), cronDue: 0 };
         sessionAgents.set(agent.container, state);
       }
       if (Date.now() < state.due) continue;

@@ -383,8 +383,9 @@ const modelsInflight = () => (g.__rev4aSubModelsInflight ??= new Map());
  * Drop the cached model lists and the email -> container map: called after a connect or
  * disconnect (a different account may now be signed in). The generation counter keeps a read
  * that started before this call from writing its stale result back. Status itself is not
- * cached: the fast read is cheap. Both providers' usage caches use the same counter and
- * ignore results from previous generations.
+ * cached: the fast read is cheap. Both providers' usage caches use the same counter: a read that
+ * started before this call never stores its result. A ChatGPT quota reading from an earlier
+ * generation is still served (the quota belongs to the account); a Claude one is not.
  */
 export function invalidateSubscriptions(): void {
   g.__rev4aSubGen = generation() + 1;

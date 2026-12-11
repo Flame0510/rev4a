@@ -277,7 +277,7 @@ for (const [method, operation, action, failure] of [
 }
 
 test('the failure warning names a category per port and never the CLI output', async () => {
-  const secret = 'fixture-secret-42';
+  const secret = 'fixture-secret-42'; // secret-ok
   const { getCronRuns, patchCronJob, warn } = loadCron(async (_container, argv, { env }) => {
     if (env.OPENCLAW_GATEWAY_URL.endsWith(':3000')) {
       if (argv.includes('runs')) return secret; // not JSON: JSON.parse would quote it

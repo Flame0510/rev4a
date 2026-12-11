@@ -4085,7 +4085,8 @@ while a refresh runs until they reach 30 minutes of age. If a refresh fails, the
 kept as stale if it is still under 30 minutes old when the failure arrives. The next background attempt
 waits 3 minutes. A forced request still reports the error. A missing or expired reading makes the
 request wait for the read unless there is already a failure cached within the three-minute cooldown. A connect
-or disconnect invalidates cached quota readings for both providers. Claude's terms register keeps
+or disconnect drops cached Claude quota readings. ChatGPT readings stay, because the quota belongs
+to the account, but a ChatGPT failure cached before the change is not served. Claude's terms register keeps
 the account's last answer, and a probe of the previous generation that finishes after the change
 cannot update it.
 

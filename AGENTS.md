@@ -4,7 +4,7 @@
 > on this repository. Read this first, then follow the docs it references.
 >
 > **Status:** Active — `main` branch
-> **Last updated:** 2026-12-01
+> **Last updated:** 2026-12-11
 
 ---
 
@@ -116,7 +116,7 @@ Rev4a has a shared UI design system. **Read `docs/DESIGN-SYSTEM.md` and `docs/FR
 7. **No one-off card styles.** If a new page needs a visual pattern, extract a component instead of duplicating markup.
 8. **Every on/off control is a `Switch`.** Never a styled button, a checkbox or a "Switch on / Switch off" text button for a persistent enabled/disabled state; an action that is not a state (Delete, Retry, Sync) stays a `Button`. One documented exception: the pin on an Agents list card is a `Button` with `aria-pressed` (see the `AgentCard` row in `docs/FRONTEND-ARCHITECTURE.md`).
 9. **Every async action button MUST show loading state.** Use the `Button` component's `loading` prop. Disable the button and all sibling action buttons during the operation. Every approve, revoke, delete, connect, restart, or similar action must have its own dedicated loading state (never share a generic `loading` boolean across unrelated buttons — a single state holding a *key* that identifies the running action satisfies this and is the pattern to use; see rules 6a-6c in `docs/FRONTEND-ARCHITECTURE.md`). The button text should change to reflect the action: "Approving…", "Revoking…", "Restarting…", etc.
-10. **Prevent race conditions on repeated fetch calls.** When a fetch can be triggered while a previous call is still in flight (polling intervals, tab switches, user double-click, modal open/close), use `AbortController` via a `useRef` to cancel the stale request before starting a new one. Pattern: `abortRef.current?.abort(); const controller = new AbortController(); abortRef.current = controller; fetch(url, { signal: controller.signal })`. Check `e?.name !== 'AbortError'` in catch to silence abort noise. This applies especially to: polling logic, data re-fetches after mutations, and any fetch triggered by user interaction that could fire multiple times before resolution.
+10. **Prevent race conditions on repeated fetch calls.** When a fetch can be triggered while a previous call is still in flight (polling intervals, tab switches, user double-click, modal open/close), use `AbortController` via a `useRef` to cancel the stale request before starting a new one. Pattern: `abortRef.current?.abort(); const controller = new AbortController(); abortRef.current = controller; fetch(url, { signal: controller.signal })`. Check `e?.name !== 'AbortError'` in catch to silence abort noise. This applies especially to: polling logic, data re-fetches after mutations, and any fetch triggered by user interaction that could fire multiple times before resolution. A read that repeats on a timer uses `useVisiblePolling` (`lib/hooks/useVisiblePolling.ts`, see "Background polling" in `docs/FRONTEND-ARCHITECTURE.md`): it pauses in hidden tabs and skips a tick while a read is still in flight.
 11. **Let the shell own page layout.** A page root never sets `100vh`, `100dvh`, `100svh`, or its own bottom padding for the nav. Ordinary routes use shell `flow`. Declare a route with independently scrolling panes as a `surface` in `lib/shell-policy.js`. Add an explicit policy for every new page.
 
 ### 2.2c Upgrade Safety (since 2026-10-05)

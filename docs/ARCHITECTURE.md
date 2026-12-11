@@ -177,7 +177,7 @@ The central container, running the Next.js dashboard + orchestration API.
 - **Agent images and OpenClaw versions.** `lib/agent-versions.json` lists the supported
   OpenClaw versions, newest first, with the model `input` list for each; the server reads
   it through `lib/agent-versions.ts`, the `rev4a` CLI with `require`. The provider sync
-  takes each agent's own list (`containerVersionSync()`: image tag, else the entrypoint's
+  takes each agent's own list (`containerVersion()`: image tag, else the entrypoint's
   `.last-version` file), so an agent on an older supported release is never sent an
   `input` value it would reject — one unknown value discards the whole generated
   catalogue. A version stays listed while agents still run it, and listing it is also what
@@ -587,13 +587,13 @@ the rules for anything you touch, not as a description of the whole tree:
   container, job, and limit share one pending read. Toggles and removals for the same
   container and job run in order. When every Gateway port fails, one `[cron]` warning
   names the operation and a fixed failure category per port (`timed out`, `exit N`,
-  `invalid answer`), never the CLI output. The daemon's two container reads (`containerExec`
+  `invalid answer`, `Docker unavailable`, `failed`), never the CLI output. The daemon's two container reads (`containerExec`
   in `daemon.js`: the costs gateway calls and the packages status)
   use the same wrapper; the argv builder, exit-code mapping and fallback decision are
   one CommonJS module, `lib/exec-timeout.js` (with its `.d.ts`).
   **Not yet covered** (card BUG-7): `app/api/skills/`
-  (save, delete, promote), `app/api/gateway/sync.ts` (including the `config patch`
-  over stdin) and the gateway agent route, `app/api/agents/` (`config-json`, `token`,
+  (save, delete, promote), the atomic write and `docker cp` of
+  `app/api/gateway/sync.ts` (its reads and `config patch` already use the wrapper) and the gateway agent route, `app/api/agents/` (`config-json`, `token`,
   `create`), the Telegram atomic config write in `lib/container-file-write.ts`,
   `lib/subscription-login.ts` (bounded by its own
   `timeout 900`) and `terminal-ws-server.js`.
@@ -604,8 +604,9 @@ the rules for anything you touch, not as a description of the whole tree:
   finished — `detect.ts` emits a `probe:complete` sentinel before its slow calls,
   `containerRead` prints a terminator after the file — and treat its absence as
   failure. Anything that writes back what it read must refuse to write when the
-  proof is missing. Cron history, toggles, and removals set `rejectOnHostTimeout`
-  to treat that host deadline as a failure and try the next Gateway port.
+  proof is missing. Cron history, toggles, and removals, the Channels config read and the
+  provider sync's version and config reads set `rejectOnHostTimeout` to treat that host
+  deadline as a failure (the cron calls then try the next Gateway port).
 - **A rejection carries `stderr`, never the command.** Node's own message is
   `Command failed: <argv…>`, which reproduces whatever was interpolated into the
   script. `dockerExec` replaces it with `docker exec <container>: <cause> —
@@ -932,8 +933,8 @@ changes. Agent file reads and writes are asynchronous and up to three agents syn
 made during a run waits for a shared follow-up run, so a saved change gets a run
 that starts after the save. Results are reported in fleet discovery order.
 The sync treats Docker CLI discovery as failed if its client hits the deadline,
-including on exit code zero. Direct Docker CLI calls send SIGTERM at their deadline
-and SIGKILL five seconds later if the client is still running.
+including on exit code zero. The sync's own Docker CLI calls send SIGTERM at their
+deadline and SIGKILL five seconds later if the client is still running.
 
 See [GATEWAY.md](dev/GATEWAY.md) and [PROVIDERS.md](dev/PROVIDERS.md) for
 detailed documentation.
@@ -1062,9 +1063,13 @@ container on `globalThis` (every route bundle shares it), a failure never blocks
 writer, a holder past 2 minutes is logged. A rewrite reads and writes inside the same hold.
 The lock is not re-entrant: code inside it must not take it again for the same container.
 Different agents have independent queues. Fleet sync awaits each read and write
-while holding that agent's lock. It checks every running operation of that agent
-(update, recreate, restore, edit, subscription sign-in or sign-out, memory/CPU limit,
-start/stop/restart) and the cold backup state before reading, cleaning up legacy files, and writing. The config
+while holding that agent's lock. It skips an agent while an update, recreate or edit of it
+runs (each writes the Rev4a provider block itself when it ends) or a cold backup runs. It also
+skips an agent during a restore (which does not write the block) or a subscription sign-in (whose
+CLI rewrites `openclaw.json` outside the config lock), and runs one more fleet sync once that ends:
+a shared timer checks every 15 s and gives up after 2 hours with a log line. Each check is made
+again before reading, cleaning up legacy files, and writing. A power action or a limit change does
+not write `openclaw.json` and does not skip the agent. The config
 lock coordinates config writers. A backup can still be admitted after the final
 check while Docker is completing the write. Test: `npm run test:agent-config-lock`.
 
@@ -1115,7 +1120,7 @@ after a rotation. With no file, the login inherits the container environment.
 
 The login runs as an in-memory job (`lib/subscription-login.ts`, one per agent): after the agent's Gateway reports ready, `docker exec` runs the command under `script -e -qfc` (it needs a TTY; `-e` returns the child's exit code, because util-linux `script` 2.38 exits 0 whatever the child did) bounded by `timeout 900` (a job counts as expired 900 + 60 s readiness + 60 s tail = 1020 s after it started, even if its `docker exec` hangs), and the output (ANSI, spinner redraws, possibly one character per line) is parsed by `lib/subscriptions-parse.js` into a link, a code and an outcome. The device code is 4 characters, a dash and 5 characters (`LBVC-84CXA`); the parser accepts it only after the link and only once another character follows it, so a code still arriving is never frozen half-read. Starting registers a placeholder job before the first await and takes the per-agent lock shared with disconnect, so two POSTs cannot start two logins; a POST on an agent whose login is running returns that job. Before spawning, a kill script clears a stale login process left by a lost job (it matches only `models auth login --provider openai --device-code`). The outcome is settled in this order: OpenClaw's own failure message, `timeout`'s 124 (expired), then exit 0 plus a confirmed OAuth profile (connected). The job does not wait for the exit when it can avoid it: as soon as the output says OpenAI completed, it confirms the profile with the fast status read and reports connected (the CLI then spends several more seconds rewriting the config and checking the default model). Until that process exits the agent stays busy for recreate, update and edit, and a disconnect started meanwhile waits for the exit (bounded) before it writes the config. A dashboard restart loses the job; the in-container `timeout` bounds the orphaned process. While a job runs the agent counts as busy (`lib/agent-busy.ts`). Status comes from one `docker exec node -e` inside the agent (`STATUS_SCRIPT` in `lib/subscriptions.ts`, about 0.5 s): it opens the state database read-only, reads OpenClaw's `auth.sharedStore` marker in `config_machine_state` and follows it exactly as OpenClaw does (no version check): `state-db` → row `authProfiles.store`; `legacy-main` or no marker → table `auth_profile_store`, row `primary`, of the main agent database (`OPENCLAW_AGENT_DIR` when set). An invalid marker is the fixed failure "auth store location unreadable"; the marker is read again after the store and a marker that changed meanwhile (doctor relocating the store) is read once more, then reported as locked (retried). It also reads `openclaw.json` and prints one JSON line with the profile id, email, plan (`chatgptPlanType`), expiry and the model. `access`, `refresh` and `accountId` are never copied, and `parseStatusJson` drops any other key, so **the tokens never leave the container**. An agent with no `node:sqlite`, no state database or no `config_machine_state` table is answered `{"unsupported":true}` by the script and refused with one message ("This agent is not on a supported OpenClaw version (2026.12.x or 2026.10.x or 2026.9.x). Update it first.", 409), unless the image's version cannot be told (a Docker call that times out, or an image without a version): that is "the agent is still starting", a retryable failed read, never an unsupported refusal. The image's version is compared by major.minor against the supported 2026.12, 2026.10 and 2026.9 lines; a read that fails throws "Could not read this agent's subscription status: <reason>" (503), where `<reason>` is a fixed phrase (the script prints one category to stderr, never the exception text). A failed read is retried up to twice (1 s, 2 s; a timeout once at most; worst case about 27 s), and the login's final confirmation says "The login may have succeeded but the agent could not be read" rather than "holds no account" when the read still fails. There is no CLI fallback. Per-agent status is not cached: each row of the page reads its own agent (the container list behind it is cached 5 s, so N parallel rows share one `docker ps`). Connect refuses an agent whose read is unsupported (409) or fails (503). Disconnect removes every matching ChatGPT profile in one Gateway RPC (`openclaw gateway call models.authLogout --params {provider, profileIds}`, under an in-container `timeout 60`; the `models auth logout` CLI is refused while the Gateway runs on 2026.10.10), reverts the `main` entry of `agents.list` like the defaults, and reads the profiles back (a timed-out `docker exec` resolves with no output and leaves the process running), then stops the Codex runtime: OpenClaw runs the ChatGPT models through the Codex app-server (installed on first use under `~/.openclaw/npm/projects/openclaw-codex-*`, about 336 MB per agent; one app-server per session that used the subscription) and the gateway keeps it running after a sign-out, so `STOP_CODEX_SCRIPT` (fixed text in `lib/subscriptions-parse.js`) ends those processes. Verified on 2026.9.3: the gateway stays healthy and the next subscription turn starts a new app-server by itself, so no gateway restart is needed. Model discovery uses `models list`. Each provider shares one model CLI read per account and generation. A list is fresh for 10 minutes and can be reused under 60 minutes old as readers trigger a background refresh. The response reports the oldest read time among lists that supplied a returned model after deduplication. Disconnect is an in-memory background job (`lib/subscription-actions.ts`, 202 and polling, one per agent, under the same lock; a running job makes the agent busy). There is no model job: the agent's model is chosen in the MODEL section of the agent panel and saved through `PUT /api/gateway/agent` (the model panel's writer of `agents.defaults.model`; disconnect and the login CLI itself also write it).
 
-**Usage limits.** The Codex quota (a 5-hour and a weekly window) belongs to the ChatGPT account, not to an agent: every agent signed in with it and the owner's own Codex use draw from the same windows. So `lib/subscription-usage.ts` reads it once per account email, from one running connected agent (found with the fast status read, cached 60 s), with `openclaw status --usage --json` run as `timeout 120 sh -c 'OPENCLAW_GATEWAY_URL=ws://127.0.0.1:3000 openclaw status --usage --json'` (11 to 50 s on a slow host, about 360 MB; the host-side deadline is 130 s, and empty output is a failure). `lib/subscriptions-parse.js` (`parseUsageStatus`) keeps only the `openai` provider's email, plan, window label, percent and reset time. Both providers keep quota readings fresh for three minutes per account and subscription generation. A connect or disconnect invalidates quota and model entries for both providers. Readers can get a good quota reading under 30 minutes old while one shared background read refreshes it. If a refresh fails, the cache keeps any reading that is still under 30 minutes old at completion and waits three minutes before a background retry. If there is no usable reading at completion, it caches the error for three minutes. The response includes the read time and flags for stale quotas and background refresh. `refresh=1` waits for a read started after the request and reports any failure for that account.
+**Usage limits.** The Codex quota (a 5-hour and a weekly window) belongs to the ChatGPT account, not to an agent: every agent signed in with it and the owner's own Codex use draw from the same windows. So `lib/subscription-usage.ts` reads it once per account email, from one running connected agent (found with the fast status read, cached 60 s), with `openclaw status --usage --json` run as `timeout 120 sh -c 'OPENCLAW_GATEWAY_URL=ws://127.0.0.1:3000 openclaw status --usage --json'` (11 to 50 s on a slow host, about 360 MB; the host-side deadline is 130 s, and empty output is a failure). `lib/subscriptions-parse.js` (`parseUsageStatus`) keeps only the `openai` provider's email, plan, window label, percent and reset time. Both providers keep quota readings fresh for three minutes per account. A connect or disconnect drops the model lists and the Claude quota readings; a ChatGPT quota reading stays, because the quota belongs to the account, but a ChatGPT failure cached before the change is not served. Readers can get a good quota reading under 30 minutes old while one shared background read refreshes it. If a refresh fails, the cache keeps any reading that is still under 30 minutes old at completion and waits three minutes before a background retry. If there is no usable reading at completion, it caches the error for three minutes. The response includes the read time and flags for stale quotas and background refresh. `refresh=1` waits for a read started after the request and reports any failure for that account.
 
 **Claude usage.** OpenClaw does not report Anthropic usage for a Claude Code login.
 `lib/subscription-claude-usage.ts` runs the fixed local `claude -p /usage` command with JSON
@@ -1463,8 +1468,9 @@ agent's Gateway CLI, with the token read inside the container. A listing that fi
 takes one CLI call per pass. The daemon follows `nextOffset` when the Gateway returns more pages,
 including when it caps the page size. If the listing with limit 1000 throws, the daemon
 retries from the first page with `limit: 200` and logs one line without the error text, once
-until a 1000-row listing works again. A successful retry keeps that container on 200-row pages
-for six hours, counted from the retry, before the daemon tries 1000 again.
+until a 1000-row listing works again. After the second successful retry in a row, that container
+stays on 200-row pages for six hours, counted from that retry, before the daemon tries 1000 again;
+a single failure (a passing timeout) does not pin it.
 Only the `main` OpenClaw agent's sessions are kept. A call costs 5-12 s (a CLI start-up), so an
 agent is read every 30 s while one of its sessions runs and every 60 s when idle. Listings that
 still fail use the usual backoff, doubling up to 10 min, and log when the failure reason changes.

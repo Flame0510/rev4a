@@ -810,7 +810,8 @@ await test('delta streams keep sessions available across costs-only open and rea
     const closed = f.stats.costsClosed;
     f.failNext(query);
     f.clock.advance(5000);
-    await stream.poll();
+    const failed = messages(await stream.poll());
+    assert.deepEqual(failed.at(-1), costsFrame, `a failed ${query} read repeats the last spend instead of \$0`);
     assert.equal(f.stats.eventsClosed, 0);
     assert.equal(f.stats.costsClosed, closed + 1);
     f.clock.advance(5000);

@@ -287,13 +287,14 @@ export default function CronsPage() {
   }, [selectedJob?.id, selectedJob?.containerName]);
 
   const listAbortRef = useRef<AbortController | null>(null);
-  // Keep a full gap between reads because a cron list can be slow on multi-agent hosts.
+  // Keep a full gap between reads because a cron list can be slow on multi-agent hosts, and let a
+  // slow read finish: the hook's default (60 s) would abort and restart it on a saturated host.
   useVisiblePolling(() => {
     listAbortRef.current?.abort();
     const controller = new AbortController();
     listAbortRef.current = controller;
     return load(controller.signal);
-  }, 15_000, { gapAfterSettle: true });
+  }, 15_000, { gapAfterSettle: true, maxPendingMs: 5 * 60_000 });
   useEffect(() => () => listAbortRef.current?.abort(), []);
 
   return (

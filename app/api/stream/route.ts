@@ -103,6 +103,9 @@ export async function GET(request: NextRequest): Promise<Response> {
   let lastEventId = 0;
   let lastSessionsVersion: number | null = null;
   let lastCostSignature = '';
+  // Delta streams repeat the last spend they read when costs.db cannot be read, instead of $0.
+  let lastToday = 0;
+  let lastTodayDate = '';
   let lastSnapshot: Snapshot | undefined;
   let events: ReadHandle | null = null;
   let costs: ReadHandle | null = null;
@@ -200,10 +203,12 @@ export async function GET(request: NextRequest): Promise<Response> {
             eventsFailed = true;
           }
 
-          let today = 0;
+          let today = delta && lastTodayDate === utcDate(now) ? lastToday : 0;
           try {
             if (costs) {
               today = delta ? readDashboardSpendToday(costs.db, utcDate(now)).cost : readDashboardCosts(costs.db, now).today;
+              lastToday = today;
+              lastTodayDate = utcDate(now);
             } else if (!delta) {
               // The legacy spend read had its own open, which could succeed after the sessions open failed.
               today = dashboardCosts()?.today ?? 0;

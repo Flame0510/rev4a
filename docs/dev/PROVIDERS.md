@@ -1,6 +1,6 @@
 # Provider Gateway & Key Management
 
-> **Last updated:** 2026-12-04
+> **Last updated:** 2026-12-11
 
 This document covers the Rev4a Provider Gateway (proxy), the provider key
 endpoints, and how agent containers authenticate against the Rev4a proxy.
@@ -462,7 +462,8 @@ single exec and returns profile metadata. OAuth tokens stay inside the agent.
 Claude subscription usage is read with the local `claude -p /usage --output-format json`
 command in one running connected agent per account. It uses zero plan tokens. Rev4a
 keeps only the parsed quota windows and usage advice from the command's result text.
-Quota reads and failures are cached for three minutes per account. Anthropic terms answers live
+Quota readings are fresh for three minutes per account and are served for up to 30 minutes while
+one background read refreshes them; a failure is cached for three minutes. Anthropic terms answers live
 in a separate in-memory register fed by the token-consuming Haiku probe and the connect
 check. Rev4a uses Haiku on the first read after server start, every 30 minutes after a
 "not required" answer, and at most once per 60 s while a notice is pending. Ordinary reads
