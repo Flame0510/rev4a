@@ -25,11 +25,11 @@ import { singleFileFromTar } from '@/lib/container-file';
 import { ContainerConfigError, writeContainerFileAtomicAsync } from '@/lib/container-file-write';
 import { detectProviderGatewayUrl } from '@/lib/docker-utils';
 import { isSupportedVersion, modelInputFor, parseOpenClawVersion } from '@/lib/agent-versions';
-import { activeUpdateAgentIds } from '@/lib/agent-update-state';
-import { activeRecreateAgentIds } from '@/lib/agent-recreate-state';
-import { activeRestoreAgentIds } from '@/lib/agent-restore-state';
-import { activeEditAgentIds } from '@/lib/agent-edit-state';
-import { currentBusyReason } from '@/lib/agent-busy';
+import { activeUpdateAgentIds, isUpdateActive } from '@/lib/agent-update-state';
+import { activeRecreateAgentIds, isRecreateActive } from '@/lib/agent-recreate-state';
+import { activeRestoreAgentIds, isRestoreActive } from '@/lib/agent-restore-state';
+import { activeEditAgentIds, isEditActive } from '@/lib/agent-edit-state';
+import { isLoginActive } from '@/lib/subscription-login';
 import { isColdBackupClaimed, isColdBackupRunning } from '@/lib/cold-backup';
 import { getAgentDisplayNames } from '@/lib/agent-names';
 import { priceAt, type ModelCost } from '@/lib/model-pricing';
@@ -468,12 +468,83 @@ function stoppedNote(outcome: SyncOutcome): string {
   return outcome.stopped.length ? `, ${outcome.stopped.length} of them not running` : '';
 }
 
-const AGENT_OPERATION_RUNNING = 'another operation is running on this agent (an update, recreate, restore, edit, sign-in or power action); sync again once it finishes';
-const AGENT_BACKUP_RUNNING = 'a cold backup of this agent is running; sync again once it finishes';
+const AGENT_OPERATION_RUNNING = 'an update, recreate or edit of this agent is running; it applies Rev4a config itself when it ends';
+const AGENT_WAITING_FOR_SYNC = 'a restore or subscription sign-in of this agent is running; Rev4a syncs it again when that ends';
+const AGENT_BACKUP_RUNNING = 'a cold backup of this agent is running, or Docker could not tell whether it ended; sync again once it finishes';
+
+/**
+ * An update, recreate or edit replaces the container or rewrites its config and writes the Rev4a
+ * provider block itself when it ends: the sync skips that agent. A restore does not write the
+ * block, and a subscription sign-in runs OpenClaw's own CLI, which rewrites openclaw.json outside
+ * the per-agent config lock: the sync skips those agents too and runs again once they end
+ * (`syncWhenFree`). A power action or a limit change does not write openclaw.json and is not skipped.
+ */
+function selfApplyingJob(agentId: string): boolean {
+  return isUpdateActive(agentId) || isRecreateActive(agentId) || isEditActive(agentId);
+}
+
+/** A running Claude sign-in is registered by lib/subscription-claude.ts on globalThis (as in lib/agent-busy.ts). */
+function claudeLoginActive(agentId: string): boolean {
+  const hook = (globalThis as unknown as { __rev4aClaudeLoginActive?: (id: string) => boolean }).__rev4aClaudeLoginActive;
+  return typeof hook === 'function' ? hook(agentId) : false;
+}
+
+function waitsForSync(agentId: string): boolean {
+  try {
+    return isRestoreActive(agentId) || isLoginActive(agentId) || claudeLoginActive(agentId);
+  } catch {
+    return true;
+  }
+}
+
+const SYNC_RETRY_POLL_MS = 15_000;
+// A sign-in ends within about 17 minutes; a restore can run longer. Past this, Sync All is needed.
+const SYNC_RETRY_MAX_MS = 2 * 60 * 60_000;
+
+interface SyncRetryState {
+  /** agent id -> when the sync first skipped it */
+  agents: Map<string, number>;
+  timer?: ReturnType<typeof setInterval>;
+}
+
+const syncRetry = (): SyncRetryState => {
+  const g = globalThis as unknown as { __rev4aSyncWhenFree?: SyncRetryState };
+  return (g.__rev4aSyncWhenFree ??= { agents: new Map() });
+};
+
+/** Run one fleet sync once a skipped restore or sign-in ends, checked every 15 s. */
+function syncWhenFree(agentId: string): void {
+  const retry = syncRetry();
+  if (!retry.agents.has(agentId)) retry.agents.set(agentId, Date.now());
+  if (retry.timer) return;
+  retry.timer = setInterval(() => {
+    const now = Date.now();
+    let due = false;
+    for (const [id, since] of retry.agents) {
+      if (!waitsForSync(id)) {
+        retry.agents.delete(id);
+        due = true;
+      } else if (now - since > SYNC_RETRY_MAX_MS) {
+        retry.agents.delete(id);
+        console.warn(`[rev4a] Provider sync for ${id} stopped waiting after 2 hours; run Sync All Agents once its restore or sign-in ends`);
+      }
+    }
+    if (retry.agents.size === 0 && retry.timer) {
+      clearInterval(retry.timer);
+      retry.timer = undefined;
+    }
+    if (due) void syncAllAgents().catch(() => { /* reported by the next sync */ });
+  }, SYNC_RETRY_POLL_MS);
+  (retry.timer as { unref?: () => void }).unref?.();
+}
 
 function assertAgentAvailable(agentId: string, underBackup: boolean): void {
-  if (currentBusyReason(agentId, { includePreparing: true, ownsBackupRecovery: true })) {
+  if (selfApplyingJob(agentId)) {
     throw new ContainerConfigError(AGENT_OPERATION_RUNNING);
+  }
+  if (waitsForSync(agentId)) {
+    syncWhenFree(agentId);
+    throw new ContainerConfigError(AGENT_WAITING_FOR_SYNC);
   }
   if (underBackup || isColdBackupClaimed(agentId)) {
     throw new ContainerConfigError(AGENT_BACKUP_RUNNING);
@@ -564,13 +635,14 @@ async function runFleetSync(): Promise<SyncOutcome> {
   // Capture job state before yielding to Docker, while startup recoveries have yet
   // to clear interrupted jobs. Any active job can replace the container or config.
   let busyAgents = new Set<string>();
+  let restoringAgents = new Set<string>();
   try {
     busyAgents = new Set([
       ...activeUpdateAgentIds(),
       ...activeRecreateAgentIds(),
-      ...activeRestoreAgentIds(),
       ...activeEditAgentIds(),
     ]);
+    restoringAgents = new Set(activeRestoreAgentIds());
   } catch {
     // No operation state readable: nothing to skip on that account.
   }
@@ -588,6 +660,10 @@ async function runFleetSync(): Promise<SyncOutcome> {
   const errors = await mapWithConcurrency(containers, 3, async (container) => {
     const agentId = container.agentId || container.name;
     if (busyAgents.has(agentId)) return AGENT_OPERATION_RUNNING;
+    if (restoringAgents.has(agentId)) {
+      syncWhenFree(agentId);
+      return AGENT_WAITING_FOR_SYNC;
+    }
     if (underBackup.has(agentId)) return AGENT_BACKUP_RUNNING;
     try {
       // Per agent: the `input` list follows the version that agent runs, so an agent on

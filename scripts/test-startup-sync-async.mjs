@@ -53,7 +53,7 @@ for (const outcome of [true, false, 'throw']) {
       './lib/agent-token': { repairAllTokenFileModes: async () => 0, isValidAgentsToken: () => false },
       './lib/agent-token-lock': { withTokenLock: async (fn) => fn() },
       './lib/agent-busy': {},
-      './lib/rev4a-paths': { AGENTS_TOKEN_FILE: '/virtual/token' },
+      './lib/rev4a-paths': { AGENTS_TOKEN_FILE: '/virtual/token' }, // secret-ok
       'node:fs': { readFileSync: () => '{}' },
       'node:util': { promisify },
       'node:child_process': { execFile: () => assert.fail('Unexpected Docker invocation') },
@@ -110,7 +110,7 @@ function archive(body, mode) {
 }
 
 function syncFixture({
-  execFile, dockerExec, write, withLock, readKeys, busyReason = () => null,
+  execFile, dockerExec, write, withLock, readKeys, busyReason = () => null, loginActive = () => false,
   backupClaimed = () => false, backupRunning = async () => false, fs = {}, globals = {},
 }) {
   const lock = load('lib/agent-config-lock.ts', {});
@@ -127,11 +127,12 @@ function syncFixture({
     },
     '@/lib/docker-utils': { detectProviderGatewayUrl: () => 'http://fixture.test/api/provider/v1' },
     '@/lib/agent-versions': { parseOpenClawVersion: () => '2026.11.2', isSupportedVersion: () => true },
-    '@/lib/agent-update-state': { activeUpdateAgentIds: () => [] },
-    '@/lib/agent-recreate-state': { activeRecreateAgentIds: () => [] },
-    '@/lib/agent-restore-state': { activeRestoreAgentIds: () => [] },
-    '@/lib/agent-edit-state': { activeEditAgentIds: () => [] },
-    '@/lib/agent-busy': { currentBusyReason: busyReason },
+    '@/lib/agent-update-state': { activeUpdateAgentIds: () => [], isUpdateActive: (id) => /update/i.test(busyReason(id) ?? '') },
+    '@/lib/agent-recreate-state': { activeRecreateAgentIds: () => [], isRecreateActive: (id) => /recreate/i.test(busyReason(id) ?? '') },
+    '@/lib/agent-restore-state': { activeRestoreAgentIds: () => [], isRestoreActive: (id) => /restore/i.test(busyReason(id) ?? '') },
+    '@/lib/agent-edit-state': { activeEditAgentIds: () => [], isEditActive: (id) => /edit/i.test(busyReason(id) ?? '') },
+    '@/lib/subscription-login': { isLoginActive: loginActive },
+    '@/lib/agent-busy': { currentBusyReason: () => assert.fail('The sync must not use the general busy check') },
     '@/lib/cold-backup': { isColdBackupClaimed: backupClaimed, isColdBackupRunning: backupRunning },
     '@/lib/agent-names': { getAgentDisplayNames: async () => new Map() },
     '@/lib/model-pricing': {},
@@ -260,8 +261,8 @@ test('jobs and cold backups admitted during a fleet sync prevent writes', async 
   helpers.add('backup-helper');
   releaseReads.resolve();
   const outcome = await sync;
-  const operation = 'another operation is running on this agent (an update, recreate, restore, edit, sign-in or power action); sync again once it finishes';
-  const backup = 'a cold backup of this agent is running; sync again once it finishes';
+  const operation = 'an update, recreate or edit of this agent is running; it applies Rev4a config itself when it ends';
+  const backup = 'a cold backup of this agent is running, or Docker could not tell whether it ended; sync again once it finishes';
   assert.equal(outcome.ok, false);
   assert.deepEqual(reads, names.slice(0, 3));
   assert.deepEqual(writes, []);
@@ -269,6 +270,67 @@ test('jobs and cold backups admitted during a fleet sync prevent writes', async 
   assert.deepEqual(Array.from(outcome.failed, ({ container, error }) => [container, error]),
     [[names[0], operation], [names[1], backup], [names[2], backup], [names[3], operation]]);
   console.log(`probe mid-sync admission: reads=${reads.join(', ')}, writes=${writes.length}; ${outcome.summary}`);
+});
+
+test('power actions and limit changes are synced; a sign-in or restore is synced again when it ends', async () => {
+  // A power action or a limit change never writes openclaw.json, so a toggle made meanwhile must
+  // reach the agent. A sign-in CLI rewrites openclaw.json outside the config lock and a restore
+  // never writes the provider block: both are skipped, then synced once they end.
+  const names = ['restarting', 'limit-change', 'signing-in', 'restoring'];
+  const reasons = {
+    restarting: 'A lifecycle operation for this agent is in progress',
+    'limit-change': 'A memory limit change for this agent is being applied',
+    restoring: 'A restore of this agent is running',
+  };
+  const signingIn = new Set(['signing-in']);
+  const intervals = [];
+  const writes = [];
+  const { syncAllAgents } = syncFixture({
+    busyReason: (id) => reasons[id] ?? null,
+    loginActive: (id) => signingIn.has(id),
+    async execFile(args) {
+      if (args[0] === 'ps') return args[1] === '-a' ? names.map((name) => `${name}\trunning\t${name}`).join('\n') : '';
+      if (args[0] === 'inspect') return 'fixture:2026.11.2';
+      if (args[0] === 'exec') return '';
+      return assert.fail(`Unexpected docker ${args[0]}`);
+    },
+    dockerExec: async () => original.toString(),
+    async write(name) { writes.push(name); },
+    globals: {
+      setInterval(fn, ms) { const timer = { fn, ms, cleared: false }; intervals.push(timer); return timer; },
+      clearInterval(timer) { timer.cleared = true; },
+    },
+  });
+  const waiting = 'a restore or subscription sign-in of this agent is running; Rev4a syncs it again when that ends';
+  const first = await syncAllAgents();
+  assert.deepEqual(Array.from(first.synced).sort(), ['limit-change', 'restarting']);
+  assert.deepEqual(Array.from(first.failed, ({ container, error }) => [container, error]).sort(),
+    [['restoring', waiting], ['signing-in', waiting]]);
+  assert.equal(intervals.length, 1, 'one shared retry timer');
+  assert.equal(intervals[0].ms, 15_000);
+
+  // Both still running: the timer does nothing.
+  intervals[0].fn();
+  await delay(0);
+  assert.equal(writes.length, 2);
+
+  // The sign-in ends: one fleet sync runs and reaches that agent; the restore keeps waiting.
+  signingIn.clear();
+  intervals[0].fn();
+  await delay(0);
+  await delay(0);
+  assert.ok(writes.includes('signing-in'), 'the agent is synced after its sign-in');
+  assert.ok(!writes.includes('restoring'));
+  assert.equal(intervals[0].cleared, false, 'still waiting for the restore');
+
+  // The restore ends: synced, and the timer stops once nothing is waiting.
+  delete reasons.restoring;
+  const before = writes.length;
+  intervals.at(-1).fn();
+  await delay(0);
+  await delay(0);
+  assert.ok(writes.slice(before).includes('restoring'));
+  assert.ok(intervals.every((timer) => timer.cleared), 'no timer left running');
 });
 
 test('model toggle PUT saves in arrival order when the later preflight is ready first', async () => {

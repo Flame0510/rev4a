@@ -37,7 +37,7 @@ const modules = {
   './lib/agent-token': 'export async function repairAllTokenFileModes() { return 0; }',
   './lib/agent-token-lock': 'export async function withTokenLock() { return []; }',
   './lib/agent-busy': 'export async function agentBusyReason() { return null; }',
-  './lib/rev4a-paths': 'export const AGENTS_TOKEN_FILE = "/virtual/token";',
+  './lib/rev4a-paths': 'export const AGENTS_TOKEN_FILE = "/virtual/token";', // secret-ok
   './lib/claude-lean-tools': 'export async function repairLeanClaudeToolsAtStartup() {}',
   './lib/agent-jobs-maintenance': 'export function pruneLifecycleRows() { return []; }',
 };

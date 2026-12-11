@@ -75,8 +75,13 @@ async function readUsage(container: string, email: string): Promise<{ account: U
 }
 
 function usageFor(email: string, container: string, gen: number, after: number, recordSamples?: UsageSampleRecorder): Promise<UsageReading> {
+  // The quota belongs to the account, which a connect or disconnect does not change: a reading from an
+  // earlier generation is still served. A failure from one is not: the new sign-in gets a fresh read.
+  // Writes stay tied to the generation (a read that started before a connect or disconnect never
+  // stores its result).
   const entry = cache().get(email);
-  const hit = entry?.gen === gen ? entry : undefined;
+  // An earlier generation's failure cooldown does not hold the new sign-in back either.
+  const hit = entry && entry.gen === gen ? entry : entry?.account ? { ...entry, failedAt: undefined } : undefined;
   const now = Date.now();
   const action = usageCacheAction(hit, now, after > 0, TTL_MS, hit?.account ? MAX_AGE_MS : TTL_MS);
   if (hit && action === 'use' && hit.failedAt === undefined) {
@@ -106,7 +111,7 @@ function usageFor(email: string, container: string, gen: number, after: number, 
       if (subscriptionGeneration() === gen) {
         const at = Date.now();
         const current = cache().get(email);
-        const retain = current?.gen === gen && current.account && at - current.at < MAX_AGE_MS;
+        const retain = current?.account && at - current.at < MAX_AGE_MS;
         cache().set(email, retain ? { ...current, failedAt: at } : { at, gen, account: null });
       }
       throw e;
