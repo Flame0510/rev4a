@@ -571,9 +571,13 @@ the rules for anything you touch, not as a description of the whole tree:
   output is never proof of that: it can hold any text (a file named `Usage: timeout`), so a
   suspected miss is confirmed by one probe in the same container, run without the wrapper
   (`timeout -k 1 5 true`); only if the probe fails the same way is the container
-  remembered, otherwise the original error is thrown. The synchronous cron
-  paths in `lib/openclaw-cron.ts` and the daemon's two container reads
-  (`containerExec` in `daemon.js`: the costs gateway calls and the packages status)
+  remembered, otherwise the original error is thrown. Cron history, toggles, and removals
+  in `lib/openclaw-cron.ts` use the async helper. History requests for the same
+  container, job, and limit share one pending read. Toggles and removals for the same
+  container and job run in order. When every Gateway port fails, one `[cron]` warning
+  names the operation and a fixed failure category per port (`timed out`, `exit N`,
+  `invalid answer`), never the CLI output. The daemon's two container reads (`containerExec`
+  in `daemon.js`: the costs gateway calls and the packages status)
   use the same wrapper; the argv builder, exit-code mapping and fallback decision are
   one CommonJS module, `lib/exec-timeout.js` (with its `.d.ts`).
   **Not yet covered** (card BUG-7): `app/api/skills/`
@@ -582,14 +586,15 @@ the rules for anything you touch, not as a description of the whole tree:
   `create`), `lib/channelManager.ts`,
   `lib/subscription-login.ts` (bounded by its own
   `timeout 900`) and `terminal-ws-server.js`.
-- **A host-side kill does not reject.** `docker exec` exits 0 on the SIGTERM Node sends
+- **A host-side kill resolves by default.** `docker exec` exits 0 on the SIGTERM Node sends
   when the deadline passes, so a command killed halfway *resolves* with whatever
   it had already printed (this is what remains for a `docker` client killed by the safety-net timer). A `try/catch` therefore cannot tell a truncated read
   from a complete one. Where that distinction matters, make the script prove it
   finished — `detect.ts` emits a `probe:complete` sentinel before its slow calls,
   `containerRead` prints a terminator after the file — and treat its absence as
   failure. Anything that writes back what it read must refuse to write when the
-  proof is missing.
+  proof is missing. Cron history, toggles, and removals set `rejectOnHostTimeout`
+  to treat that host deadline as a failure and try the next Gateway port.
 - **A rejection carries `stderr`, never the command.** Node's own message is
   `Command failed: <argv…>`, which reproduces whatever was interpolated into the
   script. `dockerExec` replaces it with `docker exec <container>: <cause> —

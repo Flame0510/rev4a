@@ -19,6 +19,13 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const fixtures = path.join(root, 'scripts', 'fixtures', 'openclaw-contracts');
 const plain = value => JSON.parse(JSON.stringify(value));
 const forbidden = () => { throw new Error('External transport is forbidden in the offline contract suite'); };
+let cronHistoryOutput;
+async function replayCronHistory(container, argv) {
+  if (cronHistoryOutput === undefined || container !== 'fixture-container' || argv[4] !== 'cron' || argv[5] !== 'runs') {
+    return forbidden();
+  }
+  return cronHistoryOutput;
+}
 let passed = 0;
 async function test(name, fn) {
   try { await fn(); passed++; console.log(`ok   ${name}`); }
@@ -39,7 +46,8 @@ function load(relative, expose = '') {
     if (name === 'child_process') return { execSync: forbidden, execFileSync: forbidden, execFile: forbidden };
     if (name === 'util') return require('node:util');
     if (name === '@/lib/docker-exec') return {
-      dockerExec: forbidden, dockerExecNoFail: forbidden, dockerExecShellNoFail: forbidden,
+      dockerExec: relative === 'lib/openclaw-cron.ts' ? replayCronHistory : forbidden,
+      dockerExecNoFail: forbidden, dockerExecShellNoFail: forbidden,
       buildExecArgs: forbidden, clientTimeoutMs: forbidden, isWrapperMissing: forbidden,
       unwrappedContainers: forbidden, mapWithConcurrency: forbidden,
     };
@@ -62,12 +70,18 @@ function load(relative, expose = '') {
   return module.exports;
 }
 const channels = load('lib/channelManager.ts');
-const cron = load('lib/openclaw-cron.ts', `
-export const contract = { parseCronListOutput, extractScheduleExpr,
-  setTransport: (fn: typeof dockerExecSync) => { dockerExecSync = fn; } };
-`);
+const cron = load('lib/openclaw-cron.ts', 'export const contract = { parseCronListOutput, extractScheduleExpr };');
 const devices = load('lib/agent-devices.ts', 'export const contract = { toPending, toApproved };');
 const context = { container: 'fixture-container', agentName: 'Fixture agent' };
+
+async function readFixtureCronRuns(raw, limit) {
+  cronHistoryOutput = raw;
+  try {
+    return await cron.getCronRuns(context.container, 'fixture-model', limit);
+  } finally {
+    cronHistoryOutput = undefined;
+  }
+}
 
 for (const version of ['2026.9.3', '2026.9.9', '2026.10.10']) {
   const fixture = JSON.parse(fs.readFileSync(path.join(fixtures, `${version}.json`), 'utf8'));
@@ -88,9 +102,8 @@ for (const version of ['2026.9.3', '2026.9.9', '2026.10.10']) {
     assert.equal(cron.contract.extractScheduleExpr(model), '0 3 1 1 *');
     assert.equal(jobs.some(job => job.declarationKey === 'skill-collection-review:main'), version !== '2026.10.10');
   });
-  await test(`${version}: actual cron-history parser preserves success identity and usage`, () => {
-    cron.contract.setTransport(() => JSON.stringify(fixture.cronRuns));
-    const result = cron.getCronRuns('fixture-container', 'fixture-model', 5);
+  await test(`${version}: actual cron-history parser preserves success identity and usage`, async () => {
+    const result = await readFixtureCronRuns(JSON.stringify(fixture.cronRuns), 5);
     assert.equal(result.ok, true);
     assert.equal(result.entries.length, 1);
     assert.deepEqual(plain(result.entries[0]), fixture.cronRuns.entries[0]);
@@ -161,12 +174,10 @@ await test('cron list: valid empty arrays differ from malformed envelopes', () =
     assert.equal(cron.contract.parseCronListOutput(raw), null);
   }
 });
-await test('cron history: valid empty differs from malformed and truncated output', () => {
-  cron.contract.setTransport(() => '{"entries":[]}');
-  assert.deepEqual(plain(cron.getCronRuns('fixture-container', 'fixture-model')), { ok: true, entries: [] });
+await test('cron history: valid empty differs from malformed and truncated output', async () => {
+  assert.deepEqual(plain(await readFixtureCronRuns('{"entries":[]}')), { ok: true, entries: [] });
   for (const raw of ['', '{"entries":', '{"entries":{}}', '{"different":[]}']) {
-    cron.contract.setTransport(() => raw);
-    const result = cron.getCronRuns('fixture-container', 'fixture-model');
+    const result = await readFixtureCronRuns(raw);
     assert.equal(result.ok, false);
     assert.ok(result.error);
   }

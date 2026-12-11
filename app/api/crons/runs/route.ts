@@ -27,7 +27,7 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
   );
   if (!target.ok) return NextResponse.json({ error: target.error }, { status: target.status });
 
-  const result = getCronRuns(containerName, jobId, limit);
+  const result = await getCronRuns(containerName, jobId, limit);
   if (!result.ok) {
     return NextResponse.json({ error: result.error, entries: [] }, { status: 502 });
   }
