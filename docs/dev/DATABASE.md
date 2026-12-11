@@ -1,6 +1,6 @@
 # Rev4a — Database Reference
 
-> **Last updated:** 2026-12-10
+> **Last updated:** 2026-12-11
 
 Rev4a keeps four SQLite files in WAL mode, by default all in the data directory's `data/`:
 `events.db` (events and the agents' sessions, below), `metrics.db` (machine and container metrics, see
@@ -146,7 +146,10 @@ a failure (a full disk, a read-only connection) is logged once as
 setup or the session collector. Until the indexes exist, the live summary uses the
 grouped query of earlier releases (`UNINDEXED_RUNNING_SESSIONS_SQL`), which needs
 no index. The indexes add a few milliseconds to each collector pass on a large
-store (about 2 ms on 400,000 rows, measured in memory).
+store (about 2 ms per pass on 400,000 rows, measured in memory by the PERF-15 checker). After a
+failed build the process retries at most every 10 minutes. The one-time build takes about half a
+second to one second on 400,000 rows; `node scripts/bench-agent-live.mjs` measures the build and
+the rollup before and after on a disk-backed copy of that size.
 
 The proxy rollup uses the leading `hour` column of the primary key to sum `cost` by `agent`
 from the UTC hour bucket that contains dashboard midnight. In zones with a
@@ -361,8 +364,8 @@ An optional file in the root of the Rev4a data directory, next to `.env`, for ex
 An optional file in the root of the Rev4a data directory, next to `.env`: `{ "timezone": "Europe/Rome", "agentList": { "sort": "name", "pinned": ["agent_1234abcd"] } }`. `agentList` holds the Agents page sort mode (`name` or `status`) and the pinned agents (AGENT_ID values, at most 500); a missing or invalid key reads as name order with no pins, and each write keeps every other key. The time zone is read by every dashboard page; with no file (or no valid zone in it) the zone comes from `REV4A_TIMEZONE` when that holds a valid zone, and otherwise it is the server's own zone (saved, then `REV4A_TIMEZONE`, then the server zone). A missing, unreadable or invalid file never raises. Written through a temp file and a rename (`lib/rev4a-settings.ts`). The first read imports the zone from the old `/data/rev4a/settings.json` (where the removed Tools page kept it) when the new file does not exist yet and the old one holds a valid zone; the old file is never changed.
 
 A successful pin request drops pins whose IDs are absent from the fresh Docker container list,
-except an agent with a Recreate, Edit, Update, Restore or other lifecycle operation running: it has
-no container for a moment and keeps its pin.
+except an agent with an operation running, which keeps its pin: a Recreate, Edit or Update
+replaces the container, so it is missing for a moment.
 Any cleanup is saved atomically with the pin, and Rev4a logs the number of entries dropped.
 The file format stays compatible with earlier releases.
 

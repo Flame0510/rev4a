@@ -1,6 +1,6 @@
 # Rev4a Glossary
 
-> **Last updated:** 2026-12-10
+> **Last updated:** 2026-12-11
 
 Terms you'll encounter while using the Rev4a dashboard.
 

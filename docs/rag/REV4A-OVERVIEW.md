@@ -40,7 +40,7 @@ Each tab mounts on its first visit and keeps its drafts and results until the pa
 
 The card shows today's estimated USD spend for calls metered through the Rev4a provider proxy, from midnight in the dashboard time zone. The total includes proxy calls metered under the agent ID and the container name. Estimates use the Rev4a price catalogue. Unpriced models and calls with no usage data contribute zero. Subscription calls and the `assistant` and `unknown` buckets are excluded. The tooltip gives the snapshot age, and the line dims after 60 seconds. The daemon can take a few minutes to observe a session. A running agent shows how many sessions are running and how many of those are sub-agents, or **idle** when a fresh reading shows zero. A missing session reading, including agents with no session rows, or one older than ten minutes appears as a dash. A stopped agent shows only positive spend.
 
-**Search agents** finds a display name, container name, agent ID or primary model ID. Press `/` to focus search and Escape in the field to clear it. Filter by **All**, **Running**, **Stopped** (every non-running state), or **Needs attention**. The counts cover all agents regardless of the search. **Needs attention** includes a missing or failing model, running agents with a **NOT READY** Gateway chip, pending browser approvals, port settings waiting for a recreate, and a dead or restarting container. Update and new-build notices, missing fallbacks and an ordinary stopped agent alone do not count.
+**Search agents** finds a display name, container name, agent ID, primary model ID or the model label shown on the card. Press `/` to focus search and Escape in the field to clear it. Filter by **All**, **Running**, **Stopped** (every non-running state), or **Needs attention**. The counts cover all agents regardless of the search. **Needs attention** includes a missing or failing model, running agents with a **NOT READY** Gateway chip, pending browser approvals, port settings waiting for a recreate, and a dead or restarting container. Update and new-build notices, missing fallbacks and an ordinary stopped agent alone do not count.
 
 The default sort is **Name**. **Status** puts running agents first, then intermediate states, then exited or dead agents, with names in order inside each state group. Click the pin button on an agent's row (between its name and Open) to keep it in the top **Pinned** group across recreates and renames; pinned agents stay in the order they were pinned, in every sort mode. The server remembers sort and pins across devices. The browser remembers the filter, and the search clears on a new visit.
 
@@ -102,14 +102,10 @@ new version (which converts its data), and checks that no conversation history o
 went missing. **Roll back to …** returns the agent to the version and data it had just before the latest
 update. Anything the agent did after that backup is lost, including a recreate or restore done since
 (the confirmation names the backup date and any such job). The agent
-must be running to start an update. While Docker is still handling the Start command, other
-actions return 409. Once Start finishes, the update waits up to 5 minutes for the agent to finish
+must be running to start an update. Clicking Update right after Start is fine: while Docker is still handling
+the Start command, other actions return 409, and once Start finishes, the update waits up to 5 minutes for the agent to finish
 starting ("Waiting for the agent to finish starting…") before it reads anything, and fails without
 stopping or backing up the agent only if it never becomes ready.
-
-**Restore** under **Maintenance → Backup** puts back the selected archive's data on the agent's current
-OpenClaw version. Compatible data from older OpenClaw versions migrates on start, and Rev4a refuses archives
-written by newer versions.
 
 A slow start is not a failure: if the new version needs more than 10 minutes to start, Rev4a keeps
 waiting up to 30 more minutes and then finishes the update. An update recorded as failed or interrupted
@@ -124,6 +120,10 @@ If Rev4a restarts during **Rollback**, the panel shows it as interrupted. Startu
 a stopped container only when it already runs the previous OpenClaw version. If the
 stopped container runs a different version or its version cannot be read, it stays
 stopped to protect the restored data. Press **Roll back to …** (the previous version) again in **Maintenance → OpenClaw Version** (offered while the pre-update backup is still listed).
+
+**Restore** under **Maintenance → Backup** puts back the selected archive's data on the agent's current
+OpenClaw version. Compatible data from older OpenClaw versions migrates on start, and Rev4a refuses archives
+written by newer versions.
 
 The agent base image banner above (not this update — an agent's own **Update to
 <version>** recreates it on an image already downloaded) is the one running the

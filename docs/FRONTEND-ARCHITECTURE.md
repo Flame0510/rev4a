@@ -1,6 +1,6 @@
 # Rev4a Frontend Architecture
 
-> **Last updated:** 2026-12-10
+> **Last updated:** 2026-12-11
 
 ## Layering
 
@@ -224,7 +224,7 @@ The desktop split has a fixed 340 px list and a detail scroll region with conten
 
 Each tab mounts on its first visit and stays mounted until the panel closes or another agent is selected. The panel is keyed by agent ID. Hidden sections pause background refresh through their visibility props or React Activity and do one fresh read on return. Section modals suspend their keyboard listeners and keep their drafts. Maintenance reloads the backup list and rollback availability on entry and looks for backup, restore and recreate jobs that started elsewhere. In-flight actions and their job polling continue across tab switches. Backup feedback uses the shared toast while Maintenance is hidden. Resources and Costs show metric rows, with a link to the charts on System. The shared `TimeSeriesChart` measures its width through a `ResizeObserver`, including when it becomes visible.
 
-`OpenControlUiButton` in `BrowserAccessSection.tsx` keeps an open warning across tab switches. `ControlUiExposureModal` uses tab visibility only to show the shared modal. The port read starts when the warning opens, and **Copy tunnel link** can finish while Access is hidden. Returning shows the copy confirmation, manual copy field or error. Closing the warning, changing the target or unmounting cancels both requests. One limit: returning to Access reloads Ports, and if that reload fails the port rows unmount, which closes the warning and cancels a copy still in flight.
+`OpenControlUiButton` in `BrowserAccessSection.tsx` keeps an open warning across tab switches. `ControlUiExposureModal` takes a `visible` prop (default `true`) and uses tab visibility only to show the shared modal. The port read starts when the warning opens, and **Copy tunnel link** can finish while Access is hidden. Returning shows the copy confirmation, manual copy field or error. Closing the warning, changing the target or unmounting cancels both requests. One limit: returning to Access reloads Ports, and if that reload fails the port rows unmount, which closes the warning and cancels a copy still in flight.
 
 `AgentSpendAlerts` under **Resources → Costs** uses React Activity to stop polling and cancel the current read while hidden. Returning starts a fresh read and keeps the previous alerts visible until it succeeds; the 24-hour cutoff is applied again on every render, so an alert that expired while the tab was hidden is not shown. Alerts are stored with the container and agent ID they were read for, so a changed target never renders the previous target's alerts.
 
