@@ -753,7 +753,7 @@ for (const operation of ['Update', 'Recreate', 'Restore']) {
 
 await test('M: release and architecture docs explain record paths and the 1.42.0 rollback boundary', () => {
   assert.match(source('docs/ARCHITECTURE.md'), /<data>\/backups\/\.rev4a-cold-restart-<agentId>/);
-  const notes = source('docs/REV4A.md').split('## Unreleased')[1].split('\n## ')[0];
+  const notes = source('docs/REV4A.md').split('## Unreleased')[1].split('\n## 1.42.0')[0]; // every note newer than 1.42.0, released or not
   assert.match(notes, /Finish pending backups and agent power recovery before downgrading/);
   assert.match(notes, /1\.42\.0 ignores pending restart records/);
   assert.match(notes, /true previous power state/);
@@ -894,7 +894,7 @@ await test('10: API and release notes explain final archives, 502, legacy repair
   const cancel = source('docs/dev/API-REFERENCE.md').split('### `DELETE /api/agents/[id]/cold-backup`')[1].split('---')[0];
   assert.doesNotMatch(cancel, /job leaves no finished archive/);
   assert.match(cancel, /rename[\s\S]{0,160}finished archive|finished archive[\s\S]{0,160}rename/i);
-  const notes = source('docs/REV4A.md').split('## Unreleased')[1].split('\n## ')[0];
+  const notes = source('docs/REV4A.md').split('## Unreleased')[1].split('\n## 1.42.0')[0]; // every note newer than 1.42.0, released or not
   assert.match(notes, /502/);
   assert.match(notes, /pre-update or pre-recreate backup that hit the 30-minute limit in 1.42.0/);
   assert.match(notes, /already restarted/);
@@ -1173,7 +1173,7 @@ await test('R3.8: docs describe late power commands and manual Docker outage can
   assert.match(architecture, /late Start can\s+run during a subsequent backup/);
   assert.match(architecture, /late Stop can take the agent down after a successful\s+fallback Kill/);
   assert.match(architecture, /confirm state from Docker\s+events/);
-  const notes = source('docs/REV4A.md').split('## Unreleased')[1].split('\n## ')[0];
+  const notes = source('docs/REV4A.md').split('## Unreleased')[1].split('\n## 1.42.0')[0]; // every note newer than 1.42.0, released or not
   assert.match(notes, /Manual backups are cancelled after a full stall window with no answer from Docker/);
 });
 
