@@ -1,6 +1,6 @@
 # What is Rev4a?
 
-> **Last updated:** 2026-12-10
+> **Last updated:** 2026-12-11
 
 Rev4a is the control panel for your AI agent infrastructure. It shows you everything your agents are doing, how much they cost, and whether the system is healthy — all in one dashboard.
 
@@ -64,8 +64,9 @@ The agent list also shows a compact TG chip next to each agent name (green = con
 **Browser access:** on agents running OpenClaw 9.x, every new browser has to be approved once before the agent's Control UI connects. The detail panel's "BROWSER ACCESS" section lists browsers waiting for approval, with Approve and Reject, and the browsers already approved, with Rename and Revoke. A yellow "BROWSER WAITING" chip on the agent card says a request is pending. While an agent's Gateway is still starting (seconds to a few minutes after Start, a restart, a recreate or an update) its card shows a "STARTING m:ss" chip and the **Open** button reads "Starting…" and is disabled only while the Gateway answers that it is starting (in the first seconds, before it answers at all, Open stays enabled and the Control UI may not load yet); if it has not become ready after 10 minutes the chip reads "NOT READY", and Open is enabled again. The **Open** button tries a one-time link that lets the browser in without any approval; when a running agent cannot issue one it uses a token link. A stopped agent answers 409 in direct mode or 503 in Domain mode. To let someone else in, **Invite link** gives a link to send them: their browser appears under waiting for approval, and nothing opens until you approve it. The link contains the token all agents share; changing the agents token (Agents page, Gateway Token, Save & Sync) cancels every link already sent to the agents it reached: running agents restart with it, stopped agents use it at their next start, busy or paused agents are listed and keep the old token until it is saved again.
 
 Rev4a itself has an **"Update available"** banner: it starts `rev4a update` and the server
-restarts itself, so the dashboard drops briefly. The banner is only shown when a newer
-version is published; it waits for the restart and then confirms the new version, or
+restarts itself, so the dashboard drops briefly. The banner stays hidden while npm
+reports that a newer release's package is unavailable. After you start an update, the
+banner waits for the restart and confirms the new version, or
 reports that the update did not complete and points at `update.log` in the Rev4a data
 directory, where the update's output is written. While it runs, every open tab shows a
 full-screen "Updating Rev4a" screen with the current phase and reloads when the new
