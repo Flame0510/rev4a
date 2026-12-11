@@ -5,19 +5,23 @@
  * owner's own Codex use, draw from the same windows. So the usage is read once per account,
  * from ONE running connected agent (found with the fast status read), through
  * `openclaw status --usage --json`. That is an OpenClaw CLI call (11 to 50 s on a slow host,
- * about 360 MB), so the result AND a failure are cached per account for 3 minutes (the next
- * refresh does not start another CLI); concurrent requests for the same account share one
- * call; only `refresh=1` forces a read. The call runs under an in-container `timeout`, because
+ * about 360 MB), so results and failures are cached for 3 minutes. A successful read under
+ * 30 minutes old can answer while a single shared read refreshes it. `refresh=1` waits for a
+ * read started after the request arrived. The call runs under an in-container `timeout`, because
  * a host-side deadline leaves the process running there. A failure for one account is
  * reported in `errors` and never fails the others.
  */
 import { dockerExec } from '@/lib/docker-exec';
 import { gatewayCliArgv } from '@/lib/gateway-cli';
-import { parseUsageStatus, usageCacheAction, type UsageAccount } from '@/lib/subscriptions-parse';
+import {
+  parseUsageStatus, subscriptionReadOnce, subscriptionReadOrder, usageCacheAction, withSubscriptionGeneration,
+  type SubscriptionRead, type UsageAccount, type UsageReading,
+} from '@/lib/subscriptions-parse';
 import { findAccountSources, subscriptionGeneration } from '@/lib/subscriptions';
 import type { recordSamples as saveSamples } from '@/lib/subscription-usage-samples';
 
 const TTL_MS = 3 * 60_000;
+const MAX_AGE_MS = 30 * 60_000;
 const IN_CONTAINER_TIMEOUT_S = 120;
 const HOST_TIMEOUT_MS = 130_000;
 
@@ -28,24 +32,32 @@ export interface UsageError {
 }
 
 export interface SubscriptionUsage {
-  accounts: UsageAccount[];
+  accounts: UsageReading[];
   errors: UsageError[];
+}
+
+export interface UsageOptions {
+  email?: string | null;
+  refresh?: boolean;
+  refreshAfter?: number;
 }
 
 export type UsageSampleRecorder = typeof saveSamples;
 
 interface Entry {
   at: number;
+  gen: number;
+  failedAt?: number;
   /** null: the read failed (cached too, for the same 3 minutes). */
-  account: UsageAccount | null;
+  account: UsageReading | null;
 }
 
 const g = globalThis as unknown as {
   __rev4aUsageCache?: Map<string, Entry>;
-  __rev4aUsageInflight?: Map<string, Promise<UsageAccount>>;
+  __rev4aUsageInflight?: Map<string, SubscriptionRead<UsageReading>>;
 };
 const cache = (): Map<string, Entry> => (g.__rev4aUsageCache ??= new Map());
-const inflight = (): Map<string, Promise<UsageAccount>> => (g.__rev4aUsageInflight ??= new Map());
+const inflight = () => (g.__rev4aUsageInflight ??= new Map());
 
 async function readUsage(container: string, email: string): Promise<{ account: UsageAccount; verifiedEmail: boolean }> {
   const out = await dockerExec(
@@ -62,37 +74,52 @@ async function readUsage(container: string, email: string): Promise<{ account: U
   return { account: { ...account, email }, verifiedEmail: account.email === email && !account.emailClipped };
 }
 
-function usageFor(email: string, container: string, refresh: boolean, recordSamples?: UsageSampleRecorder): Promise<UsageAccount> {
-  const hit = cache().get(email);
-  if (hit && usageCacheAction(hit, Date.now(), refresh, TTL_MS) === 'use') {
+function usageFor(email: string, container: string, gen: number, after: number, recordSamples?: UsageSampleRecorder): Promise<UsageReading> {
+  const entry = cache().get(email);
+  const hit = entry?.gen === gen ? entry : undefined;
+  const now = Date.now();
+  const action = usageCacheAction(hit, now, after > 0, TTL_MS, hit?.account ? MAX_AGE_MS : TTL_MS);
+  if (hit && action === 'use' && hit.failedAt === undefined) {
     return hit.account ? Promise.resolve(hit.account) : Promise.reject(new Error('usage read failed recently'));
   }
-  const pending = inflight().get(email);
-  if (pending) return pending;
-  const gen = subscriptionGeneration();
-  const p = readUsage(container, email)
-    .then(({ account, verifiedEmail }) => {
+  const stale = action !== 'read' ? hit?.account : null;
+  const key = `${email}\u0000${gen}`;
+  const read = (background = false) => subscriptionReadOnce(inflight(), key, async () => {
+    if (subscriptionGeneration() !== gen) throw new Error('Subscription changed');
+    try {
+      const { account: parsed, verifiedEmail } = await readUsage(container, email);
+      const at = Date.now();
+      const account = { ...parsed, readAt: at, stale: false, refreshing: false };
       // Shown under the requested email (as before), but it may be another account's reading: it
       // never writes or reads that email's history.
       if (!verifiedEmail) Object.defineProperty(account, 'unverifiedAccount', { value: true });
-      const at = Date.now();
       // The provider's own timestamp is never later than the read; samples use the server's clock, so a
       // future-dated provider value can never block later samples of the same window.
       const reported = account.updatedAt === null ? NaN : Date.parse(account.updatedAt);
       Object.defineProperty(account, 'observedAt', { value: Number.isFinite(reported) ? Math.min(reported, at) : at });
       if (subscriptionGeneration() === gen) {
-        cache().set(email, { at, account });
+        cache().set(email, { at, gen, account });
         if (verifiedEmail) recordSamples?.('openai', account, at);
       }
       return account;
-    })
-    .catch((e: unknown) => {
-      if (subscriptionGeneration() === gen) cache().set(email, { at: Date.now(), account: null });
+    } catch (e) {
+      if (subscriptionGeneration() === gen) {
+        const at = Date.now();
+        const current = cache().get(email);
+        const retain = current?.gen === gen && current.account && at - current.at < MAX_AGE_MS;
+        cache().set(email, retain ? { ...current, failedAt: at } : { at, gen, account: null });
+      }
       throw e;
-    })
-    .finally(() => { inflight().delete(email); });
-  inflight().set(email, p);
-  return p;
+    }
+  }, after, background);
+  if (!stale) return read();
+  if (!inflight().has(key) && (hit?.failedAt === undefined || now - hit.failedAt >= TTL_MS)) void read(true).catch(() => {});
+  // Any read in flight for this account counts, a manual Refresh from another tab included.
+  const refreshing = inflight().has(key);
+  return Promise.resolve(Object.defineProperties({ ...stale, stale: true, refreshing }, {
+    observedAt: { value: stale.observedAt },
+    unverifiedAccount: { value: stale.unverifiedAccount },
+  }));
 }
 
 /** One running connected agent per account email (cached discovery, fast status read). */
@@ -106,13 +133,18 @@ async function findSources(only: string | null): Promise<Map<string, { container
   return sources;
 }
 
-export async function getSubscriptionUsage(opts: { email?: string | null; refresh?: boolean } = {}, recordSamples?: UsageSampleRecorder): Promise<SubscriptionUsage> {
-  const sources = await findSources(opts.email ?? null);
-  const accounts: UsageAccount[] = [];
+export function getSubscriptionUsage(opts: UsageOptions = {}, recordSamples?: UsageSampleRecorder): Promise<SubscriptionUsage> {
+  const after = opts.refresh ? opts.refreshAfter ?? subscriptionReadOrder() : 0;
+  return withSubscriptionGeneration(subscriptionGeneration, (gen) => usageInGeneration(opts.email ?? null, gen, after, recordSamples));
+}
+
+async function usageInGeneration(email: string | null, gen: number, after: number, recordSamples?: UsageSampleRecorder): Promise<SubscriptionUsage> {
+  const sources = await findSources(email);
+  const accounts: UsageReading[] = [];
   const errors: UsageError[] = [];
   await Promise.all([...sources].map(async ([email, src]) => {
     try {
-      accounts.push(await usageFor(email, src.container, !!opts.refresh, recordSamples));
+      accounts.push(await usageFor(email, src.container, gen, after, recordSamples));
     } catch {
       errors.push({ email, message: `Could not read the usage from ${src.name}` });
     }

@@ -4019,7 +4019,24 @@ not an account selection or adoption result. Older clients may ignore it; newer 
 absence from older responses.
 
 ### `GET /api/subscriptions/models`
-**Query:** optional `provider=<id>` (default `openai`; unknown → **400** `{ "error": "Unknown subscription provider" }`). **Response:** `{ models: [{ key, name, contextWindow }], error, pending }`. The models the connected accounts offer: one `openclaw models list` CLI call per distinct account (about 7 s), cached 10 min per account email and dropped by a connect or disconnect; finding a connected agent uses the cached status read only (an unsupported or unreadable agent cannot be a source). Right after Connect, OpenClaw installs the Codex plugin and hot-reloads its config (about a minute); until then the agent lists no model. Such an empty list is never cached, and the answer carries `pending: true` whenever any successfully read account is still empty, even alongside partial `models` or another account's `error`. Available models are retained and cached independently while pending accounts retry. With no available models the Subscriptions page shows "Loading ChatGPT models…" and the MODEL section keeps "Loading subscription models…", both asking again every 5 s for at most 3 minutes. Independent deadline timers abort fetch/body reads at that limit, keep partial models and publish a retry message. The response remains `{ models, error, pending }`. With `provider=anthropic` the answer lists the models of the connected Claude plans that Claude Code can run (`available: true` only); see [Claude](#claude-claude-code).
+**Query.** Optional `provider=<id>` (default `openai`, unknown → **400** `{ "error": "Unknown subscription provider" }`).
+**Response.** `{ models: [{ key, name, contextWindow }], error, pending, readAt }`.
+Rev4a finds a connected agent through the cached status read and shares one `openclaw models list`
+call per account and subscription generation. A list is fresh for 10 minutes. A request can reuse it
+until it reaches 60 minutes of age and trigger a background refresh. If that refresh fails, the last
+list stays available and background retries wait 10 minutes. A missing or expired list makes the request
+wait for the read. A connect or disconnect invalidates both providers' lists. `readAt` is the oldest
+read time in epoch milliseconds among the lists that supplied a returned model after deduplication.
+It is null when no model was returned.
+
+Right after Connect, OpenClaw installs the Codex plugin and hot-reloads its config (about a minute).
+Until then, the agent lists no model. Empty lists are never cached and carry `pending: true`, including
+when another account contributes models or reports an error. Available models are cached independently
+while pending accounts retry. With no available models the Subscriptions page shows "Loading ChatGPT
+models…" and the MODEL section keeps "Loading subscription models…", both asking again every 5 s
+for at most 3 minutes. Independent deadline timers abort fetch and body reads at that limit, keep
+partial models and publish a retry message. With `provider=anthropic` the answer lists the models of
+the connected Claude plans that Claude Code can run (`available: true` only). See [Claude](#claude-claude-code).
 
 **Agent scope.** Pass `agentId=<id>` with either provider to get only the models
 of the account connected to that agent. The route returns **400** for an invalid
@@ -4034,8 +4051,9 @@ The scoped read uses the same account cache. If the account has no reported
 email, it caches by container. `pending` reflects only the requested account.
 
 ### `GET /api/subscriptions/usage`
-**Query parameters.** Use `email=<account>` for one account and `refresh=1` to bypass the
-three-minute quota cache. For `provider=anthropic`, `terms=1` selects the Haiku-only terms check
+**Query parameters.** Use `email=<account>` for one account and `refresh=1` to wait for a quota read
+that starts after the request arrives. Any Claude fallback probe used for the read must also start
+after the request. For `provider=anthropic`, `terms=1` selects the Haiku-only terms check
 used by **Check again** and model setup. It joins any in-flight probe for that account and reuses
 the latest result if the probe started less than 10 seconds ago. Otherwise it starts a probe,
 even during the ordinary three-minute failure cooldown. Requests with `terms=1` and
@@ -4045,8 +4063,12 @@ The optional `provider=<id>` defaults to `openai`. An unknown provider returns *
 with `{ "error": "Unknown subscription provider" }`. A known provider without usage limits
 returns **400** with `{ "error": "This subscription provider has no usage limits" }`.
 
-**Response.** `{ accounts: [{ email, plan, windows: [{ label, usedPercent, resetAt, pace }], updatedAt, insights? }], errors: [{ email, message, code? }] }`.
-`usedPercent` is 0–100. Timestamps are ISO strings, with `resetAt` null when unknown.
+**Response.** `{ accounts: [{ email, plan, windows: [{ label, usedPercent, resetAt, pace }], updatedAt, readAt, stale, refreshing, insights? }], errors: [{ email, message, code? }] }`.
+`usedPercent` is 0–100. `resetAt` is an ISO string or null when unknown. `updatedAt` is
+the provider's ISO timestamp for ChatGPT (nullable) and the server's for Claude. `readAt`
+is the server read time in epoch milliseconds. `stale` marks a retained reading past its
+three-minute freshness window or after a refresh failed. `refreshing` is true while a quota
+read runs for the account (a background refresh, or a manual Refresh from another client).
 Each window's `pace` is null for an unrecognized duration, non-finite usage, a missing or invalid reset,
 an elapsed reset or a reset more than five minutes beyond the window length. Otherwise it contains
 `{ state, expectedPercent, reservePercent, runsOutAt, basis }`. States are `early`, `limit`,
@@ -4057,11 +4079,15 @@ is an ISO timestamp when the rate projects exhaustion before reset, or null. `ba
 or `recent`. The rate uses the observation time (`updatedAt`, but never later than the server read time, which
 is used when `updatedAt` is unavailable), while elapsed time for `expectedPercent` and time left use the response clock.
 See [Provider usage pace](PROVIDERS.md#subscription-usage-pace).
-Usage is read from one running connected agent per account with a known email. Both providers cache results and
-account errors for 3 minutes and share concurrent reads for the same account. ChatGPT keeps its usage
-cache across a connect or disconnect. Claude does not reuse quotas or probe results from before one (the
-next read asks the agent the account is on now); its terms register keeps the account's last answer, and
-a probe of the previous agent that finishes after the change is ignored. Account failures are entries in `errors`.
+Usage is read from one running connected agent per account with a known email. Both providers share
+quota reads per account and subscription generation. Readings are fresh for 3 minutes and can answer
+while a refresh runs until they reach 30 minutes of age. If a refresh fails, the last good reading is
+kept as stale if it is still under 30 minutes old when the failure arrives. The next background attempt
+waits 3 minutes. A forced request still reports the error. A missing or expired reading makes the
+request wait for the read unless there is already a failure cached within the three-minute cooldown. A connect
+or disconnect invalidates cached quota readings for both providers. Claude's terms register keeps
+the account's last answer, and a probe of the previous generation that finishes after the change
+cannot update it.
 
 - **ChatGPT** reads `openclaw status --usage --json` with an in-container `timeout 120`
   (11 to 50 s on a slow host). Labels are OpenClaw's own, such as "5h" and "Week".
@@ -4081,6 +4107,8 @@ answered for the account), every 30 minutes after a
 "not required" answer, and at most once per 60 seconds while a notice is pending. A
 `terms=1` check or a failed `/usage` read also uses Haiku. Ordinary reads share a probe in
 flight, reuse answered probes for 60 seconds, and wait three minutes after a failed probe.
+An ordinary request with usable cached quotas answers while a terms check is pending.
+Once the check reports a terms notice, the next request hides that account and returns the notice.
 
 The probe detects `[ACTION REQUIRED]` with `Consumer Terms` or `review the updated terms` in
 stderr (case-insensitive) and parses quota windows from `rate_limit_event`. An inner timeout
@@ -4160,11 +4188,10 @@ proxy model does not count). `profileReferences` is empty. A stopped agent is `r
 `claude.state` `not-installed` and nothing read from it.
 
 ### `GET /api/subscriptions/models?provider=anthropic`
-**Response:** `{ models: [{ key, name, contextWindow }], error, pending }`. Like the ChatGPT models, from
-connected agents only (one `openclaw models list --provider anthropic --json` per distinct account,
-cached 10 minutes and dropped by a connect or disconnect), keeping only the models whose list entry says
-`available: true`: those are the models Claude Code can run. An empty list is never cached and makes the
-answer `pending: true`, as for ChatGPT.
+**Response.** `{ models: [{ key, name, contextWindow }], error, pending, readAt }`.
+The shared model cache rules apply to `openclaw models list --provider anthropic --json`. Rev4a
+keeps entries with `available: true`, which Claude Code can run. An empty list is never cached and
+makes the answer `pending: true`.
 
 ### `POST /api/subscriptions/anthropic/login`
 **Body:** `{ "agentId": "atlas" }`. Starts Anthropic's own sign-in through Claude Code. When

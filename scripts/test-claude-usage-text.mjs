@@ -399,13 +399,13 @@ test('the fallback and pending terms polls share the failed-probe cooldown', asy
     h.real.recordClaudeTerms(h.email, required, h.real.beginClaudeTermsCall());
     await h.get();
     h.clock.now += 61_000;
-    const cachedFailure = await h.get({ refresh: true });
+    const cachedFailure = await h.get();
     assert.equal(cachedFailure.errors[0].code, required ? 'terms-required' : undefined);
     h.clock.now += 118_999;
-    await h.get({ refresh: true });
+    await h.get();
     assert.equal(h.calls.filter((call) => call === 'c1:probe').length, 1);
     h.clock.now++;
-    await h.get({ refresh: true });
+    await h.get();
     assert.equal(h.calls.filter((call) => call === 'c1:probe').length, 2);
   }
 });
@@ -436,10 +436,10 @@ test('older Claude Code: a probe answer is reused by the /usage fallback; a fail
   const h2 = harness({ usage: () => read(SAMPLE), probe: () => { probes++; return haiku; } });
   probes = 0;
   await h2.get();
-  h2.clock.now += 60_000; await h2.get({ refresh: true });
-  h2.clock.now += 60_000; await h2.get({ refresh: true });
+  h2.clock.now += 60_000; await h2.get();
+  h2.clock.now += 60_000; await h2.get();
   assert.equal(probes, 1, 'periodic reads wait 3 minutes after a failed probe');
-  h2.clock.now += 61_000; await h2.get({ refresh: true });
+  h2.clock.now += 61_000; await h2.get();
   assert.equal(probes, 2);
 });
 

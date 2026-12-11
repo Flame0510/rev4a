@@ -618,8 +618,12 @@ The wizard uses this authenticated endpoint at Finish; Setup restart retains its
    never touches model references — only `models.providers` is synced.
 
    Subscription setup reads the catalogue of the account connected to the target
-   agent (`GET /api/subscriptions/models?provider=<id>&agentId=<id>`). Its save
-   sends `onlyIfUnset: true` so a primary selected in another session wins.
+   agent (`GET /api/subscriptions/models?provider=<id>&agentId=<id>`). Scoped and
+   provider-wide requests share the account read. The list is fresh for 10 minutes
+   and can be served under 60 minutes old while a request refreshes it in the background.
+   The response carries the list's `readAt` in epoch milliseconds, or null when no
+   models contributed. An empty list stays pending and is tried again on the next poll.
+   The setup sends `onlyIfUnset: true` when saving so a primary selected in another session wins.
    `PUT /api/gateway/agent` verifies the agent's sign-in for the requested
    provider. The setup dialog and the Subscriptions page pick from the agent's own catalogue, since the
    save route does not verify that the account offers the exact model.
@@ -653,12 +657,15 @@ rule and reverting the model refs is what Disconnect does; the Claude Code binar
 **Updated Anthropic terms (BUG-23).** A Claude plan can be signed in and routed correctly while
 Anthropic blocks every answer pending acceptance of updated terms. Connect runs the fixed Haiku
 probe after lean tools. Usage reads quotas with the local, zero-token `claude -p /usage`
-command and caches the result or failure for three minutes per account. Terms answers live in a
-separate in-memory register. Rev4a probes with Haiku on the first read after server start,
+command. Quotas are fresh for three minutes per account. A good reading under 30 minutes old
+can answer while a request refreshes it in the background or during a three-minute failure
+cooldown. Terms answers live in a separate in-memory register. Rev4a probes with Haiku on the
+first read after server start,
 every 30 minutes after a "not required" answer, and at most once per 60 s while a notice is
 pending. Ordinary reads wait three minutes after a failed probe. A failed `/usage` read also
-uses the shared Haiku probe for quotas. **Check again** sends `terms=1`, which joins any
-in-flight probe and can start a new one every 10 s per account.
+uses the shared Haiku probe for quotas. A forced quota refresh uses only probes started after
+the request. Ordinary reads with usable quotas answer while a terms check runs. **Check again**
+sends `terms=1`, which joins any in-flight probe and can start a new one every 10 s per account.
 The register supplies `code: "terms-required"` while the notice is pending. An inconclusive
 explicit check returns a check error and leaves the prior notice visible.
 Connect stays `connected` and adds `termsRequired: true`; unrelated failures keep today's behaviour.

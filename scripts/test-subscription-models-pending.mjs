@@ -6,7 +6,7 @@ import vm from 'node:vm';
 import ts from 'typescript';
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
-const { parseModelList } = require('../lib/subscriptions-parse.js');
+const parse = require('../lib/subscriptions-parse.js');
 const plain = value => JSON.parse(JSON.stringify(value));
 let passed = 0;
 async function test(name, fn) { await fn(); passed++; console.log('ok   ' + name); }
@@ -17,39 +17,55 @@ function run(source, deps) {
   vm.runInNewContext(code, { module, exports: module.exports, ...deps }); return module.exports;
 }
 const serverAst = ast('lib/subscriptions.ts');
-const serverSource = ['readAccountModels', 'getSubscriptionModels'].map(name => serverAst.statements.find(n => ts.isFunctionDeclaration(n) && n.name?.text === name).getText(serverAst)).join('\n') + '\nmodule.exports = { getSubscriptionModels };';
+const serverSource = ['readSubscriptionModels', 'readAccountModels', 'getSubscriptionModels', 'mergeSubscriptionModels']
+  .map(name => serverAst.statements.find(n => ts.isFunctionDeclaration(n) && n.name?.text === name).getText(serverAst))
+  .join('\n');
+const READ_AT = Date.parse('2026-12-11T12:00:00Z');
+function loadServer(cache, dependencies) {
+  const inflight = new Map();
+  return run(serverSource, {
+    ...parse,
+    generation: () => 1,
+    modelsCache: () => cache,
+    modelsInflight: () => inflight,
+    MODELS_TTL_MS: 600_000,
+    MODELS_MAX_AGE_MS: 3_600_000,
+    CLI_TIMEOUT_MS: 25_000,
+    PROVIDER_ID: 'openai',
+    Date: class extends Date { static now() { return READ_AT; } },
+    gatewayCliArgv: args => args,
+    ...dependencies,
+  });
+}
 function server({ connected = true, fail = false } = {}) {
   const cache = new Map(); let calls = 0;
   const models = [{ key: 'openai/fixture-model', name: 'Fixture model', contextWindow: 100000 }];
-  const api = run(serverSource, {
-    generation: () => 1, modelsCache: () => cache, MODELS_TTL_MS: 600000, CLI_TIMEOUT_MS: 25000, PROVIDER_ID: 'openai', parseModelList,
+  const api = loadServer(cache, {
     findAccountSources: async () => new Map(connected ? [['fixture@example.invalid', { container: 'fixture' }]] : []),
-    gatewayCliArgv: args => args, dockerExec: async () => { calls++; if (fail) throw new Error('unavailable'); return JSON.stringify({ models: calls === 1 ? [] : models }); },
+    dockerExec: async () => { calls++; if (fail) throw new Error('unavailable'); return JSON.stringify({ models: calls === 1 ? [] : models }); },
   });
   return { ...api, cache, calls: () => calls, models };
 }
 await test('empty catalogue answers pending and is not cached; the next read finds and caches the models', async () => {
-  const s = server(); assert.deepEqual(plain(await s.getSubscriptionModels()), { models: [], error: null, pending: true }); assert.equal(s.cache.size, 0);
-  assert.deepEqual(plain(await s.getSubscriptionModels()), { models: s.models, error: null, pending: false }); assert.equal(s.calls(), 2); assert.equal(s.cache.size, 1);
+  const s = server(); assert.deepEqual(plain(await s.getSubscriptionModels()), { models: [], readAt: null, error: null, pending: true }); assert.equal(s.cache.size, 0);
+  assert.deepEqual(plain(await s.getSubscriptionModels()), { models: s.models, readAt: READ_AT, error: null, pending: false }); assert.equal(s.calls(), 2); assert.equal(s.cache.size, 1);
   await s.getSubscriptionModels(); assert.equal(s.calls(), 2, 'non-empty catalogue is still cached');
 });
 await test('an empty cache entry left by older code is ignored', async () => {
-  const s = server(); s.cache.set('fixture@example.invalid', { at: Date.now(), models: [] });
+  const s = server(); s.cache.set('fixture@example.invalid', { at: READ_AT, gen: 1, models: [] });
   assert.equal((await s.getSubscriptionModels()).pending, true); assert.equal(s.calls(), 1);
   assert.equal((await s.getSubscriptionModels()).models.length, 1); assert.equal(s.calls(), 2);
 });
 await test('no connected account and a failed CLI read are not pending', async () => {
-  const none = server({ connected: false }); assert.deepEqual(plain(await none.getSubscriptionModels()), { models: [], error: null, pending: false }); assert.equal(none.calls(), 0);
+  const none = server({ connected: false }); assert.deepEqual(plain(await none.getSubscriptionModels()), { models: [], readAt: null, error: null, pending: false }); assert.equal(none.calls(), 0);
   const failed = server({ fail: true }); const result = await failed.getSubscriptionModels(); assert.equal(result.pending, false); assert.match(result.error, /Could not read/); assert.equal(failed.cache.size, 0);
 });
 for (const other of ['ready', 'failed']) await test(`${other} account does not suppress pending for another account`, async () => {
   const calls = new Map(), cache = new Map();
   let loaded = false;
   const model = { key: 'openai/fixture-model', name: 'Fixture model', contextWindow: 100000 };
-  const s = run(serverSource, {
-    generation: () => 1, modelsCache: () => cache, MODELS_TTL_MS: 600000, CLI_TIMEOUT_MS: 25000, PROVIDER_ID: 'openai', parseModelList,
+  const s = loadServer(cache, {
     findAccountSources: async () => new Map([[other, { container: other }], ['loading', { container: 'loading' }]]),
-    gatewayCliArgv: args => args,
     dockerExec: async container => {
       calls.set(container, (calls.get(container) ?? 0) + 1);
       if (container === 'failed') throw new Error('unavailable');

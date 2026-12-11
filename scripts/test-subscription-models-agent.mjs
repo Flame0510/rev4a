@@ -134,7 +134,7 @@ for (const provider of ['openai', 'anthropic']) {
 
   await test(`${provider}: the target's pending result is retried and never filled by another account`, async () => {
     const h = harness(provider, { ownReady: false });
-    assert.deepEqual((await h.get('&agentId=agent-a')).body, { models: [], error: null, pending: true });
+    assert.deepEqual((await h.get('&agentId=agent-a')).body, { models: [], readAt: null, error: null, pending: true });
     h.own.models.push({ key: h.ownKey, available: true });
     assert.deepEqual(keys(await h.get('&agentId=agent-a')), [h.ownKey]);
     assert.deepEqual(h.modelReads, ['container-a', 'container-a']);
@@ -151,7 +151,7 @@ for (const provider of ['openai', 'anthropic']) {
     const h = harness(provider, { connected: false });
     const result = await h.get('&agentId=agent-a');
     assert.equal(result.status, 200);
-    assert.deepEqual(result.body, { models: [], error: 'This agent is not connected.', pending: false });
+    assert.deepEqual(result.body, { models: [], readAt: null, error: 'This agent is not connected.', pending: false });
     assert.deepEqual(h.modelReads, []);
     console.log('     ' + JSON.stringify(result));
   });
