@@ -1180,6 +1180,20 @@ POST   /api/agents/{id}/recreate   Rebuild on the agent's own version (volume pr
 GET    /api/agents                 List all agents (Docker containers with AGENT_ID)
 ```
 
+Agent Delete and the per-agent model route resolve containers through the asynchronous
+Docker Engine API. They inspect by agent ID first and require a matching `AGENT_ID`
+label. A miss falls back to a label-filtered list that includes stopped containers,
+which also finds older agents whose Docker name differs from their ID.
+
+Delete holds the agent's lifecycle claim from lookup through cleanup, so competing
+operations on that agent receive `409`. The asynchronous Docker CLI removes the container
+and then its own persistent volume, leaving the dashboard free to serve other requests. The
+removals go through the CLI, which honours `DOCKER_HOST` and Docker contexts as the
+synchronous commands did. The lookup before them uses the socket client, like the Agents
+list: it follows a `unix://` `DOCKER_HOST` and the current context, but not a `tcp://` one
+(tracked with the shared Docker snapshot work). A public-port cleanup or Domain sync still running at its deadline
+continues in the background after the claim is released.
+
 ---
 
 ## 6. Shared Volumes

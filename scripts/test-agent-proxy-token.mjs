@@ -197,13 +197,22 @@ await test('production lookup: deletion retains historical attribution; rotation
     let dockerCalls = 0;
     let containerExists = true;
     const deletion = load('app/api/agents/[id]/route.ts', {
-      'next/server': next, child_process: { execSync: () => { dockerCalls++; containerExists = false; } },
+      'next/server': next,
+      child_process: { execFile: (_command, args, _options, callback) => {
+        // The route removes through the async Docker CLI; map it onto the socket stub's paths.
+        const url = args[0] === 'rm' ? `/containers/${args[2]}?force=true` : `/volumes/${args[1] === 'rm' ? args[2] : args[1]}`;
+        Promise.resolve().then(() => (async () => { dockerCalls++; containerExists = false; })('DELETE', url)).then(() => callback(null, '', ''), error => callback(error, '', ''));
+        return { killed: false };
+      } },
       fs: { existsSync: () => false }, path,
       '@/lib/container': { isValidAgentId: (id) => usage.AGENT_ID_RE.test(id), resolveAgentedContainer: () => containerExists ? 'c-atlas' : null },
       '@/lib/agent-busy': { agentBusyReason: async () => null }, '@/lib/agent-edit': {},
+      '@/lib/agent-operation': { runAgentOperation: async (_id, operation) => operation() },
+      '@/lib/cold-backup': { removeColdBackupRestart() {} },
+      '@/lib/caddy': { removeAgentDomainPublicPorts: async () => {} },
       '@/lib/rev4a-paths': { DB_FILE: '/virtual/events.db' }, '@/lib/rev4a-auth': { requireAuthJWT: async () => null }, '@/lib/rev4a-settings': { forgetAgentPin: () => {} },
       '@/lib/credentials/assignments': { deleteAssignmentsForAgent: () => 0 }, '@/lib/backups-volume': { deleteAgentBackups: async () => [] },
-    });
+    }, { AbortSignal, setTimeout, clearTimeout });
     const copiedToken = derive(key, 'atlas');
     const call = async (credential = copiedToken, header = 'beta') => {
       const response = await realChat.POST(request(credential, header));

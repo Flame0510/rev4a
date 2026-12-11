@@ -1241,8 +1241,10 @@ separately on each request to calculate health.
 | `unknown` | the container did not answer | — |
 
 ### `GET /api/agents/[id]/model`
-The model configuration of one agent, read from that container alone rather than
-by walking the fleet. Writes still go to `PUT /api/gateway/agent`.
+The model configuration of one agent. The route inspects the container by agent ID
+and checks its `AGENT_ID` label. If that lookup misses, it falls back to a Docker list
+filtered by the label, including stopped containers. Both calls are asynchronous.
+Writes still go to `PUT /api/gateway/agent`.
 
 **Auth:** any auth method
 
@@ -1432,16 +1434,15 @@ volume (`agent-<id>-data`), and **all** its backups (`agent-<id>-*.tar.gz` in `<
 `rev4a-backups` volume while it still exists). This cannot be undone. Volume and backup removal are
 best-effort — a missing volume or absent backups do not fail the delete.
 
-The `id` is validated (`isValidAgentId`) before being interpolated into any
-docker command.
+After validating the ID, deletion claims the agent from container lookup through cleanup.
+It uses the same `AGENT_ID` lookup as the model route.
 
-Deletion uses immediate `docker rm -f` with a 30 s deadline before removing its volume
-and backups. In Domain mode, deletion then waits up to 20 s for the route-removing sync.
-A sync failure or timeout is logged and deletion continues. Managed routes keep their host ports
-reserved until sync succeeds.
-Deletion also removes the agent's saved public dev ports on a best-effort basis.
-After removing the container, Rev4a also clears the agent's list pin. A pin cleanup
-failure is logged and deletion continues.
+The asynchronous Docker CLI (`docker rm -f`, which honours `DOCKER_HOST` and contexts) force-removes the container with a 30 s deadline.
+Rev4a clears the agent's list pin, then allows up to 5 s to clear its saved public dev ports
+and, in Domain mode, up to 20 s for the route-removing sync. A cleanup failure or timeout
+is logged and deletion continues; a cleanup still running at its deadline finishes in the background after the claim is released. Managed routes keep their host ports reserved until
+sync succeeds. Rev4a then tries to remove the agent's persistent volume with a 15 s
+deadline and cleans up its backups.
 
 **Auth:** browser cookie
 
@@ -1452,6 +1453,9 @@ failure is logged and deletion continues.
 
 **Error (400):** `{ "success": false, "error": "Invalid agent id" }`
 **Error (404):** `{ "error": "No container found with AGENT_ID '...'" }`
+**Error (409):** `{ "error": "<busy reason>" }` when another operation has claimed the agent.
+Competing operations on the same agent also receive `409` while deletion holds the claim.
+**Error (500):** `{ "success": false, "error": "<Docker error>" }` if container removal fails.
 
 ---
 

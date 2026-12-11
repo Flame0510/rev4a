@@ -1,6 +1,5 @@
-import { execSync } from 'child_process';
-
 const AGENT_ID_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
+const CONTAINER_LOOKUP_TIMEOUT_MS = 5_000;
 
 /**
  * Validate an agent id/name against the same rules used at creation.
@@ -12,7 +11,7 @@ export function isValidAgentId(id: string): boolean {
 }
 
 /**
- * Escape an agent id for use in `docker ps --filter` label values.
+ * Validate an agent id for use in a Docker label filter.
  * Only safe characters pass through; returns empty string on unsafe input.
  */
 export function safeAgentId(id: string): string {
@@ -20,21 +19,30 @@ export function safeAgentId(id: string): string {
 }
 
 /**
- * Resolve the container name from an AGENT_ID label.
+ * Resolve the container name by checking the named container's AGENT_ID, then
+ * falling back to a label search for agents whose Docker name differs.
  * @returns The container name, or null if no container is found.
  */
-export function resolveAgentedContainer(agentId: string): string | null {
+export async function resolveAgentedContainer(agentId: string): Promise<string | null> {
   const safe = safeAgentId(agentId);
   if (!safe) return null;
-  try {
-    const found = execSync(
-      `docker ps -a --filter "label=AGENT_ID=${safe}" --format '{{.Names}}'`,
-      { encoding: 'utf-8', timeout: 5000 },
-    ).trim();
-    return found || null;
-  } catch {
-    return null;
+
+  const { dockerFetch } = await import('@/lib/docker-socket');
+  const inspected = await dockerFetch<{ Name?: string; Config?: { Labels?: Record<string, string> } }>(
+    'GET', `/containers/${encodeURIComponent(safe)}/json`,
+    CONTAINER_LOOKUP_TIMEOUT_MS, AbortSignal.timeout(CONTAINER_LOOKUP_TIMEOUT_MS),
+  ).catch(() => null);
+  if (inspected?.Config?.Labels?.AGENT_ID === safe) {
+    return typeof inspected.Name === 'string' && inspected.Name ? inspected.Name.replace(/^\//, '') : safe;
   }
+
+  const filters = encodeURIComponent(JSON.stringify({ label: [`AGENT_ID=${safe}`] }));
+  const containers = await dockerFetch<{ Names?: string[] }[]>(
+    'GET', `/containers/json?all=true&filters=${filters}`,
+    CONTAINER_LOOKUP_TIMEOUT_MS, AbortSignal.timeout(CONTAINER_LOOKUP_TIMEOUT_MS),
+  ).catch(() => null);
+  const name = Array.isArray(containers) ? containers[0]?.Names?.[0] : undefined;
+  return typeof name === 'string' ? name.replace(/^\//, '') || null : null;
 }
 
 /**
