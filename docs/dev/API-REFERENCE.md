@@ -2180,8 +2180,10 @@ already approved.
 **Auth:** browser cookie
 
 Reads browser access live using `openclaw devices list --json` inside the
-container. Approve, reject, rename and remove invalidate the cached fleet
-summary entry for this agent.
+container. Concurrent panel and summary reads publish the newest-started
+successful result to the cache for `GET /api/agents/devices-summary`. Approve,
+reject, rename and remove invalidate that entry and prevent earlier reads from
+repopulating it.
 
 **Response:**
 ```json
@@ -2424,8 +2426,13 @@ triggers a background Caddy sync.
 Browsers waiting for approval, per running agent — the "browser waiting" badge on the
 agent list.
 
-The per-agent browser list has a 30-second freshness TTL. Approve, reject,
-remove and rename invalidate the changed entry.
+The per-agent browser list has a 120-second freshness TTL. An outside pairing
+change can take about 2.5 minutes to appear on the visible Agents list under
+normal conditions. After the TTL, a 15-second poll can return the previous
+count while a roughly 8-second read refreshes it for a subsequent poll. The
+live Browser access panel shares successful reads with this cache. Approve,
+reject, remove and rename invalidate the entry so the next summary can use
+fresh data.
 
 **Auth:** browser cookie
 
@@ -2489,8 +2496,9 @@ Model, channel and device summaries share successful Docker discovery for
 stop, restart and delete invalidate discovery and the affected agent's entries.
 When a replacement container is discovered, its new ID starts with empty
 per-agent caches. Restoring volume data in the same container becomes eligible
-for refresh within the normal TTL (30 seconds for these summaries, 60 seconds
-for crons), then appears after the next poll and successful refresh.
+for refresh within the normal TTL (30 seconds for model and channel summaries,
+60 seconds for crons, 120 seconds for device summaries), then appears after the
+next poll and successful refresh.
 
 The first request after a per-agent TTL elapses can receive the previous value
 while a refresh runs. A failed refresh keeps that value and waits 10 seconds
