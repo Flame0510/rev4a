@@ -26,6 +26,7 @@ interface ChannelsData {
 }
 
 interface Props {
+  active: boolean;
   agentId: string;
   /** What to call the agent in the UI: its display name, falling back to the container name. */
   displayName: string;
@@ -36,7 +37,7 @@ interface Props {
 
 const PAIRING_POLL_MS = 5000;
 
-export default function ChannelManager({ agentId, displayName, modelMissing = false, open, onClose }: Props) {
+export default function ChannelManager({ active, agentId, displayName, modelMissing = false, open, onClose }: Props) {
   const [channels, setChannels] = useState<ChannelsData | null>(null);
   const [channelsLoading, setChannelsLoading] = useState(true);
   const [pairingsLoading, setPairingsLoading] = useState(true);
@@ -66,13 +67,15 @@ export default function ChannelManager({ agentId, displayName, modelMissing = fa
     try {
       const res = await fetch(`/api/agents/${encodeURIComponent(agentId)}/channels`, { signal: controller.signal });
       if (res.ok) {
-        const data = await res.json();
+        const data = await res.json() as ChannelsData;
+        if (controller.signal.aborted) return;
         setChannels(data);
+        return data;
       }
     } catch (e: any) {
       if (e?.name !== 'AbortError') { /* ignore aborted */ }
     }
-    finally { setChannelsLoading(false); }
+    finally { if (!controller.signal.aborted) setChannelsLoading(false); }
   }, [agentId]);
 
   // Shared fetch helper for pairings — cancels previous in-flight request
@@ -85,18 +88,28 @@ export default function ChannelManager({ agentId, displayName, modelMissing = fa
       const res = await fetch(`/api/agents/${encodeURIComponent(agentId)}/channels/pairing?channel=telegram`, { signal: controller.signal });
       if (res.ok) {
         const data = await res.json();
+        if (controller.signal.aborted) return;
         setPending(data.pending ?? []);
         setApproved(data.approved ?? []);
         setPairingError(data.error ?? null);
+        // Any answer ends the first-load spinner, also when that first read was aborted by a hide.
+        setPairingsLoading(false);
       }
     } catch (e: any) {
       if (e?.name !== 'AbortError') { /* ignore aborted */ }
     }
-    finally { if (showLoading) setPairingsLoading(false); }
+    finally {
+      if (pairingsAbortRef.current === controller) {
+        pairingsAbortRef.current = null;
+        if (!controller.signal.aborted && showLoading) setPairingsLoading(false);
+      }
+    }
   }, [agentId]);
 
-  const fetchPairings = useCallback(() => doFetchPairings(true), [doFetchPairings]);
-  const pollPairings = useCallback(() => doFetchPairings(false), [doFetchPairings]);
+  const refreshChannels = useCallback(async () => {
+    const data = await fetchChannels();
+    if (data?.telegram?.connected) await doFetchPairings(true);
+  }, [fetchChannels, doFetchPairings]);
 
   useEffect(() => {
     if (open) {
@@ -105,33 +118,30 @@ export default function ChannelManager({ agentId, displayName, modelMissing = fa
       setChannels(null);
       setPending([]);
       setApproved([]);
-      fetchChannels();
       setError('');
       setSuccess('');
       setTgToken('');
     }
+  }, [open, agentId]);
+
+  const visible = active && open;
+  useEffect(() => {
+    if (!visible) return;
+    void refreshChannels();
     return () => {
-      if (pollRef.current) clearInterval(pollRef.current);
       channelsAbortRef.current?.abort();
       pairingsAbortRef.current?.abort();
     };
-  }, [open, fetchChannels]);
-
-  // Initial pairings fetch when channels load
-  useEffect(() => {
-    if (!channelsLoading && channels?.telegram?.connected) {
-      fetchPairings();
-    }
-  }, [channelsLoading, channels?.telegram?.connected, fetchPairings]);
+  }, [visible, refreshChannels]);
 
   // Poll pairings when on the active tab and connected/linked. One request at a time:
   // each reads the OpenClaw pairing store inside the container and can take seconds on a
   // slow agent, so the next tick waits for the previous response instead of stacking.
   useEffect(() => {
-    if (!open || !channels?.telegram?.connected) return;
+    if (!visible || !channels?.telegram?.connected) return;
     let alive = true;
     const tick = async () => {
-      await pollPairings();
+      if (!pairingsAbortRef.current) await doFetchPairings(false);
       if (alive) pollRef.current = setTimeout(() => { void tick(); }, PAIRING_POLL_MS);
     };
     pollRef.current = setTimeout(() => { void tick(); }, PAIRING_POLL_MS);
@@ -139,7 +149,7 @@ export default function ChannelManager({ agentId, displayName, modelMissing = fa
       alive = false;
       if (pollRef.current) clearTimeout(pollRef.current);
     };
-  }, [open, channels?.telegram?.connected, pollPairings]);
+  }, [visible, channels?.telegram?.connected, doFetchPairings]);
 
   const handleTelegramConnect = async () => {
     if (modelMissing) return;
@@ -157,7 +167,7 @@ export default function ChannelManager({ agentId, displayName, modelMissing = fa
         setSuccess('Token saved. Restart the agent to activate the bot.');
         setTgToken('');
         setPairingsLoading(true);
-        fetchChannels();
+        void refreshChannels();
       }
     } catch { setError('Network error'); }
     finally { setLoading(false); }
@@ -178,7 +188,7 @@ export default function ChannelManager({ agentId, displayName, modelMissing = fa
       } else {
         setSuccess('Telegram disconnected.');
         setPending([]);
-        fetchChannels();
+        void refreshChannels();
       }
     } catch { setError('Network error'); }
     finally { setDisconnecting(false); }
@@ -193,7 +203,7 @@ export default function ChannelManager({ agentId, displayName, modelMissing = fa
         setError(data.error || 'Failed to restart agent');
       } else {
         setSuccess('Agent restarted. The bot is now active. Send /start on Telegram to get a pairing code.');
-        fetchChannels();
+        void refreshChannels();
       }
     } catch { setError('Network error'); }
     finally { setRestarting(false); }
@@ -244,7 +254,7 @@ export default function ChannelManager({ agentId, displayName, modelMissing = fa
   const tg = channels?.telegram;
 
   return (
-    <Modal open={open} onClose={onClose} title={`Channel Manager: ${displayName}`} maxWidth={520}>
+    <Modal open={visible} onClose={onClose} title={`Channel Manager: ${displayName}`} maxWidth={520}>
 
       {modelMissing && <p>Set up a model first: messages would get no answer.</p>}
       {error && <div style={{ margin: '8px 0' }}><Badge tone="danger">{error}</Badge></div>}
@@ -252,7 +262,7 @@ export default function ChannelManager({ agentId, displayName, modelMissing = fa
 
       {/* Confirm modal */}
       <Modal
-        open={confirmAction !== null}
+        open={visible && confirmAction !== null}
         onClose={() => setConfirmAction(null)}
         title="Confirm"
         maxWidth={340}

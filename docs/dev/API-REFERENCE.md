@@ -3855,11 +3855,15 @@ failure whose wording is unfamiliar still reads as not logged in.
 (one line, no spaces, not starting with `>`, `Error` or `Vercel CLI`); the hint a
 logged-out CLI prints ("> Run `vercel deploy --temporary` … `vercel login` to log
 in.") is not a user, and gives `vercelLoggedIn: false`, `vercelUser: ""`.
-`mongoshVersion` is read from `/root/.local/lib/node_modules/mongosh/package.json` when
-`/root/.local/bin/mongosh` is executable and resolves inside that package. Otherwise
-it is `""`. `mongoshForeign` is true when the launcher exists and does not resolve
-inside that package, including dangling links. Both fields come from the same
-in-container script and detection never runs `mongosh`. `trelloLoggedIn` and `notionLoggedIn` come from the config files instead, and so
+`mongoshForeign` is false for a symlink whose own link text names the managed
+package directory or a path inside it, with relative text resolved against
+`/root/.local/bin`. An outside launcher, including one that reaches the managed
+package through a separate symlink, reports `mongoshForeign: true`. The probe reads
+`mongoshVersion` from the managed package only when the launcher resolves to an
+executable regular file. A broken managed link reports an empty version and can
+be repaired at switch-on. Detection never runs `mongosh`. Malformed credential
+payloads and payloads with invalid shapes are logged with a fixed message and
+skipped during hash matching. SQLite errors return HTTP 500. `trelloLoggedIn` and `notionLoggedIn` come from the config files and
 survive a probe cut short. The three calls reach the network from inside the
 container, so a completion sentinel is emitted before them: a probe cut short
 during them still yields valid token matching, with those display fields empty.

@@ -1,5 +1,5 @@
 import { NextResponse, type NextRequest } from 'next/server';
-import { listProfiles, getSecret } from '@/lib/credentials/vault';
+import { listProfiles, getSecret, StoredCredentialReadError } from '@/lib/credentials/vault';
 import {
   listAgentContainers,
   probeContainer,
@@ -93,14 +93,29 @@ interface ProfileMatch {
 type HashedProfile = ProfileMatch & { tokenHash: string };
 
 function loadHashedProfiles(profiles: ReturnType<typeof listProfiles>): HashedProfile[] {
-  return profiles.filter((p) => p.providerId !== CLOUDFLARE_PROVIDER_ID)
-    .map((p) => ({
-      profileId: p.id,
-      providerId: p.providerId,
-      label: p.label,
-      tokenHash: profileTokenHash(getSecret(p.id), p.providerId),
-    }))
-    .filter((p) => p.tokenHash);
+  const hashed: HashedProfile[] = [];
+  for (const { id, providerId, label } of profiles) {
+    if (providerId === CLOUDFLARE_PROVIDER_ID) continue;
+    let secret: ReturnType<typeof getSecret>;
+    try {
+      secret = getSecret(id);
+    } catch (error) {
+      // Database errors propagate; only an unreadable payload is skipped.
+      if (!(error instanceof StoredCredentialReadError)) throw error;
+      console.warn(`[credentials] detect skipped profile ${id}: ${error.message}`);
+      continue;
+    }
+    let tokenHash: string;
+    try {
+      tokenHash = profileTokenHash(secret, providerId);
+    } catch {
+      // A stored value of the wrong type (a number where a token belongs): fixed text, never the value.
+      console.warn(`[credentials] detect skipped profile ${id}: The stored credential could not be read`);
+      continue;
+    }
+    if (tokenHash) hashed.push({ profileId: id, providerId, label, tokenHash });
+  }
+  return hashed;
 }
 
 function shape(

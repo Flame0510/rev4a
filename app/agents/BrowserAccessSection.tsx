@@ -155,6 +155,7 @@ const metaStyle: React.CSSProperties = { fontSize: 11, color: 'var(--text-dim)',
  * `unknown` or no data leave it enabled too: a wrong or failed probe never locks anyone out.
  */
 export function OpenControlUiButton({
+  active = true,
   agentId,
   label = 'Open ↗',
   variant = 'primary',
@@ -166,6 +167,7 @@ export function OpenControlUiButton({
   hostIp,
   publicUrl,
 }: {
+  active?: boolean;
   agentId: string;
   /** The address the agent's Control UI port is published on (`controlUiHostIp` of the agent list). */
   hostIp?: string | null;
@@ -259,7 +261,7 @@ export function OpenControlUiButton({
     {/* Rendered in the click's own subtree: a click inside the modal must not reach a clickable row. */}
     <span onClick={(e) => e.stopPropagation()} style={{ display: 'contents' }}>
       <ControlUiExposureModal
-        open={!publicUrl && warning !== null}
+        open={active && !publicUrl && warning !== null}
         agentId={agentId}
         jobId={jobId}
         hostIp={hostIp}
@@ -303,11 +305,13 @@ export function useControlUiPublicUrl(agentId?: string): string | null | undefin
 }
 
 export default function BrowserAccessSection({
+  active,
   agentId,
   running,
   modelMissing = false,
   onChanged,
 }: {
+  active: boolean;
   agentId: string;
   running: boolean;
   modelMissing?: boolean;
@@ -342,20 +346,21 @@ export default function BrowserAccessSection({
     const startedAt = Date.now();
     try {
       const res = await fetch(`/api/agents/${encodeURIComponent(agentId)}/devices`, { signal: controller.signal });
-      if (abortRef.current !== controller) return null;
+      if (controller.signal.aborted || abortRef.current !== controller) return null;
       if (!res.ok) {
         const data = (await res.json().catch(() => null)) as { error?: string } | null;
+        if (controller.signal.aborted || abortRef.current !== controller) return null;
         setLoadError(data?.error ?? `Could not load browser access (HTTP ${res.status})`);
         return false;
       }
       const data = (await res.json()) as AccessState;
       // A read that started before a mutation must not bring back what it removed.
-      if (abortRef.current !== controller) return null;
+      if (controller.signal.aborted || abortRef.current !== controller) return null;
       setAccess(data);
       setLoadError(null);
       return Date.now() - startedAt < SLOW_MS;
     } catch (e) {
-      if ((e as Error)?.name === 'AbortError' || abortRef.current !== controller) return null;
+      if (controller.signal.aborted || (e as Error)?.name === 'AbortError' || abortRef.current !== controller) return null;
       setLoadError('Could not load browser access');
       return false;
     }
@@ -368,7 +373,11 @@ export default function BrowserAccessSection({
     setRenaming(null);
     setInvite(null);
     setCopied(null);
-    void load();
+    return () => inviteAbortRef.current?.abort();
+  }, [agentId, running]);
+
+  useEffect(() => {
+    if (!active) return;
     // One request at a time: `load()` runs the OpenClaw CLI inside the container and can
     // take seconds on a slow agent, so the next tick waits for the previous response
     // instead of an interval stacking calls on top of each other.
@@ -408,15 +417,14 @@ export default function BrowserAccessSection({
       }
     };
     document.addEventListener('visibilitychange', onVisibility);
-    schedule();
+    void tick();
     return () => {
       alive = false;
       document.removeEventListener('visibilitychange', onVisibility);
       if (timer) clearTimeout(timer);
       abortRef.current?.abort();
-      inviteAbortRef.current?.abort();
     };
-  }, [load, running]);
+  }, [active, load, running]);
 
   /**
    * Runs one mutation at a time; refreshes afterwards without holding the lock.
@@ -707,7 +715,7 @@ export default function BrowserAccessSection({
       )}
 
       <ConfirmModal
-        open={revoking !== null}
+        open={active && revoking !== null}
         onClose={() => setRevoking(null)}
         onConfirm={() => {
           const target = revoking;

@@ -6,7 +6,7 @@
  * Read-only. Everything shown comes from files inside the container, so it is rendered as
  * plain text only.
  */
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { apiFetch } from '@/lib/apiFetch';
 import { splitFailed, type PackageEntry, type PackagesState, type PackagesStatus } from '@/lib/agent-packages';
 import { Pill } from '../components/ui';
@@ -48,7 +48,7 @@ const line = (text: string, color: string) => (
   <div style={{ padding: '8px 14px', fontSize: 11, color, borderBottom: '1px solid var(--border)', wordBreak: 'break-word', ...wrap }}>{text}</div>
 );
 
-export default function PackagesSection({ agentId }: { agentId: string }) {
+export default function PackagesSection({ active, agentId }: { active: boolean; agentId: string }) {
   const [data, setData] = useState<Packages | null>(null);
   const [error, setError] = useState('');
   const abortRef = useRef<AbortController | null>(null);
@@ -60,28 +60,33 @@ export default function PackagesSection({ agentId }: { agentId: string }) {
     setError('');
   }, [agentId]);
 
+  const load = useCallback(async () => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    try {
+      const res = await apiFetch(`/api/agents/${encodeURIComponent(agentId)}/packages`, { signal: controller.signal });
+      const body = await res.json();
+      if (controller.signal.aborted) return;
+      if (!res.ok) throw new Error(body?.error || `Error ${res.status}`);
+      setData(body as Packages);
+      setError('');
+    } catch (e: any) {
+      if (!controller.signal.aborted && e?.name !== 'AbortError') setError(e?.message || 'Could not load the system packages');
+    }
+  }, [agentId]);
+
   useEffect(() => {
-    const load = async () => {
-      abortRef.current?.abort();
-      const controller = new AbortController();
-      abortRef.current = controller;
-      try {
-        const res = await apiFetch(`/api/agents/${encodeURIComponent(agentId)}/packages`, { signal: controller.signal });
-        const body = await res.json();
-        if (!res.ok) throw new Error(body?.error || `Error ${res.status}`);
-        setData(body as Packages);
-        setError('');
-      } catch (e: any) {
-        if (e?.name !== 'AbortError') setError(e?.message || 'Could not load the system packages');
-      }
-    };
+    if (!active) return;
     void load();
+    return () => abortRef.current?.abort();
+  }, [active, load]);
+
+  useEffect(() => {
+    if (!active) return;
     const timer = setInterval(() => { void load(); }, polling);
-    return () => {
-      clearInterval(timer);
-      abortRef.current?.abort();
-    };
-  }, [agentId, polling]);
+    return () => clearInterval(timer);
+  }, [active, load, polling]);
 
   if (error && !data) return <div style={{ padding: '12px 14px', fontSize: 12, color: 'var(--red)' }}>{error}</div>;
   if (!data) return note('Loading…');

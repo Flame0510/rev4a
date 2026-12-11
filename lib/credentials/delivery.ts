@@ -456,8 +456,13 @@ export async function agentWriteRefusal(container: string, opts: { requireKnownO
   }
 }
 
+/** The string values of a stored secret, for masking: a Cloudflare row also carries a boolean flag. */
+function stringValues(secret: Record<string, unknown>): string[] {
+  return Object.values(secret).filter((v): v is string => typeof v === 'string' && v !== '');
+}
+
 function secretValues(profileId: string): string[] {
-  try { return Object.values(getSecret(profileId)); } catch { return []; }
+  try { return stringValues(getSecret(profileId)); } catch { return []; }
 }
 
 // Switch-off can arrive before a first switch-on has reached its database reservation.
@@ -719,15 +724,13 @@ async function deliverEnabledAssignment(
   let note: string | undefined;
   let values: string[] = [];
   try {
-    let secret: Record<string, string>;
-    // A parse error of the stored payload quotes the payload itself: never let it travel.
-    try { secret = getSecret(profileId); } catch { throw new Error('The stored credential could not be read'); }
-    values = Object.values(secret).map((v) => v ?? '');
+    const secret = getSecret(profileId);
+    values = stringValues(secret);
     note = await applyEnable(exec, name, providerId, secret);
   } catch (e) {
     const message = (e as Error).message;
-    const error = opts.retryingLegacyGithubError ? GITHUB_STARTUP_RETRY_FAILURE_PREFIX + message : message;
-    // The same output-free text that is stored, on one line, with the secret values masked again.
+    const error = redact(opts.retryingLegacyGithubError ? GITHUB_STARTUP_RETRY_FAILURE_PREFIX + message : message, values);
+    // Mask before cutting so the journal cannot expose a partial secret at the length limit.
     const logged = redact(storedErrorText(error), values).replace(/\s+/g, ' ');
     console.warn(`[credentials] switch-on failed on ${name} (${providerId}): ${logged}`);
     // An unsupported version refused delivery before writing anything. Preserve any
@@ -898,12 +901,15 @@ export async function reapplyAssignments(container: string): Promise<void> {
     await serialized(name, async () => {
       const a = getAssignment(listed.profileId, name);
       if (!a || !needsNativeRemoval(a)) return;
+      let values: string[] = [];
       try {
         const profile = getProfile(a.profileId);
         if (!profile || !nativeProvider(profile.providerId)) return;
         if (a.enabled) {
           if (a.mode !== 'env') return;
-          await applyEnable(execFor(name), name, profile.providerId, getSecret(a.profileId));
+          const secret = getSecret(a.profileId);
+          values = stringValues(secret);
+          await applyEnable(execFor(name), name, profile.providerId, secret);
           // Update only: an agent deleted meanwhile must not get its row back.
           recordAssignment(a.profileId, name, { enabled: true, mode: a.mode, ok: true }, { updateOnly: true });
           return;
@@ -912,7 +918,7 @@ export async function reapplyAssignments(container: string): Promise<void> {
           console.warn(`[credentials] removal still pending on ${name} (${a.profileId})`);
         }
       } catch (e) {
-        const error = redact((e as Error).message, secretValues(a.profileId));
+        const error = redact((e as Error).message, a.enabled ? values : secretValues(a.profileId));
         console.warn(`[credentials] re-apply failed on ${name} (${a.profileId}):`, error);
         try {
           recordAssignment(a.profileId, name, { enabled: a.enabled, mode: a.mode, ok: false, error, pendingRemoval: a.pendingRemoval }, { updateOnly: true });

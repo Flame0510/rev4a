@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { matchesSearch, needsAttention, parseAgentFilter, parseAgentSort, sortAgents } from '../lib/agent-list-order.ts';
+import { attentionReasons, matchesSearch, needsAttention, parseAgentFilter, parseAgentSort, sortAgents } from '../lib/agent-list-order.ts';
 
 function agent(agentId, name, state = 'running', displayName) {
   return { agentId, name, state, displayName };
@@ -72,7 +72,9 @@ test('attention includes each actionable issue on its own', () => {
     { state: 'restarting' },
     { state: 'exited', pendingBrowsers: 2 },
   ]) {
-    assert.equal(needsAttention({ state: 'running', ...issue }), true, JSON.stringify(issue));
+    const input = { state: 'running', ...issue };
+    assert.equal(needsAttention(input), true, JSON.stringify(issue));
+    assert.equal(needsAttention(input), attentionReasons(input).length > 0);
   }
 });
 
@@ -88,8 +90,18 @@ test('attention omits routine states and notices without an actionable issue', (
     { newBuildAvailable: true },
     { fallbackCount: 0 },
   ]) {
-    assert.equal(needsAttention({ state: 'running', ...info }), false, JSON.stringify(info));
+    const input = { state: 'running', ...info };
+    assert.equal(needsAttention(input), false, JSON.stringify(info));
+    assert.equal(needsAttention(input), attentionReasons(input).length > 0);
   }
+});
+
+test('Overview reasons link to the relevant tabs with stable keys and plural counts', () => {
+  const reasons = attentionReasons({ state: 'running', modelMissing: true, modelHealth: 'disabled', gatewayState: 'not_ready', pendingBrowsers: 2, portsDiffer: true });
+  assert.deepEqual(reasons.map(({ key, tab }) => [key, tab]), [
+    ['no-model', 'model'], ['model-health', 'model'], ['gateway', 'access'], ['browsers', 'access'], ['ports', 'maintenance'],
+  ]);
+  assert.equal(reasons[3].label, '2 browsers waiting');
 });
 
 test('parsers accept the supported choices, migrate exited and default invalid values', () => {

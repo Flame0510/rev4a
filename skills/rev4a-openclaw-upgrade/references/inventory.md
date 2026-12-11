@@ -1,5 +1,7 @@
 # Rev4a ↔ OpenClaw dependency inventory
 
+> **Last updated:** 2026-12-10
+
 Everything in Rev4a that depends on OpenClaw, with its call sites. An evaluation checks the target
 release against every row.
 
@@ -115,7 +117,7 @@ Rev4a's Gateway CLI calls use `gatewayCliArgv` or `gatewayShellScript` (`lib/gat
 | C21 | `openclaw secrets store rm --yes <NAME>` | `lib/credentials/native.ts`, `storeRemoveArgv`; `lib/credentials/managed.ts`, `handoffRmArgv` and `sweepGithubHandoffs` | Credentials switch-off, handoff cleanup | `--yes` required: without it the CLI prompts, removes nothing and exits 0. A missing name is expected to exit 0. | test-credentials-native.mjs, test-credentials-managed.mjs, test-gateway-cli-coverage.mjs | Reaches the Gateway on 2026.10.x and uses `gatewayCliArgv` or `gatewayShellScript` for the sweep. The command also works wrapped on 2026.9.9. |
 | C22 | `openclaw secrets store list` (human output, grepped) | `lib/credentials/managed.ts:156-162` | GitHub handoff sweep | Best effort, all errors swallowed (**silent**) | test-credentials-managed.mjs | — |
 | C23 | `openclaw secrets reload` (gateway wrapper, `OPENCLAW_GATEWAY_URL=ws://127.0.0.1:3000`) | `lib/credentials/native.ts:109,121-129,314-320,352,374` | Credentials take effect without restart | 150 s per-step deadline; timeout reports an unconfirmed reload (no raw exec text), collected on disable | test-credentials-native.mjs | — |
-| C24 | `openclaw skills info rev4a-mongodb --json` | `lib/credentials/mongodb.ts:46,173-192` | MongoDB credential switch-on check | Unreadable output → switch-on fails **and rolls back** the store/skill entries (loud, destructive to a working credential); timeout → no rollback. The shared skill `rev4a-mongodb` exists only after a MongoDB switch-on installs it (`lib/credentials/delivery.ts:352-356`, `ensureRev4aSkill`): on a test agent without that credential, `skills info rev4a-mongodb` answers "not found" before and after, and proves nothing | test-credentials-mongodb.mjs | native.ts:81 "2026.9.9 is the only release this was verified on" |
+| C24 | `openclaw skills info rev4a-mongodb --json` | `lib/credentials/mongodb.ts:82,237-256` | MongoDB credential switch-on check | Unreadable output → switch-on fails **and rolls back** the store/skill entries (loud, destructive to a working credential); timeout → no rollback. The shared skill `rev4a-mongodb` exists only after a MongoDB switch-on installs it (`lib/credentials/delivery.ts:352-356`, `ensureRev4aSkill`): on a test agent without that credential, `skills info rev4a-mongodb` answers "not found" before and after, and proves nothing | test-credentials-mongodb.mjs | native.ts:81 "2026.9.9 is the only release this was verified on" |
 | C25 | `openclaw config get mcp.servers.cloudflare --json` | `lib/credentials/cloudflare.ts` (`CONFIG_READER`) | Effective server existence, URL and transport for Cloudflare detect, delivery and cleanup | Missing command or changed output fails Cloudflare config reads. Rev4a leaves unverified entries alone and keeps CLI diagnostics inside the agent. | test-credentials-cloudflare.mjs | 2026.12.3 redacts Authorization as `__OPENCLAW_REDACTED__` (B35). |
 | skill-scripts | The commands this skill's own scripts run in a test agent: `openclaw cron add --command … --name …`, `cron add --name … --session … --light-context --no-deliver --model …`, `cron run <jobId>`, `agent --agent … --session-id … --message … --json --timeout …`, `skills list --json`, `channels status --channel … --json` | `skills/rev4a-openclaw-upgrade/scripts/seed.mjs`, `skills/rev4a-openclaw-upgrade/scripts/snapshot.mjs` | Not a Rev4a feature: the seed and the snapshots of this evaluation | A renamed subcommand or flag makes `seed.mjs` FAIL (exit 1) or a snapshot item fail on both sides (`compare.md` "failing in both"); `rev4a-deps.mjs` C3 lists it against TO's docs first | none | — |
 
@@ -251,7 +253,7 @@ Rev4a's Gateway CLI calls use `gatewayCliArgv` or `gatewayShellScript` (`lib/gat
 | J10 | `pairing list --json` | `requests[].{code|id,senderId}` | `lib/channelManager.ts`, `getPairings` | Malformed/unreadable reports explicit error; no invented empty-success | test-channel-pairing.mjs |
 | J11 | `models list --json` | `models[].{key, name, contextWindow}` | `lib/subscriptions-parse.js:75-86` | Loud (`unreadable`) | test-subscriptions.mjs |
 | J12 | `status --usage --json` | `usage.updatedAt`, `usage.providers[].{provider==='openai', accountEmail, plan, windows[].{label, usedPercent, resetAt}}` | `lib/subscriptions-parse.js:218-249`; `lib/subscription-usage.ts:56-58` | `no usage` error (loud-ish) | test-subscriptions.mjs |
-| J13 | `skills info --json` | `eligible` (boolean), `missing` (array or object of arrays), `modelVisible` | `lib/credentials/mongodb.ts:62-103` | null → switch-on fails and rolls back | test-credentials-mongodb.mjs |
+| J13 | `skills info --json` | `eligible` (boolean), `missing` (array or object of arrays), `modelVisible` | `lib/credentials/mongodb.ts:97-127` | null → switch-on fails and rolls back | test-credentials-mongodb.mjs |
 | J14 | `/startupz` | `status` (`started`), `version` | `lib/agent-readiness.ts:100-112`; `lib/agent-devices.ts:104`; `lib/agent-update.ts:145` | see H1/H2 | test-gateway-state.mjs (partial) |
 | J15 | `gateway call` error | `{ok:false, error:{message}}` or `error` string on stdout, exit 1 | `daemon.js:859-880` | Falls back to stderr last line | none |
 | J16 | Auth-profile store entry (S1) | `type`, `provider`, `email`, `expires` (ms), `chatgptPlanType`; id prefix `openai:`, `type==='oauth'` | `lib/subscriptions-parse.js:139-142`; `lib/subscriptions.ts:200` | **Silent** | test-subscriptions.mjs |
@@ -275,7 +277,7 @@ Rev4a's Gateway CLI calls use `gatewayCliArgv` or `gatewayShellScript` (`lib/gat
 | T12 | Model write verified by `verifyRaw.includes('"primary"')` | `app/api/gateway/agent/route.ts:212-214` | Model panel | Always true once any primary exists (weak check) | none |
 | T13 | gh `hosts.yml`: `/^\s*oauth_token:\s*(.+?)\s*$/`, `/^\s*user:\s*(\S+)\s*$/` | `lib/credentials/detect.ts:148` | Credentials detect (GitHub identity written by OpenClaw) | **Silent** | test-credentials-detect.mjs |
 | T14 | SKILL.md: `/^description:\s*(.+)$/m`, `/^\*\*Version:\*\*\s*(.+)$/m` or `/^version:\s*(.+)$/m` | `app/api/skills/route.js:117-127` | Skills page (bundled + workspace skills) | Blank description (**silent**) | none |
-| T15 | Banner-tolerant JSON extraction (first `{`/`[` to last `}`/`]`, or first line starting with `{`) | `daemon.js:927,1260`; `lib/agent-devices.ts:84-93`; `lib/agent-update.ts:123-124`; `lib/subscriptions-parse.js:56-67`; `lib/credentials/mongodb.ts:69-80`; `lib/agent-plugins.ts:106-121` — vs strict whole-output parse at `lib/openclaw-cron.ts:175,321`, `lib/channelManager.ts:426` | All CLI JSON reads | Strict ones break on any banner line | partial |
+| T15 | Banner-tolerant JSON extraction (first `{`/`[` to last `}`/`]`, or first line starting with `{`) | `daemon.js:927,1260`; `lib/agent-devices.ts:84-93`; `lib/agent-update.ts:123-124`; `lib/subscriptions-parse.js:56-67`; `lib/credentials/mongodb.ts:97-108`; `lib/agent-plugins.ts:106-121` — vs strict whole-output parse at `lib/openclaw-cron.ts:175,321`, `lib/channelManager.ts:426` | All CLI JSON reads | Strict ones break on any banner line | partial |
 
 ## 12. Version-dependent logic
 
@@ -411,8 +413,9 @@ Rev4a's Gateway CLI calls use `gatewayCliArgv` or `gatewayShellScript` (`lib/gat
 | 60 s RPC / 90 s exec / 15 s confirmation | `lib/credentials/managed.ts` | GitHub managed setup RPCs (R4 and R5) and late configure confirmation (R5) |
 | 5 s | `lib/credentials/native.ts:114-115,307` | Direct config-file read after a patch timeout; patched keys must match, null means absent |
 | 25 s | `lib/credentials/detect.ts:271-272` | Credential probe (incl. node DIGEST_SCRIPT) |
-| 60 s | `lib/credentials/mongodb.ts:31` | `skills info` ("took 7 s on a Mac") |
-| 5 min ceiling | `lib/credentials/mongodb.ts:29,128-132` | mongosh install |
+| 60 s | `lib/credentials/mongodb.ts:31,239` | `skills info` ("took 7 s on a Mac") |
+| 5 min ceiling | `lib/credentials/mongodb.ts:28,182` | mongosh install (`MONGOSH_INSTALL_TIMEOUT_MS`) |
+| 30 s | `lib/credentials/mongodb.ts:29,156` | `mongosh --version` for outside launchers (`MONGOSH_VERSION_TIMEOUT_MS`) |
 | 10 min | `lib/gateway-state.ts:24` | "Not ready" after start on Agents page |
 | 3 s / 60 s ready TTL / 2 s not-ready TTL | `lib/gateway-status.ts:26-30` | Agents page probe |
 | 3 s | `app/api/agents/[id]/open-control-ui/route.ts:64` | Open probe |

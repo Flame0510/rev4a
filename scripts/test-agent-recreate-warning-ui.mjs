@@ -16,21 +16,22 @@ const compiled = ts.transpileModule(statements.map(n => n.getText(ast)).join('\n
 const settle = () => new Promise(resolve => setImmediate(resolve));
 function harness(current) {
   const state = {}, intervals = new Map(), effects = [];
-  const names = ['job', 'starting', 'error', 'toast', 'warning', 'showConfirm'];
-  let stateIndex = 0, timerId = 0, cleanup, fetcher = async () => ({ ok: true, json: async () => ({ recreate: current }) });
+  const names = ['job', 'starting', 'error', 'warning', 'showConfirm'];
+  let stateIndex = 0, timerId = 0, cleanups, fetcher = async () => ({ ok: true, json: async () => ({ recreate: current }) });
   const module = { exports: {} };
   vm.runInNewContext(compiled, {
-    module, AbortController, agentName: 'fixture', onRecreated() {}, onStarted() {},
-    useState: initial => { const name = names[stateIndex++]; state[name] = initial; return [initial, value => { state[name] = value; }]; },
+    module, AbortController, active: true, agentName: 'fixture', onRecreated() {}, onStarted() {}, showToast() {},
+    useState: initial => { const name = names[stateIndex++]; state[name] = initial; return [initial, value => { state[name] = typeof value === 'function' ? value(state[name]) : value; }]; },
     useRef: current => ({ current }), useCallback: fn => fn, useEffect: fn => effects.push(fn),
     setInterval: fn => { const id = ++timerId; intervals.set(id, fn); return id; }, clearInterval: id => intervals.delete(id),
     setTimeout() {}, fetch: (...args) => fetcher(...args),
   });
-  assert.equal(effects.length, 1);
+  assert.equal(effects.length, 2);
   return {
     state, intervals, api: module.exports,
     set fetch(fn) { fetcher = fn; },
-    async mount() { cleanup = effects[0](); await settle(); }, unmount() { cleanup?.(); },
+    async mount() { cleanups = effects.map(effect => effect()); await settle(); },
+    unmount() { cleanups.forEach(cleanup => cleanup?.()); },
   };
 }
 let passed = 0;

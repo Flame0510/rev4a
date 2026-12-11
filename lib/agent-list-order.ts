@@ -1,3 +1,5 @@
+import type { AgentPanelTab } from './agent-panel-tabs';
+
 export type AgentSort = 'name' | 'status';
 export type AgentFilter = 'all' | 'running' | 'stopped' | 'attention';
 
@@ -58,21 +60,32 @@ export function hasFailingModelHealth(health?: string): boolean {
   return health === 'missing' || health === 'disabled' || health === 'out-of-sync';
 }
 
-export function needsAttention(input: {
+interface AttentionInput {
   state: string;
   modelMissing?: boolean;
   modelHealth?: string;
   gatewayState?: string;
   pendingBrowsers?: number;
   portsDiffer?: boolean;
-}): boolean {
-  return input.modelMissing === true
-    || hasFailingModelHealth(input.modelHealth)
-    || (input.state === 'running' && input.gatewayState === 'not_ready')
-    || (input.pendingBrowsers ?? 0) > 0
-    || input.portsDiffer === true
-    || input.state === 'dead'
-    || input.state === 'restarting';
+}
+
+export function attentionReasons(input: AttentionInput): { key: string; tab: AgentPanelTab; label: string }[] {
+  const reasons: { key: string; tab: AgentPanelTab; label: string }[] = [];
+  if (input.state === 'dead') reasons.push({ key: 'dead', tab: 'maintenance', label: 'The container is dead' });
+  if (input.state === 'restarting') reasons.push({ key: 'restarting', tab: 'maintenance', label: 'The container keeps restarting' });
+  if (input.modelMissing === true) reasons.push({ key: 'no-model', tab: 'model', label: 'No model' });
+  if (hasFailingModelHealth(input.modelHealth)) reasons.push({ key: 'model-health', tab: 'model', label: 'Model needs attention' });
+  if (input.state === 'running' && input.gatewayState === 'not_ready') {
+    reasons.push({ key: 'gateway', tab: 'access', label: 'Gateway not ready' });
+  }
+  const pending = input.pendingBrowsers ?? 0;
+  if (pending > 0) reasons.push({ key: 'browsers', tab: 'access', label: pending === 1 ? '1 browser waiting' : `${pending} browsers waiting` });
+  if (input.portsDiffer === true) reasons.push({ key: 'ports', tab: 'maintenance', label: 'Ports differ · Recreate' });
+  return reasons;
+}
+
+export function needsAttention(input: AttentionInput): boolean {
+  return attentionReasons(input).length > 0;
 }
 
 export function parseAgentSort(value: unknown): AgentSort {

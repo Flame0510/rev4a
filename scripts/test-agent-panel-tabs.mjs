@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { AGENT_PANEL_TABS, agentPanelUrl, hasLegacyModelLink, parseAgentPanelTab } from '../lib/agent-panel-tabs.ts';
+import { AGENT_PANEL_TABS, agentPanelUrl, hasLegacyModelLink, parseAgentPanelTab, visitAgentPanelTab } from '../lib/agent-panel-tabs.ts';
 
 test('tab order, valid keys, and default for missing or invalid values', () => {
   const keys = ['overview', 'model', 'access', 'resources', 'maintenance', 'info'];
@@ -16,6 +16,15 @@ test('selection and tab updates keep other parameters and unrelated anchors', ()
     agentPanelUrl('https://dashboard.example/agents?tag=a&tag=b&agent=old&tab=overview#keep', 'a + b', 'resources'),
     '/agents?tag=a&tag=b&agent=a+%2B+b&tab=resources#keep',
   );
+});
+
+test('a panel retains visits across tab switches, with first visits added only once', () => {
+  const initial = new Set(['maintenance']);
+  const withModel = visitAgentPanelTab(initial, 'model');
+  const withAccess = visitAgentPanelTab(withModel, 'access');
+  assert.deepEqual([...initial], ['maintenance']);
+  assert.deepEqual([...withAccess], ['maintenance', 'model', 'access']);
+  assert.equal(visitAgentPanelTab(withAccess, 'maintenance'), withAccess);
 });
 
 test('mobile Back clears agent and tab and keeps other URL state', () => {

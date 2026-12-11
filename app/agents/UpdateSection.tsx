@@ -104,10 +104,12 @@ export default function UpdateSection({
   onChanged,
   onStarted,
   backupsChanged = 0,
+  visible,
 }: {
   agentId: string;
-  /** Incremented by the Backup section after a delete, restore or backup: the update state is read again. */
+  /** Incremented after a backup change to refresh rollback availability. */
   backupsChanged?: number;
+  visible: boolean;
   /** The name the operator sees (AGENT_NAME); the "Roll back anyway" confirmation asks for it. Falls back to agentId. */
   displayName?: string;
   running: boolean;
@@ -127,6 +129,8 @@ export default function UpdateSection({
   const [historyOpen, setHistoryOpen] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
   const lastStatus = useRef<UpdateStatus | null>(null);
+  const awaitingJobRef = useRef(false);
+  const [awaitingJob, setAwaitingJob] = useState(false);
 
   const load = useCallback(async (fresh = false) => {
     abortRef.current?.abort();
@@ -144,10 +148,17 @@ export default function UpdateSection({
       setInfo(data);
       setLoadError(null);
       const status = data.update?.status ?? null;
-      if (lastStatus.current && ACTIVE.includes(lastStatus.current) && status && !ACTIVE.includes(status)) onChanged?.();
+      const wasFollowing = awaitingJobRef.current || (lastStatus.current && ACTIVE.includes(lastStatus.current));
+      if (status) {
+        awaitingJobRef.current = false;
+        setAwaitingJob(false);
+        if (wasFollowing && !ACTIVE.includes(status)) onChanged?.();
+      }
       lastStatus.current = status;
     } catch (e) {
       if ((e as Error)?.name !== 'AbortError' && abortRef.current === controller) setLoadError('Could not load the update state');
+    } finally {
+      if (abortRef.current === controller) abortRef.current = null;
     }
   }, [agentId, onChanged]);
 
@@ -158,29 +169,34 @@ export default function UpdateSection({
     setInfo(null);
     setLoadError(null);
     lastStatus.current = null;
-    void load();
-    return () => abortRef.current?.abort();
+    awaitingJobRef.current = false;
+    setAwaitingJob(false);
+    return () => {
+      abortRef.current?.abort();
+      abortRef.current = null;
+    };
   }, [load]);
 
   useEffect(() => {
-    if (backupsChanged > 0) void load(true);
-  }, [backupsChanged, load]);
+    if (visible) void load(true);
+  }, [backupsChanged, load, visible]);
 
+  const followingJob = active || awaitingJob;
   useEffect(() => {
-    if (!active) return;
+    if (!followingJob) return;
     const timer = setInterval(() => { void load(); }, POLL_MS);
     return () => clearInterval(timer);
-  }, [active, load]);
+  }, [followingJob, load]);
 
   // An unresolved failure is re-checked by Rev4a in the background (lib/agent-update.ts), which can
   // take tens of seconds (probe, transcripts, cron list): read again a few times, so a failure proved
   // harmless turns muted without a manual reload. Bounded: three reads, then the normal panel reads.
   const failedId = update && showsRedFailure(update) ? update.id : null;
   useEffect(() => {
-    if (failedId === null) return;
+    if (!visible || followingJob || failedId === null) return;
     const timers = [8_000, 25_000, 60_000].map((ms) => setTimeout(() => { void load(); }, ms));
     return () => timers.forEach(clearTimeout);
-  }, [failedId, load]);
+  }, [failedId, followingJob, load, visible]);
 
   const run = async (action: Action) => {
     setConfirming(null);
@@ -201,6 +217,8 @@ export default function UpdateSection({
         const data = (await res.json().catch(() => null)) as { error?: string } | null;
         setActionError(data?.error ?? `Could not start the ${action === 'update' ? 'update' : 'rollback'} (HTTP ${res.status})`);
       } else {
+        awaitingJobRef.current = true;
+        setAwaitingJob(true);
         onStarted?.();
       }
     } catch {
@@ -208,7 +226,7 @@ export default function UpdateSection({
     }
     busyRef.current = null;
     setBusy(null);
-    void load();
+    void load(true);
   };
 
   if (!info && !loadError) return <SkeletonLines count={2} />;
@@ -391,7 +409,7 @@ export default function UpdateSection({
       )}
 
       <ConfirmModal
-        open={confirming === 'update'}
+        open={visible && confirming === 'update'}
         onClose={() => setConfirming(null)}
         onConfirm={() => { void run('update'); }}
         title={candidate ? `Update to OpenClaw ${candidate.toVersion}?` : 'Update?'}
@@ -410,7 +428,7 @@ export default function UpdateSection({
         cancelLabel="Cancel"
       />
       <Modal
-        open={backupDeleted && (confirming === 'rollback' || confirming === 'rollbackAnyway')}
+        open={visible && backupDeleted && (confirming === 'rollback' || confirming === 'rollbackAnyway')}
         onClose={() => { setConfirming(null); setTypedName(''); }}
         title="Roll back is no longer possible"
         tone="warning"
@@ -422,7 +440,7 @@ export default function UpdateSection({
         </div>
       </Modal>
       <ConfirmModal
-        open={confirming === 'rollback' && !backupDeleted}
+        open={visible && confirming === 'rollback' && !backupDeleted}
         onClose={() => setConfirming(null)}
         onConfirm={() => { void run('rollback'); }}
         title={update?.fromVersion ? `Roll back to OpenClaw ${update.fromVersion}?` : 'Roll back?'}
@@ -437,7 +455,7 @@ export default function UpdateSection({
         tone="danger"
       />
       <Modal
-        open={confirming === 'rollbackAnyway' && !backupDeleted}
+        open={visible && confirming === 'rollbackAnyway' && !backupDeleted}
         onClose={() => { setConfirming(null); setTypedName(''); }}
         title={update?.fromVersion ? `Roll back to OpenClaw ${update.fromVersion} anyway?` : 'Roll back anyway?'}
         tone="danger"

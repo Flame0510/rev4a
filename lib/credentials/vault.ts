@@ -21,6 +21,11 @@ export interface CredentialProfile {
 }
 
 export type CredentialSecret = Record<string, string>;
+export class StoredCredentialReadError extends Error {
+  constructor() {
+    super('The stored credential could not be read');
+  }
+}
 
 function mask(value: string): string {
   if (!value) return '••••••••';
@@ -121,12 +126,26 @@ export function getProfile(id: string): CredentialProfile | null {
 
 export function getSecret(profileId: string): CredentialSecret {
   const db = openDb(true);
+  let payload: string | undefined;
   try {
-    const payload = readPayload(db, profileId);
-    return payload === undefined ? {} : JSON.parse(payload) as CredentialSecret;
+    payload = readPayload(db, profileId);
   } finally {
     db.close();
   }
+  if (payload === undefined) return {};
+
+  let secret: unknown;
+  try {
+    secret = JSON.parse(payload);
+  } catch {
+    // JSON parse errors can quote the payload.
+    throw new StoredCredentialReadError();
+  }
+  // A plain object only. Values are not all strings: a Cloudflare row carries `revokePending: true`.
+  if (secret === null || typeof secret !== 'object' || Object.getPrototypeOf(secret) !== Object.prototype) {
+    throw new StoredCredentialReadError();
+  }
+  return secret as CredentialSecret;
 }
 
 function readCloudflarePayload(db: Database.Database, id: string): CloudflarePayload | null {

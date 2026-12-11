@@ -38,12 +38,18 @@ function formatAge(ms: number): string {
   return h < 48 ? `${h} h ago` : `${Math.round(h / 24)} d ago`;
 }
 
-export default function CostSection({ container }: { container: string }) {
+export default function CostSection({ active, container }: { active: boolean; container: string }) {
   const [data, setData] = useState<AgentCosts | null>(null);
   const [error, setError] = useState('');
   const abortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
+    setData(null);
+    setError('');
+  }, [container]);
+
+  useEffect(() => {
+    if (!active) return;
     const load = async () => {
       abortRef.current?.abort();
       const controller = new AbortController();
@@ -51,22 +57,21 @@ export default function CostSection({ container }: { container: string }) {
       try {
         const res = await apiFetch(`/api/costs/agent?container=${encodeURIComponent(container)}`, { signal: controller.signal });
         const body = await res.json();
+        if (controller.signal.aborted) return;
         if (!res.ok) throw new Error(body?.error || `Error ${res.status}`);
         setData(body as AgentCosts);
         setError('');
       } catch (e: any) {
-        if (e?.name !== 'AbortError') setError(e?.message || 'Could not load the costs');
+        if (!controller.signal.aborted && e?.name !== 'AbortError') setError(e?.message || 'Could not load the costs');
       }
     };
-    setData(null);
-    setError('');
-    load();
+    void load();
     const timer = setInterval(load, 60_000);
     return () => {
       clearInterval(timer);
       abortRef.current?.abort();
     };
-  }, [container]);
+  }, [active, container]);
 
   if (error) return <div style={{ padding: '12px 14px', fontSize: 12, color: 'var(--red)' }}>{error}</div>;
   if (!data) return <div style={{ padding: '12px 14px', fontSize: 12, color: '#888' }}>Loading…</div>;

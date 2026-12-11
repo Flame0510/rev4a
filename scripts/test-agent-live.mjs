@@ -6,12 +6,24 @@ import sessionSchema from '../lib/agent-sessions.js';
 import proxySchema from '../lib/proxy-usage.js';
 import {
   formatAgentsLiveTitle, formatRunningSessions, formatSpendToday, isSpendFromToday,
-  localDayStartMs, readRunningSessions, readSpendToday, RUNNING_SESSIONS_SQL, SPEND_TODAY_SQL,
+  localDayStartMs, readRunningSessions, readSpendToday, RUNNING_SESSIONS_SQL, spendTodayFor, SPEND_TODAY_SQL,
 } from '../lib/agent-live.ts';
 
 const NOW = Date.parse('2026-03-29T12:00:00Z');
 const MIN = 60_000;
 const DAY = 24 * 60 * MIN;
+
+test('spend joins the agent ID and container name without counting an alias twice', () => {
+  const costs = { id: { today: 1.25 }, container: { today: 2.5 }, zero: { today: 0 } };
+  assert.equal(spendTodayFor(costs, 'id', 'container'), 3.75);
+  assert.equal(spendTodayFor(costs, 'container', 'container'), 2.5);
+  assert.equal(spendTodayFor(costs, 'id', 'missing'), 1.25);
+  assert.equal(spendTodayFor(costs, 'missing', 'container'), 2.5);
+  assert.equal(spendTodayFor(costs, 'missing', 'zero'), 0);
+  assert.equal(spendTodayFor(costs, 'missing', 'constructor'), undefined);
+  assert.equal(spendTodayFor(null, 'id', 'container'), undefined);
+  assert.equal(spendTodayFor(undefined, 'id', 'container'), undefined);
+});
 
 function database(t, schema) {
   const db = new Database(':memory:');
