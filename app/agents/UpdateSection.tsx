@@ -376,6 +376,12 @@ export default function UpdateSection({
         )}
       </div>
 
+      {canRollBack && update && (
+        <div style={metaStyle}>
+          Roll back returns to OpenClaw {update.fromVersion} with the data saved just before the last update. Anything since then is lost.
+        </div>
+      )}
+
       {history.length > 0 && (
         <div style={{ marginTop: 10 }}>
           <Accordion

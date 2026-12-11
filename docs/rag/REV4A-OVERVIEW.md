@@ -98,12 +98,16 @@ the agent, with the state `running`, `ok`, `partial`, `failed` or `nothing-to-do
 agent runs and, when a newer one is downloaded, **Update to <version>**. The update takes
 the agent offline for a few minutes: it backs the agent up while stopped, starts it on the
 new version (which converts its data), and checks that no conversation history or cron job
-went missing. Afterwards **Roll back to …** (the previous version) puts back the backup taken just before
-the update, on the old version; anything the agent did after that backup is lost, including a
-recreate or restore done since (the confirmation names the backup date and any such job). The agent
+went missing. **Roll back to …** returns the agent to the version and data it had just before the latest
+update. Anything the agent did after that backup is lost, including a recreate or restore done since
+(the confirmation names the backup date and any such job). The agent
 must be running to start an update. Clicking Update right after Start is fine: the update waits up to 5 minutes for the
 agent to finish starting ("Waiting for the agent to finish starting…") before it reads anything, and
 fails without stopping or backing up the agent only if it never becomes ready.
+
+**Restore** under **Maintenance → Backup** puts back the selected archive's data on the agent's current
+OpenClaw version. Compatible data from older OpenClaw versions migrates on start, and Rev4a refuses archives
+written by newer versions.
 
 A slow start is not a failure: if the new version needs more than 10 minutes to start, Rev4a keeps
 waiting up to 30 more minutes and then finishes the update. An update recorded as failed or interrupted
@@ -112,9 +116,7 @@ stored baseline) is shown as a muted line with the resolution instead of a red f
 **Roll back** button is replaced by a secondary **Roll back anyway…** (latest update only; it asks you to
 type the agent's name and warns that everything done since the backup is lost); one that cannot be proved stays
 red with Roll back. Rev4a re-applies its config before it marks an update resolved. The collapsed **Update
-history** lists the last 20 updates (date, versions, status, error, resolution, backup file), read-only: the
-backup is the agent's data from before that update, and going back to the previous version is the Roll back
-of the latest update (a Restore from the Backup section keeps the OpenClaw version).
+history** lists the last 20 updates (date, versions, status, error, resolution, pre-update backup file) as read-only entries.
 
 If Rev4a restarts during **Rollback**, the panel shows it as interrupted. Startup starts
 a stopped container only when it already runs the previous OpenClaw version. If the

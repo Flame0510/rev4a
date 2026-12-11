@@ -13,6 +13,8 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
 ## Unreleased
 
+- The agent panel explains that **Roll back** returns to the previous OpenClaw version and its pre-update data. The **Restore** help and confirmation explain that the agent keeps its current version (UX-27).
+
 ## 1.43.1 — Updates and backups survive an agent that is slow to stop
 
 - An agent that takes longer than its stop timeout to shut down no longer fails with "cannot kill container … is not running". Update, Rollback, a manual cold backup, the backup before Recreate or Edit, and the Stop button now treat an agent that stopped on its own during the kill fallback as stopped, and carry on (BUG-80). An agent whose update failed this way was restarted and left untouched: run the Update again. A Rollback that failed this way left the agent stopped with its backup intact: run Rollback again from the same panel.
