@@ -64,7 +64,8 @@ function component(file, name, imports, globals) {
       });
     },
   };
-  const renderComponent = load(file, { react, ...imports }, globals)[name];
+  // A function receives this fake React, so a real hook module can share the component's slots.
+  const renderComponent = load(file, { react, ...(typeof imports === 'function' ? imports(react) : imports) }, globals)[name];
   return {
     render(props) {
       for (let pass = 0; pass < 10; pass++) {
@@ -114,6 +115,12 @@ function requests() {
   });
   return { calls, fetch };
 }
+
+// The spend alerts poll through the real useVisiblePolling (PERF-8), driven by fake timers on a visible page.
+const visibleDocument = { hidden: false, addEventListener() {}, removeEventListener() {} };
+const pollingHook = (react, globals) => ({
+  '@/lib/hooks/useVisiblePolling': load('lib/hooks/useVisiblePolling.ts', { react }, { document: visibleDocument, ...globals }),
+});
 
 const cronIds = load('lib/cron-ids.ts');
 const navigation = load('lib/control-ui-navigation.ts', { './cron-ids': cronIds });
@@ -228,16 +235,24 @@ test('Resources retains alerts across Activity cleanup and clears them for a new
   const { calls, fetch } = requests();
   const timers = new Set();
   let reloadAfterSnooze;
-  const alerts = component('app/system/AgentSpendAlerts.tsx', 'AgentSpendAlerts', {
+  const timerGlobals = {
+    // A timeout fires once: firing removes it, as clearing does.
+    setTimeout(fn, delay) {
+      assert.ok(delay <= 60_000, `poll delay ${delay}`);
+      const fire = () => { timers.delete(fire); fn(); };
+      timers.add(fire);
+      return fire;
+    },
+    clearTimeout(fire) { timers.delete(fire); },
+  };
+  const alerts = component('app/system/AgentSpendAlerts.tsx', 'AgentSpendAlerts', react => ({
     '@/lib/apiFetch': { apiFetch: fetch },
     './SnoozeButton': {
       SnoozeButton: 'SnoozeButton',
       useSnooze(onDone) { reloadAfterSnooze = onDone; return { running: null }; },
     },
-  }, {
-    setInterval(fn, delay) { assert.equal(delay, 60_000); timers.add(fn); return fn; },
-    clearInterval(fn) { timers.delete(fn); },
-  });
+    ...pollingHook(react, timerGlobals),
+  }), timerGlobals);
   const props = { container: 'alpha', agentId: 'agent_a' };
   const show = () => alerts.render(props);
   const note = (message) => ({ message, ts: Date.now(), metric: 'spend.limit', agent: props.agentId });
@@ -284,14 +299,12 @@ test('a kept spend alert past the 24-hour cutoff is not shown on return, even if
   const { calls, fetch } = requests();
   let now = 1_000_000_000_000;
   const clock = { now: () => now };
-  const alerts = component('app/system/AgentSpendAlerts.tsx', 'AgentSpendAlerts', {
+  const timerGlobals = { Date: { now: () => clock.now() }, setTimeout() { return 1; }, clearTimeout() {} };
+  const alerts = component('app/system/AgentSpendAlerts.tsx', 'AgentSpendAlerts', react => ({
     '@/lib/apiFetch': { apiFetch: fetch },
     './SnoozeButton': { SnoozeButton: 'SnoozeButton', useSnooze() { return { running: null }; } },
-  }, {
-    Date: { now: () => clock.now() },
-    setInterval() { return 1; },
-    clearInterval() {},
-  });
+    ...pollingHook(react, timerGlobals),
+  }), timerGlobals);
   const props = { container: 'alpha', agentId: 'agent_a' };
   assert.equal(alerts.render(props), null);
   calls[0].reply({ alerts: [{ message: 'Day-old warning', ts: now - 1000, metric: 'spend.limit', agent: 'agent_a' }] });

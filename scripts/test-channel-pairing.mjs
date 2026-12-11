@@ -179,15 +179,14 @@ export async function removeChannelAllowFromStoreEntry() { save([]); return { ch
     let writes = 0;
     const module = { exports: {} };
     const context = {
-      module, exports: module.exports, console,
+      module, exports: module.exports, console, AbortSignal,
       require(spec) {
-        if (spec === 'child_process') return { execSync(command) {
-          if (command.startsWith('docker ps ')) return 'fixture-container';
-          if (command.includes('cat /root/.openclaw/openclaw.json 2>/dev/null')) return JSON.stringify(config ?? {});
-          throw new Error('Unexpected synchronous transport');
-        } };
+        if (spec === '@/lib/docker-socket') return {
+          dockerFetch: async () => [{ Names: ['/fixture-container'] }],
+        };
         if (spec === '@/lib/docker-exec') return {
           async dockerExec(_container, args, options) {
+            if (args.includes('cat /root/.openclaw/openclaw.json 2>/dev/null')) return JSON.stringify(config ?? {});
             calls.push({ args, options });
             if (args.includes('pairing')) { if (pending instanceof Error) throw pending; return pending; }
             if (store instanceof Error) throw store;
@@ -202,7 +201,7 @@ export async function removeChannelAllowFromStoreEntry() { save([]); return { ch
         if (spec === '@/lib/agent-config-lock') return { withAgentConfigLock: (_id, fn) => fn() };
         if (spec === '@/lib/agent-read-cache') return { invalidate: () => {}, invalidatePrefix: () => {} };
         if (spec === '@/lib/container-file-write') return {
-          writeContainerFileAtomic(container, path, content, opts) {
+          async writeContainerFileAtomicAsync(container, path, content, opts) {
             assert.equal(container, 'fixture-container');
             assert.equal(path, '/root/.openclaw/openclaw.json');
             assert.equal(opts.timeoutMs, 15000);
