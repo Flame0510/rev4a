@@ -2,8 +2,8 @@
 /**
  * Rev4a web server — Next.js plus the container terminal on the same port.
  *
- * `rev4a serve` runs this instead of `next start`. Every HTTP request goes to Next.js
- * unchanged. The one addition is the WebSocket upgrade on `/api/terminal-ws`: the browser
+ * `rev4a serve` runs this instead of `next start`. HTTP requests go to Next.js,
+ * with timing enabled for API requests. For WebSocket upgrades on `/api/terminal-ws`, the browser
  * opens the terminal on the dashboard's own host and port, and this server forwards it to
  * the terminal server (terminal-ws-server.js, 127.0.0.1 only) — so the terminal works with
  * no reverse proxy in front, locally and on a plain-IP VPS. Before forwarding it checks:
@@ -302,7 +302,18 @@ async function startListeners(first, makeServer) {
   return servers;
 }
 
-async function main() {
+function startServerTiming() {
+  try {
+    const { createServerTiming } = require('./lib/server-timing.js');
+    const timing = createServerTiming();
+    timing.startEventLoopMonitor();
+    return timing;
+  } catch {
+    console.warn('[rev4a] Server timing is unavailable');
+  }
+}
+
+async function main(startTiming) {
   // Proxies (none by default, loopback included) whose X-Forwarded-For names the client for the login throttle.
   // Parsed once; invalid entries are ignored with a single warning.
   const trustedProxies = parseTrustedProxies(process.env.REV4A_TRUSTED_PROXIES);
@@ -315,10 +326,12 @@ async function main() {
   const app = next({ dev: false, dir: __dirname, port: PORT });
   await app.prepare();
   stripUninheritedLoaderEnv(process.env, inheritedLoaderEnvKeys, (message) => console.warn(`[rev4a] ${message}`));
+  const timing = startTiming?.();
   const handle = app.getRequestHandler();
   // One server per listening address, all with the same handlers (the terminal upgrade included).
   const makeServer = () => {
     const created = http.createServer((req, res) => {
+      timing?.timeRequest(req, res);
       setClientAddressHeaders(req.headers, req.socket.remoteAddress, trustedProxies);
       handle(req, res);
     });
@@ -339,7 +352,7 @@ async function main() {
   process.on('SIGINT', stop);
 }
 
-main().then(() => {
+main(startServerTiming).then(() => {
   void checkDomainAtStartup({ dataDir: DATA_DIR });
 }, (err) => {
   console.error('[rev4a] Failed to start:', err);
