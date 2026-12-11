@@ -506,17 +506,25 @@ probe. A conflict is an explicit refusal before either job can mutate the agent.
   for 3 seconds. Crons and System Health revalidate through the same discovery
   helper on every request so they can report a Docker outage immediately.
   Discovery errors expire immediately, and mutation and validation callers
-  discover containers live. Browser access, model config and Telegram summaries
-  use a 30-second freshness TTL. Crons and System Health share a 60-second
-  freshness TTL. Each per-agent key contains the Docker name and full container ID.
+  discover containers live. Model config and Telegram summaries use a 30-second
+  freshness TTL. The Browser access summary uses 120 seconds. On the visible
+  Agents list, allow about 2.5 minutes for an outside pairing change to show:
+  the TTL, the 15-second poll, and the roughly 8-second `openclaw devices list`
+  refresh, whose result is picked up on a subsequent poll. The per-agent Browser
+  access panel continues to read live and shares successful results with the
+  summary. Crons and System Health share a 60-second freshness TTL. Each
+  per-agent key contains the Docker name and full container ID.
 - Concurrent cold reads await one loader. Once the TTL elapses, a request can
   use the previous value while one background refresh runs, up to ten times
   the TTL. A failed refresh keeps a usable value and delays retries by 10 seconds.
   A cold per-agent failure uses a 10-second error TTL. Process-wide queues enforce
-  per-read concurrency limits. At most 1,024 keys can have active or queued
-  loaders, and at most 1,024 completed entries are retained.
-- Invalidation drops the value and prevents any running loader from storing
-  its result. Post-invalidation callers share a single follow-up after the old
+  per-read concurrency limits. At most 1,024 agent summary keys can have active
+  or queued loaders, and at most 1,024 completed entries are retained. A queued loader
+  uses a fresh result published while it waited. The newest-started successful
+  read wins when live and summary reads overlap. The panel still returns its
+  live result if the cache cannot track a new key at capacity.
+- Invalidation drops the value and prevents reads started before it from storing
+  their results. Post-invalidation callers share a single follow-up after the old
   loader settles. Start, stop, restart and delete clear discovery and every
   cached container ID for the affected name. System Health keeps a separate,
   bounded history of the last cron results and can answer from that history
