@@ -123,7 +123,7 @@ async function run(page, vp) {
   console.log(`\n== ${vp.name} ==`);
   await page.setViewportSize({ width: vp.width, height: vp.height });
   await page.goto(`${BASE}/agents`, { waitUntil: 'domcontentloaded' });
-  await page.locator('.agent-card').or(page.getByText('No agents found')).first().waitFor({ timeout: 30000 });
+  await page.locator('.agent-card').or(page.getByText(/^No (agents found|agents yet|running agents|stopped agents)$/)).first().waitFor({ timeout: 30000 });
   await page.waitForTimeout(500);
   await page.screenshot({ path: path.join(SHOTS, `${vp.name}-list.png`) });
 

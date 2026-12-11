@@ -1,6 +1,6 @@
 # Rev4a API Reference
 
-> **Last updated:** 2026-12-10
+> **Last updated:** 2026-12-11
 
 All routes are under `/api/`. Authentication is required on every endpoint
 unless otherwise noted.
@@ -1075,6 +1075,18 @@ or set `pinned` to `false` to unpin it. The response is the full `{ sort, pinned
 object. Pinning and unpinning the same ID repeatedly is safe.
 
 **Auth:** browser cookie or Bearer token
+
+Pinning checks a fresh Docker container list. A successful pin request removes saved
+pins for missing containers (not for an agent whose Recreate, Edit, Update or Restore is
+running) before applying the 500-pin limit. When a newer pin or unpin of the same agent
+arrives while a pin is still waiting for Docker, the newer request wins and the older one
+answers with the saved preferences without writing. Unpinning works while
+Docker is unavailable.
+
+- `404` with `{ "error": "This agent no longer exists" }` when the agent is absent or has been marked for deletion.
+- `503` with `{ "error": "Docker is not answering; try again" }` when the container list is unavailable.
+
+Both errors leave saved preferences intact.
 
 Invalid JSON, fields, sort modes and agent IDs return 400, and so does a pin past the
 limit of 500 pinned agents. A failed save returns 500.
@@ -4253,15 +4265,21 @@ Installed version against the latest published one.
 **Query params:** `check=1` queries the registry; without it the answer comes
 from local state only.
 
-**Response:** `{ "installed": "1.4.2", "latest": "1.5.0", "updateAvailable": true, "package": "rev4a", "log": "update.log" }`
+**Response:** `{ "installed": "1.4.2", "latest": "1.5.0", "updateAvailable": true, "publishing": false, "package": "rev4a", "log": "update.log" }`
 
-`updateAvailable` is recomputed against the version reading the request, even when the
-registry answer comes from the fifteen-minute cache: reusing the cached flag made the
-banner offer an update that had just been installed, right after an update.
+When `npm view` finds a different version, the server fetches its version manifest
+from the public npm registry and sends a `HEAD` request to the HTTPS URL in `dist.tarball`.
+A manifest `404` or a tarball `404` or `403` sets `publishing: true` and
+`updateAvailable: false`. `publishing` is `false` otherwise. If the check is inconclusive,
+the different version is still offered.
+
+The cache keeps a missing tarball result for 60 seconds and other results for 15 minutes. Requests that arrive during a refresh share it. When `npm view` fails, an expired missing result no longer hides the update.
+Both flags are recomputed against the installed version on each request, including a
+cache hit.
 
 `installed` is `null` when `package.json` cannot be read — during an update npm rewrites
-it, and a transient failure must not look like a version. With `installed` unknown there
-is nothing to compare, so `latest` is `null` and `updateAvailable` false. `installed` is
+it, and a transient failure must not look like a version. With `installed` unknown,
+`latest` is `null` and both flags are `false`. `installed` is
 never a placeholder like `0.0.0`. `log` is the file name, in the Rev4a data directory,
 where the update's output is written.
 

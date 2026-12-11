@@ -1,6 +1,6 @@
 # What is Rev4a?
 
-> **Last updated:** 2026-12-10
+> **Last updated:** 2026-12-11
 
 Rev4a is the control panel for your AI agent infrastructure. It shows you everything your agents are doing, how much they cost, and whether the system is healthy — all in one dashboard.
 
@@ -64,8 +64,9 @@ The agent list also shows a compact TG chip next to each agent name (green = con
 **Browser access:** on agents running OpenClaw 9.x, every new browser has to be approved once before the agent's Control UI connects. The detail panel's "BROWSER ACCESS" section lists browsers waiting for approval, with Approve and Reject, and the browsers already approved, with Rename and Revoke. A yellow "BROWSER WAITING" chip on the agent card says a request is pending. While an agent's Gateway is still starting (seconds to a few minutes after Start, a restart, a recreate or an update) its card shows a "STARTING m:ss" chip and the **Open** button reads "Starting…" and is disabled only while the Gateway answers that it is starting (in the first seconds, before it answers at all, Open stays enabled and the Control UI may not load yet); if it has not become ready after 10 minutes the chip reads "NOT READY", and Open is enabled again. The **Open** button tries a one-time link that lets the browser in without any approval; when a running agent cannot issue one it uses a token link. A stopped agent answers 409 in direct mode or 503 in Domain mode. To let someone else in, **Invite link** gives a link to send them: their browser appears under waiting for approval, and nothing opens until you approve it. The link contains the token all agents share; changing the agents token (Agents page, Gateway Token, Save & Sync) cancels every link already sent to the agents it reached: running agents restart with it, stopped agents use it at their next start, busy or paused agents are listed and keep the old token until it is saved again.
 
 Rev4a itself has an **"Update available"** banner: it starts `rev4a update` and the server
-restarts itself, so the dashboard drops briefly. The banner is only shown when a newer
-version is published; it waits for the restart and then confirms the new version, or
+restarts itself, so the dashboard drops briefly. The banner stays hidden while npm
+reports that a newer release's package is unavailable. After you start an update, the
+banner waits for the restart and confirms the new version, or
 reports that the update did not complete and points at `update.log` in the Rev4a data
 directory, where the update's output is written. While it runs, every open tab shows a
 full-screen "Updating Rev4a" screen with the current phase and reloads when the new
@@ -98,13 +99,17 @@ the agent, with the state `running`, `ok`, `partial`, `failed` or `nothing-to-do
 agent runs and, when a newer one is downloaded, **Update to <version>**. The update takes
 the agent offline for a few minutes: it backs the agent up while stopped, starts it on the
 new version (which converts its data), and checks that no conversation history or cron job
-went missing. Afterwards **Roll back to …** (the previous version) puts back the backup taken just before
-the update, on the old version; anything the agent did after that backup is lost, including a
-recreate or restore done since (the confirmation names the backup date and any such job). The agent
+went missing. **Roll back to …** returns the agent to the version and data it had just before the latest
+update. Anything the agent did after that backup is lost, including a recreate or restore done since
+(the confirmation names the backup date and any such job). The agent
 must be running to start an update. While Docker is still handling the Start command, other
 actions return 409. Once Start finishes, the update waits up to 5 minutes for the agent to finish
 starting ("Waiting for the agent to finish starting…") before it reads anything, and fails without
-stopping or backing up the agent if it never becomes ready.
+stopping or backing up the agent only if it never becomes ready.
+
+**Restore** under **Maintenance → Backup** puts back the selected archive's data on the agent's current
+OpenClaw version. Compatible data from older OpenClaw versions migrates on start, and Rev4a refuses archives
+written by newer versions.
 
 A slow start is not a failure: if the new version needs more than 10 minutes to start, Rev4a keeps
 waiting up to 30 more minutes and then finishes the update. An update recorded as failed or interrupted
@@ -113,9 +118,7 @@ stored baseline) is shown as a muted line with the resolution instead of a red f
 **Roll back** button is replaced by a secondary **Roll back anyway…** (latest update only; it asks you to
 type the agent's name and warns that everything done since the backup is lost); one that cannot be proved stays
 red with Roll back. Rev4a re-applies its config before it marks an update resolved. The collapsed **Update
-history** lists the last 20 updates (date, versions, status, error, resolution, backup file), read-only: the
-backup is the agent's data from before that update, and going back to the previous version is the Roll back
-of the latest update (a Restore from the Backup section keeps the OpenClaw version).
+history** lists the last 20 updates (date, versions, status, error, resolution, pre-update backup file) as read-only entries.
 
 If Rev4a restarts during **Rollback**, the panel shows it as interrupted. Startup starts
 a stopped container only when it already runs the previous OpenClaw version. If the

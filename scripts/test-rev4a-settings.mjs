@@ -176,17 +176,26 @@ test('agent list keeps the first 500 valid unique pins in saved order', () => {
   const pinned = [ids[0], ids[0], '../invalid', '', 42, '-invalid', 'a'.repeat(65), ...ids.slice(1)];
   fs.writeFileSync(s.settingsFile(dir), JSON.stringify({ agentList: { sort: 'status', pinned } }));
   assert.deepEqual(s.readAgentListPrefs(dir), { sort: 'status', pinned: ids.slice(0, 500) });
-  assert.throws(() => s.setAgentPinned(dir, 'agent_extra', true), /500/);
+  const existingIds = new Set([...ids, 'agent_extra']);
+  assert.throws(() => s.setAgentPinned(dir, 'agent_extra', true, { existingIds }), s.PinLimitError);
   assert.throws(() => s.setAgentPinned(dir, '../invalid', true), /Invalid agent id/);
   assert.deepEqual(s.readAgentListPrefs(dir).pinned, ids.slice(0, 500));
+});
+
+test('agent list pin requires a matching container before creating settings', () => {
+  const dir = tmp();
+  assert.throws(() => s.setAgentPinned(dir, 'agent_a', true), s.AgentNotFoundError);
+  assert.throws(() => s.setAgentPinned(dir, 'agent_a', true, { existingIds: new Set() }), s.AgentNotFoundError);
+  assert.equal(fs.existsSync(s.settingsFile(dir)), false);
 });
 
 test('agent list pin, unpin and forget are idempotent and preserve append order', () => {
   const dir = tmp();
   const file = s.settingsFile(dir);
-  s.setAgentPinned(dir, 'agent_b', true);
-  s.setAgentPinned(dir, 'agent_a', true);
-  s.setAgentPinned(dir, 'agent_b', true);
+  const options = { existingIds: new Set(['agent_a', 'agent_b']) };
+  s.setAgentPinned(dir, 'agent_b', true, options);
+  s.setAgentPinned(dir, 'agent_a', true, options);
+  s.setAgentPinned(dir, 'agent_b', true, options);
   assert.deepEqual(s.readAgentListPrefs(dir), { sort: 'name', pinned: ['agent_b', 'agent_a'] });
   s.setAgentPinned(dir, 'agent_b', false);
   s.setAgentPinned(dir, 'agent_b', false);
@@ -208,7 +217,7 @@ test('agent list recovers a corrupt file on save and preserves other keys in val
   assert.deepEqual(s.readAgentListPrefs(dir), { sort: 'status', pinned: [] });
 
   fs.writeFileSync(file, JSON.stringify({ timezone: 'Asia/Tokyo', other: { version: 1 }, agentList: [] }));
-  s.setAgentPinned(dir, 'agent_a', true);
+  s.setAgentPinned(dir, 'agent_a', true, { existingIds: new Set(['agent_a']) });
   s.writeAgentListSort(dir, 'status');
   assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf-8')), {
     timezone: 'Asia/Tokyo',
@@ -222,7 +231,7 @@ test('agent list recovers a corrupt file on save and preserves other keys in val
 test('time zone writes and resets keep agent list preferences', () => {
   const dir = tmp();
   s.writeAgentListSort(dir, 'status');
-  s.setAgentPinned(dir, 'agent_a', true);
+  s.setAgentPinned(dir, 'agent_a', true, { existingIds: new Set(['agent_a']) });
   s.writeTimezone(dir, 'Asia/Tokyo');
   assert.deepEqual(s.readAgentListPrefs(dir), { sort: 'status', pinned: ['agent_a'] });
   s.clearTimezone(dir);

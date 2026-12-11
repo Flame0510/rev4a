@@ -13,6 +13,26 @@ const NOW = Date.parse('2026-03-29T12:00:00Z');
 const MIN = 60_000;
 const DAY = 24 * 60 * MIN;
 
+// The rollup before PERF-15, kept as the equivalence oracle.
+const OLD_RUNNING_SESSIONS_SQL = `
+  WITH latest AS (
+    SELECT container, MAX(COALESCE(updated_at, started_at)) AS lastActivityAt,
+           MAX(last_seen_at) AS seenAt
+      FROM agent_sessions
+     WHERE gone_at IS NULL
+     GROUP BY container
+  )
+  SELECT latest.container,
+         COUNT(s.session_key) AS running,
+         COUNT(*) FILTER (WHERE s.kind = 'subagent' OR s.session_key LIKE 'agent:%:subagent:%') AS subagents,
+         latest.lastActivityAt,
+         latest.seenAt
+    FROM latest
+    LEFT JOIN agent_sessions s
+      ON s.container = latest.container AND s.gone_at IS NULL AND s.status = 'running'
+     AND s.last_seen_at >= latest.seenAt - ${10 * MIN}
+   GROUP BY latest.container`;
+
 test('spend joins the agent ID and container name without counting an alias twice', () => {
   const costs = { id: { today: 1.25 }, container: { today: 2.5 }, zero: { today: 0 } };
   assert.equal(spendTodayFor(costs, 'id', 'container'), 3.75);
@@ -54,7 +74,7 @@ test('absent sources return null and empty tables return empty maps', (t) => {
   assert.equal(readSpendToday(empty, NOW), null);
   assert.equal(readRunningSessions(empty), null);
   empty.exec(proxySchema.CREATE_TABLE_SQL);
-  empty.exec(sessionSchema.CREATE_TABLES_SQL);
+  empty.exec(sessionSchema.CREATE_TABLES_SQL + sessionSchema.LIVE_INDEXES_SQL);
   assert.deepEqual(readSpendToday(empty, NOW), {});
   assert.deepEqual(readRunningSessions(empty), {});
 });
@@ -96,11 +116,52 @@ test('running, subagent, idle and stale containers use the collector timestamps 
     stale: { running: 0, subagents: 0, lastActivityAt: NOW - DAY, seenAt: null },
     'old-container': { running: 1, subagents: 0, lastActivityAt: NOW - DAY, seenAt: NOW - DAY },
   };
-  assert.deepEqual(readRunningSessions(db), expected);
-  db.exec('DROP INDEX idx_agent_sessions_updated; DROP INDEX idx_agent_sessions_parent');
-  const withoutSecondaryIndexes = readRunningSessions(db);
-  assert.deepEqual(withoutSecondaryIndexes, expected);
-  t.diagnostic(`without secondary indexes: ${JSON.stringify(withoutSecondaryIndexes)}`);
+  assert.deepEqual(readRunningSessions(db), expected, 'read before the upgrade builds the indexes');
+  db.exec(sessionSchema.CREATE_TABLES_SQL + sessionSchema.LIVE_INDEXES_SQL);
+  assert.deepEqual(readRunningSessions(db), expected, 'read after the upgrade builds the indexes');
+});
+
+test('the indexed session rollup matches the old SQL on seeded randomized fixtures', (t) => {
+  const db = database(t, sessionSchema.CREATE_TABLES_SQL + sessionSchema.LIVE_INDEXES_SQL);
+  const insert = db.prepare(`INSERT INTO agent_sessions
+    (container, session_key, kind, status, started_at, updated_at, last_seen_at, gone_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
+  const oldRollup = db.prepare(OLD_RUNNING_SESSIONS_SQL);
+  const timestamps = [null, NOW - DAY, NOW - 10 * MIN - 1, NOW - 10 * MIN, NOW - 10 * MIN + 1, NOW];
+  const kinds = [null, 'main', 'subagent', 'cron_run'];
+  const statuses = [null, '', 'running', 'done', 'failed'];
+  const containers = ['', 'Agent', 'agent', 'agent-2', '__proto__'];
+
+  for (const seed of [7, 42, 12345, 654321]) {
+    let state = seed;
+    const pick = (values) => {
+      state = (Math.imul(state, 1_664_525) + 1_013_904_223) >>> 0;
+      return values[Math.floor(state / 2 ** 32 * values.length)];
+    };
+    db.transaction(() => {
+      db.exec('DELETE FROM agent_sessions');
+      for (let i = 0; i < 500; i++) {
+        const key = pick(['agent:main:main:', 'agent:main:subagent:', 'AGENT:main:SUBAGENT:']) + i;
+        const goneAt = pick([null, null, null, NOW]);
+        insert.run(pick(containers), key, pick(kinds), pick(statuses),
+          pick(timestamps), pick(timestamps), pick(timestamps), goneAt);
+      }
+      insert.run('gone-only', 'gone', 'subagent', 'running', NOW, NOW, NOW, NOW);
+      insert.run('all-null', 'agent:main:subagent:unseen', null, 'running', null, null, null, null);
+      insert.run('boundary', 'latest', 'main', 'done', NOW, NOW - 1, NOW, null);
+      insert.run('boundary', 'latest-tied', null, null, NOW - 1, null, NOW, null);
+      insert.run('boundary', 'agent:main:subagent:exact', null, 'running', null, null, NOW - 10 * MIN, null);
+      insert.run('boundary', 'just-outside', 'subagent', 'running', null, null, NOW - 10 * MIN - 1, null);
+      insert.run('boundary', 'gone', 'subagent', 'running', NOW + 1, NOW + 1, NOW + 1, NOW);
+    })();
+
+    const expected = Object.fromEntries(oldRollup.all().map(({ container, ...sessions }) => [container, sessions]));
+    const actual = readRunningSessions(db);
+    assert.deepEqual(actual, expected, `seed ${seed}`);
+    assert.deepEqual(actual.boundary, { running: 1, subagents: 1, lastActivityAt: NOW - 1, seenAt: NOW });
+    assert.deepEqual(actual['all-null'], { running: 0, subagents: 0, lastActivityAt: null, seenAt: null });
+    assert.ok(!Object.hasOwn(actual, 'gone-only'));
+  }
 });
 
 test('display formatting covers spend, session freshness, stopped agents and the snapshot age', (t) => {
@@ -140,8 +201,8 @@ test('display formatting covers spend, session freshness, stopped agents and the
   t.diagnostic(`sessions (exactly 10m, 10m + 1 ms, NaN): ${formatRunningSessions(true, recent, NOW).text}; ${expired.text} (${expired.title}); ${invalid.text} (${invalid.title})`);
 });
 
-test('both rollups use existing indexes on large tables', (t) => {
-  const events = database(t, sessionSchema.CREATE_TABLES_SQL);
+test('both rollups use index ranges on large tables', (t) => {
+  const events = database(t, sessionSchema.CREATE_TABLES_SQL + sessionSchema.LIVE_INDEXES_SQL);
   const costs = database(t, proxySchema.CREATE_TABLE_SQL);
   const insertSession = events.prepare(`INSERT INTO agent_sessions
     (container, session_key, kind, status, updated_at, last_seen_at, gone_at)
@@ -166,7 +227,12 @@ test('both rollups use existing indexes on large tables', (t) => {
   const plan = (db, sql, ...parameters) => db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...parameters).map((row) => row.detail);
   const sessionPlan = plan(events, RUNNING_SESSIONS_SQL);
   const costPlan = plan(costs, SPEND_TODAY_SQL, cutoff);
-  assert.match(sessionPlan.join('\n'), /(?:SCAN|SEARCH) agent_sessions USING (?:COVERING )?INDEX/);
+  const sessionDetails = sessionPlan.join('\n');
+  assert.doesNotMatch(sessionDetails, /\bSCAN (agent_sessions|s)\b|USE TEMP B-TREE FOR ORDER BY/);
+  assert.equal(sessionDetails.match(/SEARCH agent_sessions USING (?:COVERING )?INDEX idx_agent_sessions_open_seen \(container>\?\)/g)?.length, 2);
+  assert.match(sessionDetails, /SEARCH agent_sessions USING (?:COVERING )?INDEX idx_agent_sessions_open_seen \(container=\?\)/);
+  assert.match(sessionDetails, /SEARCH agent_sessions USING (?:COVERING )?INDEX idx_agent_sessions_open_activity \(container=\?\)/);
+  assert.match(sessionDetails, /SEARCH s USING (?:COVERING )?INDEX idx_agent_sessions_open_status_seen \(container=\? AND status=\? AND last_seen_at>\?\)/);
   assert.match(costPlan.join('\n'), /SEARCH proxy_usage_hourly USING INDEX .* \(hour>\?\)/);
 
   let start = performance.now();

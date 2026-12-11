@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { attentionReasons, matchesSearch, needsAttention, parseAgentFilter, parseAgentSort, sortAgents } from '../lib/agent-list-order.ts';
+import { attentionReasons, emptyListMessage, matchesSearch, needsAttention, parseAgentFilter, parseAgentSort, sortAgents } from '../lib/agent-list-order.ts';
+import { modelLabel } from '../lib/model-label.ts';
 
 function agent(agentId, name, state = 'running', displayName) {
   return { agentId, name, state, displayName };
@@ -52,13 +53,50 @@ test('pins keep their pin order in every sort mode, the rest is sorted, inputs u
 });
 
 test('search trims the query and matches a substring of each identity field or primary model', () => {
-  const row = agent('agent_1a2b3c', 'runner-container', 'running', 'Ocean Crew');
+  const row = agent('agent_1a2b3c', 'runner-container', 'running', 'Océan Crew');
   for (const query of [' OCEAN ', 'ner-CON', '1A2B', 'LLM-v2', '', '  ']) {
     assert.equal(matchesSearch(row, query, 'rev4a/vendor/llm-v2'), true, query);
   }
   assert.equal(matchesSearch(row, 'llm-v2', null), false);
   assert.equal(matchesSearch(row, 'absent', 'rev4a/vendor/llm-v2'), false);
   assert.equal(matchesSearch(agent('b', 'worker'), 'WORK'), true);
+});
+
+test('search matches the card label and raw id of the primary model', () => {
+  const row = agent('agent_a', 'Worker');
+  const primary = 'openai/gpt-6.2';
+  const label = modelLabel(primary);
+  for (const query of ['chatgpt', ' CHÀTgPt ', 'gpt-6.2 · ChatGPT', 'OPENAI/GPT-6.2']) {
+    assert.equal(matchesSearch(row, query, primary, label), true, query);
+  }
+  assert.equal(matchesSearch(row, 'claude', primary, label), false);
+  assert.equal(matchesSearch(row, 'chatgpt'), false);
+  assert.equal(matchesSearch(row, ''), true);
+});
+
+test('an unmatched search takes priority when the active filter has agents', () => {
+  const counts = { all: 2, attention: 1, running: 1, stopped: 1 };
+  for (const filter of Object.keys(counts)) {
+    assert.equal(emptyListMessage({ query: ' worker ', filter, counts, agentsTotal: 2, attentionChecked: false }),
+      'No agents match "worker"', filter);
+  }
+});
+
+test('empty filters describe the active filter or the attention check', () => {
+  const input = {
+    query: 'worker',
+    counts: { all: 0, attention: 0, running: 0, stopped: 0 },
+    agentsTotal: 0,
+    attentionChecked: false,
+  };
+  assert.equal(emptyListMessage({ ...input, filter: 'attention' }), 'Still checking which agents need attention…');
+  assert.equal(emptyListMessage({ ...input, filter: 'attention', attentionChecked: true }), 'No agents need attention');
+  assert.equal(emptyListMessage({ ...input, filter: 'running' }), 'No running agents');
+  assert.equal(emptyListMessage({ ...input, filter: 'stopped' }), 'No stopped agents');
+  assert.equal(emptyListMessage({ ...input, filter: 'all' }), 'No agents yet');
+  assert.equal(emptyListMessage({
+    ...input, query: '  ', filter: 'all', counts: { ...input.counts, all: 1, running: 1 }, agentsTotal: 1,
+  }), 'No agents found');
 });
 
 test('attention includes each actionable issue on its own', () => {

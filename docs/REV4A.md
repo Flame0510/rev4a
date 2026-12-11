@@ -1,6 +1,6 @@
 # Rev4a — VPS Dashboard
 
-> **Last updated:** 2026-12-10
+> **Last updated:** 2026-12-11
 
 A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
@@ -14,6 +14,13 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 ## Unreleased
 
 - Slow Docker power commands keep actions on that agent locked (409) while Docker is still answering. A pending Start blocks new backups, and backup recovery and rebuilds wait for a pending Stop before starting the agent. If the fallback Kill also times out, Rev4a checks whether the container is stopped. Start, Stop and Restart give Docker up to 15 more seconds to reply after a command timeout. They return 504 if the result is still unconfirmed or 500 with Docker's error if it failed during that wait. A late restart is confirmed by a new container start time, and a container still restarting is not counted as running. When the command succeeds after the 504, credentials and domain routes are brought in line then. Backup start and status can wait up to about a minute for a pending Stop, and up to about two minutes when the agent's own Start is slow, before recovery continues in the background. A Stop whose Kill also hangs can take about 75 to 90 seconds to answer: behind a reverse proxy with a 60-second timeout the page shows an error while the agent stays locked until Docker answers (BUG-76 and BUG-80 follow-up).
+- The Agents list refreshes running session counts faster on installations with large session histories (PERF-15). Rev4a builds the new indexes once during daemon startup or the first shared database initialization.
+- The Agents page refuses stale pin requests for deleted agents and automatically clears previously saved invisible pins on the next successful pin request (BUG-77).
+- **Copy tunnel link** finishes across agent panel tab switches and shows its result when you return to Access (unless the Ports list fails to reload on return). Spend alerts stay visible when you return to Resources while the list refreshes (UX-29).
+- Agents search matches the primary model label on the card as well as its raw ID. Screen readers hear a consistent pin button name and receive a polite announcement with the reason the list is empty (UX-26).
+- Screen readers announce the Costs and System time ranges as buttons and identify the selected range as pressed. Press Tab to move through the range buttons (UX-28).
+- The agent panel explains that **Roll back** returns to the previous OpenClaw version and its pre-update data. The **Restore** help and confirmation explain that the agent keeps its current version (UX-27).
+- Right after a release, the dashboard waits until npm can deliver the package before showing the update banner. If you start an update while the package is still being published, Rev4a keeps checking for up to about ten minutes. If it is still missing, Rev4a says the release is still being published and leaves the installation as it was (BUG-79).
 
 ## 1.43.1 — Updates and backups survive an agent that is slow to stop
 

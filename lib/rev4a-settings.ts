@@ -18,6 +18,11 @@ export interface AgentListPrefs {
 
 const MAX_PINNED_AGENTS = 500;
 
+declare global {
+  // Shared by the delete and pin route bundles for the lifetime of the dashboard process.
+  var __rev4aDeletedAgentIds: Set<string> | undefined;
+}
+
 /** Where the old Tools page kept the time zone (host path, VPS layout). Imported once, never written. */
 export const LEGACY_SETTINGS_FILE = '/data/rev4a/settings.json';
 
@@ -200,19 +205,42 @@ export class PinLimitError extends Error {
   constructor() { super(`At most ${MAX_PINNED_AGENTS} agents can be pinned`); this.name = 'PinLimitError'; }
 }
 
-export function setAgentPinned(dir: string, agentId: string, pinned: boolean): AgentListPrefs {
+export class AgentNotFoundError extends Error {
+  constructor() { super('This agent no longer exists'); this.name = 'AgentNotFoundError'; }
+}
+
+/**
+ * Pinning requires a fresh container snapshot. Unpinning is independent of Docker.
+ * A pin of an agent with no container is dropped in the same write, unless `keepMissing` says the
+ * agent is only between containers (a Recreate, Edit, Update or Restore removes the old one first).
+ */
+export function setAgentPinned(
+  dir: string,
+  agentId: string,
+  pinned: boolean,
+  { existingIds, keepMissing }: { existingIds?: ReadonlySet<string>; keepMissing?: (id: string) => boolean } = {},
+): AgentListPrefs {
   if (!isValidAgentListId(agentId)) throw new Error('Invalid agent id');
+  if (pinned && (!existingIds?.has(agentId) || globalThis.__rev4aDeletedAgentIds?.has(agentId))) {
+    throw new AgentNotFoundError();
+  }
   const existing = readForAgentListWrite(dir);
   const agentList = parseAgentListPrefs(existing.agentList);
+  const savedCount = agentList.pinned.length;
+  if (pinned && existingIds) agentList.pinned = agentList.pinned.filter(id => id === agentId || existingIds.has(id) || keepMissing?.(id) === true);
+  const dropped = savedCount - agentList.pinned.length;
   const index = agentList.pinned.indexOf(agentId);
-  if (pinned === (index !== -1)) return agentList;
-  if (pinned) {
-    if (agentList.pinned.length >= MAX_PINNED_AGENTS) throw new PinLimitError();
-    agentList.pinned.push(agentId);
-  } else {
-    agentList.pinned.splice(index, 1);
+  const changed = pinned !== (index !== -1);
+  if (changed) {
+    if (pinned) {
+      if (agentList.pinned.length >= MAX_PINNED_AGENTS) throw new PinLimitError();
+      agentList.pinned.push(agentId);
+    } else {
+      agentList.pinned.splice(index, 1);
+    }
   }
-  writeSettings(dir, { ...existing, agentList });
+  if (changed || dropped > 0) writeSettings(dir, { ...existing, agentList });
+  if (dropped > 0) console.info(`[agents] dropped ${dropped} pin(s) of deleted agents`);
   return agentList;
 }
 
