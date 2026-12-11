@@ -35,6 +35,10 @@ const modules = {
   './lib/backups-migration-host': 'export function startBackupsMigration() {}',
   './lib/agent-images': 'export async function repairUntaggedAgentImages() { return []; }',
   './lib/agent-token': 'export async function repairAllTokenFileModes() { return 0; }',
+  './lib/agent-token-lock': 'export async function withTokenLock() { return []; }',
+  './lib/agent-busy': 'export async function agentBusyReason() { return null; }',
+  './lib/rev4a-paths': 'export const AGENTS_TOKEN_FILE = "/virtual/token";',
+  './lib/claude-lean-tools': 'export async function repairLeanClaudeToolsAtStartup() {}',
   './lib/agent-jobs-maintenance': 'export function pruneLifecycleRows() { return []; }',
 };
 const deliveryModules = {
@@ -140,15 +144,15 @@ try {
     let returned = false;
     const startup = register().then(() => { returned = true; });
     await until(() => state.events.includes('sync started')); // dynamic imports: wall clock, not turns
-    assert.equal(returned, false);
-    assert.deepEqual(state.events, ['sync started'], 'repair cannot precede startup sync');
-    assert.equal(state.retryStarted, undefined, 'the timer cannot start before startup sync');
-    finishSync();
     let timer;
     try {
       await Promise.race([startup, new Promise((_, reject) => {
-        timer = setTimeout(() => reject(new Error('Startup blocked on credential repair')), 2000);
+        timer = setTimeout(() => reject(new Error('Startup blocked on fleet sync')), 2000);
       })]);
+      assert.equal(returned, true);
+      assert.deepEqual(state.events, ['sync started'], 'repair cannot precede startup sync');
+      assert.equal(state.retryStarted, undefined, 'the timer cannot start before startup sync');
+      finishSync();
       await until(() => state.events.includes('repair started') && state.retryStarted); // dynamic imports: wall clock, not turns
       assert.deepEqual(state.events, ['sync started', 'sync finished', 'repair started']);
       assert.equal(state.retryStarted, true);

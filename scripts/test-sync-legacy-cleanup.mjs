@@ -17,7 +17,7 @@ function load(file, dependencies) {
   });
   const module = { exports: {} };
   vm.runInNewContext(outputText, {
-    module, exports: module.exports, Buffer,
+    module, exports: module.exports, Buffer, setTimeout, clearTimeout,
     require(name) {
       assert.ok(Object.hasOwn(dependencies, name), `Unmocked dependency: ${name}`);
       return dependencies[name];
@@ -37,13 +37,17 @@ const container = 'openclaw-atlas';
 const supportedImage = `openclaw-agent-base:${versions.newestSupportedVersion()}`;
 const syncDefaults = {
   fs: {}, os: {}, path,
+  util: { promisify: (fn) => (...args) => Object.assign(
+    fn(...args).then((stdout) => ({ stdout })),
+    { child: { killed: false } },
+  ) },
   './provider/keys': { readProviderKeys: () => ({ rev4a: 'fixture-key' }) },
   '@/lib/agent-config-lock': { withAgentConfigLock: async (_name, fn) => fn() },
-  '@/lib/docker-exec': {},
+  '@/lib/docker-exec': { mapWithConcurrency: (items, _limit, fn) => Promise.all(items.map(fn)) },
   '@/lib/gateway-cli': {},
   '@/lib/model-catalogue': { bundledCatalogueStatus: () => 'available', loadOfferedModels: () => [] },
   '@/lib/container-file': load('lib/container-file.ts', {}),
-  '@/lib/container-file-write': { ContainerConfigError, writeContainerFileAtomic: () => assert.fail('Unexpected atomic write') },
+  '@/lib/container-file-write': { ContainerConfigError, writeContainerFileAtomicAsync: async () => assert.fail('Unexpected atomic write') },
   '@/lib/redact-secret': { configErrorSummary },
   '@/lib/docker-utils': { detectProviderGatewayUrl: () => 'http://fixture.test/api/provider/v1' },
   '@/lib/agent-versions': versions,
@@ -51,6 +55,8 @@ const syncDefaults = {
   '@/lib/agent-recreate-state': { activeRecreateAgentIds: () => [] },
   '@/lib/agent-restore-state': { activeRestoreAgentIds: () => [] },
   '@/lib/agent-edit-state': { activeEditAgentIds: () => [] },
+  '@/lib/agent-busy': { currentBusyReason: () => null },
+  '@/lib/cold-backup': { isColdBackupClaimed: () => false, isColdBackupRunning: async () => false },
   '@/lib/agent-names': { getAgentDisplayNames: async () => new Map() },
   '@/lib/model-pricing': {},
   '@/lib/proxy-usage': { AGENT_HEADER: 'X-Rev4a-Agent' },
@@ -69,17 +75,17 @@ for (const failure of ['stderr property', 'atomic script message']) {
     const { syncAllAgents } = load('app/api/gateway/sync.ts', {
       ...syncDefaults,
       child_process: {
-        execSync: (command) => command.startsWith('docker ps -a') ? `${container}\trunning\tatlas` : '',
-        execFileSync: (_command, args) => {
+        async execFile(_command, args) {
+          if (args[0] === 'ps') return args[1] === '-a' ? `${container}\trunning\tatlas` : '';
           if (args[0] === 'inspect') return supportedImage;
-          if (args[2] === 'cat') return Buffer.from(JSON.stringify(config));
           assert.equal(args[2], 'rm');
           return '';
         },
       },
+      '@/lib/docker-exec': { ...syncDefaults['@/lib/docker-exec'], dockerExec: async () => JSON.stringify(config) },
       '@/lib/container-file-write': {
         ContainerConfigError,
-        writeContainerFileAtomic() {
+        async writeContainerFileAtomicAsync() {
           const detail = `openclaw.json contains ${otherKey}\nfollow-up output`;
           const err = Object.assign(new Error(detail), { status: 1 });
           if (failure === 'stderr property') err.stderr = Buffer.from(detail);
@@ -103,25 +109,33 @@ for (const [name, image, lastVersion, shouldClean] of cases) {
     const { syncAllAgents } = load('app/api/gateway/sync.ts', {
       ...syncDefaults,
       child_process: {
-        execSync(command) {
-          if (command.startsWith('docker ps -a')) return `${container}\trunning\tatlas`;
-          assert.match(command, /^docker ps --filter.*rev4a\.backup\.agent/);
-          return '';
-        },
-        execFileSync(command, args) {
+        async execFile(command, args) {
           assert.equal(command, 'docker');
+          if (args[0] === 'ps') {
+            if (args[1] === '-a') return `${container}\trunning\tatlas`;
+            assert.ok(args.includes('label=rev4a.backup.agent'));
+            return '';
+          }
           if (args[0] === 'inspect') return image;
           if (args[0] === 'cp') throw new Error('No saved version marker');
-          assert.equal(args[0], 'exec');
-          if (args[3] === configPath) return Buffer.from(JSON.stringify(config));
-          if (args[3] === marker) return lastVersion;
-          if (args[2] === 'rm') { removals.push(Array.from(args)); return ''; }
-          assert.fail(`Unexpected Docker arguments: ${args}`);
+          assert.equal(args[2], 'rm');
+          removals.push(Array.from(args));
+          return '';
+        },
+      },
+      '@/lib/docker-exec': {
+        ...syncDefaults['@/lib/docker-exec'],
+        async dockerExec(name, argv) {
+          assert.equal(name, container);
+          assert.equal(argv[0], 'cat');
+          if (argv[1] === configPath) return JSON.stringify(config);
+          if (argv[1] === marker) return lastVersion;
+          assert.fail(`Unexpected Docker arguments: ${argv}`);
         },
       },
       '@/lib/container-file-write': {
         ContainerConfigError,
-        writeContainerFileAtomic(name, path, input, options) {
+        async writeContainerFileAtomicAsync(name, path, input, options) {
           assert.equal(name, container);
           assert.equal(path, configPath);
           assert.equal(options.timeoutMs, 10000);
@@ -189,16 +203,17 @@ for (const { scenario, shortCopy, copyFailed, readBackFailed, restoreFailed, inv
       },
       os: { tmpdir: () => '/virtual' },
       child_process: {
-        execSync(command) {
-          if (command.startsWith('docker ps -a')) return `${container}\texited\tatlas`;
-          assert.match(command, /^docker ps --filter.*rev4a\.backup\.agent/);
-          return '';
-        },
-        execFileSync(command, args) {
+        async execFile(command, args, options) {
           assert.equal(command, 'docker');
+          if (args[0] === 'ps') {
+            if (args[1] === '-a') return `${container}\texited\tatlas`;
+            assert.ok(args.includes('label=rev4a.backup.agent'));
+            return '';
+          }
           if (args[0] === 'inspect') return supportedImage;
           if (args[2] === '-') {
             assert.deepEqual(Array.from(args), ['cp', target, '-']);
+            assert.equal(options.encoding, 'buffer');
             readCount++;
             if (readBackFailed && readCount === 2) throw new Error('fixture-secret');
             return archive(remote, mode);

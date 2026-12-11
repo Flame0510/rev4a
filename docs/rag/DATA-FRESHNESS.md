@@ -122,8 +122,9 @@ under **Not current** with the reason.
 Next to them the page shows what the Rev4a proxy metered per agent: it is written
 as each call finishes (a streamed call when its stream ends), so it is current to the
 minute; the page counts the larger of the proxy's and the agent's figure. Agents
-send their id with each call after the startup sync; calls without it are listed as
-"Unidentified callers".
+receive their proxy identity in the background startup provider sync. The
+dashboard can accept requests while that sync is pending. Calls without an
+identity are listed as "Unidentified callers".
 
 The agent figures are computed by each agent's own OpenClaw, with the prices Rev4a writes
 into the agent for every model. A call to a model without a price is counted but not

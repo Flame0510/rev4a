@@ -5,15 +5,16 @@
  * without touching model references (primary/fallback).
  *
  * Import and call:
- *   syncAllAgents()          — sync all containers with AGENT_ID label
+ *   await syncAllAgents()    — sync all containers with AGENT_ID label
  *
  * A single-container `syncAgent()` used to be exported too. Nothing called it —
  * the create route builds the block with `buildRev4aProviderConfig()` and writes
  * it with `openclaw config patch` itself — so it was removed.
  */
-import { execSync, execFileSync } from 'child_process';
+import { execFile } from 'child_process';
+import { promisify } from 'util';
 import { withAgentConfigLock } from '@/lib/agent-config-lock';
-import { dockerExecWithInput } from '@/lib/docker-exec';
+import { dockerExec, dockerExecWithInput, mapWithConcurrency } from '@/lib/docker-exec';
 import { gatewayCliArgv } from '@/lib/gateway-cli';
 import * as fs from 'fs';
 import * as os from 'os';
@@ -21,13 +22,15 @@ import * as path from 'path';
 import { readProviderKeys } from './provider/keys';
 import { bundledCatalogueStatus, loadOfferedModels, type ModelConfigEntry } from '@/lib/model-catalogue';
 import { singleFileFromTar } from '@/lib/container-file';
-import { ContainerConfigError, writeContainerFileAtomic } from '@/lib/container-file-write';
+import { ContainerConfigError, writeContainerFileAtomicAsync } from '@/lib/container-file-write';
 import { detectProviderGatewayUrl } from '@/lib/docker-utils';
 import { isSupportedVersion, modelInputFor, parseOpenClawVersion } from '@/lib/agent-versions';
 import { activeUpdateAgentIds } from '@/lib/agent-update-state';
 import { activeRecreateAgentIds } from '@/lib/agent-recreate-state';
 import { activeRestoreAgentIds } from '@/lib/agent-restore-state';
 import { activeEditAgentIds } from '@/lib/agent-edit-state';
+import { currentBusyReason } from '@/lib/agent-busy';
+import { isColdBackupClaimed, isColdBackupRunning } from '@/lib/cold-backup';
 import { getAgentDisplayNames } from '@/lib/agent-names';
 import { priceAt, type ModelCost } from '@/lib/model-pricing';
 import { AGENT_HEADER } from '@/lib/proxy-usage';
@@ -35,6 +38,40 @@ import { deriveAgentProxyToken } from '@/lib/agent-proxy-token';
 import { configErrorSummary } from '@/lib/redact-secret';
 
 const PROVIDER_GATEWAY_BASE_URL = detectProviderGatewayUrl();
+const execFileAsync = promisify(execFile);
+const FORCE_KILL_GRACE_MS = 5_000;
+
+type DockerCliOptions = { timeout: number; maxBuffer?: number };
+type DockerCliError = { code?: string | number | null; stderr?: string | Buffer; killed?: boolean };
+
+function runDockerCli(args: string[], options: DockerCliOptions & { encoding: 'buffer' }): Promise<Buffer>;
+function runDockerCli(args: string[], options: DockerCliOptions): Promise<string>;
+async function runDockerCli(
+  args: string[],
+  options: DockerCliOptions & { encoding?: 'buffer' },
+): Promise<string | Buffer> {
+  const pending = execFileAsync('docker', args, { encoding: 'utf-8', ...options });
+  const { child } = pending;
+  // Keep waiting for the client to exit before proceeding, especially for writes.
+  const forceKill = setTimeout(() => {
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+  }, options.timeout + FORCE_KILL_GRACE_MS);
+  forceKill.unref?.();
+  try {
+    const { stdout, stderr } = await pending;
+    // A client that handles SIGTERM can exit 0 with empty or partial output.
+    if (child.killed) throw { killed: true, stderr };
+    return stdout;
+  } catch (e) {
+    const err = e as DockerCliError;
+    if ((child.killed || err.killed) && err.code !== 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
+      throw Object.assign(new Error('Docker command timed out'), { code: 'ETIMEDOUT', stderr: err.stderr });
+    }
+    throw e;
+  } finally {
+    clearTimeout(forceKill);
+  }
+}
 
 /* ------------------------------------------------------------------ */
 /*  Helpers                                                            */
@@ -62,31 +99,30 @@ function modalityToInput(modality: string, version?: string | null): string[] {
 const LAST_VERSION_PATH = '/root/.openclaw/.last-version';
 
 /**
- * The OpenClaw version a container runs, for its model `input` list. Best-effort and
- * synchronous: the image tag when it names a version, else the `.last-version` file the
+ * The OpenClaw version a container runs, for its model `input` list. Best-effort:
+ * the image tag when it names a version, else the `.last-version` file the
  * entrypoint writes (through `docker exec` when running, `docker cp` when stopped).
  * Null when no supported version can be resolved. The caller uses the model inputs
  * common to all supported versions and skips legacy-file cleanup.
  */
-function containerVersionSync(name: string): string | null {
+async function containerVersion(name: string): Promise<string | null> {
   try {
-    const image = execFileSync('docker', ['inspect', '--format', '{{.Config.Image}}', name], {
-      timeout: 5000, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'],
-    }).trim();
-    const fromTag = parseOpenClawVersion(image);
+    const stdout = await runDockerCli(['inspect', '--format', '{{.Config.Image}}', name], { timeout: 5000 });
+    const fromTag = parseOpenClawVersion(stdout.trim());
     if (fromTag && isSupportedVersion(fromTag)) return fromTag;
   } catch { /* no such container or no image: fall through */ }
   try {
-    const raw = execFileSync('docker', ['exec', name, 'cat', LAST_VERSION_PATH], {
-      timeout: 5000, maxBuffer: 64 * 1024, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'],
+    const raw = await dockerExec(name, ['cat', LAST_VERSION_PATH], {
+      timeoutMs: 5000, maxBuffer: 64 * 1024, rejectOnHostTimeout: true,
     });
     const running = parseOpenClawVersion(raw);
     if (running && isSupportedVersion(running)) return running;
   } catch { /* not running or no file: try the stopped path */ }
   try {
-    const file = singleFileFromTar(execFileSync('docker', ['cp', `${name}:${LAST_VERSION_PATH}`, '-'], {
-      timeout: 5000, maxBuffer: 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'],
-    }));
+    const stdout = await runDockerCli(['cp', `${name}:${LAST_VERSION_PATH}`, '-'], {
+      timeout: 5000, maxBuffer: 1024 * 1024, encoding: 'buffer',
+    });
+    const file = singleFileFromTar(stdout);
     const stopped = parseOpenClawVersion(file.body.toString('utf-8'));
     if (stopped && isSupportedVersion(stopped)) return stopped;
   } catch { /* nothing to read */ }
@@ -116,10 +152,13 @@ function getActiveRev4aModels(version?: string | null): Rev4aModelEntry[] {
 }
 
 /** A readable cause from Docker container discovery, which does not read agent files. */
-function firstLine(e: unknown): string {
-  const err = e as { stderr?: string | Buffer; message?: string };
-  const text = (err.stderr ? err.stderr.toString() : '') || err.message || 'unknown error';
-  return text.trim().split('\n')[0];
+function dockerDiscoveryError(e: unknown): string {
+  const err = e as DockerCliError;
+  const firstLine = err.stderr?.toString().trim().split(/\r\n?|\n/, 1)[0].replace(/\t/g, ' ');
+  if (firstLine) return firstLine;
+  if (err.code === 'ETIMEDOUT') return 'Docker command timed out';
+  if (err.code === 'ENOENT') return 'Docker CLI not found';
+  return err.code == null ? 'Docker command failed' : String(err.code);
 }
 
 /** A container carrying an AGENT_ID label, and whether it is running. */
@@ -129,12 +168,13 @@ interface AgentContainer { name: string; running: boolean; agentId: string }
  * AGENT_IDs whose volume is being archived by a cold backup (lib/cold-backup.ts). Their
  * config must not change while tar reads the volume; the next sync catches them up.
  */
-function agentsUnderBackup(): Set<string> {
+async function agentsUnderBackup(): Promise<Set<string>> {
   try {
-    const raw = execSync(
-      `docker ps --filter "label=rev4a.backup.agent" --format '{{.Label "rev4a.backup.agent"}}'`,
-      { timeout: 5000, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'] },
-    ).trim();
+    const stdout = await runDockerCli(
+      ['ps', '--filter', 'label=rev4a.backup.agent', '--format', '{{.Label "rev4a.backup.agent"}}'],
+      { timeout: 5000 },
+    );
+    const raw = stdout.trim();
     return new Set(raw ? raw.split('\n').map((s) => s.trim()).filter(Boolean) : []);
   } catch {
     return new Set();
@@ -153,15 +193,16 @@ function agentsUnderBackup(): Set<string> {
  * `-a`, so a catalogue change made while an agent was stopped skipped it, and
  * starting it later brought back the old catalogue until someone ran Sync All.
  */
-function getAgentContainers(): AgentContainer[] {
+async function getAgentContainers(): Promise<AgentContainer[]> {
   let raw: string;
   try {
-    raw = execSync(
-      `docker ps -a --filter "label=AGENT_ID" --format '{{.Names}}\t{{.State}}\t{{.Label "AGENT_ID"}}'`,
-      { timeout: 5000, maxBuffer: 64 * 1024, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'] },
-    ).trim();
+    const stdout = await runDockerCli(
+      ['ps', '-a', '--filter', 'label=AGENT_ID', '--format', '{{.Names}}\t{{.State}}\t{{.Label "AGENT_ID"}}'],
+      { timeout: 5000, maxBuffer: 64 * 1024 },
+    );
+    raw = stdout.trim();
   } catch (e) {
-    throw new Error(firstLine(e));
+    throw new Error(dockerDiscoveryError(e));
   }
   if (!raw) return [];
   return raw.split('\n')
@@ -180,9 +221,9 @@ function getAgentContainers(): AgentContainer[] {
  * and then reach no container, leaving the Gateway's checkboxes out of step with
  * what the agents hold; checking first lets it be refused cleanly instead.
  */
-export function dockerUnreachableReason(): string | undefined {
+export async function dockerUnreachableReason(): Promise<string | undefined> {
   try {
-    getAgentContainers();
+    await getAgentContainers();
     return undefined;
   } catch (e) {
     return (e as Error).message;
@@ -200,10 +241,11 @@ function isJsonObject(body: Buffer): boolean {
   }
 }
 
-function readCopiedConfig(target: string, maxBuffer = 1024 * 1024): { body: Buffer; mode: number } {
-  return singleFileFromTar(execFileSync('docker', ['cp', target, '-'], {
-    timeout: 8000, maxBuffer, stdio: ['ignore', 'pipe', 'pipe'],
-  }));
+async function readCopiedConfig(target: string, maxBuffer = 1024 * 1024): Promise<{ body: Buffer; mode: number }> {
+  const stdout = await runDockerCli(['cp', target, '-'], {
+    timeout: 8000, maxBuffer, encoding: 'buffer',
+  });
+  return singleFileFromTar(stdout);
 }
 
 /**
@@ -215,15 +257,15 @@ function readCopiedConfig(target: string, maxBuffer = 1024 * 1024): { body: Buff
  * { rev4a } } }`. An empty object is refused for the same reason. Also returns
  * the original bytes and mode so a failed stopped-container write can be restored.
  */
-function readContainerJson(container: AgentContainer, remotePath: string): { config: Record<string, unknown>; raw: Buffer; mode: number } {
+async function readContainerJson(container: AgentContainer, remotePath: string): Promise<{ config: Record<string, unknown>; raw: Buffer; mode: number }> {
   let raw: Buffer;
   let mode = 0o600;
   if (container.running) {
-    raw = execFileSync('docker', ['exec', container.name, 'cat', remotePath], {
-      timeout: 8000, maxBuffer: 512 * 1024, stdio: ['ignore', 'pipe', 'pipe'],
-    });
+    raw = Buffer.from(await dockerExec(container.name, ['cat', remotePath], {
+      timeoutMs: 8000, maxBuffer: 512 * 1024, rejectOnHostTimeout: true,
+    }));
   } else {
-    const file = readCopiedConfig(`${container.name}:${remotePath}`);
+    const file = await readCopiedConfig(`${container.name}:${remotePath}`);
     raw = file.body;
     mode = file.mode;
   }
@@ -247,14 +289,14 @@ function readContainerJson(container: AgentContainer, remotePath: string): { con
  * Running: atomically replace the file through `docker exec` for hot reload.
  * Stopped: stage with the original mode, copy to the volume and verify the bytes.
  */
-function writeContainerJson(
+async function writeContainerJson(
   container: AgentContainer,
   remotePath: string,
-  { config, raw, mode }: ReturnType<typeof readContainerJson>,
-): void {
+  { config, raw, mode }: Awaited<ReturnType<typeof readContainerJson>>,
+): Promise<void> {
   const jsonStr = JSON.stringify(config, null, 2);
   if (container.running) {
-    writeContainerFileAtomic(container.name, remotePath, jsonStr, { timeoutMs: 10000 });
+    await writeContainerFileAtomicAsync(container.name, remotePath, jsonStr, { timeoutMs: 10000 });
     return;
   }
   const target = `${container.name}:${remotePath}`;
@@ -265,16 +307,13 @@ function writeContainerJson(
     fs.writeFileSync(file, body, { mode: 0o600 });
     fs.chmodSync(file, mode);
   };
-  const copy = (file: string) => {
-    execFileSync('docker', ['cp', file, target], {
-      timeout: 10000, stdio: ['ignore', 'pipe', 'pipe'],
-    });
-  };
+  const copy = (file: string) => runDockerCli(['cp', file, target], { timeout: 10000 });
   // The file as it is now, or null when it cannot be read back (timeout, container gone).
-  const current = (): Buffer | null => {
+  const current = async (): Promise<Buffer | null> => {
     try {
       // Allow for both the new catalogue's size and the tar envelope.
-      return readCopiedConfig(target, Math.max(1024 * 1024, bytes.length, raw.length) + 64 * 1024).body;
+      const { body } = await readCopiedConfig(target, Math.max(1024 * 1024, bytes.length, raw.length) + 64 * 1024);
+      return body;
     } catch {
       return null;
     }
@@ -282,11 +321,11 @@ function writeContainerJson(
   try {
     stage(staged, bytes);
     try {
-      copy(staged);
+      await copy(staged);
     } catch {
       // A failed copy can still have modified the target: the read-back below decides.
     }
-    const after = current();
+    const after = await current();
     if (after?.equals(bytes)) return;
     // Restore only a file this write is known to have damaged. A copy that failed before touching
     // the file leaves the original in place, and an unreadable file gives no proof of damage: a
@@ -300,11 +339,11 @@ function writeContainerJson(
     try {
       const previous = `${staged}.previous`;
       stage(previous, raw);
-      copy(previous);
+      await copy(previous);
     } catch {
       // Read back even if the restore command failed: the old bytes may be in place.
     }
-    const result = current()?.equals(raw) ? 'restored the previous file' : 'restore failed';
+    const result = (await current())?.equals(raw) ? 'restored the previous file' : 'restore failed';
     throw new ContainerConfigError(`${remotePath} read-back after write did not match; ${result}`);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -351,11 +390,10 @@ export function buildRev4aProviderConfig(version?: string | null, agentId?: stri
  * The AGENT_ID label used for the token and compatibility header; the container name
  * only when there is no label (or Docker cannot say).
  */
-function containerAgentIdSync(name: string): string {
+async function containerAgentId(name: string): Promise<string> {
   try {
-    const label = execFileSync('docker', ['inspect', '--format', '{{index .Config.Labels "AGENT_ID"}}', name], {
-      timeout: 5000, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'],
-    }).trim();
+    const stdout = await runDockerCli(['inspect', '--format', '{{index .Config.Labels "AGENT_ID"}}', name], { timeout: 5000 });
+    const label = stdout.trim();
     if (label && label !== '<no value>') return label;
   } catch { /* fall back to the name */ }
   return name;
@@ -383,7 +421,9 @@ export async function patchRev4aProvider(container: string): Promise<void> {
   const unreadable = () => new Error('models.config.json could not be read; models.providers.rev4a left unchanged');
   if (bundledCatalogueStatus() === 'unavailable') throw unreadable();
   // The agent's own version: an older release rejects `input` values it does not know.
-  const rev4a = buildRev4aProviderConfig(containerVersionSync(container), containerAgentIdSync(container));
+  const version = await containerVersion(container);
+  const agentId = await containerAgentId(container);
+  const rev4a = buildRev4aProviderConfig(version, agentId);
   // The build reads the catalogue again; check that read too.
   if (bundledCatalogueStatus() === 'unavailable') throw unreadable();
   const input = JSON.stringify({ models: { providers: { rev4a } } });
@@ -428,6 +468,53 @@ function stoppedNote(outcome: SyncOutcome): string {
   return outcome.stopped.length ? `, ${outcome.stopped.length} of them not running` : '';
 }
 
+const AGENT_OPERATION_RUNNING = 'another operation is running on this agent (an update, recreate, restore, edit, sign-in or power action); sync again once it finishes';
+const AGENT_BACKUP_RUNNING = 'a cold backup of this agent is running; sync again once it finishes';
+
+function assertAgentAvailable(agentId: string, underBackup: boolean): void {
+  if (currentBusyReason(agentId, { includePreparing: true, ownsBackupRecovery: true })) {
+    throw new ContainerConfigError(AGENT_OPERATION_RUNNING);
+  }
+  if (underBackup || isColdBackupClaimed(agentId)) {
+    throw new ContainerConfigError(AGENT_BACKUP_RUNNING);
+  }
+}
+
+function hasColdBackup(agentId: string): Promise<boolean> {
+  return isColdBackupRunning(agentId).catch(() => true);
+}
+
+interface FleetSyncState {
+  active?: Promise<SyncOutcome>;
+  queued?: Promise<SyncOutcome>;
+}
+
+// Instrumentation and the Gateway routes can be bundled separately by Next.
+const g = globalThis as typeof globalThis & { __rev4aFleetSync?: FleetSyncState };
+const fleetSync = (g.__rev4aFleetSync ??= {});
+
+function startFleetSync(): Promise<SyncOutcome> {
+  const active = runFleetSync().finally(() => {
+    if (!fleetSync.queued) fleetSync.active = undefined;
+  });
+  fleetSync.active = active;
+  return active;
+}
+
+function startQueuedSync(): Promise<SyncOutcome> {
+  fleetSync.queued = undefined;
+  return startFleetSync();
+}
+
+/**
+ * Run one fleet sync at a time. Calls made during a run share the next run,
+ * which starts after their changes have been saved, even if the current run fails.
+ */
+export function syncAllAgents(): Promise<SyncOutcome> {
+  if (!fleetSync.active) return startFleetSync();
+  return (fleetSync.queued ??= fleetSync.active.then(startQueuedSync, startQueuedSync));
+}
+
 /**
  * Push the offered catalogue into every agent container, and say exactly what
  * happened.
@@ -438,7 +525,7 @@ function stoppedNote(outcome: SyncOutcome): string {
  * loose strings that no caller inspected, so a sync that reached no container
  * surfaced as success.
  */
-export async function syncAllAgents(): Promise<SyncOutcome> {
+async function runFleetSync(): Promise<SyncOutcome> {
   const rev4aProviderConfig = buildRev4aProviderConfig();
   const outcome: SyncOutcome = {
     ok: false,
@@ -452,7 +539,7 @@ export async function syncAllAgents(): Promise<SyncOutcome> {
 
   if (!rev4aProviderConfig.apiKey) {
     try {
-      if (getAgentContainers().length === 0) {
+      if ((await getAgentContainers()).length === 0) {
         outcome.ok = true;
         outcome.summary = 'No agent containers to sync.';
         return outcome;
@@ -474,18 +561,8 @@ export async function syncAllAgents(): Promise<SyncOutcome> {
     return outcome;
   }
 
-  let containers: AgentContainer[];
-  try {
-    containers = getAgentContainers();
-  } catch (e) {
-    outcome.dockerError = (e as Error).message;
-    outcome.summary = `Not applied to any agent: Docker is unreachable (${outcome.dockerError}).`;
-    return outcome;
-  }
-
-  outcome.total = containers.length;
-  const underBackup = agentsUnderBackup();
-  // Any long operation replaces or rewrites the container/config: skip the agent.
+  // Capture job state before yielding to Docker, while startup recoveries have yet
+  // to clear interrupted jobs. Any active job can replace the container or config.
   let busyAgents = new Set<string>();
   try {
     busyAgents = new Set([
@@ -497,30 +574,44 @@ export async function syncAllAgents(): Promise<SyncOutcome> {
   } catch {
     // No operation state readable: nothing to skip on that account.
   }
-  for (const container of containers) {
-    if (busyAgents.has(container.agentId)) {
-      outcome.failed.push({ container: container.name, error: 'an operation of this agent is running; it applies Rev4a config itself' });
-      continue;
-    }
-    if (underBackup.has(container.agentId)) {
-      outcome.failed.push({ container: container.name, error: 'a cold backup of this agent is running; sync again once it finishes' });
-      continue;
-    }
+  let containers: AgentContainer[];
+  try {
+    containers = await getAgentContainers();
+  } catch (e) {
+    outcome.dockerError = (e as Error).message;
+    outcome.summary = `Not applied to any agent: Docker is unreachable (${outcome.dockerError}).`;
+    return outcome;
+  }
+
+  outcome.total = containers.length;
+  const underBackup = await agentsUnderBackup();
+  const errors = await mapWithConcurrency(containers, 3, async (container) => {
+    const agentId = container.agentId || container.name;
+    if (busyAgents.has(agentId)) return AGENT_OPERATION_RUNNING;
+    if (underBackup.has(agentId)) return AGENT_BACKUP_RUNNING;
     try {
       // Per agent: the `input` list follows the version that agent runs, so an agent on
       // an older supported release never receives a modality value it would reject.
       // Read + rewrite of the whole file: one hold of the agent's config lock around both.
       await withAgentConfigLock(container.name, async () => {
-        const version = containerVersionSync(container.name);
-        syncContainer(container, buildRev4aProviderConfig(version, container.agentId || container.name), version);
+        assertAgentAvailable(agentId, false);
+        const version = await containerVersion(container.name);
+        await syncContainer(container, agentId, buildRev4aProviderConfig(version, agentId), version);
       });
+      return undefined;
+    } catch (e: unknown) {
+      return e instanceof ContainerConfigError && !('stderr' in e) ? e.message : configErrorSummary(e);
+    }
+  });
+  containers.forEach((container, index) => {
+    const error = errors[index];
+    if (error === undefined) {
       outcome.synced.push(container.name);
       if (!container.running) outcome.stopped.push(container.name);
-    } catch (e: unknown) {
-      const error = e instanceof ContainerConfigError && !('stderr' in e) ? e.message : configErrorSummary(e);
+    } else {
       outcome.failed.push({ container: container.name, error });
     }
-  }
+  });
 
   outcome.ok = outcome.failed.length === 0;
   if (outcome.total === 0) {
@@ -542,24 +633,27 @@ export async function syncAllAgents(): Promise<SyncOutcome> {
 /**
  * Internal: write models.providers.rev4a into one container's openclaw.json.
  */
-function syncContainer(
+async function syncContainer(
   container: AgentContainer,
+  agentId: string,
   rev4aProviderConfig: Rev4aProviderConfig,
   version: string | null,
-): string {
+): Promise<void> {
   const remotePath = '/root/.openclaw/openclaw.json';
+  assertAgentAvailable(agentId, await hasColdBackup(agentId));
   // Read first. If this throws, the container is reported as failed and nothing
   // below runs — in particular nothing is written.
-  const snapshot = readContainerJson(container, remotePath);
+  const snapshot = await readContainerJson(container, remotePath);
   const { config } = snapshot;
 
   // Supported versions keep credentials in SQLite. Clean up legacy files only on
   // those versions, on the first sync after a stopped container starts.
   if (container.running && version !== null) {
+    assertAgentAvailable(agentId, await hasColdBackup(agentId));
     try {
-      execFileSync('docker', ['exec', container.name, 'rm', '-f',
+      await runDockerCli(['exec', container.name, 'rm', '-f',
         '/root/.openclaw/agents/main/agent/models.json',
-        '/root/.openclaw/agents/main/agent/auth-profiles.json'], { timeout: 5000, stdio: 'ignore' });
+        '/root/.openclaw/agents/main/agent/auth-profiles.json'], { timeout: 5000 });
     } catch {
       // non-fatal
     }
@@ -571,19 +665,9 @@ function syncContainer(
   (models.providers as Record<string, unknown>)['rev4a'] = rev4aProviderConfig;
   config.models = models;
 
-  writeContainerJson(container, remotePath, snapshot);
+  // The Gateway watches openclaw.json and hot-applies model changes under its
+  // default hybrid reload policy.
+  assertAgentAvailable(agentId, await hasColdBackup(agentId));
+  await writeContainerJson(container, remotePath, snapshot);
   globalThis.__rev4aInvalidateAgentRead?.('model-config', container.name);
-
-  // No gateway restart: this only writes models.providers.rev4a, and the Gateway
-  // watches openclaw.json and hot-applies it. OpenClaw's own config tooling says
-  // so out loud — "Change will apply without restarting the gateway" — and its
-  // docs put `models` in the no-restart column, with `gateway.reload` defaulting
-  // to `hybrid`, which additionally restarts by itself for the changes that do
-  // need it. Verified against a live agent: every agent here leaves
-  // `gateway.reload` unset, so they all run that default.
-  //
-  // The restart used to cost ~7.5s per container, serially — roughly 52s of
-  // fully blocked event loop on a seven-agent host, every time a provider key or
-  // model toggle was saved, to do something the Gateway had already done.
-  return `${container.name}: synced`;
 }

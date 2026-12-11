@@ -921,10 +921,19 @@ Agent Container          Rev4a Gateway              Provider API
   one row per hour, agent, provider and model. Metering is best effort and off the response path,
   and bounded: a locked `costs.db` costs at most about 200 ms, then metering is skipped for 60 s.
   Legacy header ids the daemon does not know yet are accepted up to 200 distinct ones per process per hour.
-  Token identities never use that allowance. Startup sync migrates running and
-  stopped agents idempotently; rollback to `v1.24.0` restores shared keys through
+  Token identities never use that allowance. The background startup provider sync
+  migrates running and stopped agents idempotently. Rollback to `v1.24.0` restores shared keys through
   its startup sync, with skipped/failed agents needing a later successful sync/patch.
   See the SEC-20 update notes in PROVIDERS.md.
+
+The dashboard can accept connections while the startup provider sync is pending. The
+same fleet sync serves Sync All, key saves, model toggles and scheduled price
+changes. Agent file reads and writes are asynchronous and up to three agents sync at a time. A call
+made during a run waits for a shared follow-up run, so a saved change gets a run
+that starts after the save. Results are reported in fleet discovery order.
+The sync treats Docker CLI discovery as failed if its client hits the deadline,
+including on exit code zero. Direct Docker CLI calls send SIGTERM at their deadline
+and SIGKILL five seconds later if the client is still running.
 
 See [GATEWAY.md](dev/GATEWAY.md) and [PROVIDERS.md](dev/PROVIDERS.md) for
 detailed documentation.
@@ -975,8 +984,8 @@ There is no request-wide timeout on self-hosted Rev4a: the route's declared
 The config lock is held until every exec transport returns or is killed, including fallback
 retries, so an older delivery cannot resume writing after the next queued writer starts.
 
-After startup sync, `instrumentation.ts` launches a background credential timeout repair
-without awaiting delivery. It checks running agents for enabled assignments whose
+Once the background startup provider sync settles, `instrumentation.ts` starts
+credential timeout repair and the retry timer. Repair checks running agents for enabled assignments whose
 `last_error` contains "timed out or was killed" or "exit 137", and enabled GitHub
 assignments with the previous "failed — command output hidden" error. One agent at a time, it waits
 for the agent's Gateway (up to 2 minutes; otherwise it is left for the next start), then
@@ -1017,7 +1026,7 @@ with `last_error` (retried at re-apply, blocks deleting the credential), never t
 batch. The removal runs only for a row that is enabled or pending: a sibling replaced by
 another profile of the same provider shares the environment names and is left alone. Error
 texts are stripped of the secret values (raw, trimmed and JSON-escaped forms).
-After startup sync, Rev4a checks the existing assignment errors in the background. Running
+Once the background startup provider sync settles, Rev4a checks the existing assignment errors. Running
 agents with a token mismatch get up to two minutes for the Gateway to become ready before
 Rev4a retries pending removals for native providers, then eligible mismatched switch-ons.
 Each mismatch repair re-checks running state, ownership and the assignment error under the
@@ -1052,7 +1061,12 @@ the Telegram channel in `lib/channelManager.ts`, and `syncAllAgents`). All of th
 container on `globalThis` (every route bundle shares it), a failure never blocks the next
 writer, a holder past 2 minutes is logged. A rewrite reads and writes inside the same hold.
 The lock is not re-entrant: code inside it must not take it again for the same container.
-Different agents never wait for each other. Test: `npm run test:agent-config-lock`.
+Different agents have independent queues. Fleet sync awaits each read and write
+while holding that agent's lock. It checks every running operation of that agent
+(update, recreate, restore, edit, subscription sign-in or sign-out, memory/CPU limit,
+start/stop/restart) and the cold backup state before reading, cleaning up legacy files, and writing. The config
+lock coordinates config writers. A backup can still be admitted after the final
+check while Docker is completing the write. Test: `npm run test:agent-config-lock`.
 
 Whole-file rewrites of running configs and container skill saves share
 `lib/container-file-write.ts`. The script stages stdin in a unique temporary
@@ -1337,7 +1351,7 @@ Each Control UI handle serves its own `/manifest.webmanifest` as `application/ma
 The manifest uses the agent's display name (falling back to the assigned host label), an app ID derived from the label,
 and relative OpenClaw icon URLs. It applies to the versioned manifest link in OpenClaw's HTML because Caddy matches the
 path independently of the query. Other Control UI paths and all dev-port paths go to their respective upstreams.
-Startup sync adds the manifest to existing managed imports through the same validation and reload path.
+The Caddy sync at startup adds the manifest to existing managed imports through the same validation and reload path.
 The dashboard reads name assignments and routes from the last applied managed file via `lib/domain-urls.ts`.
 Agent-list URLs and the Ports section use one file read per response. Both use `agentHostPort`, the
 same active IPv4-loopback-compatible binding selector used by the certificate callback, to check the
@@ -1386,8 +1400,8 @@ fresh name under the wildcard and a five-second deadline. One lookup runs per pr
 Requests for the same hostname share the in-flight lookup and its result for ten seconds. The authenticated credential read returns only the
 username and password from the protected file. It never invokes sync. Setup stays in the root CLI.
 
-The dashboard requests sync on startup and after create, start, stop, restart, Recreate, Update (including rollback), Edit, Restore or
-Delete. Delete waits up to 20 seconds for sync after removing the container. The daemon repeats sync every five minutes to detect
+The dashboard requests a Caddy sync in the background on startup. Create, start, stop, restart, Recreate, Update (including rollback),
+Edit, Restore and Delete also request it. Delete waits up to 20 seconds for sync after removing the container. The daemon repeats sync every five minutes to detect
 changes made outside the dashboard. The processes share an advisory lock on the generated file’s directory.
 After binding its listeners, the dashboard checks the Caddy admin API in the background when Domain mode is set and the
 dashboard uses local listening. If the check fails, it logs one warning per startup with recovery instructions. This check is read-only.
@@ -1539,8 +1553,9 @@ Rev4a computes no cost. Every model in the `rev4a` provider block synced into th
 carries its price (`cost`, from `model-pricing.json` through `priceAt()`), so each agent's
 OpenClaw prices every call itself — per call, session and day, cache split out. A vendor
 priced by time of day (DeepSeek off-peak) is re-synced at each change of band by
-`lib/price-schedule-sync.ts`, started from `instrumentation.ts`; OpenClaw keeps the cost
-recorded at call time. Details in `docs/dev/GATEWAY.md` (Costs).
+`lib/price-schedule-sync.ts`. The timer starts after the background startup provider
+sync settles. Its first check can retry a partial or failed sync. OpenClaw keeps the
+cost recorded at call time. Details in `docs/dev/GATEWAY.md` (Costs).
 
 Every 5 min (first pass 20 s after start) the daemon first wakes every running agent with one
 short call — OpenClaw rebuilds its transcript index in about a minute after a restart or a
