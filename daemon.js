@@ -1264,7 +1264,7 @@ const sessionStmts = agentSessionsDdl ? {
   storedContainers: db.prepare('SELECT DISTINCT container FROM agent_sessions WHERE gone_at IS NULL'),
 } : null;
 
-/** container -> { due, failures, anyRunning, lastError, cronReadAt: Map<jobId, marker>, cronFailed: Map<jobId, { at, failures }>, cronDue } */
+/** container -> { due, failures, anyRunning, lastError, smallPagesUntil, fallbackLogged, cronReadAt: Map<jobId, marker>, cronFailed: Map<jobId, { at, failures }>, cronDue } */
 const sessionAgents = new Map();
 let sessionsRunning = false;
 let sessionsTimer = null;
@@ -1318,8 +1318,8 @@ async function readCronRuns(container, agentName, jobId) {
 
 async function collectAgentSessions(agent, state) {
   const ctx = { container: agent.container, agentName: agent.name };
-  const { rows, complete } = await agentSessions.readAllSessions(
-    (params) => gatewayCall(agent.container, 'sessions.list', params), ctx);
+  const { rows, complete } = await agentSessions.readAllSessionsWithFallback(
+    (params) => gatewayCall(agent.container, 'sessions.list', params), ctx, state, Date.now, log);
   const now = Date.now();
   // A turn run through Claude Code on the operator's plan is stored as provider `anthropic`:
   // label it from the days that agent's Claude Code rule was on (read by the costs pass).
@@ -1439,7 +1439,7 @@ async function collectSessions() {
     for (const agent of agents) {
       let state = sessionAgents.get(agent.container);
       if (!state) {
-        state = { due: 0, failures: 0, anyRunning: false, lastError: null, cronReadAt: new Map(), cronFailed: new Map(), cronDue: 0 };
+        state = { due: 0, failures: 0, anyRunning: false, lastError: null, smallPagesUntil: 0, fallbackLogged: false, cronReadAt: new Map(), cronFailed: new Map(), cronDue: 0 };
         sessionAgents.set(agent.container, state);
       }
       if (Date.now() < state.due) continue;
