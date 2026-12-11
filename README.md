@@ -4,7 +4,7 @@
 [![CI](https://github.com/Flame0510/rev4a/actions/workflows/ci.yml/badge.svg)](https://github.com/Flame0510/rev4a/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
 
-> **Last updated:** 2026-12-10
+> **Last updated:** 2026-12-11
 
 > **A self-hosted control plane for your OpenClaw agent fleet.**
 > Each agent in its own Docker container; providers, credentials, costs and
@@ -178,6 +178,8 @@ already filled in — you normally never set these by hand. See
 | `REV4A_AGENT_IMAGE_REGISTRY` | `ghcr.io/flame0510/rev4a/openclaw-agent-base` | No | Registry repository agent images are pulled from, as `<repository>:<OpenClaw version>`. A `localhost` registry is reached over plain HTTP |
 | `REV4A_TRUSTED_PROXIES` | — | No | Comma-separated IPs or CIDRs (e.g. `192.0.2.10`; `127.0.0.1,::1` for a proxy on the same host) of the reverse proxies whose `X-Forwarded-For` names the client for the login lock. Unset: no `X-Forwarded-For` is trusted. List the proxy's own address, pinned and not on `rev4a-network` with the agents |
 | `REV4A_LISTEN` | `all` | No | Where the panel listens: `all` (every interface), `local` (127.0.0.1 and ::1, plus the Docker host-gateway address on Linux so agents reach their model; if Docker is down at start-up only loopback at first, and Rev4a adds the bridge listener by itself when Docker answers) or one IP address of this host (that address plus the `local` ones). An address this host lacks, or any other value, falls back to `local` with a log line. Read at start-up: restart Rev4a |
+| `REV4A_SLOW_REQUEST_MS` | `1000` | No | Minimum API request duration in milliseconds for a warning in the server log. Use decimal digits only after trimming whitespace. Invalid values use the default. `0` disables the warning. Restart Rev4a after changing it |
+| `REV4A_EVENT_LOOP_WARN_MS` | `200` | No | Minimum peak event-loop delay in milliseconds for a warning in the server log, checked every 10 seconds. Use decimal digits only after trimming whitespace. Invalid values use the default. `0` disables the warning. Restart Rev4a after changing it |
 | `REV4A_AGENT_PORTS_LISTEN` | unset (keep current) | No | Where agents' published ports listen: `all` (`0.0.0.0`), `local` (`127.0.0.1`) or one IP address. Applies at create, Recreate, Update or Edit, and an explicit setting wins over the address the agent had. Unset keeps each agent's current address, including on a port edit (new agents use every interface); `all` moves agents back to every interface |
 | `REV4A_DOMAIN` | unset | No | Dashboard DNS hostname for Caddy Domain mode (1.30.0). Configure it with `sudo rev4a domain setup <domain>` |
 | `REV4A_CADDY_FILE` | `/etc/caddy/rev4a.caddy` | No | Rev4a-generated Caddy import for the dashboard and agent HTTPS routes |

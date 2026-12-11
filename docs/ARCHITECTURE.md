@@ -1706,6 +1706,21 @@ requires; the terminal server is a process of its own so heavy shell output neve
 the dashboard. A shell survives a dropped connection for 2 minutes and is resumed by the
 same session id.
 
+### Slow request and event-loop logging
+
+`server.js` logs API requests that take at least `REV4A_SLOW_REQUEST_MS` (default 1000 ms)
+when the response closes. The dashboard normalizes the URL path and decodes each segment
+to match a fixed route pattern. Warnings include the method, route pattern, status,
+elapsed time and whether the client disconnected early. Unmatched paths use `/api/(unknown)`.
+The dashboard skips `/api/stream`, `/api/provider/v1/*` and responses served as
+`text/event-stream`. All listeners share a limit of 20 request warnings in a rolling
+60-second window. Once capacity returns, the next request warning or periodic check reports
+the suppressed count, at most once per minute. A process-wide monitor samples event-loop
+delay at 20 ms resolution and logs the maximum and p99 every 10 seconds when the
+maximum reaches `REV4A_EVENT_LOOP_WARN_MS` (default 200 ms). Thresholds take effect on
+restart and accept decimal digits after trimming whitespace. Invalid or non-finite values
+use the defaults. Set either threshold to `0` to disable its warnings.
+
 ### Login throttle
 
 `POST /api/auth/login` is rate limited per client address (`lib/login-throttle.js`, one instance per server process,
