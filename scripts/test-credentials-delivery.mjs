@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { register } from 'node:module';
 import { pathToFileURL } from 'node:url';
 
+const vaultUrl = new URL('../lib/credentials/vault.ts', import.meta.url).href;
 const stubs = {
   '@/lib/docker-exec': `
     const state = () => globalThis.__credentialDeliveryTest;
@@ -40,8 +41,8 @@ const stubs = {
     return state.onBackupList ? state.onBackupList() : [];
   }`,
   './vault': `
+    export { getSecret } from ${JSON.stringify(vaultUrl)};
     const state = () => globalThis.__credentialDeliveryTest;
-    export function getSecret(id) { return state().secrets?.[id] ?? { token: 'ghp_offline_test_secret' }; } // secret-ok: fixture
     export function getProfile(id) {
       return { providerId: state().providers?.[id] ?? 'github-pat', label: state().labels?.[id] };
     }
@@ -92,14 +93,38 @@ const stubs = {
   './providers': 'export function getProvider() { return {}; }',
   './detect': 'export async function listAgentContainers() { return []; }',
 };
+const vaultStubs = {
+  './db': `
+    export const CREDENTIALS_DB_PATH = 'offline-credentials-test.db';
+    export function openCredentialsDb() {
+      const state = globalThis.__credentialDeliveryTest;
+      if (state.vaultOpenError) throw state.vaultOpenError;
+      return {
+        prepare: () => ({ get: (id) => {
+          if (state.vaultReadError) throw state.vaultReadError;
+          const payload = state.payloads?.[id] ?? JSON.stringify(state.secrets?.[id] ?? { token: 'ghp_offline_test_secret' }); // secret-ok: fixture
+          return { payload };
+        } }),
+        close() { if (state.vaultCloseError) throw state.vaultCloseError; },
+      };
+    }
+  `,
+  './cloudflare-proxy': 'export function cutCloudflareAccess() {}',
+};
 const lockUrl = new URL('../lib/agent-config-lock.ts', import.meta.url).href;
 register('data:text/javascript,' + encodeURIComponent(`
   import { existsSync } from 'node:fs';
   import { pathToFileURL } from 'node:url';
   const stubs = ${JSON.stringify(stubs)};
+  const vaultStubs = ${JSON.stringify(vaultStubs)};
   export async function resolve(specifier, context, next) {
     if (context.parentURL?.endsWith('/credentials/delivery.ts') && stubs[specifier]) {
       return { url: 'data:text/javascript,' + encodeURIComponent(stubs[specifier]), shortCircuit: true };
+    }
+    const vaultReader = ['/credentials/vault.ts', '/credentials/cloudflare-encryption.ts']
+      .some((suffix) => context.parentURL?.endsWith(suffix));
+    if (vaultReader && vaultStubs[specifier]) {
+      return { url: 'data:text/javascript,' + encodeURIComponent(vaultStubs[specifier]), shortCircuit: true };
     }
     if (specifier === '@/lib/docker-socket') return { url: 'data:text/javascript,export function resolveDockerSocket() { throw new Error("Real Docker forbidden in offline tests"); }', shortCircuit: true };
     if (specifier === '@/lib/agent-config-lock') return next(${JSON.stringify(lockUrl)}, context);
@@ -114,6 +139,7 @@ register('data:text/javascript,' + encodeURIComponent(`
 `), pathToFileURL(import.meta.dirname + '/'));
 
 const d = await import('../lib/credentials/delivery.ts');
+const { getSecret } = await import(vaultUrl);
 const n = await import('../lib/credentials/native.ts');
 const { MONGOSH_BIN, MONGOSH_CHECK_ARGV } = await import('../lib/credentials/mongodb.ts');
 const { withAgentConfigLock } = await import('../lib/agent-config-lock.ts');
@@ -360,6 +386,61 @@ try {
         }
       } finally { Object.assign(console, { log, warn, error }); }
     }
+  });
+  for (const [label, payload] of [
+    ['malformed JSON', 'CREDENTIAL_FIXTURE'],
+    ['null', 'null'],
+    ['string', '"CREDENTIAL_FIXTURE"'],
+    ['array', '["CREDENTIAL_FIXTURE"]'],
+    ['number', '42'],
+  ]) await test(`switch-on and re-apply report a fixed error for ${label}`, async () => {
+    reset();
+    state.payloads = { profile: payload };
+    if (label === 'malformed JSON') assert.throws(() => JSON.parse(payload), (error) => error.message.includes(payload));
+    const lines = [];
+    const warn = console.warn;
+    console.warn = (...parts) => lines.push(parts.join(' '));
+    try {
+      const result = await d.enableAssignment('profile', 'agent-test');
+      const message = 'The stored credential could not be read';
+      assert.equal(result.error, message);
+      assert.equal(state.assignment.lastError, message);
+      await d.reapplyAssignments('agent-test');
+      assert.equal(state.assignment.lastError, message);
+      assert.deepEqual(lines, [
+        `[credentials] switch-on failed on agent-test (github-pat): ${message}`,
+        `[credentials] re-apply failed on agent-test (profile): ${message}`,
+      ]);
+      console.log(`   ${label}: response and re-apply last_error="${message}"`);
+    } finally { console.warn = warn; }
+  });
+  await test('vault open, read and close errors propagate unchanged', () => {
+    for (const phase of ['Open', 'Read', 'Close']) {
+      reset();
+      const busy = Object.assign(new Error('database is locked'), { code: 'SQLITE_BUSY' });
+      state['vault' + phase + 'Error'] = busy;
+      assert.throws(() => getSecret('profile'), error => error === busy);
+    }
+    console.log('   vault: original SQLITE_BUSY preserved on open, read and close');
+  });
+  await test('the switch-on journal masks a credential that overlaps the error length limit', async () => {
+    reset();
+    const value = 'PRIVATE_FIXTURE_CREDENTIAL';
+    const prefix = 'x'.repeat(486) + '\n';
+    state.providers = { profile: 'vercel' };
+    state.secrets = { profile: { token: value } };
+    state.onExec = () => { throw new Error(prefix + value + 'x'.repeat(20)); };
+    const lines = [];
+    const warn = console.warn;
+    console.warn = (line) => lines.push(line);
+    try {
+      const result = await d.enableAssignment('profile', 'agent-test');
+      assert.equal(result.status, 'error');
+      assert.deepEqual(lines, [
+        `[credentials] switch-on failed on agent-test (vercel): ${'x'.repeat(486)} ***${'x'.repeat(8)} …`,
+      ]);
+      console.log('   journal: length=500, credential crossing the cut masked as ***, one line');
+    } finally { console.warn = warn; }
   });
   await test('consistency pass repairs a failed enabled assignment using the same recovery', async () => {
     reset();

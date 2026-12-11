@@ -488,7 +488,7 @@ function portsPanelFixture() {
   });
   function render(running, mapping = bindings) {
     hook = 0;
-    const tree = PortsSection({ agentId: 'atlas-id', bindings: mapping, running });
+    const tree = PortsSection({ active: true, agentId: 'atlas-id', bindings: mapping, running });
     effects.splice(0).forEach(effect => effect());
     return tree.props.children;
   }

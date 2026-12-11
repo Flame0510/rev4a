@@ -7,7 +7,7 @@
  * memory and CPU limits.
  */
 import Link from 'next/link';
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { Activity, useEffect, useRef, useState, type ReactNode } from 'react';
 import { apiFetch } from '@/lib/apiFetch';
 import { isStorageStale, storageAgeLabel } from '@/lib/storage-age';
 import { formatMb, formatRate, formatSharePercent } from '@/lib/utils/format';
@@ -56,7 +56,8 @@ function relativeTime(ts: number, now: number): string {
  * removing one rebuilds the container, which the page's edit banner then follows.
  * One action key at a time ('save' or 'remove'), guarded by a ref (rules 6a-6c).
  */
-function MemoryLimitRow({ agentId, container, agentBusy, onStarted, openclawVersion }: {
+function MemoryLimitRow({ active, agentId, container, agentBusy, onStarted, openclawVersion }: {
+  active: boolean;
   agentId: string;
   container: string;
   agentBusy: boolean;
@@ -85,6 +86,7 @@ function MemoryLimitRow({ agentId, container, agentBusy, onStarted, openclawVers
   const url = `/api/agents/${encodeURIComponent(agentId)}/memory-limit`;
 
   const load = async () => {
+    if (actionRef.current) return;
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
@@ -97,6 +99,7 @@ function MemoryLimitRow({ agentId, container, agentBusy, onStarted, openclawVers
         }),
       ]);
       const body = await res.json();
+      if (controller.signal.aborted) return;
       // The container is briefly absent while the removal rebuild runs: keep following the
       // edit job, whose own status decides when the wait ends (done, failed or interrupted).
       if (res.status === 404 && removingRef.current) return;
@@ -105,11 +108,12 @@ function MemoryLimitRow({ agentId, container, agentBusy, onStarted, openclawVers
       setLoadError('');
       if (alertsRes?.ok) {
         const alerts = ((await alertsRes.json())?.alerts ?? []) as { ts: number; metric: string | null }[];
+        if (controller.signal.aborted) return;
         const latest = alerts.find((a) => a.metric === 'container_oom' && Date.now() - a.ts <= DAY_MS);
         setOomAt(latest ? latest.ts : null);
       }
     } catch (e: any) {
-      if (e?.name !== 'AbortError') setLoadError(e?.message || 'Could not load the memory limit');
+      if (!controller.signal.aborted && e?.name !== 'AbortError') setLoadError(e?.message || 'Could not load the memory limit');
     }
   };
 
@@ -117,6 +121,10 @@ function MemoryLimitRow({ agentId, container, agentBusy, onStarted, openclawVers
     setInfo(null);
     setLoadError('');
     setOomAt(null);
+  }, [agentId, container]);
+
+  useEffect(() => {
+    if (!active) return;
     void load();
     const timer = setInterval(() => { void load(); }, 30_000);
     return () => {
@@ -124,7 +132,7 @@ function MemoryLimitRow({ agentId, container, agentBusy, onStarted, openclawVers
       abortRef.current?.abort();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [agentId, container]);
+  }, [active, agentId, container]);
 
   // After a removal was started the container is being rebuilt: follow the edit job itself
   // (GET /api/agents/[id]) and stop when it is done, failed or interrupted, so a failed
@@ -296,38 +304,40 @@ function MemoryLimitRow({ agentId, container, agentBusy, onStarted, openclawVers
         </div>
       )}
 
-      {/* Stays mounted while a confirm is open (the confirm is drawn over it), so what the picker shows is always what Save sends. */}
-      <Modal open={formOpen} onClose={() => { if (!action && confirm === null) setFormOpen(false); }} title="Memory limit" maxWidth={420}>
-        <MemoryLimitPicker
-          value={info.limitMb}
-          dockerTotalMb={info.dockerTotalMb}
-          openclawVersion={openclawVersion}
-          disabled={action !== null}
-          onChange={(mb, error) => { setPicked({ mb, error }); setFormError(''); }}
-        >
-          <div style={{ fontSize: 11, color: '#888', margin: '6px 0 0' }}>
-            The limit is the total the agent can use, swap included. Applied now, without a restart.
-          </div>
-          {formError && <div className="ui-field__error">{formError}</div>}
-        </MemoryLimitPicker>
-        <div style={{ height: 16 }} />
-        <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
-          {limit !== null && (
-            <Button type="button" variant="danger" size="sm" loading={action === 'remove'} disabled={action !== null} onClick={() => setConfirm('remove')}>
-              {action === 'remove' ? 'Removing…' : 'Remove limit'}
+      {/* Activity preserves the picker's text while hiding the modal and disconnecting its Escape listener. */}
+      <Activity mode={active ? 'visible' : 'hidden'}>
+        <Modal open={formOpen} onClose={() => { if (!action && confirm === null) setFormOpen(false); }} title="Memory limit" maxWidth={420}>
+          <MemoryLimitPicker
+            value={info.limitMb}
+            dockerTotalMb={info.dockerTotalMb}
+            openclawVersion={openclawVersion}
+            disabled={action !== null}
+            onChange={(mb, error) => { setPicked({ mb, error }); setFormError(''); }}
+          >
+            <div style={{ fontSize: 11, color: '#888', margin: '6px 0 0' }}>
+              The limit is the total the agent can use, swap included. Applied now, without a restart.
+            </div>
+            {formError && <div className="ui-field__error">{formError}</div>}
+          </MemoryLimitPicker>
+          <div style={{ height: 16 }} />
+          <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
+            {limit !== null && (
+              <Button type="button" variant="danger" size="sm" loading={action === 'remove'} disabled={action !== null} onClick={() => setConfirm('remove')}>
+                {action === 'remove' ? 'Removing…' : 'Remove limit'}
+              </Button>
+            )}
+            <Button type="button" variant="secondary" size="sm" disabled={action !== null} onClick={() => setFormOpen(false)}>
+              Cancel
             </Button>
-          )}
-          <Button type="button" variant="secondary" size="sm" disabled={action !== null} onClick={() => setFormOpen(false)}>
-            Cancel
-          </Button>
-          <Button type="button" variant="primary" size="sm" loading={action === 'save'} disabled={action !== null} onClick={onSaveClick}>
-            {action === 'save' ? 'Saving…' : 'Save'}
-          </Button>
-        </div>
-      </Modal>
+            <Button type="button" variant="primary" size="sm" loading={action === 'save'} disabled={action !== null} onClick={onSaveClick}>
+              {action === 'save' ? 'Saving…' : 'Save'}
+            </Button>
+          </div>
+        </Modal>
+      </Activity>
 
       <Modal
-        open={confirm !== null}
+        open={active && confirm !== null}
         onClose={() => { if (!action) setConfirm(null); }}
         title={confirm === 'remove' ? 'Remove the memory limit?' : 'Limit below current usage'}
         tone={confirm === 'remove' ? 'danger' : 'warning'}
@@ -357,7 +367,8 @@ function MemoryLimitRow({ agentId, container, agentBusy, onStarted, openclawVers
   );
 }
 
-function CpuLimitRow({ agentId, agentBusy, onStarted }: {
+function CpuLimitRow({ active, agentId, agentBusy, onStarted }: {
+  active: boolean;
   agentId: string;
   agentBusy: boolean;
   onStarted?: () => void;
@@ -383,8 +394,9 @@ function CpuLimitRow({ agentId, agentBusy, onStarted }: {
     pollInFlight.current = null;
   }, [agentId]);
 
+  const shouldPoll = active || jobId !== null;
   useEffect(() => {
-    let active = true;
+    if (!shouldPoll) return;
     const poll = async () => {
       if (applyRef.current || pollInFlight.current) return;
       const controller = new AbortController();
@@ -393,7 +405,7 @@ function CpuLimitRow({ agentId, agentBusy, onStarted }: {
       try {
         const res = await apiFetch(jobId === null ? url : agentUrl, { signal: controller.signal });
         const body = await res.json();
-        if (!active || controller.signal.aborted || generation !== pollGeneration.current) return;
+        if (controller.signal.aborted || generation !== pollGeneration.current) return;
         if (!res.ok) throw new Error(body?.error || `Error ${res.status}`);
         setLoadError('');
         if (jobId === null) {
@@ -406,7 +418,7 @@ function CpuLimitRow({ agentId, agentBusy, onStarted }: {
         else if (edit.id === jobId && edit.status !== 'done') setJobError(edit.error || 'The CPU limit rebuild did not finish.');
         setJobId(null);
       } catch (e) {
-        if (active && !controller.signal.aborted && generation === pollGeneration.current && (e as Error).name !== 'AbortError') {
+        if (!controller.signal.aborted && generation === pollGeneration.current && (e as Error).name !== 'AbortError') {
           setLoadError((e as Error).message);
         }
       } finally {
@@ -416,10 +428,11 @@ function CpuLimitRow({ agentId, agentBusy, onStarted }: {
     void poll();
     const timer = setInterval(poll, jobId === null ? 30_000 : 3_000);
     return () => {
-      active = false;
       clearInterval(timer);
+      pollInFlight.current?.abort();
+      pollInFlight.current = null;
     };
-  }, [agentUrl, jobId, url]);
+  }, [agentUrl, jobId, shouldPoll, url]);
 
   const apply = async () => {
     if (applyRef.current || agentBusy || draft === null || parsed.error || parsed.cores === info?.limitCores) return;
@@ -479,7 +492,7 @@ function CpuLimitRow({ agentId, agentBusy, onStarted }: {
       {(jobError || loadError) && (
         <div className="ui-field__error" style={{ padding: '8px 14px' }} role="status">{jobError || loadError}</div>
       )}
-      <Modal open={draft !== null && info !== null} onClose={() => { if (!applying) setDraft(null); }} title="CPU limit" maxWidth={420}>
+      <Modal open={active && draft !== null && info !== null} onClose={() => { if (!applying) setDraft(null); }} title="CPU limit" maxWidth={420}>
         <CpuLimitPicker
           value={draft ?? ''}
           onChange={(value) => { setDraft(value); setFormError(''); }}
@@ -514,7 +527,8 @@ function CpuLimitRow({ agentId, agentBusy, onStarted }: {
 
 const note = (text: string) => <div style={{ padding: '12px 14px', fontSize: 12, color: '#888' }}>{text}</div>;
 
-export default function ResourceSection({ container, agentId, agentBusy = false, onStarted, openclawVersion }: {
+export default function ResourceSection({ active, container, agentId, agentBusy = false, onStarted, openclawVersion }: {
+  active: boolean;
   container: string;
   agentId: string;
   /** A long operation runs on the agent: its limit cannot be changed now. */
@@ -529,6 +543,12 @@ export default function ResourceSection({ container, agentId, agentBusy = false,
   const abortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
+    setData(null);
+    setError('');
+  }, [container]);
+
+  useEffect(() => {
+    if (!active) return;
     const load = async () => {
       setNowS(Math.floor(Date.now() / 1000));
       abortRef.current?.abort();
@@ -537,26 +557,25 @@ export default function ResourceSection({ container, agentId, agentBusy = false,
       try {
         const res = await apiFetch('/api/metrics/containers?range=24h', { signal: controller.signal });
         const body = await res.json();
+        if (controller.signal.aborted) return;
         if (!res.ok) throw new Error(body?.error || `Error ${res.status}`);
         setData(body as Overview);
         setError('');
       } catch (e: any) {
-        if (e?.name !== 'AbortError') setError(e?.message || 'Could not load the resources');
+        if (!controller.signal.aborted && e?.name !== 'AbortError') setError(e?.message || 'Could not load the resources');
       }
     };
-    setData(null);
-    setError('');
-    load();
+    void load();
     const timer = setInterval(load, 60_000);
     return () => {
       clearInterval(timer);
       abortRef.current?.abort();
     };
-  }, [container]);
+  }, [active, container]);
 
   const limitRows = <>
-    <MemoryLimitRow agentId={agentId} container={container} agentBusy={agentBusy} onStarted={onStarted} openclawVersion={openclawVersion} />
-    <CpuLimitRow key={agentId} agentId={agentId} agentBusy={agentBusy} onStarted={onStarted} />
+    <MemoryLimitRow active={active} agentId={agentId} container={container} agentBusy={agentBusy} onStarted={onStarted} openclawVersion={openclawVersion} />
+    <CpuLimitRow active={active} key={agentId} agentId={agentId} agentBusy={agentBusy} onStarted={onStarted} />
   </>;
   const withLimit = (content: ReactNode) => <div>{limitRows}{content}</div>;
 

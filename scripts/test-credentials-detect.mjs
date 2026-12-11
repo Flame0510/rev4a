@@ -14,12 +14,42 @@ import { pathToFileURL } from 'node:url';
 // detect.ts imports '@/lib/...' (Next's alias) and extensionless relative paths; this hook gives
 // plain Node the same view. Nothing is executed against Docker: only the pure parsers run.
 const root = pathToFileURL(import.meta.dirname + '/../').href;
+const detectUrl = new URL('lib/credentials/detect.ts', root).href;
+const routeStubs = {
+  'next/server': 'export const NextResponse = Response;',
+  '@/lib/credentials/vault': `
+    export class StoredCredentialReadError extends Error {
+      constructor() { super('The stored credential could not be read'); }
+    }
+    export function listProfiles() { return globalThis.detectRouteFixture.profiles; }
+    export function getSecret(id) {
+      const fixture = globalThis.detectRouteFixture;
+      fixture.reads++;
+      if (fixture.dbError) throw fixture.dbError;
+      if (fixture.unreadable.includes(id)) throw new StoredCredentialReadError();
+      return fixture.secrets[id];
+    }
+  `,
+  '@/lib/credentials/detect': `
+    export * from ${JSON.stringify(detectUrl)};
+    export async function listAgentContainers() { return [{ name: 'agent-test', agentId: 'test' }]; }
+    export async function probeContainer() { return globalThis.detectRouteFixture.probe; }
+  `,
+  '@/lib/credentials/runtime': 'export async function agentUsesCodex() { return false; }',
+  '@/lib/credentials/delivery': 'export async function detectCloudflareForAgent() { return null; }',
+  '@/lib/docker-exec': 'export async function mapWithConcurrency(rows, _limit, work) { return Promise.all(rows.map(work)); }',
+  '@/lib/rev4a-auth': 'export async function requireAuthJWT() { return globalThis.detectRouteFixture.denied ?? null; }',
+};
 const hooks = `
 import { existsSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 const root = ${JSON.stringify(root)};
+const routeStubs = ${JSON.stringify(routeStubs)};
 const tryExt = (p) => { for (const e of ['.ts', '.js']) if (existsSync(p + e)) return p + e; return null; };
 export async function resolve(specifier, context, next) {
+  if (context.parentURL?.endsWith('/app/api/credentials/detect/route.ts') && routeStubs[specifier]) {
+    return { url: 'data:text/javascript,' + encodeURIComponent(routeStubs[specifier]), shortCircuit: true };
+  }
   if (specifier.startsWith('@/')) {
     const p = tryExt(new URL(specifier.slice(2), root).pathname);
     if (p) return next(pathToFileURL(p).href, context);
@@ -423,7 +453,24 @@ test('the real switch-on check and digest distinguish missing, managed and forei
     expect('managed');
     fs.writeFileSync(path.join(dir, 'package.json'), '{"version":"2.13.0"}');
     fs.unlinkSync(managedBin);
-    expect('foreign'); // A dangling link, even when its target would be in the package.
+    expect('managed'); // A dangling link within the package still belongs to the pinned install.
+    fs.mkdirSync(managedBin, { mode: 0o755 });
+    expect('managed'); // A directory has execute permission but is not a launcher.
+    fs.rmdirSync(managedBin);
+    fs.unlinkSync(launcher);
+    fs.symlinkSync(path.relative(bin, managedBin), launcher);
+    expect('managed'); // npm may write a relative link.
+    fs.unlinkSync(launcher);
+    fs.symlinkSync(dir, launcher);
+    expect('managed');
+    console.log('   package directory launcher → {"kind":"managed","version":""}');
+    fs.unlinkSync(launcher);
+    const intermediate = path.join(bin, 'custom-mongosh');
+    fs.writeFileSync(managedBin, '#!/bin/sh\n', { mode: 0o644 });
+    fs.symlinkSync(managedBin, intermediate);
+    fs.symlinkSync(intermediate, launcher);
+    expect('foreign');
+    console.log('   outside first hop to a non-executable managed file → {"kind":"foreign"}');
     fs.unlinkSync(launcher);
     const marker = path.join(box, 'mongosh-was-run');
     const foreignScript = `#!/bin/sh\ntouch "${marker}"\necho 2.5.10\n`;
@@ -436,9 +483,60 @@ test('the real switch-on check and digest distinguish missing, managed and forei
     fs.writeFileSync(otherBin, foreignScript, { mode: 0o755 });
     fs.symlinkSync(otherBin, launcher);
     expect('foreign'); // A sibling package path shares the prefix but is outside the package.
+    fs.unlinkSync(otherBin);
+    expect('foreign'); // An unresolved link outside the package is still foreign.
     assert.ok(!fs.existsSync(marker), 'the check and digest never launched mongosh');
   } finally {
     fs.rmSync(box, { recursive: true, force: true });
+  }
+});
+
+test('the detect route skips an unreadable stored profile and matches readable profiles', async () => {
+  const { GET } = await import('../app/api/credentials/detect/route.ts');
+  const profiles = [
+    { id: 'unreadable', providerId: 'notion', label: 'Unreadable profile' },
+    { id: 'invalid-shape', providerId: 'notion', label: 'Invalid shape' },
+    { id: 'wrong-type', providerId: 'notion', label: 'Number token' },
+    { id: 'readable', providerId: 'notion', label: 'Readable profile' },
+  ];
+  const fixture = globalThis.detectRouteFixture = {
+    profiles,
+    unreadable: ['unreadable', 'invalid-shape'],
+    secrets: { readable: { token: S.notion }, 'wrong-type': { token: 1 } },
+    probe: d.parseProbeOutput(raw({ digests: DIGESTS })),
+    reads: 0,
+  };
+  const warnings = [];
+  const warn = console.warn;
+  console.warn = (...parts) => warnings.push(parts.join(' '));
+  try {
+    fixture.denied = new Response(null, { status: 401 });
+    const denied = await GET(new Request('https://offline.invalid/api/credentials/detect'));
+    assert.equal(denied.status, 401);
+    assert.equal(fixture.reads, 0);
+    fixture.denied = undefined;
+    const response = await GET(new Request('https://offline.invalid/api/credentials/detect'));
+    assert.equal(response.status, 200);
+    const body = await response.json();
+    assert.deepEqual(body.agents[0].matchedProfiles, [
+      { profileId: 'readable', providerId: 'notion', label: 'Readable profile' },
+    ]);
+    assert.deepEqual(warnings, [
+      '[credentials] detect skipped profile unreadable: The stored credential could not be read',
+      '[credentials] detect skipped profile invalid-shape: The stored credential could not be read',
+      '[credentials] detect skipped profile wrong-type: The stored credential could not be read',
+    ]);
+    assert.ok(!JSON.stringify(body).includes('PRIVATE_FIXTURE'));
+    noSecrets(body);
+    fixture.dbError = Object.assign(new Error('database is locked'), { code: 'SQLITE_BUSY' });
+    const busy = await GET(new Request('https://offline.invalid/api/credentials/detect'));
+    assert.equal(busy.status, 500);
+    assert.deepEqual(await busy.json(), { error: 'database is locked' });
+    assert.equal(warnings.length, 3);
+    console.log('   detect: unauthorized=401 vaultReads=0; invalid profiles skipped=3; readable match=200; SQLITE_BUSY=500');
+  } finally {
+    console.warn = warn;
+    delete globalThis.detectRouteFixture;
   }
 });
 

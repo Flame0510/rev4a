@@ -14,7 +14,7 @@ const parsed = ts.createSourceFile('PageClient.tsx', source, ts.ScriptTarget.Lat
 const section = parsed.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'BackupSection');
 assert.ok(section?.body);
 const names = [
-  'pollRef', 'abortRef', 'pollAbortRef', 'lifecycleRef', 'isCurrent', 'actionRef', 'beginAction', 'endAction', 'showToast', 'stopPolling',
+  'pollRef', 'abortRef', 'pollAbortRef', 'discoveringBackup', 'lifecycleRef', 'activeRef', 'isCurrent', 'actionRef', 'beginAction', 'endAction', 'showBackupToast', 'stopPolling',
   'loadBackups', 'startPolling', 'startRestorePolling', 'handleBackup', 'handleCancelBackup',
   'executeRestore', 'askDeleteBackup', 'handleDeleteBackup', 'handleResolveRestore',
 ];
@@ -22,7 +22,7 @@ const wanted = new Set(names);
 const statements = section.body.statements.filter(node =>
   ts.isVariableStatement(node) && node.declarationList.declarations.some(declaration => wanted.has(declaration.name.getText(parsed)))
   || ts.isExpressionStatement(node) && ts.isCallExpression(node.expression) && node.expression.expression.getText(parsed) === 'useEffect');
-assert.equal(statements.length, names.length + 1, 'Every tested callback and its actual mount effect must be loaded');
+assert.equal(statements.length, names.length + 3, 'Every tested callback and its actual effects must be loaded');
 const compiled = ts.transpileModule(statements.map(node => node.getText(parsed)).join('\n')
   + `\nmodule.exports = { ${names.join(', ')} };`, {
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
@@ -38,7 +38,8 @@ const response = (data, status = 200) => ({ ok: status >= 200 && status < 300, s
 function harness() {
   const events = []; const calls = []; const intervals = new Map(); const timeouts = new Map();
   const state = {}; const module = { exports: {} };
-  let effect; let cleanup; let nextTimer = 0;
+  const effects = [], cleanups = [];
+  let nextTimer = 0;
   const defaultFetch = async (url, options) => {
     if (options?.method === 'POST') return response({ started: true, file: 'fixture.tar.gz' }, 202);
     if (options?.method === 'DELETE') return response({ success: true });
@@ -50,8 +51,9 @@ function harness() {
   let fetcher = defaultFetch;
   const context = {
     module, AbortController, encodeURIComponent, agentName: 'fixture-container', agentId: 'agent_fixture', restoreConfirm: null,
+    active: true, showToast: (msg, type) => events.push({ kind: 'GlobalToast', value: { msg, type } }),
     backup: { status: 'running', helperId: 'selected-helper' },
-    useRef: current => ({ current }), useCallback: fn => fn, useEffect: fn => { effect = fn; },
+    useRef: current => ({ current }), useCallback: fn => fn, useEffect: fn => effects.push(fn),
     fetch: (...args) => { calls.push(args); return fetcher(...args); },
     setInterval: (fn, delay) => { assert.equal(delay, 2_000); const id = ++nextTimer; intervals.set(id, fn); return id; },
     clearInterval: id => intervals.delete(id),
@@ -70,8 +72,8 @@ function harness() {
   return {
     api: module.exports, state, events, calls, intervals, timeouts,
     set fetch(fn) { fetcher = fn; }, resetFetch() { fetcher = defaultFetch; },
-    async mount() { cleanup = effect(); await settle(); },
-    unmount() { cleanup?.(); cleanup = undefined; },
+    async mount() { cleanups.push(...effects.map(effect => effect())); await settle(); },
+    unmount() { cleanups.splice(0).forEach(cleanup => cleanup?.()); },
     confirmRestore() { context.restoreConfirm = 'fixture.tar.gz'; },
     resetEvents() { events.length = 0; calls.length = 0; },
   };

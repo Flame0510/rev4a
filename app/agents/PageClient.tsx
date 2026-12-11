@@ -1,10 +1,10 @@
 'use client';
 
-import { useEffect, useState, useMemo, useCallback, useRef, type ComponentProps } from 'react';
+import { Activity, useEffect, useLayoutEffect, useState, useMemo, useCallback, useRef, type ComponentProps } from 'react';
 import { useRouter } from 'next/navigation';
 import Link from 'next/link';
 import { SkeletonLines } from '../components/Skeleton';
-import { Accordion, Button, AgentCard, AgentStartDialog, Badge, ConfirmModal, FilterBar, Input, ListItemSeparator, Pill, Select, Surface, Switch, Tabs, type AgentStartPrompt, type Tone } from '../components/ui';
+import { Accordion, Button, AgentCard, AgentStartDialog, Badge, ConfirmModal, FilterBar, Input, ListItemSeparator, Pill, Select, Surface, Tabs, type AgentStartPrompt, type Tone } from '../components/ui';
 import { showToast } from '../components/ui/Toast';
 import PasswordInput from '../components/PasswordInput';
 import ImageDownloadBanner from './ImageDownloadBanner';
@@ -21,7 +21,7 @@ import PortsSection from './PortsSection';
 import BrowserAccessSection, { Elapsed, OpenControlUiButton, type GatewayState } from './BrowserAccessSection';
 import UpdateSection from './UpdateSection';
 import { useAgentsLive } from './useAgentsLive';
-import { formatAgentsLiveTitle, formatRunningSessions, formatSpendToday, isSpendFromToday, LIVE_SNAPSHOT_FRESH_MS } from '@/lib/agent-live';
+import { formatAgentsLiveTitle, formatRunningSessions, formatSpendToday, isSpendFromToday, LIVE_SNAPSHOT_FRESH_MS, spendTodayFor } from '@/lib/agent-live';
 import { validatePortInput, type PortBindings } from '@/lib/agent-ports';
 import { agentPortsLabel, requestAgentLifecycle } from '@/lib/agent-start';
 import { needsModelSetup } from '@/lib/agent-model-setup';
@@ -29,7 +29,7 @@ import {
   matchesSearch, needsAttention, parseAgentFilter, parseAgentSort, sortAgents,
   type AgentFilter, type AgentSort,
 } from '@/lib/agent-list-order';
-import { AGENT_PANEL_TABS, agentPanelUrl, hasLegacyModelLink, parseAgentPanelTab, type AgentPanelTab } from '@/lib/agent-panel-tabs';
+import { AGENT_PANEL_TABS, agentPanelUrl, hasLegacyModelLink, parseAgentPanelTab, visitAgentPanelTab, type AgentPanelTab } from '@/lib/agent-panel-tabs';
 import type { AgentListPrefs } from '@/lib/rev4a-settings';
 import { GATEWAY_POLL_STUCK_MS, skipGatewayTick } from '@/lib/gateway-state';
 import {
@@ -993,6 +993,7 @@ export default function AgentsPageClient() {
       gateway={gwSummary[selected.agentId]}
       modelSummary={mdSummary[selected.agentId]}
       modelSummaryLoaded={modelSummaryLoaded}
+      attentionReady={attentionChecked.model && attentionChecked.devices && attentionChecked.gateway}
       pendingBrowsers={dvSummary[selected.agentId]?.pending ?? 0}
       modelRevision={modelRevisions[selected.agentId] ?? 0}
       onSetupModel={() => openSetup(selected.agentId)}
@@ -1039,7 +1040,7 @@ export default function AgentsPageClient() {
 
   function renderAgentRow(agent: Agent, isPinned: boolean) {
     const running = agent.state === 'running';
-    const today = liveCosts && (Object.hasOwn(liveCosts, agent.agentId) ? liveCosts[agent.agentId].today : undefined);
+    const today = liveCosts === null ? null : spendTodayFor(liveCosts, agent.agentId, agent.name);
     const spend = formatSpendToday(today, running);
     const sessions = live?.snapshot.sessions;
     const sessionRow = sessions && Object.hasOwn(sessions, agent.name) ? sessions[agent.name] : null;
@@ -1552,7 +1553,7 @@ function EditBanner({ agentId, onChanged, ping }: { agentId: string; onChanged: 
 
 function DetailPanel({
   agent, tab, onTabChange, notices,
-  activity, gateway, modelSummary, modelSummaryLoaded, pendingBrowsers, modelRevision, onSetupModel, onDeleted, onChanged,
+  activity, gateway, modelSummary, modelSummaryLoaded, attentionReady, pendingBrowsers, modelRevision, onSetupModel, onDeleted, onChanged,
   onModelSaved, onAccessChanged, onActivity, onRestarted,
 }: {
   agent: Agent;
@@ -1561,6 +1562,7 @@ function DetailPanel({
   notices?: React.ReactNode;
   modelSummary?: AgentModelSummaryRow;
   modelSummaryLoaded: boolean;
+  attentionReady: boolean;
   pendingBrowsers: number;
   modelRevision: number;
   onSetupModel: () => void;
@@ -1600,12 +1602,13 @@ function DetailPanel({
   }, []);
   /** Bumped when an edit starts here, so the banner refetches at once. */
   const [editPing, setEditPing] = useState(0);
-  /** Request fresh rollback backup availability on entry and after a backup change. */
-  const [backupsChanged, setBackupsChanged] = useState(tab === 'maintenance' ? 1 : 0);
+  const [backupsChanged, setBackupsChanged] = useState(0);
+  const refreshRollbackAvailability = useCallback(() => setBackupsChanged((n) => n + 1), []);
   const [previousTab, setPreviousTab] = useState(tab);
+  const [visitedTabs, setVisitedTabs] = useState<ReadonlySet<AgentPanelTab>>(() => new Set([tab]));
   if (tab !== previousTab) {
     setPreviousTab(tab);
-    if (tab === 'maintenance') setBackupsChanged((n) => n + 1);
+    setVisitedTabs(visitAgentPanelTab(visitedTabs, tab));
   }
 
   const modelMissing = needsModelSetup(modelSummary);
@@ -1668,14 +1671,17 @@ function DetailPanel({
     document.getElementById(`agent-tab-${nextTab}`)?.focus();
   }
 
-  function renderTab() {
-    switch (tab) {
+  function renderTab(key: AgentPanelTab) {
+    const active = key === tab;
+    switch (key) {
       case 'overview':
         return (
           <AgentOverview
+            active={active}
             agent={agent}
             model={modelSummary}
             modelSummaryLoaded={modelSummaryLoaded}
+            attentionReady={attentionReady}
             modelRevision={modelRevision}
             activityLabel={activityLabel}
             image={imageLabel(agent)}
@@ -1691,7 +1697,7 @@ function DetailPanel({
             {/* Model - primary + fallbacks (moved here from the Gateway page) */}
             <div style={{ border: '1px solid var(--border)', borderRadius: 0, background: 'var(--bg)', overflow: 'hidden' }}>
               <SectionHeader icon={<BracesIcon size={12} />} label="MODEL" />
-              <ModelSection key={modelRevision} agentId={agent.agentId} onSaved={onModelSaved} agentBusy={busy} />
+              <ModelSection active={active} revision={modelRevision} agentId={agent.agentId} onSaved={onModelSaved} agentBusy={busy} />
             </div>
             <Link href="/subscriptions" className="ui-link agent-panel__subscription-link">Manage subscriptions</Link>
           </>
@@ -1700,7 +1706,7 @@ function DetailPanel({
         return (
           <>
             {/* Channels - Telegram */}
-            <ChannelSection agentId={agent.agentId} displayName={agent.displayName || agent.name} modelMissing={modelMissing} />
+            <ChannelSection active={active} agentId={agent.agentId} displayName={agent.displayName || agent.name} modelMissing={modelMissing} />
 
             {/* Browser access - open the Control UI, approve and revoke browsers */}
             <div style={{ border: '1px solid var(--border)', borderRadius: 0, background: 'var(--bg)', overflow: 'hidden' }}>
@@ -1709,24 +1715,24 @@ function DetailPanel({
                 {(modelMissing || (agent.state === 'running' && agent.controlPort)) && (
                   <div style={{ marginBottom: 8 }}>
                     {modelMissing ? <ConnectSubscriptionButton onClick={onSetupModel} /> : (
-                      <OpenControlUiButton agentId={agent.agentId} hostIp={agent.controlUiHostIp} publicUrl={agent.domainConfigured === false ? undefined : agent.publicUrl} label="Open Control UI ↗" gateway={gateway?.state} blocksOpen={gateway?.blocksOpen} />
+                      <OpenControlUiButton active={active} agentId={agent.agentId} hostIp={agent.controlUiHostIp} publicUrl={agent.domainConfigured === false ? undefined : agent.publicUrl} label="Open Control UI ↗" gateway={gateway?.state} blocksOpen={gateway?.blocksOpen} />
                     )}
                     {gateway?.state === 'starting' && (
-                      <div style={{ fontSize: 11, color: 'var(--text-dim)', marginTop: 6 }}>Gateway starting… <Elapsed startedAtMs={gateway.startedAtMs} /></div>
+                      <div style={{ fontSize: 11, color: 'var(--text-dim)', marginTop: 6 }}>Gateway starting… {active && <Elapsed startedAtMs={gateway.startedAtMs} />}</div>
                     )}
                     {gateway?.state === 'not_ready' && (
                       <div style={{ fontSize: 11, color: 'var(--text-dim)', marginTop: 6 }}>Gateway not ready after 10 minutes</div>
                     )}
                   </div>
                 )}
-                <BrowserAccessSection agentId={agent.agentId} running={agent.state === 'running'} modelMissing={modelMissing} onChanged={onAccessChanged} />
+                <BrowserAccessSection active={active} agentId={agent.agentId} running={agent.state === 'running'} modelMissing={modelMissing} onChanged={onAccessChanged} />
               </div>
             </div>
 
-            <PortsSection agentId={agent.agentId} bindings={agent.portBindings} running={agent.state === 'running'} gateway={gateway?.state} blocksOpen={gateway?.blocksOpen} modelMissing={modelMissing} />
+            <PortsSection active={active} agentId={agent.agentId} bindings={agent.portBindings} running={agent.state === 'running'} gateway={gateway?.state} blocksOpen={gateway?.blocksOpen} modelMissing={modelMissing} />
 
             {/* Credentials - switched on for this agent */}
-            <IntegrationSection agentName={agent.name} />
+            <IntegrationSection active={active} agentName={agent.name} />
           </>
         );
       case 'resources':
@@ -1735,14 +1741,17 @@ function DetailPanel({
             {/* Costs - what this agent spent, as its own OpenClaw priced it */}
             <div style={{ border: '1px solid var(--border)', borderRadius: 0, background: 'var(--bg)', overflow: 'hidden' }}>
               <SectionHeader icon={<BracesIcon size={12} />} label="COSTS" />
-              <CostSection container={agent.name} />
-              <AgentSpendAlerts container={agent.name} agentId={agent.agentId} />
+              <CostSection active={active} container={agent.name} />
+              <Activity mode={active ? 'visible' : 'hidden'}>
+                <AgentSpendAlerts container={agent.name} agentId={agent.agentId} />
+              </Activity>
             </div>
 
             {/* Resources - what this agent's container consumes (history on the System page) */}
             <div style={{ border: '1px solid var(--border)', borderRadius: 0, background: 'var(--bg)', overflow: 'hidden' }}>
               <SectionHeader icon={<BracesIcon size={12} />} label="RESOURCES" />
               <ResourceSection
+                active={active}
                 container={agent.name}
                 agentId={agent.agentId}
                 openclawVersion={agent.openclawVersion}
@@ -1754,7 +1763,7 @@ function DetailPanel({
             {/* System packages - what the agent installed with apt and whether the last restore brought it back */}
             <div style={{ border: '1px solid var(--border)', borderRadius: 0, background: 'var(--bg)', overflow: 'hidden' }}>
               <SectionHeader icon={<BracesIcon size={12} />} label="SYSTEM PACKAGES" />
-              <PackagesSection agentId={agent.agentId} />
+              <PackagesSection active={active} agentId={agent.agentId} />
             </div>
           </>
         );
@@ -1765,17 +1774,17 @@ function DetailPanel({
             <div style={{ marginBottom: 12, border: '1px solid var(--border)', borderRadius: 0, background: 'var(--bg)', overflow: 'hidden' }}>
               <SectionHeader icon={<RotateIcon size={12} />} label="OPENCLAW VERSION" />
               <div style={{ padding: '12px 14px' }}>
-                <UpdateSection backupsChanged={backupsChanged} agentId={agent.agentId} displayName={agent.displayName || agent.name} running={agent.state === 'running'} onChanged={onChanged} onStarted={() => onActivity(agent.agentId, 'update')} />
+                <UpdateSection visible={active} backupsChanged={backupsChanged} agentId={agent.agentId} displayName={agent.displayName || agent.name} running={agent.state === 'running'} onChanged={onChanged} onStarted={() => onActivity(agent.agentId, 'update')} />
               </div>
             </div>
 
             {/* Backup - persistent volume backup & restore */}
-            <BackupSection agentName={agent.name} agentId={agent.agentId} agentBusy={busy} onChanged={() => setBackupsChanged((n) => n + 1)} onStarted={(kind) => onActivity(agent.agentId, kind)} />
+            <BackupSection active={active} agentName={agent.name} agentId={agent.agentId} agentBusy={busy} onChanged={refreshRollbackAvailability} onStarted={(kind) => onActivity(agent.agentId, kind)} />
 
             {/* Restart */}
             <RestartSection restarting={restarting} disabled={busy || !!restartPrompt} onRestart={handleRestart} />
 
-            <RecreateSection portsDiffer={agent.portsDiffer} hostIp={agent.controlUiHostIp} agentRunning={agent.state === 'running'} agentName={agent.name} displayName={agent.displayName || agent.name} agentBusy={busy} newBuildVersion={agent.newBuildAvailable ? agent.openclawVersion ?? null : null} onRecreated={onChanged} onStarted={() => onActivity(agent.agentId, 'recreate')} />
+            <RecreateSection active={active} portsDiffer={agent.portsDiffer} hostIp={agent.controlUiHostIp} agentRunning={agent.state === 'running'} agentName={agent.name} displayName={agent.displayName || agent.name} agentBusy={busy} newBuildVersion={agent.newBuildAvailable ? agent.openclawVersion ?? null : null} onRecreated={onChanged} onStarted={() => onActivity(agent.agentId, 'recreate')} />
           </>
         );
       case 'info':
@@ -1898,7 +1907,7 @@ function DetailPanel({
         {deleteError && <div role="alert"><Surface compact tone="danger">{deleteError}</Surface></div>}
         {AGENT_PANEL_TABS.map(({ key }) => (
           <div key={key} className="agent-panel__body" id={`agent-panel-${key}`} role="tabpanel" aria-labelledby={`agent-tab-${key}`} hidden={key !== tab} tabIndex={0}>
-            {key === tab ? renderTab() : null}
+            {visitedTabs.has(key) ? renderTab(key) : null}
           </div>
         ))}
       </div>
@@ -1928,11 +1937,11 @@ function DetailPanel({
 
 /* ─── Credentials section - what the Credentials page switched on for this agent (read-only) ─── */
 
-function IntegrationSection({ agentName }: { agentName: string }) {
+function IntegrationSection({ active, agentName }: { active: boolean; agentName: string }) {
   return (
     <div style={{ border: '1px solid var(--border)', borderRadius: 0, background: 'var(--bg)', overflow: 'hidden' }}>
       <SectionHeader icon={<LinkIcon size={12} />} label="CREDENTIALS" />
-      <CredentialsSection agentName={agentName} />
+      <CredentialsSection active={active} agentName={agentName} />
     </div>
   );
 }
@@ -1957,7 +1966,7 @@ interface RestoreJob {
   recoveryFile?: string | null;
 }
 
-function BackupSection({ agentName, agentId, agentBusy, onStarted, onChanged }: { agentName: string; agentId: string; agentBusy?: boolean; onStarted?: (kind: 'backup' | 'restore') => void; onChanged?: () => void }) {
+function BackupSection({ active, agentName, agentId, agentBusy, onStarted, onChanged }: { active: boolean; agentName: string; agentId: string; agentBusy?: boolean; onStarted?: (kind: 'backup' | 'restore') => void; onChanged?: () => void }) {
   const [backups, setBackups] = useState<{ name: string; size: string; date: string }[]>([]);
   const [loading, setLoading] = useState(false);
   const [backup, setBackup] = useState<ColdBackupJob | null>(null);
@@ -1972,7 +1981,10 @@ function BackupSection({ agentName, agentId, agentBusy, onStarted, onChanged }: 
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const pollAbortRef = useRef<AbortController | null>(null);
+  const discoveringBackup = useRef(false);
   const lifecycleRef = useRef({ generation: 0, mounted: false });
+  const activeRef = useRef(active);
+  useLayoutEffect(() => { activeRef.current = active; }, [active]);
   const isCurrent = useCallback((generation: number) =>
     lifecycleRef.current.mounted && lifecycleRef.current.generation === generation, []);
   const actionRef = useRef<{ generation: number; action: NonNullable<typeof busy> } | null>(null);
@@ -1990,14 +2002,19 @@ function BackupSection({ agentName, agentId, agentBusy, onStarted, onChanged }: 
     if (isCurrent(claim.generation)) setBusy(null);
   }, [isCurrent]);
 
-  const showToast = (msg: string, type: 'success' | 'error' = 'success') => {
+  const showBackupToast = useCallback((msg: string, type: 'success' | 'error' = 'success') => {
     const generation = lifecycleRef.current.generation;
     if (!isCurrent(generation)) return;
+    if (!activeRef.current) {
+      showToast(msg, type);
+      return;
+    }
     setToast({ msg, type });
     setTimeout(() => { if (isCurrent(generation)) setToast(null); }, 4000);
-  };
+  }, [isCurrent]);
 
   const stopPolling = useCallback(() => {
+    discoveringBackup.current = false;
     if (pollRef.current) {
       clearInterval(pollRef.current);
       pollRef.current = null;
@@ -2030,6 +2047,7 @@ function BackupSection({ agentName, agentId, agentBusy, onStarted, onChanged }: 
     const generation = lifecycleRef.current.generation;
     if (!isCurrent(generation) || (discovering && pollRef.current !== null)) return;
     stopPolling();
+    discoveringBackup.current = discovering;
     // A slow status read (Docker busy) must be allowed to finish: a tick that finds the previous
     // read still in flight is skipped instead of aborting it, or no answer would ever arrive.
     let inFlight = false;
@@ -2047,20 +2065,21 @@ function BackupSection({ agentName, agentId, agentBusy, onStarted, onChanged }: 
         const job: ColdBackupJob | null = data.backup ?? null;
         if (job?.status === 'running') {
           discovering = false;
+          discoveringBackup.current = false;
           setBackup(job);
           return;
         }
         stopPolling();
         if (discovering) return;
         setBackup(null);
-        if (job?.status === 'succeeded') showToast('Backup completed: ' + job.file);
-        else if (job?.status === 'failed') showToast('Backup failed: ' + (job.error ?? 'unknown error'), 'error');
+        if (job?.status === 'succeeded') showBackupToast('Backup completed: ' + job.file);
+        else if (job?.status === 'failed') showBackupToast('Backup failed: ' + (job.error ?? 'unknown error'), 'error');
         await loadBackups();
         if (isCurrent(generation)) onChanged?.();
       } catch { /* aborted or transient network error — the next tick retries */ }
       finally { inFlight = false; }
     }, 2000);
-  }, [agentName, isCurrent, loadBackups, stopPolling]);
+  }, [agentName, isCurrent, loadBackups, onChanged, showBackupToast, stopPolling]);
 
   /* Poll a running restore every 2s; the job is recorded server-side, so this resumes
      after a reload and a second restore cannot start meanwhile (the server answers 409). */
@@ -2085,19 +2104,17 @@ function BackupSection({ agentName, agentId, agentBusy, onStarted, onChanged }: 
         }
         stopPolling();
         setRestore(job);
-        if (job?.status === 'done') showToast('Restored from ' + (job.file ?? 'the backup'));
-        else if (job?.status === 'failed' || job?.status === 'unresolved') showToast('Restore failed: ' + (job.error ?? 'unknown error'), 'error');
+        if (job?.status === 'done') showBackupToast('Restored from ' + (job.file ?? 'the backup'));
+        else if (job?.status === 'failed' || job?.status === 'unresolved') showBackupToast('Restore failed: ' + (job.error ?? 'unknown error'), 'error');
         await loadBackups();
       } catch { /* aborted or transient network error — the next tick retries */ }
     }, 2000);
-  }, [agentName, isCurrent, loadBackups, stopPolling]);
+  }, [agentName, isCurrent, loadBackups, showBackupToast, stopPolling]);
 
-  /* On mount: load the archive list and pick up a backup or restore already running. */
   useEffect(() => {
     const generation = lifecycleRef.current.generation + 1;
     lifecycleRef.current = { generation, mounted: true };
     actionRef.current = null;
-    const controller = new AbortController();
     setRestore(null);
     setBackup(null);
     setBusy(null);
@@ -2105,47 +2122,64 @@ function BackupSection({ agentName, agentId, agentBusy, onStarted, onChanged }: 
     setRestoreConfirm(null);
     setResolveConfirm(null);
     setDeleteConfirm(null);
-    void loadBackups();
+    return () => {
+      lifecycleRef.current = { generation: generation + 1, mounted: false };
+      actionRef.current = null;
+      abortRef.current?.abort();
+      stopPolling();
+    };
+  }, [agentName, stopPolling]);
+
+  // On each entry, pick up a job started elsewhere without replacing polling for a job we follow.
+  useEffect(() => {
+    if (!active || pollRef.current || actionRef.current) return;
+    const generation = lifecycleRef.current.generation;
+    const controller = new AbortController();
+    const canDiscover = () => isCurrent(generation) && !controller.signal.aborted
+      && !pollRef.current && !actionRef.current;
     void (async () => {
       try {
         // A restore's cold recovery copy belongs to that restore, not a separate backup action.
         const rRes = await fetch(`/api/agents/${agentName}/restore`, { signal: controller.signal });
-        if (rRes.ok && isCurrent(generation)) {
+        if (rRes.ok && canDiscover()) {
           const rData = await rRes.json();
-          if (!isCurrent(generation)) return;
+          if (!canDiscover()) return;
           setRestore(rData.restore ?? null);
           if (rData.restore?.status === 'restoring') {
             startRestorePolling();
             return;
           }
         }
-        if (!isCurrent(generation)) return;
+        if (!canDiscover()) return;
         try {
           const res = await fetch(`/api/agents/${agentName}/cold-backup`, { signal: controller.signal });
-          if (!isCurrent(generation)) return;
+          if (!canDiscover()) return;
           if (!res.ok) {
             startPolling(true);
             return;
           }
           const data = await res.json();
-          if (!isCurrent(generation)) return;
+          if (!canDiscover()) return;
           if (data.backup?.status === 'running') {
             setBackup(data.backup);
             startPolling();
           }
         } catch {
-          if (isCurrent(generation)) startPolling(true);
+          if (canDiscover()) startPolling(true);
         }
       } catch { /* ignore */ }
     })();
     return () => {
-      lifecycleRef.current = { generation: generation + 1, mounted: false };
-      actionRef.current = null;
       controller.abort();
-      abortRef.current?.abort();
-      stopPolling();
+      if (discoveringBackup.current) stopPolling();
     };
-  }, [agentName, isCurrent, startPolling, startRestorePolling, stopPolling, loadBackups]);
+  }, [active, agentName, isCurrent, startPolling, startRestorePolling, stopPolling]);
+
+  useEffect(() => {
+    if (!active) return;
+    void loadBackups();
+    return () => abortRef.current?.abort();
+  }, [active, loadBackups]);
 
   const handleBackup = async () => {
     const claim = beginAction({ kind: 'starting' });
@@ -2160,10 +2194,10 @@ function BackupSection({ agentName, agentId, agentBusy, onStarted, onChanged }: 
         onStarted?.('backup');
         startPolling();
       } else {
-        showToast(data.error || 'Backup failed to start', 'error');
+        showBackupToast(data.error || 'Backup failed to start', 'error');
       }
     } catch (e: unknown) {
-      if (isCurrent(generation)) showToast((e as Error).message, 'error');
+      if (isCurrent(generation)) showBackupToast((e as Error).message, 'error');
     } finally {
       endAction(claim);
     }
@@ -2174,7 +2208,7 @@ function BackupSection({ agentName, agentId, agentBusy, onStarted, onChanged }: 
     // A server older than this page (a rollback with the tab left open) sends no helper id:
     // say what to do instead of a button that silently does nothing.
     if (!backup.helperId) {
-      showToast('Reload the page to cancel this backup.', 'error');
+      showBackupToast('Reload the page to cancel this backup.', 'error');
       return;
     }
     const claim = beginAction({ kind: 'cancelling' });
@@ -2185,15 +2219,15 @@ function BackupSection({ agentName, agentId, agentBusy, onStarted, onChanged }: 
       const data = await res.json().catch(() => ({}));
       if (!isCurrent(generation)) return;
       if (!res.ok) {
-        showToast(data.error || 'Cancel failed', 'error');
+        showBackupToast(data.error || 'Cancel failed', 'error');
       } else {
         stopPolling();
         setBackup(null);
-        showToast('Backup cancelled');
+        showBackupToast('Backup cancelled');
         await loadBackups();
       }
     } catch (e: unknown) {
-      if (isCurrent(generation)) showToast((e as Error).message, 'error');
+      if (isCurrent(generation)) showBackupToast((e as Error).message, 'error');
     } finally {
       endAction(claim);
     }
@@ -2216,10 +2250,10 @@ function BackupSection({ agentName, agentId, agentBusy, onStarted, onChanged }: 
         onChanged?.();
         startRestorePolling();
       } else {
-        showToast(data.error || 'Restore failed to start', 'error');
+        showBackupToast(data.error || 'Restore failed to start', 'error');
       }
     } catch (e: unknown) {
-      if (isCurrent(generation)) showToast((e as Error).message, 'error');
+      if (isCurrent(generation)) showBackupToast((e as Error).message, 'error');
     } finally {
       endAction(claim);
     }
@@ -2254,12 +2288,12 @@ function BackupSection({ agentName, agentId, agentBusy, onStarted, onChanged }: 
       const data = await res.json().catch(() => ({}));
       if (!isCurrent(generation)) return;
       if (!res.ok || !data.success) {
-        showToast(data.error || 'Delete failed', 'error');
+        showBackupToast(data.error || 'Delete failed', 'error');
       }
       await loadBackups();
       if (isCurrent(generation)) onChanged?.();
     } catch (e: unknown) {
-      if (isCurrent(generation)) showToast((e as Error).message, 'error');
+      if (isCurrent(generation)) showBackupToast((e as Error).message, 'error');
     } finally {
       endAction(claim);
     }
@@ -2275,13 +2309,13 @@ function BackupSection({ agentName, agentId, agentBusy, onStarted, onChanged }: 
       });
       const data = await res.json();
       if (!isCurrent(generation)) return;
-      if (!res.ok) { showToast(data.error ?? 'Restore resolution failed; reservation retained', 'error'); return; }
+      if (!res.ok) { showBackupToast(data.error ?? 'Restore resolution failed; reservation retained', 'error'); return; }
       setRestore(data.restore ?? null);
-      showToast('Restore reservation released. Review the current volume before starting the agent.');
+      showBackupToast('Restore reservation released. Review the current volume before starting the agent.');
       await loadBackups();
       if (isCurrent(generation)) onChanged?.();
     } catch (error) {
-      if (isCurrent(generation)) showToast((error as Error).message, 'error');
+      if (isCurrent(generation)) showBackupToast((error as Error).message, 'error');
     } finally { endAction(claim); }
   };
 
@@ -2428,7 +2462,7 @@ function BackupSection({ agentName, agentId, agentBusy, onStarted, onChanged }: 
         </div>
       )}
       <ConfirmModal
-        open={resolveConfirm !== null}
+        open={active && resolveConfirm !== null}
         onClose={() => setResolveConfirm(null)}
         onConfirm={() => { const id = resolveConfirm; setResolveConfirm(null); if (id !== null) void handleResolveRestore(id); }}
         title="Resolve Restore"
@@ -2437,7 +2471,7 @@ function BackupSection({ agentName, agentId, agentBusy, onStarted, onChanged }: 
         tone="warning"
       />
       <ConfirmModal
-        open={deleteConfirm !== null}
+        open={active && deleteConfirm !== null}
         onClose={() => setDeleteConfirm(null)}
         onConfirm={() => { const file = deleteConfirm?.file; setDeleteConfirm(null); if (file) void handleDeleteBackup(file); }}
         title="Delete Backup"
@@ -2448,7 +2482,7 @@ function BackupSection({ agentName, agentId, agentBusy, onStarted, onChanged }: 
         tone="danger"
       />
       <ConfirmModal
-        open={restoreConfirm !== null}
+        open={active && restoreConfirm !== null}
         onClose={() => setRestoreConfirm(null)}
         onConfirm={executeRestore}
         title="Restore Backup"
@@ -2491,7 +2525,8 @@ interface RecreateJob {
   error: string | null;
 }
 
-function RecreateSection({ agentName, displayName, agentBusy, portsDiffer, hostIp, agentRunning, newBuildVersion = null, onRecreated, onStarted }: {
+function RecreateSection({ active, agentName, displayName, agentBusy, portsDiffer, hostIp, agentRunning, newBuildVersion = null, onRecreated, onStarted }: {
+  active: boolean;
   portsDiffer?: boolean;
   hostIp?: string | null;
   agentRunning?: boolean;
@@ -2509,19 +2544,14 @@ function RecreateSection({ agentName, displayName, agentBusy, portsDiffer, hostI
 }) {
   const [job, setJob] = useState<RecreateJob | null>(null);
   const [starting, setStarting] = useState(false);
+  const startingRef = useRef(false);
   const [error, setError] = useState('');
-  const [toast, setToast] = useState<string | null>(null);
   const [warning, setWarning] = useState<string | null>(null);
   const [showConfirm, setShowConfirm] = useState(false);
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const seenDone = useRef(false);
   const aliveRef = useRef(false);
-
-  const showToast = (msg: string) => {
-    setToast(msg);
-    setTimeout(() => setToast(null), 5000);
-  };
 
   const stopPolling = useCallback(() => {
     if (pollRef.current) {
@@ -2559,7 +2589,7 @@ function RecreateSection({ agentName, displayName, agentBusy, portsDiffer, hostI
         if (current?.status === 'done') {
           if (!seenDone.current) {
             seenDone.current = true;
-            showToast('Container recreated successfully');
+            showToast('Container recreated successfully', 'success');
             onRecreated();
           }
         } else if (current?.status === 'failed' || current?.status === 'interrupted') {
@@ -2570,34 +2600,40 @@ function RecreateSection({ agentName, displayName, agentBusy, portsDiffer, hostI
     }, 2000);
   }, [agentName, onRecreated, stopPolling]);
 
-  /* On mount: pick up a recreate that is already running. */
   useEffect(() => {
     aliveRef.current = true;
-    let alive = true;
-    abortRef.current?.abort();
+    return () => { aliveRef.current = false; stopPolling(); };
+  }, [agentName, stopPolling]);
+
+  /* On each entry, pick up a recreate that is already running. */
+  useEffect(() => {
+    if (!active || pollRef.current || startingRef.current) return;
     const controller = new AbortController();
     abortRef.current = controller;
     void (async () => {
       try {
         const res = await fetch(`/api/agents/${agentName}/recreate`, { signal: controller.signal });
-        if (res.ok && alive) {
+        if (res.ok && !controller.signal.aborted) {
           const data = await res.json();
-          if (!alive || controller.signal.aborted) return;
+          if (controller.signal.aborted) return;
           setWarning(data.recreate?.status !== 'failed' && data.recreate?.status !== 'interrupted' ? data.recreate?.error ?? null : null);
           if (data.recreate?.status === 'failed' || data.recreate?.status === 'interrupted') {
-            setError(data.recreate.error || 'Recreate failed');
+            setError((previous) => previous || data.recreate.error || 'Recreate failed');
           }
           if (data.recreate && (data.recreate.status === 'backing_up' || data.recreate.status === 'recreating')) {
+            seenDone.current = false;
             setJob(data.recreate);
             startPolling();
           }
         }
       } catch { /* ignore */ }
     })();
-    return () => { alive = false; aliveRef.current = false; stopPolling(); };
-  }, [agentName, startPolling, stopPolling]);
+    return () => controller.abort();
+  }, [active, agentName, startPolling]);
 
   const handleRecreate = async () => {
+    if (startingRef.current) return;
+    startingRef.current = true;
     setShowConfirm(false);
     // A discovery read still in flight describes the previous job: it must not paint its
     // failure over this new run (abortRef is the mount discovery's controller here).
@@ -2620,6 +2656,7 @@ function RecreateSection({ agentName, displayName, agentBusy, portsDiffer, hostI
     } catch (e: unknown) {
       if (aliveRef.current) setError((e as Error).message || 'Network error');
     }
+    startingRef.current = false;
     if (aliveRef.current) setStarting(false);
   };
 
@@ -2680,13 +2717,8 @@ function RecreateSection({ agentName, displayName, agentBusy, portsDiffer, hostI
         {error && <div style={{ fontSize: 11, color: '#ef4444', marginTop: 6 }}>{error}</div>}
         {warning && <div role="status" style={{ fontSize: 11, color: 'var(--yellow)', marginTop: 6 }}>{warning}</div>}
       </div>
-      {toast && (
-        <div style={{ padding: '8px 14px', borderTop: '1px solid var(--border)', fontSize: 11, color: '#22c55e' }}>
-          {toast}
-        </div>
-      )}
       <ConfirmModal
-        open={showConfirm}
+        open={active && showConfirm}
         onClose={() => setShowConfirm(false)}
         onConfirm={handleRecreate}
         title="Recreate Container"
@@ -2701,7 +2733,7 @@ function RecreateSection({ agentName, displayName, agentBusy, portsDiffer, hostI
 
 /* ─── Channel section - Telegram ─── */
 
-function ChannelSection({ agentId, displayName, modelMissing }: { agentId: string; displayName: string; modelMissing: boolean }) {
+function ChannelSection({ active, agentId, displayName, modelMissing }: { active: boolean; agentId: string; displayName: string; modelMissing: boolean }) {
   const [open, setOpen] = useState(false);
   const [preview, setPreview] = useState<{ telegram: boolean } | null>(null);
   const previewAbortRef = useRef<AbortController | null>(null);
@@ -2713,7 +2745,7 @@ function ChannelSection({ agentId, displayName, modelMissing }: { agentId: strin
     fetch(`/api/agents/${encodeURIComponent(agentId)}/channels`, { signal: controller.signal })
       .then(res => res.ok ? res.json() : null)
       .then(data => {
-        if (data) {
+        if (data && !controller.signal.aborted) {
           setPreview({
             telegram: data.telegram?.connected === true,
           });
@@ -2725,10 +2757,10 @@ function ChannelSection({ agentId, displayName, modelMissing }: { agentId: strin
   }, [agentId]);
 
   useEffect(() => {
-    setPreview(null);
+    if (!active) return;
     doFetchPreview();
     return () => { previewAbortRef.current?.abort(); };
-  }, [doFetchPreview]);
+  }, [active, doFetchPreview]);
 
   return (
     <>
@@ -2752,6 +2784,7 @@ function ChannelSection({ agentId, displayName, modelMissing }: { agentId: strin
         </div>
       </div>
       <ChannelManager
+        active={active}
         agentId={agentId}
         displayName={displayName}
         modelMissing={modelMissing}

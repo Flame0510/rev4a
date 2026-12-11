@@ -31,26 +31,28 @@ export const MONGOSH_VERSION_TIMEOUT_MS = 30_000;
 export const SKILL_INFO_TIMEOUT_MS = 60_000;
 
 /**
- * Shared by the switch-on check and the detection digest. An unresolved link is foreign, and
- * only a launcher that actually resolves inside the npm package can be managed. Keep this
- * constant text free of single quotes for the digest's shell argument.
+ * Shared by the switch-on check and the detection digest. A broken launcher pointing into the
+ * npm package is managed so it can be repaired. Keep the script free of single quotes,
+ * backticks and dollar signs for the digest's shell argument.
  */
 export const MONGOSH_PROBE_SCRIPT = `
 function probeMongosh(fs) {
   const bin = "/root/.local/bin/mongosh";
-  const packageDir = "/root/.local/lib/node_modules/mongosh/";
-  try { fs.lstatSync(bin); }
+  const packageDir = "/root/.local/lib/node_modules/mongosh";
+  let launcher;
+  try { launcher = fs.lstatSync(bin); }
   catch (error) { return { kind: error.code === "ENOENT" ? "absent" : "unknown" }; }
-  let resolved;
-  try { resolved = fs.realpathSync(bin); }
-  catch { return { kind: "foreign" }; }
-  let realPackageDir = packageDir;
-  try { realPackageDir = fs.realpathSync(packageDir) + "/"; } catch {}
-  if (!resolved.startsWith(packageDir) && !resolved.startsWith(realPackageDir)) return { kind: "foreign" };
+  if (!launcher.isSymbolicLink()) return { kind: "foreign" };
+  let target;
+  try { target = require("node:path").resolve("/root/.local/bin", fs.readlinkSync(bin)); }
+  catch { return { kind: "unknown" }; }
+  if (target !== packageDir && !target.startsWith(packageDir + "/")) return { kind: "foreign" };
   let version = "";
   try {
-    fs.accessSync(bin, fs.constants.X_OK);
-    const pkg = JSON.parse(fs.readFileSync(packageDir + "package.json", "utf8"));
+    const resolved = fs.realpathSync(bin);
+    if (!fs.statSync(resolved).isFile()) return { kind: "managed", version };
+    fs.accessSync(resolved, fs.constants.X_OK);
+    const pkg = JSON.parse(fs.readFileSync(packageDir + "/package.json", "utf8"));
     if (typeof pkg.version === "string") version = pkg.version;
   } catch {}
   return { kind: "managed", version };
@@ -137,17 +139,14 @@ async function checkMongosh(exec: NativeExec): Promise<MongoshCheck> {
 }
 
 /**
- * The version `mongosh --version` printed (it prints the bare version, e.g. "2.5.10"). A line that
- * is only a version wins over a version inside other text (a banner or warning before it); each
- * part is at most 4 digits, so a long number or an IP address is never read as a version.
- * '' when none is found.
+ * Read a bare version line from `mongosh --version` (for example "2.5.10").
+ * Versions embedded in diagnostics are ignored. Return an empty string when no line matches.
  */
 export function parseMongoshVersionOutput(output: string): string {
   const part = '(?:0|[1-9]\\d{0,3})';
-  const exact = new RegExp(`^\\s*v?(${part}\\.${part}\\.${part})(?:[-+][\\w.]{0,30})?\\s*$`, 'm').exec(output);
-  if (exact) return exact[1];
-  const loose = new RegExp(`(?<![\\d.])(${part}\\.${part}\\.${part})(?![\\d.])`).exec(output);
-  return loose ? loose[1] : '';
+  // The last version-only line wins: a runtime warning printed first may carry its own version.
+  const lines = [...output.matchAll(new RegExp(`^\\s*v?(${part}\\.${part}\\.${part})(?:[-+][\\w.]{0,30})?\\s*$`, 'gm'))];
+  return lines.at(-1)?.[1] ?? '';
 }
 
 async function foreignMongoshVersion(exec: NativeExec): Promise<string> {

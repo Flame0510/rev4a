@@ -81,6 +81,15 @@ export function readSpendToday(db: Database.Database | null, dayStartMs: number)
   return Object.fromEntries(rows.map(({ agent, today }) => [agent, { today }]));
 }
 
+export function spendTodayFor(
+  costs: AgentsLive['costs'] | undefined, agentId: string, containerName: string,
+): number | undefined {
+  if (!costs) return undefined;
+  const byId = Object.hasOwn(costs, agentId) ? costs[agentId].today : undefined;
+  if (agentId === containerName || !Object.hasOwn(costs, containerName)) return byId;
+  return (byId ?? 0) + costs[containerName].today;
+}
+
 export function readRunningSessions(db: Database.Database | null): AgentsLive['sessions'] {
   if (!db || !hasTable(db, 'agent_sessions')) return null;
   // The collector stores the activity timestamps and its own last_seen_at in Unix milliseconds.

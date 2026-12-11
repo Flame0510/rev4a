@@ -113,13 +113,19 @@ for (const choice of ['as_is', 'move', 'success', 'busy', 'timeout']) {
     ['DetailPanel', 'RestartSection'].includes(node.name?.text));
   assert.equal(sections.length, 2);
   const stores = { panel: [], dialog: [] }, effects = [], timers = new Map();
+  const { visitAgentPanelTab } = await import('../lib/agent-panel-tabs.ts');
+  let rendering = false, renderAgain = false;
   let activeStore, cursor, completed = 0, releaseRestart;
   const calls = [], toasts = [];
   const hooks = {
-    useState(initial) { const store = activeStore, i = cursor++; if (!(i in store)) store[i] = initial;
-      return [store[i], value => { store[i] = typeof value === 'function' ? value(store[i]) : value; }]; },
+    useState(initial) { const store = activeStore, i = cursor++; if (!(i in store)) store[i] = typeof initial === 'function' ? initial() : initial;
+      return [store[i], value => {
+        store[i] = typeof value === 'function' ? value(store[i]) : value;
+        if (rendering) renderAgain = true;
+      }]; },
     useRef(initial) { const i = cursor++; return activeStore[i] ??= { current: initial }; },
     useEffect(fn) { const store = activeStore, i = cursor++; if (!(i in store)) { store[i] = true; effects.push(() => { store[i] = { cleanup: fn() }; }); } },
+    useCallback: fn => fn,
   };
   const ui = { Button: function Button() {}, Modal: function Modal() {} };
   const restartResult = {
@@ -149,19 +155,28 @@ for (const choice of ['as_is', 'move', 'success', 'busy', 'timeout']) {
   ].map(name => [name, function Stub() {}]));
   vm.runInNewContext(code, { module, exports: module.exports, ...hooks, ...globals, ...ui, AgentStartDialog,
     ...stubs, needsModelSetup: () => false, imageLabel: () => '', compactPorts: () => '',
-    AGENT_PANEL_TABS: [{ key: 'overview' }, { key: 'maintenance' }],
+    AGENT_PANEL_TABS: [{ key: 'overview' }, { key: 'maintenance' }], visitAgentPanelTab,
     showToast: (message, type) => toasts.push({ message, type }),
     require: name => { assert.equal(name, 'react/jsx-runtime'); return require(name); } });
   const render = (component, props, store) => {
-    activeStore = stores[store]; cursor = 0; const nodes = [];
+    activeStore = stores[store]; const nodes = [];
     const walk = node => {
       if (Array.isArray(node)) return node.forEach(walk);
       if (!node || typeof node !== 'object') return;
+      if (node.props?.hidden) return;
       if (node.type === module.exports.RestartSection) return walk(node.type(node.props));
       nodes.push(node);
       walk(node.props?.children);
     };
-    walk(component(props)); effects.splice(0).forEach(fn => fn()); return nodes;
+    let tree;
+    do {
+      cursor = 0;
+      renderAgain = false;
+      rendering = true;
+      tree = component(props);
+      rendering = false;
+    } while (renderAgain);
+    walk(tree); effects.splice(0).forEach(fn => fn()); return nodes;
   };
   const props = { agent: { agentId: 'agent_fixture', displayName: 'Stopped fixture', name: 'fixture', state: 'exited', controlUiHostIp: '0.0.0.0' },
     tab: 'maintenance', onRestarted: () => completed++ };

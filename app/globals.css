@@ -923,7 +923,7 @@ body > .section-loader { min-height: 100%; }
 .ui-tabs__tab--active { border-bottom-color: var(--violet); color: var(--violet); font-weight: 600; }
 .ui-tabs__tab:focus-visible { outline: 1px solid var(--violet); outline-offset: -2px; }
 .ui-tabs--fill .ui-tabs__tab { flex: 1; }
-.ui-tabs--scroll { overflow-x: auto; overscroll-behavior-x: contain; }
+.ui-tabs--scroll { overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: thin; scrollbar-color: var(--border) transparent; }
 .ui-tabs--scroll .ui-tabs__tab { flex: 0 0 auto; white-space: nowrap; }
 
 .create-agent-page {

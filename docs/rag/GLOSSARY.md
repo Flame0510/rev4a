@@ -1,6 +1,6 @@
 # Rev4a Glossary
 
-> **Last updated:** 2026-12-04
+> **Last updated:** 2026-12-10
 
 Terms you'll encounter while using the Rev4a dashboard.
 
@@ -28,13 +28,13 @@ A Docker container running on the server. Each agent runs in its own container. 
 A communication channel (Telegram) configured on an agent. Channels allow users to send DMs to the agent via messaging apps. The Channel Manager modal lets you connect/disconnect Telegram and manage pairings (approve/reject senders).
 
 ## Channel Manager
-Modal in the agent's **Access** tab for configuring Telegram channels. Connect with a bot token, restart the agent, and manage pairings by approving pending codes or revoking approved senders. Pairings are polled every 5 seconds with automatic cancellation of stale requests via AbortController.
+Modal in the agent's **Access** tab for configuring Telegram channels. Connect with a bot token, restart the agent, and manage pairings by approving pending codes or revoking approved senders. Pairings are polled every 5 seconds while the modal and Access tab are visible with automatic cancellation of stale requests via AbortController.
 
 ## Cost
-What an agent spent in USD. Each agent's OpenClaw prices every model call itself, with the prices Rev4a writes into it (input, output, cached input), and Rev4a reads those figures every 5 minutes. The Costs page (`/costs`) shows them for today, 7 or 30 days — by day, by agent, by model, and the most expensive sessions. Calls made with a ChatGPT subscription or a Claude plan are not part of it (see ChatGPT subscription). The dashboard's "Spent today" card shows the same figures for today, and each agent's panel on the Agents page has a COSTS section with its own. The Costs page also shows what the Rev4a proxy metered for each agent next to the agent's own figure, and its Spent total counts the larger of the two per agent — so it can be above the dashboard's "Spent today", the daily chart and the cost split, which keep the agents' own figures. It also compares the agents' figures with what DeepSeek and OpenRouter actually billed (their balance or usage, read every hour).
+What an agent spent in USD. Each agent's OpenClaw prices every model call itself, with the prices Rev4a writes into it (input, output, cached input), and Rev4a reads those figures every 5 minutes. The Costs page (`/costs`) shows them for today, 7 or 30 days — by day, by agent, by model, and the most expensive sessions. Calls made with a ChatGPT subscription or a Claude plan are not part of it (see ChatGPT subscription). The dashboard's "Spent today" card shows the same figures for today, and each agent's panel shows its own figures under **Resources → Costs**. The Costs page also shows what the Rev4a proxy metered for each agent next to the agent's own figure, and its Spent total counts the larger of the two per agent — so it can be above the dashboard's "Spent today", the daily chart and the cost split, which keep the agents' own figures. It also compares the agents' figures with what DeepSeek and OpenRouter actually billed (their balance or usage, read every hour).
 
 ## Off-peak
-DeepSeek bills half price outside its peak hours (peak: 01:00–04:00 and 06:00–10:00 UTC, Monday–Friday). Rev4a writes the lower prices into the agents when off-peak starts and the full ones when it ends, so each call is priced at the rate in force when it ran. The Costs page header and the agent panel's COSTS section (Rates now) show the current band.
+DeepSeek bills half price outside its peak hours (peak: 01:00–04:00 and 06:00–10:00 UTC, Monday–Friday). Rev4a writes the lower prices into the agents when off-peak starts and the full ones when it ends, so each call is priced at the rate in force when it ran. The Costs page header and the agent panel under **Resources → Costs → Rates now** show the current band.
 
 ## Credential
 A third-party service connection managed from the Credentials page. Rev4a signs in to Cloudflare once per profile and keeps the OAuth tokens encrypted in its vault. Agents use the Cloudflare MCP server through Rev4a according to their assignment Switch. Revoking Rev4a's grant leaves the shared Cloudflare MCP Server entry in Cloudflare's Connected Applications.
@@ -92,7 +92,7 @@ Rebuild an agent container on its own OpenClaw version while preserving the pers
 Replace an agent's persistent volume with a previously created backup. The container is stopped, the volume content is fully replaced, then the container is restarted.
 
 ## Rollback (Agent)
-Undo an agent's latest OpenClaw update: the backup taken just before the update is put back and the agent starts again on its previous version. Anything the agent did after that backup is lost, including a recreate or restore done after a failed update; the confirmation names the backup date. Offered in the agent's OPENCLAW VERSION section while that backup exists, also after a rollback that failed. If Docker cannot start the agent on its previous version, Rev4a retries that same version once and otherwise reports an error: it never starts another version instead.
+Undo an agent's latest OpenClaw update: the backup taken just before the update is put back and the agent starts again on its previous version. Anything the agent did after that backup is lost, including a recreate or restore done after a failed update; the confirmation names the backup date. Offered under **Maintenance → OpenClaw Version** in the agent panel while that backup exists, also after a rollback that failed. If Docker cannot start the agent on its previous version, Rev4a retries that same version once and otherwise reports an error: it never starts another version instead.
 
 If Rev4a restarts during a rollback, it starts a stopped container only when it can confirm
 the previous OpenClaw version. For a stopped container with a different or unreadable
@@ -144,7 +144,7 @@ uses recent observations for the same reset when available.
 Optional reverse proxy an operator can configure in front of the Rev4a dashboard or an agent's port. Rev4a runs on port 3740 by default. In Domain mode (1.30.0), Rev4a manages a Caddy import and Open uses the agent's HTTPS subdomain. With a direct publish, the Control UI uses its published port.
 
 ## Update (Agent)
-Move one agent to a newer OpenClaw version downloaded on the Agents page, from its OPENCLAW VERSION section. The agent goes offline for a few minutes: it is backed up while stopped, started on the new version (which converts its data), and checked for missing conversation history or cron jobs. A slow start is waited for, not treated as a failure. Undone with Rollback.
+Move one agent to a newer OpenClaw version downloaded on the Agents page, from **Maintenance → OpenClaw Version** in the agent panel. The agent goes offline for a few minutes: it is backed up while stopped, started on the new version (which converts its data), and checked for missing conversation history or cron jobs. A slow start is waited for, not treated as a failure. Undone with Rollback.
 
 ## Vault
 Rev4a's store for third-party credential profiles. It holds secrets for GitHub, Trello, Vercel, Supabase, Notion and MongoDB, and an encrypted OAuth payload for each Cloudflare profile. Provider API keys live in `provider-keys.json` and are managed from the Gateway page.

@@ -9,7 +9,8 @@ import { OpenControlUiButton, type GatewayState } from './BrowserAccessSection';
 
 type PortAction = 'refresh' | `toggle:${number}` | `retry:${number}`;
 
-export default function PortsSection({ agentId, bindings, running, gateway, blocksOpen, modelMissing = false }: {
+export default function PortsSection({ active, agentId, bindings, running, gateway, blocksOpen, modelMissing = false }: {
+  active: boolean;
   agentId: string;
   /** The agent has no model yet (models-summary `unset`): the Control UI shortcut is replaced by model setup elsewhere in the panel. */
   modelMissing?: boolean;
@@ -35,18 +36,23 @@ export default function PortsSection({ agentId, bindings, running, gateway, bloc
     const controller = new AbortController();
     abortRef.current = controller;
     setError(null);
-    setConfirmUrl(null);
-    setConfirmPort(null);
     busyRef.current = 'refresh';
     setBusyAction('refresh');
     try {
       const response = await fetch(endpoint, { signal: controller.signal });
       if (!response.ok) throw new Error('Could not load ports');
       const data: { ports: AgentPortStatus[] } = await response.json();
-      if (!controller.signal.aborted) setPorts(data.ports);
+      if (!controller.signal.aborted) {
+        setPorts(data.ports);
+        // A pending confirmation survives a tab switch, but never one for a URL or port the fresh rows no longer offer.
+        setConfirmUrl((url) => url !== null && data.ports.some((row) => row.url === url) ? url : null);
+        setConfirmPort((port) => port !== null && data.ports.some((row) => row.containerPort === port && row.requireSignIn === true) ? port : null);
+      }
     } catch (e) {
       if ((e as Error)?.name !== 'AbortError' && !controller.signal.aborted) {
         setPorts(null);
+        setConfirmUrl(null);
+        setConfirmPort(null);
         setError('Could not load ports. Try refreshing.');
       }
     } finally {
@@ -67,9 +73,10 @@ export default function PortsSection({ agentId, bindings, running, gateway, bloc
   }, [agentId]);
 
   useEffect(() => {
+    if (!active) return;
     void refresh();
     return () => abortRef.current?.abort();
-  }, [refresh, running, bindingsKey]);
+  }, [active, refresh, running, bindingsKey]);
 
   async function changeSignIn(containerPort: number, requireSignIn: boolean, source: 'toggle' | 'retry' = 'toggle') {
     if (busyRef.current) return;
@@ -152,7 +159,7 @@ export default function PortsSection({ agentId, bindings, running, gateway, bloc
             {running && !url && <code>{controlUiTunnelCommand(String(hostPort), window.location.hostname, hostIp)}</code>}
           </>,
           action: running && controlUi && url && !modelMissing ? (
-            <OpenControlUiButton agentId={agentId} hostIp={hostIp} publicUrl={publicUrl} gateway={gateway} blocksOpen={blocksOpen} disabled={busy} />
+            <OpenControlUiButton active={active} agentId={agentId} hostIp={hostIp} publicUrl={publicUrl} gateway={gateway} blocksOpen={blocksOpen} disabled={busy} />
           ) : canChangeSignIn ? (
             <Switch
               checked={requireSignIn}
@@ -171,7 +178,7 @@ export default function PortsSection({ agentId, bindings, running, gateway, bloc
         };
       })} />}
       <ConfirmModal
-        open={confirmUrl !== null}
+        open={active && confirmUrl !== null}
         title="Open this HTTP port?"
         message="Opening this port over plain HTTP also sends your Rev4a session cookie to the dev server. Continue only if you trust the server."
         tone="warning"
@@ -183,7 +190,7 @@ export default function PortsSection({ agentId, bindings, running, gateway, bloc
         }}
       />
       <ConfirmModal
-        open={confirmPort !== null}
+        open={active && confirmPort !== null}
         title={`Make port ${confirmPort} public?`}
         message="Anyone with the link can open this service without a password. The address appears in public certificate logs and is easy to find. Dev servers can expose workspace files, source maps and unprotected APIs. You can turn sign-in back on at any time."
         tone="warning"

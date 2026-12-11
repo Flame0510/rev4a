@@ -18,30 +18,36 @@ interface Item {
   lastError: string | null;
 }
 
-export default function CredentialsSection({ agentName }: { agentName: string }) {
+export default function CredentialsSection({ active, agentName }: { active: boolean; agentName: string }) {
   const [items, setItems] = useState<Item[] | null>(null);
   const [error, setError] = useState('');
   const abortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
+    setItems(null);
+    setError('');
+  }, [agentName]);
+
+  useEffect(() => {
+    if (!active) return;
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
-    setItems(null);
-    setError('');
     (async () => {
       try {
         const res = await apiFetch(`/api/credentials/assignments?agent=${encodeURIComponent(agentName)}`, { signal: controller.signal });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const json = await res.json() as { assignments?: Item[] };
+        if (controller.signal.aborted) return;
+        setError('');
         setItems((json.assignments ?? []).filter((a) => a.enabled || a.pendingRemoval));
       } catch (e: unknown) {
-        if ((e as Error)?.name === 'AbortError') return;
+        if (controller.signal.aborted || (e as Error)?.name === 'AbortError') return;
         setError((e as Error).message);
       }
     })();
     return () => controller.abort();
-  }, [agentName]);
+  }, [active, agentName]);
 
   const note = (text: string) => <div style={{ padding: '12px 14px', fontSize: 12, color: '#888' }}>{text}</div>;
 

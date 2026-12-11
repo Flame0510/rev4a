@@ -18,7 +18,7 @@
  * `agents` is in OpenClaw's no-restart column, so saving applies immediately
  * with no container restart.
  */
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { Activity, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Button, RemoveButton, Select } from '../components/ui';
 import SubscriptionLine, { isClaudeConnected, type ClaudeStatus, type SubscriptionStatus } from './SubscriptionLine';
 
@@ -94,11 +94,15 @@ function optionLabel(m: ModelOption): string {
 }
 
 export default function ModelSection({
+  active,
   agentId,
+  revision,
   onSaved,
   agentBusy,
 }: {
+  active: boolean;
   agentId: string;
+  revision: number;
   /** Called after a successful save so the agent list can refresh its chip. */
   onSaved?: () => void;
   /** A long operation is running on this agent: saving would race it. */
@@ -109,6 +113,7 @@ export default function ModelSection({
   const [primary, setPrimary] = useState<string>('');
   const [fallbacks, setFallbacks] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
   const [saving, setSaving] = useState(false);
   const [msg, setMsg] = useState<{ text: string; ok: boolean } | null>(null);
   const [sub, setSub] = useState<SubscriptionStatus | null>(null);
@@ -128,11 +133,17 @@ export default function ModelSection({
   const claudeAbortRef = useRef<AbortController | null>(null);
   const modelsAbortRef = useRef<AbortController | null>(null);
   const claudeModelsAbortRef = useRef<AbortController | null>(null);
+  const dirty =
+    primary !== (current?.primary ? bare(current.primary) : '') ||
+    fallbacks.join(',') !== (current?.fallbacks ?? []).map(bare).join(',');
+  const dirtyRef = useRef(dirty);
+  useLayoutEffect(() => { dirtyRef.current = dirty; }, [dirty]);
 
   // The agent's connection state (re-read after every save), then, only when it is connected,
   // the models its account offers. Both load apart from the catalogue: the pickers show the
   // Rev4a proxy group at once and the subscription group when it arrives.
   useEffect(() => {
+    if (!active) return;
     subAbortRef.current?.abort();
     const controller = new AbortController();
     subAbortRef.current = controller;
@@ -141,20 +152,22 @@ export default function ModelSection({
       try {
         const res = await fetch(`/api/subscriptions?agentId=${encodeURIComponent(agentId)}`, { signal: controller.signal });
         const json = await res.json().catch(() => ({}));
+        if (controller.signal.aborted) return;
         if (!res.ok || !json.agent) throw new Error('unavailable');
         setSub(json.agent as SubscriptionStatus);
       } catch (e) {
-        if ((e as Error)?.name === 'AbortError') return;
+        if (controller.signal.aborted || (e as Error)?.name === 'AbortError') return;
         setSub(null);
       }
       if (subAbortRef.current === controller) setSubLoading(false);
     })();
     return () => controller.abort();
-  }, [agentId, subKey]);
+  }, [active, agentId, revision, subKey]);
 
   // The Claude connection is a separate read: an agent can be connected to either plan, both or
   // neither. It only decides whether the "Claude subscription" picker group is offered.
   useEffect(() => {
+    if (!active) return;
     claudeAbortRef.current?.abort();
     const controller = new AbortController();
     claudeAbortRef.current = controller;
@@ -165,17 +178,18 @@ export default function ModelSection({
           { signal: controller.signal },
         );
         const json = await res.json().catch(() => ({}));
+        if (controller.signal.aborted) return;
         if (!res.ok || !json.agent) throw new Error('unavailable');
         if (claudeAbortRef.current === controller) setClaudeSub(json.agent as SubscriptionStatus & ClaudeStatus);
       } catch (e) {
-        if ((e as Error)?.name === 'AbortError') return;
+        if (controller.signal.aborted || (e as Error)?.name === 'AbortError') return;
         if (claudeAbortRef.current === controller) setClaudeSub(null);
       }
     })();
     return () => controller.abort();
-  }, [agentId, subKey]);
+  }, [active, agentId, revision, subKey]);
 
-  const subConnected = !!sub?.connected && !sub.error;
+  const subConnected = active && !!sub?.connected && !sub.error;
   useEffect(() => {
     setSubModels(null);
     setSubModelsError(null);
@@ -231,7 +245,7 @@ export default function ModelSection({
     return () => { controller.abort(); if (timer) clearTimeout(timer); };
   }, [agentId, subConnected]);
 
-  const claudeConnected = isClaudeConnected(claudeSub);
+  const claudeConnected = active && isClaudeConnected(claudeSub);
   useEffect(() => {
     setClaudeModels(null);
     setClaudeModelsError(null);
@@ -284,54 +298,56 @@ export default function ModelSection({
     return () => { controller.abort(); if (timer) clearTimeout(timer); };
   }, [agentId, claudeConnected]);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (afterSave = false) => {
     // Cancel any in-flight load: this fires on mount and after every save, and
     // a stale response arriving late would overwrite fresher state.
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
 
-    setLoading(true);
     try {
       const [mRes, aRes] = await Promise.all([
         fetch('/api/models', { signal: controller.signal }),
         fetch(`/api/agents/${encodeURIComponent(agentId)}/model`, { signal: controller.signal }),
       ]);
-      if (!mRes.ok || !aRes.ok) {
-        // Say so. An empty picker with no message reads as "no models available",
-        // which is a different problem with a different fix.
-        setMsg({
-          text: `Could not load model configuration (${!mRes.ok ? `catalogue HTTP ${mRes.status}` : `agent HTTP ${aRes.status}`})`,
-          ok: false,
-        });
-      }
-      if (mRes.ok) setGroups((await mRes.json()) as ProviderGroup[]);
-      if (aRes.ok) {
-        const data = (await aRes.json()) as AgentModel;
+      const groups = mRes.ok ? (await mRes.json()) as ProviderGroup[] : null;
+      const data = aRes.ok ? (await aRes.json()) as AgentModel : null;
+      if (controller.signal.aborted) return;
+      setLoadError(mRes.ok && aRes.ok ? ''
+        : `Could not load model configuration (${!mRes.ok ? `catalogue HTTP ${mRes.status}` : `agent HTTP ${aRes.status}`})`);
+      if (groups) setGroups(groups);
+      if (data) {
         setCurrent(data);
-        setPrimary(data.primary ? bare(data.primary) : '');
-        setFallbacks((data.fallbacks ?? []).map(bare));
+        if (afterSave || !dirtyRef.current) {
+          setPrimary(data.primary ? bare(data.primary) : '');
+          setFallbacks((data.fallbacks ?? []).map(bare));
+        }
       }
     } catch (e) {
-      if ((e as Error)?.name !== 'AbortError') setMsg({ text: 'Could not load model configuration', ok: false });
+      if (!controller.signal.aborted && (e as Error)?.name !== 'AbortError') setLoadError('Could not load model configuration');
     }
     // Only the load that is still current may end the loading state. A save
     // triggers a reload that aborts the previous one; the aborted request lands in
     // the catch above and used to switch off the spinner the new one had just
     // switched on.
-    if (abortRef.current === controller) setLoading(false);
+    if (!controller.signal.aborted) setLoading(false);
   }, [agentId]);
 
+  useEffect(() => () => abortRef.current?.abort(), [load]);
+
+  // A new revision (the setup wizard or another save changed the model) replaces any draft, as the remount did before.
+  const revisionRef = useRef(revision);
   useEffect(() => {
-    void load();
-    return () => abortRef.current?.abort();
-  }, [load]);
+    if (!active) return;
+    const revised = revisionRef.current !== revision;
+    revisionRef.current = revision;
+    void load(revised);
+    const controller = abortRef.current;
+    return () => controller?.abort();
+  }, [active, load, revision]);
 
   const allModels = groups.flatMap((g) => g.models);
   const byId = new Map(allModels.map((m) => [m.id, m]));
-  const dirty =
-    primary !== (current?.primary ? bare(current.primary) : '') ||
-    fallbacks.join(',') !== (current?.fallbacks ?? []).map(bare).join(',');
 
   /** Return the form to what the container actually holds. */
   const reset = () => {
@@ -376,7 +392,7 @@ export default function ModelSection({
         // The card in the list reads a separate summary endpoint; without this it
         // keeps showing the previous model until the next poll.
         onSaved?.();
-        await load();
+        await load(true);
         setSubKey((k) => k + 1);
       } else {
         setMsg({ text: data.error || (res.ok ? 'Could not confirm the saved model. Reload and check it.' : 'Save failed'), ok: false });
@@ -429,25 +445,32 @@ export default function ModelSection({
   // message for both and guess "disabled on the Gateway page" — wrong when the
   // model is enabled and a sync simply never reached this container, which is
   // exactly what a toggle made while Docker was stopped produces.
+  // These warnings describe the SAVED model (the server status is about it), never the unsaved draft:
+  // picking a proxy model in the form used to flag a saved subscription model as "not enabled".
+  const savedPrimary = current?.primary ? bare(current.primary) : '';
+  const savedSub = isSub(savedPrimary);
+  const savedIsClaude = savedPrimary.startsWith(`${SUB_MARK}anthropic/`);
+  const savedUnavailable = !!savedPrimary && !savedSub && groups.length > 0 && !byId.has(savedPrimary);
   // A subscription primary is not in the Rev4a catalogue on purpose: none of these apply to it.
-  const containerLacksIt = !!current?.reachable && current.resolvable === false && !primarySub;
+  const containerLacksIt = !!current?.reachable && current.resolvable === false && !savedSub;
   // The server states the cause; the offered list is only a fallback for when it
   // did not, so the panel and the card chip cannot disagree about why.
-  const status = primarySub ? null : current?.primaryStatus;
+  const status = savedSub ? null : current?.primaryStatus;
   const warnRemoved = status === 'missing';
   // A subscription primary on an agent that is not signed in fails on its next turn.
-  const warnSubNotConnected = primarySub && (
-    primaryIsClaude
+  const warnSubNotConnected = savedSub && (
+    savedIsClaude
       ? !!claudeSub && claudeSub.claude?.state !== 'connected' && !claudeSub.error
       : !!sub && !sub.connected && !sub.error
   );
-  const warnNotEnabled = status === 'disabled' || (status == null && primaryUnavailable);
-  const warnNotSynced = containerLacksIt && (status === 'offered' || (status == null && groups.length > 0 && !primaryUnavailable));
+  const warnNotEnabled = status === 'disabled' || (status == null && savedUnavailable);
+  const warnNotSynced = containerLacksIt && (status === 'offered' || (status == null && groups.length > 0 && !savedUnavailable));
   const warnUnknown = containerLacksIt && status == null && groups.length === 0;
 
   return (
     <div id="model-section" style={{ padding: '12px 14px', display: 'flex', flexDirection: 'column', gap: 10 }}>
       {loading && <div style={{ fontSize: 11, color: '#888' }}>Loading…</div>}
+      {loadError && <p className="ui-field__error" role="status">{loadError}</p>}
 
       {!loading && current && !current.reachable && (
         <div style={{ fontSize: 11, color: '#888' }}>
@@ -465,7 +488,7 @@ export default function ModelSection({
               {warnSubNotConnected && (
                 <>
                   <strong>This agent uses a subscription model but is not connected.</strong> It is set to{' '}
-                  <code>{shown(primary)}</code>, which needs a signed-in {primaryIsClaude ? 'Claude' : 'ChatGPT'} account. Connect it on the{' '}
+                  <code>{shown(savedPrimary)}</code>, which needs a signed-in {savedIsClaude ? 'Claude' : 'ChatGPT'} account. Connect it on the{' '}
                   <a href="/subscriptions" style={{ color: 'inherit' }}>Subscriptions</a> page, or pick another model
                   below.
                 </>
@@ -557,7 +580,9 @@ export default function ModelSection({
             )}
           </div>
 
-          <SubscriptionLine status={sub} claudeStatus={claudeSub} loading={subLoading} modelsLoading={subConnected && subModels === null} claudeModelsLoading={claudeConnected && claudeModels === null} />
+          <Activity mode={active ? 'visible' : 'hidden'}>
+            <SubscriptionLine status={sub} claudeStatus={claudeSub} loading={subLoading} modelsLoading={subConnected && subModels === null} claudeModelsLoading={claudeConnected && claudeModels === null} />
+          </Activity>
           {subModelsError && <div style={{ fontSize: 11, color: 'var(--text-dim)' }}>{subModelsError}</div>}
           {claudeModelsError && <div style={{ fontSize: 11, color: 'var(--text-dim)' }}>{claudeModelsError}</div>}
 

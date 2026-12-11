@@ -9,6 +9,12 @@ export const AGENT_PANEL_TABS = [
 
 export type AgentPanelTab = (typeof AGENT_PANEL_TABS)[number]['key'];
 
+export function visitAgentPanelTab(
+  visited: ReadonlySet<AgentPanelTab>, tab: AgentPanelTab,
+): ReadonlySet<AgentPanelTab> {
+  return visited.has(tab) ? visited : new Set([...visited, tab]);
+}
+
 const MODEL_HASH = '#model-section';
 
 export function parseAgentPanelTab(value: unknown): AgentPanelTab {

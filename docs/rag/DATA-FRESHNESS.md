@@ -1,6 +1,6 @@
 # Data Freshness in Rev4a
 
-> **Last updated:** 2026-12-09
+> **Last updated:** 2026-12-10
 
 Understanding how current the data in Rev4a is — and what is truly real-time vs. periodically updated.
 
@@ -94,7 +94,7 @@ still seen in Docker's list but without fresh statistics says "no data", not "st
 The visible Agents list refreshes these figures every 15 seconds and when you return
 to the tab. The dollar amount is estimated spend for metered calls through the
 Rev4a provider proxy since midnight in the dashboard time zone. The estimate uses
-the Rev4a price catalogue. Unpriced models and calls with no usage data contribute
+the Rev4a price catalogue and includes usage recorded under the agent ID and its container name. Unpriced models and calls with no usage data contribute
 zero. Subscription calls and the `assistant` and `unknown` buckets are excluded.
 If midnight is partway through a UTC hour, the whole starting hour is included.
 
@@ -127,7 +127,7 @@ call is priced at the rate it ran at.
 
 ## Cost totals (dashboard)
 
-The dashboard's "Spent today" card and "Spent by model" list, and the COSTS section of an
+The dashboard's "Spent today" card and "Spent by model" list, and **Resources → Costs** in an
 agent's panel, show the agents' own figures for today (UTC day): up to 5 minutes behind the
 agents. The Costs page's Spent can be higher: it counts, per agent, the larger of the agent's
 figure and what the Rev4a proxy metered, and the proxy's figure is written as each call ends,

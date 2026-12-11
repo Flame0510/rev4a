@@ -8,7 +8,7 @@
  *   node scripts/test-credentials-mongodb.mjs
  */
 import assert from 'node:assert/strict';
-import { register } from 'node:module';
+import { createRequire, register } from 'node:module';
 import { pathToFileURL } from 'node:url';
 
 const hooks = `
@@ -92,15 +92,16 @@ test('parseSkillInfo: a missing list given as an array is accepted', () => {
 const SKILL_OK = JSON.stringify({ eligible: true, modelVisible: true, missing: { bins: [], env: [] } });
 
 /**
- * installed: managed package version ('' = absent). A foreign probe has its own output or
+ * installed: managed package version (null = absent, '' = broken). A foreign probe has its own output or
  * Error. After a successful install the check returns a managed pin, unless installBroken.
  */
 function mockExec({
-  version = 'OpenClaw 2026.9.9 (abc)', installed = '', foreign = null, checkOutput,
+  version = 'OpenClaw 2026.9.9 (abc)', installed = null, foreign = null, checkOutput,
   installFails = null, installBroken = false, skillInfo = SKILL_OK, failOn = () => false,
 } = {}) {
   const calls = [];
   let current = installed;
+  let firstCheck = checkOutput;
   const label = (argv) => {
     if (argv[0] === m.MONGOSH_BIN && argv[1] === '--version') return 'mongosh-version';
     if (argv[0] === 'openclaw' && argv[1] === '--version') return 'version';
@@ -119,14 +120,15 @@ function mockExec({
     run: async (argv, env, opts) => {
       const l = label(argv); calls.push({ label: l, argv, env, opts, input: null });
       if (l === 'version') return version;
-      if (l === 'check') return checkOutput ?? JSON.stringify(foreign !== null ? { kind: 'foreign' }
-        : current ? { kind: 'managed', version: current } : { kind: 'absent' });
+      if (l === 'check') return firstCheck ?? JSON.stringify(foreign !== null ? { kind: 'foreign' }
+        : current === null ? { kind: 'absent' } : { kind: 'managed', version: current });
       if (l === 'mongosh-version') {
         if (foreign instanceof Error) throw foreign;
         return foreign;
       }
       if (l === 'install') {
         if (installFails) throw new Error(installFails);
+        firstCheck = undefined;
         if (!installBroken) current = m.MONGOSH_VERSION;
         return 'added 1 package';
       }
@@ -179,6 +181,12 @@ test('managed mongosh at 2.12.0: the pinned version is installed over it', async
   assert.ok(exec.labels().includes('install'));
 });
 
+test('a broken managed launcher is repaired with the pinned install and rechecked', async () => {
+  const exec = mockExec({ installed: '' });
+  assert.equal(await m.ensureMongosh(exec), undefined);
+  assert.deepEqual(exec.labels(), ['check', 'install', 'check']);
+});
+
 test('the check argv is constant and carries no secret or environment', async () => {
   for (const uri of [URI, 'mongodb://localhost:27017/other']) {
     const exec = mockExec();
@@ -204,7 +212,7 @@ test('an unreadable classification stops delivery before npm or other writes', a
 });
 
 test('foreign mongosh 2.5.10 is used, writes the store entry, and returns a note without running npm', async () => {
-  const exec = mockExec({ foreign: 'mongosh v2.5.10\nother version 1.10.6\n' });
+  const exec = mockExec({ foreign: 'Warning: Node.js v18.20.4 is deprecated\n2.5.10\n' });
   const skills = [];
   const result = await m.enableMongodb(exec, SECRET, deps(skills));
   assert.deepEqual(result, {
@@ -226,14 +234,41 @@ test('foreign mongosh at the 2.0.0 floor is accepted', async () => {
   assert.deepEqual(exec.labels(), ['check', 'mongosh-version']);
 });
 
-test('parseMongoshVersionOutput: a bare version line wins; long numbers and IPs are not versions', () => {
+test('npm is only offered a broken launcher whose own link points to the package', async () => {
+  const probe = new Function('require', m.MONGOSH_PROBE_SCRIPT + '\nreturn probeMongosh;')(createRequire(import.meta.url));
+  const pkg = '/root/.local/lib/node_modules/mongosh';
+  const forbidden = [...m.MONGOSH_PROBE_SCRIPT].map((c) => c.charCodeAt(0)).filter((code) => [39, 96, 36].includes(code));
+  assert.deepEqual(forbidden, []);
+  console.log(`   mongosh probe forbidden character codes 39, 96, 36 → ${JSON.stringify(forbidden)}`);
+  for (const [link, expected, isFile] of [
+    ['../lib/node_modules/mongosh', 'managed', false],
+    [`${pkg}/cli.js`, 'managed', true],
+    ['/root/.local/bin/custom-mongosh', 'foreign', true],
+  ]) {
+    const result = probe({
+      lstatSync: () => ({ isSymbolicLink: () => true }),
+      readlinkSync: () => link,
+      realpathSync: () => `${pkg}/cli.js`,
+      statSync: () => ({ isFile: () => isFile }),
+      constants: { X_OK: 1 },
+      accessSync: () => { throw Object.assign(new Error('permission denied'), { code: 'EACCES' }); },
+    });
+    assert.deepEqual(result, expected === 'managed' ? { kind: 'managed', version: '' } : { kind: 'foreign' });
+    const exec = mockExec({ checkOutput: JSON.stringify(result), foreign: expected === 'foreign' ? '2.5.10' : null });
+    await m.ensureMongosh(exec);
+    assert.deepEqual(exec.labels(), expected === 'managed' ? ['check', 'install', 'check'] : ['check', 'mongosh-version']);
+    console.log(`   ${link} → ${JSON.stringify(result)} → ${exec.labels().join(', ')}`);
+  }
+});
+
+test('parseMongoshVersionOutput accepts only a standalone version line', () => {
   for (const [out, want] of [
-    ['2.5.10\n', '2.5.10'], ['v2.5.10', '2.5.10'], ['2.0.0-rc1', '2.0.0'],
+    ['2.5.10\n', '2.5.10'], ['v2.5.10', '2.5.10'], ['2.0.0-rc1', '2.0.0'], ['v22.3.0\n2.5.10\n', '2.5.10'],
     ['Warning: Node.js v18.20.4 is deprecated\n1.10.6', '1.10.6'],
     ['Current Mongosh Log ID: 65a1.2.3\n1.10.6', '1.10.6'],
     ['Connecting to 127.0.0.1 failed\n', ''],
     ['build 20261203.1.2', ''], ['1' + '0'.repeat(100) + '.1.1', ''],
-    ['Using Mongosh: 2.5.10', '2.5.10'], ['', ''], ['2.5', ''],
+    ['Using Mongosh: 2.5.10', ''], ['Warning: Node.js v18.20.4 is deprecated', ''], ['', ''], ['2.5', ''],
   ]) assert.equal(m.parseMongoshVersionOutput(out), want, JSON.stringify(out));
 });
 
@@ -247,6 +282,7 @@ for (const [label, foreign, reason] of [
   ['1.10.6', '1.10.6\n', 'is version 1.10.6; 2.0 or later is needed'],
   ['command failure', new Error(`exit 1 — ${URI}`), 'does not run'],
   ['no version', 'cannot identify version', 'does not run'],
+  ['Node diagnostic only', 'Error: this module was compiled for Node.js v18.20.4', 'does not run'],
   ['timeout', new Error(`docker exec c: timed out — ${URI}`), 'timed out answering --version'],
   ['dangling link', new Error('exit 127 — no such file or directory'), 'does not run'],
 ]) {

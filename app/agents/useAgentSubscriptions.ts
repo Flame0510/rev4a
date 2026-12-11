@@ -18,20 +18,20 @@ const EMPTY: Subscriptions = {};
 const USAGE_REFRESH_MS = 3 * 60_000;
 
 /** Load the status rows independently, then refresh each connected account's usage. */
-export function useAgentSubscriptions(agentId: string, running: boolean, revision: number): Subscriptions {
+export function useAgentSubscriptions(agentId: string, running: boolean, revision: number, active: boolean): Subscriptions {
   const key = JSON.stringify([agentId, running, revision]);
   const [snapshot, setSnapshot] = useState<{ key: string; subscriptions: Subscriptions } | null>(null);
   const abortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     abortRef.current?.abort();
-    if (!running) return;
+    if (!running || !active) return;
     const controller = new AbortController();
     abortRef.current = controller;
     const { signal } = controller;
     const timers = new Map<SubscriptionProviderId, ReturnType<typeof setTimeout>>();
     const refreshUsage: (() => void)[] = [];
-    setSnapshot({ key, subscriptions: {} });
+    setSnapshot((previous) => previous?.key === key ? previous : { key, subscriptions: {} });
 
     function publish(provider: SubscriptionProviderId, value: Subscription) {
       if (signal.aborted) return;
@@ -121,7 +121,7 @@ export function useAgentSubscriptions(agentId: string, running: boolean, revisio
       document.removeEventListener('visibilitychange', onVisibilityChange);
       for (const timer of timers.values()) clearTimeout(timer);
     };
-  }, [agentId, key, running]);
+  }, [active, agentId, key, running]);
 
   return snapshot?.key === key ? snapshot.subscriptions : EMPTY;
 }

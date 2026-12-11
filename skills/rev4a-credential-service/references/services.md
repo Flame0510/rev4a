@@ -1,5 +1,7 @@
 # Rev4a Credentials delivery patterns
 
+> **Last updated:** 2026-12-10
+
 The provider definitions are in `lib/credentials/providers.ts:36` and the skill bindings in
 `lib/credentials/native.ts:54`. Managed delivery is implemented in
 `lib/credentials/managed.ts`. On-demand CLI installation is implemented in
@@ -13,7 +15,7 @@ The provider definitions are in `lib/credentials/providers.ts:36` and the skill 
 | `supabase` | Env only, `SUPABASE_ACCESS_TOKEN` | The image includes the Supabase CLI. | Yes, in env. |
 | `notion` | `NOTION_API_TOKEN` | Bundled `notion` via `apiKey`. | Yes, in env. |
 | `cloudflare` | Rev4a OAuth client and MCP proxy, one grant per profile. | CONN-9 (1.41.0). Shared `rev4a-cloudflare` skill and HTTP MCP. | The agent gets a Rev4a assignment bearer. Cloudflare tokens stay encrypted in the vault. |
-| `mongodb` | `REV4A_MONGODB_URI`. `MONGODB_URI` is in `blockedOverrideOnlyKeys`. | Shared `rev4a-mongodb` via `apiKey`. Minimum `2026.9.9`. First switch-on installs `mongosh` under `/root/.local`. | Yes, in env. |
+| `mongodb` | `REV4A_MONGODB_URI`. `MONGODB_URI` is in `blockedOverrideOnlyKeys`. | Shared `rev4a-mongodb` via `apiKey`. Minimum `2026.9.9`. First switch-on installs `mongosh` under `/root/.local` unless a usable outside installation (2.0 or later) is already there. Rev4a uses a usable outside installation and leaves it in place. | Yes, in env. |
 
 Use `rev4a-skills/rev4a-mongodb/SKILL.md:1` for the shared skill's
 `metadata.openclaw.requires` and `primaryEnv` shape.
