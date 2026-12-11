@@ -47,8 +47,8 @@ export const LIVE_INDEXES_SQL: string;
 export const CONTENT_COLUMNS: string[];
 export const ADDED_COLUMNS: [string, string][];
 export function ensureAddedColumns(db: { prepare(sql: string): { all(): { name: string }[] }; exec(sql: string): unknown }): void;
-/** Builds the live-rollup indexes; false (logged once) when the build failed. Never throws. */
-export function ensureLiveIndexes(db: { exec(sql: string): unknown }): boolean;
+/** Builds the live-rollup indexes; false (logged once) when the build failed or failed less than 10 minutes ago. Never throws. */
+export function ensureLiveIndexes(db: { exec(sql: string): unknown }, now?: number): boolean;
 export const ALL_COLUMNS: string[];
 export const TERMINAL: Set<string>;
 export const FRESH_EVENT_MS: number;
