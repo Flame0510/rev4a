@@ -9,7 +9,7 @@ const ts = require('typescript');
 function load(file, dependencies = {}, source = fs.readFileSync(file, 'utf8')) {
   const module = { exports: {} };
   const code = ts.transpileModule(source, { fileName: file, compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
-  vm.runInNewContext(code, { module, exports: module.exports, console, process, require: name => {
+  vm.runInNewContext(code, { module, exports: module.exports, console, process, AbortSignal, require: name => {
     if (name === '@/lib/agent-read-cache' && !(name in dependencies)) return { invalidate() {}, invalidatePrefix() {}, invalidateAgentReadKind() {}, invalidateAgentReads() {}, cachedAgentRead: (_key, _ttl, load) => load() };
     assert.ok(name in dependencies, `Unexpected dependency: ${name}`); return dependencies[name];
   } }, { filename: file });
@@ -35,10 +35,17 @@ const dependencies = {
   '@/lib/agent-busy': { agentBusyReason: async () => busy },
   '@/lib/agent-operation': { AgentOperationBusyError: class extends Error {}, runAgentOperation: async (_id, mutate) => mutate() },
   '@/lib/credentials/delivery': { reapplyWhenReady: async () => {} },
-  '@/lib/docker-socket': { dockerFetch: async () => ({ State: { Status: state }, HostConfig: { PortBindings: { '3000/tcp': [{ HostIp: ip, HostPort: '3710' }] } } }) },
   '@/lib/agent-ports-server': { currentAgentPortsListen: () => { reads++; return setting; } },
   '@/lib/agent-ports': portsRules,
   '@/lib/agent-recreate': { startAgentRecreate: starter, ...recreateErrors },
+  // BUG-76: the routes run power commands through lib/agent-power.ts; record them as the docker command lines.
+  '@/lib/agent-power': {
+    powerCommandsSettled: async () => true,
+    resolvePowerContainer: async () => ({ id: 'fixture-id', name: 'agent_fixture' }),
+    inspectRoutePower: async () => ({ State: { Status: state }, HostConfig: { PortBindings: { '3000/tcp': [{ HostIp: ip, HostPort: '3710' }] } } }),
+    runPowerCommand: async (_id, args) => { calls.push(`docker ${args.join(' ')}`); },
+    stopAgentContainer: async (_id, name) => { calls.push(`docker stop -t 30 ${name}`); return { killed: false }; },
+  },
 };
 const { POST } = load('app/api/agents/[id]/lifecycle/route.ts', dependencies);
 const { POST: restart } = load('app/api/agents/[id]/restart/route.ts', dependencies);
@@ -75,19 +82,19 @@ assert.equal((await post({ action: 'start' })).body.message, 'Already running');
 assert.deepEqual(calls, []);
 reset(); state = 'paused';
 assert.equal((await post({ action: 'stop' })).status, 200);
-assert.ok(calls.includes('docker stop -t 30 agent_fixture'));
+assert.ok(calls.includes('docker stop -t 30 fixture-id'));
 for (const body of [{}, { ports: 'move' }]) {
   reset(); state = 'paused';
   assert.deepEqual(await restart({ text: async () => JSON.stringify(body) }, { params: Promise.resolve({ id: 'agent_fixture' }) }),
     { body: { success: true }, status: 200 });
   assert.equal(reads + recreates.length, 0);
-  assert.deepEqual(calls, ['docker restart agent_fixture']);
+  assert.deepEqual(calls, ['docker restart fixture-id']);
 }
 console.log('ok   paused Start is a no-op, Stop acts and direct Restart keeps the current bindings');
 reset();
 assert.equal((await post({ action: 'start' })).status, 409);
 assert.equal((await post({ action: 'start', ports: 'as_is' })).status, 200, 'immediate answer is not rate limited');
-assert.equal(calls.filter(c => c === 'docker start agent_fixture').length, 1);
+assert.equal(calls.filter(c => c === 'docker start fixture-id').length, 1);
 for (const choice of ['yes', '', null, 1, {}, []]) {
   reset(); assert.equal((await post({ action: 'start', ports: choice })).status, 400); assert.equal(calls.length + recreates.length, 0);
 }

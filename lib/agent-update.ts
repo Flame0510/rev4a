@@ -31,8 +31,8 @@ import {
   pruneAgentImages,
   pullAgentImage,
   runDocker,
-  stopContainer,
 } from '@/lib/agent-images';
+import { stopAgentContainer } from '@/lib/agent-power';
 import { backupMountSource, locateBackup } from '@/lib/backups-volume';
 import { COLD_BACKUP_START_GUIDANCE, cancelColdBackup, coldBackupStatus, isColdBackupRunning, releaseColdBackup, startColdBackup, waitForColdBackup } from '@/lib/cold-backup';
 import { inspectAgentContainer, recreateAgentContainer, startAndVerifyContainer as restartPreviousContainer, startAndVerifyContainerAfterBackup as startAndVerifyContainer, type AgentContainerInspect } from '@/lib/agent-recreate';
@@ -557,8 +557,9 @@ async function runRollback(row: AgentUpdateRow, container: AgentContainerInspect
     }
 
     const name = (container.Name ?? '').replace(/^\//, '');
-    if (container.State?.Running) {
-      await stopContainer(name);
+    if (container.State?.Running || container.State?.Restarting) {
+      if (!container.Id) throw new Error('Docker did not return the container ID for Rollback');
+      await stopAgentContainer(agentId, container.Id);
     }
 
     // Where the archive is now: the backups folder, or the legacy volume until it is migrated.

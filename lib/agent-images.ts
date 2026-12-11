@@ -385,7 +385,8 @@ export function runDocker(
     const kill = () => child.kill('SIGKILL');
     const timer = setTimeout(() => {
       kill();
-      reject(new Error(`docker ${args[0]} timed out`));
+      // Marked so callers tell this SIGKILL apart from a CLI that exited with the same words on stderr.
+      reject(Object.assign(new Error(`docker ${args[0]} timed out`), { dockerCliTimeout: true }));
     }, opts.timeoutMs);
     opts.signal?.addEventListener('abort', kill, { once: true });
 
@@ -413,16 +414,23 @@ export function isKillOfStoppedContainer(message: string): boolean {
   return /cannot kill container:? [^\s:]+: container [0-9a-f]+ is not running/i.test(message);
 }
 
+export function inspectPowerState(name: string, timeoutMs = 10_000): Promise<{ State?: { Running?: boolean; Restarting?: boolean } }> {
+  const ms = Math.max(1, Math.floor(timeoutMs));
+  return dockerFetch('GET', `/containers/${encodeURIComponent(name)}/json`, ms, AbortSignal.timeout(ms));
+}
+
 /**
  * Stop a running container: `docker stop -t 30`, then `docker kill` when the stop does not
  * answer within 45 s. A stop can outlive its CLI timeout and still finish (a slow agent on a
  * busy host, BUG-80): the kill then finds the container already stopped and Docker answers
- * "is not running". That is the outcome the caller wanted, so it resolves; any other kill
- * failure rejects as before. `killed` is true only when the kill itself stopped it.
+ * "is not running". On other kill errors, inspect can also confirm the container stopped.
+ * Without confirmation, propagate the original kill error. `killed` is true only when
+ * the kill command succeeded.
  */
 export async function stopContainer(
   name: string,
   run: typeof runDocker = runDocker,
+  inspect: typeof inspectPowerState = inspectPowerState,
 ): Promise<{ killed: boolean }> {
   try {
     await run(['stop', '-t', '30', name], { timeoutMs: 45_000 });
@@ -432,11 +440,17 @@ export async function stopContainer(
       await run(['kill', name], { timeoutMs: 15_000 });
       return { killed: true };
     } catch (error) {
-      if (isKillOfStoppedContainer((error as Error)?.message ?? '')) {
-        console.warn(`[docker] stop of ${name} outlived its timeout; the container is already stopped`);
-        return { killed: false };
+      if (!isKillOfStoppedContainer((error as Error)?.message ?? '')) {
+        let state: Awaited<ReturnType<typeof inspectPowerState>>;
+        try {
+          state = await inspect(name, 10_000);
+        } catch {
+          throw error;
+        }
+        if (state?.State?.Running !== false || state.State.Restarting === true) throw error;
       }
-      throw error;
+      console.warn(`[docker] stop of ${name} outlived its timeout; the container is already stopped`);
+      return { killed: false };
     }
   }
 }

@@ -196,6 +196,8 @@ async function rollbackProbe(h, running = false) {
       backupMountSource: async () => { effects.push('volume'); throw new Error('PROBE STOP before volume access'); },
     },
     '@/lib/cold-backup': {},
+    // BUG-76: Rollback stops through lib/agent-power.ts, with the harness's own stop.
+    '@/lib/agent-power': { stopAgentContainer: async (_agentId, name) => h.stopContainer(name) },
     '@/lib/agent-recreate': {
       inspectAgentContainer: async () => inspection('victim', legacyId, running),
       recreateAgentContainer: async () => assert.fail('No container replacement expected'),

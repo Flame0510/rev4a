@@ -50,7 +50,7 @@ export interface AgentContainerInspect {
   Name?: string;
   Image?: string;
   Config?: { Image?: string; Env?: string[]; Labels?: Record<string, string> };
-  State?: { Running?: boolean; Status?: string };
+  State?: { Running?: boolean; Restarting?: boolean; Status?: string };
   HostConfig?: CpuHostConfig & {
     NetworkMode?: string;
     PortBindings?: Record<string, { HostIp?: string; HostPort?: string }[] | null>;
@@ -78,13 +78,32 @@ export async function inspectAgentContainer(agentId: string, signal?: AbortSigna
  * `running` while its network endpoint failed to attach — the state a failed port bind
  * leaves behind — which would otherwise pass as a successful start.
  */
-export async function startAndVerifyContainer(agentId: string, name: string, afterBackup = false): Promise<{ ok: true } | { ok: false; error: string }> {
-  try {
-    await runDocker(['start', name], { timeoutMs: 60_000 });
-  } catch (e) {
-    if (!afterBackup || !(await settleColdBackupStart(e))) return { ok: false, error: shortDockerError(e) };
+export async function startAndVerifyContainer(
+  agentId: string, name: string, afterBackup = false, expectedId?: string,
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  const { EARLIER_POWER_COMMAND_ERROR, POWER_HOLD_MAX_MS, powerCommandsSettled, runPowerCommand } = await import('@/lib/agent-power');
+  if (!(await powerCommandsSettled(agentId, { maxWaitMs: POWER_HOLD_MAX_MS }))) {
+    return { ok: false, error: EARLIER_POWER_COMMAND_ERROR };
   }
-  const after = await inspectAgentContainer(agentId, AbortSignal.timeout(10_000)).catch(() => null);
+  let container: AgentContainerInspect | null;
+  try {
+    container = await inspectAgentContainer(agentId, AbortSignal.timeout(10_000));
+  } catch (e) {
+    // Never start by name without reading the container first: a same-name replacement could be started.
+    return { ok: false, error: `Docker did not answer before the start (${shortDockerError(e)}); try again` };
+  }
+  // A caller that read the container already (backup recovery) starts that container and no other.
+  if (!container?.Id || container.Name?.replace(/^\//, '') !== name || (expectedId !== undefined && container.Id !== expectedId)) {
+    return { ok: false, error: 'the original container disappeared before it could be started' };
+  }
+  try {
+    await runPowerCommand(agentId, ['start', container.Id], { softTimeoutMs: 60_000 });
+  } catch (e) {
+    if (!afterBackup || !(await settleColdBackupStart(agentId, e))) return { ok: false, error: shortDockerError(e) };
+  }
+  const after = await dockerFetch<AgentContainerInspect>(
+    'GET', `/containers/${encodeURIComponent(container.Id)}/json`, 10_000, AbortSignal.timeout(10_000),
+  ).catch(() => null);
   if (!after?.State?.Running) return { ok: false, error: 'the container is not running' };
   if (Object.keys(after.NetworkSettings?.Networks ?? {}).length === 0) {
     return { ok: false, error: 'the container came up without a network (one of its ports is taken by another container)' };
@@ -99,9 +118,9 @@ export async function startAndVerifyContainerAfterBackup(
   try {
     await recoverColdBackup(agentId, expectedFile, interruptedJob);
     const current = await inspectAgentContainer(agentId, AbortSignal.timeout(10_000));
-    if (current?.Name?.replace(/^\//, '') !== name) return { ok: false, error: 'the original container disappeared during backup recovery' };
+    if (!current?.Id || current.Name?.replace(/^\//, '') !== name) return { ok: false, error: 'the original container disappeared during backup recovery' };
     if (current.State?.Running) return { ok: true };
-    return await withColdBackupRestart(agentId, current.Id ?? name, () => startAndVerifyContainer(agentId, name, true), () => {
+    return await withColdBackupRestart(agentId, current.Id, () => startAndVerifyContainer(agentId, name, true, current.Id), () => {
       const busy = currentBusyReason(agentId, { ownsBackupRecovery: true, includePreparing: true });
       if (busy) throw new Error(busy);
     });
@@ -235,6 +254,9 @@ export async function recreateAgentContainer(
     env.OPENCLAW_GATEWAY_TOKEN = fileToken;
   }
   Object.assign(env, opts.env ?? {});
+
+  // Wait before removing the old container or starting a replacement, including a retry.
+  await globalThis.__rev4aWaitForBackgroundPower?.(agentId);
 
   // Refuse on a port clash before anything is removed: the old container is the
   // fallback the caller restarts, so a recreate refused here leaves the agent up. A

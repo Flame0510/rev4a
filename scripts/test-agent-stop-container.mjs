@@ -65,15 +65,36 @@ test('any other kill failure still rejects', async () => {
     'Error response from daemon: authorization denied by plugin authz: policy service is not running',
     'Error response from daemon: No such container: agent_x (cannot kill container: the policy service is not running)',
   ]) {
-    const { run } = runner({ stop: new Error('docker stop timed out'), kill: new Error(message) });
-    await assert.rejects(images.stopContainer('agent_x', run), (e) => e.message === message);
+    const kill = new Error(message);
+    const { run } = runner({ stop: new Error('docker stop timed out'), kill });
+    await assert.rejects(images.stopContainer('agent_x', run), (e) => e === kill);
   }
 });
 
-test('the cold backup and the rollback stop through stopContainer, with no kill fallback of their own', () => {
-  for (const path of ['lib/cold-backup.ts', 'lib/agent-update.ts']) {
+test('a timed-out kill can be confirmed stopped with a 10 s inspect', async () => {
+  warnings.length = 0;
+  const { run } = runner({ stop: new Error('docker stop timed out'), kill: new Error('docker kill timed out') });
+  const result = await images.stopContainer('agent_x', run, async (name, timeoutMs) => {
+    assert.equal(name, 'agent_x');
+    assert.equal(timeoutMs, 10_000);
+    return { State: { Running: false } };
+  });
+  assert.equal(result.killed, false);
+  assert.equal(warnings.length, 1);
+});
+
+test('a container that is restarting does not confirm a timed-out Kill', async () => {
+  const kill = new Error('docker kill timed out');
+  const { run } = runner({ stop: new Error('docker stop timed out'), kill });
+  await assert.rejects(images.stopContainer('agent_x', run, async () => ({
+    State: { Running: false, Restarting: true },
+  })), error => error === kill);
+});
+
+test('the cold backup and the rollback stop through the shared fallback', () => {
+  for (const [path, target] of [['lib/cold-backup.ts', 'containerId'], ['lib/agent-update.ts', 'container.Id']]) {
     const source = fs.readFileSync(new URL(`../${path}`, import.meta.url), 'utf8');
-    assert.match(source, /await stopContainer\(name\)/, path);
+    assert.ok(source.includes(`await stopAgentContainer(agentId, ${target})`), path);
     assert.doesNotMatch(source, /\['kill', name\]/, path);
   }
 });
@@ -82,12 +103,14 @@ test('older engines capitalise the reply and are still recognised', () => {
   assert.equal(images.isKillOfStoppedContainer('Error response from daemon: Cannot kill container agent_x: Container 0123abcd is not running'), true);
 });
 
-test('the manual Stop route recognises the same reply with the same pattern', () => {
+test('the manual Stop route uses the shared matcher for the same reply', () => {
   const pattern = (source) => source.match(/\/cannot kill container[^\n]*?is not running\/i/)?.[0];
   const images = fs.readFileSync(new URL('../lib/agent-images.ts', import.meta.url), 'utf8');
   const route = fs.readFileSync(new URL('../app/api/agents/[id]/lifecycle/route.ts', import.meta.url), 'utf8');
+  const power = fs.readFileSync(new URL('../lib/agent-power.ts', import.meta.url), 'utf8');
   const lifecycleMock = fs.readFileSync(new URL('./test-cold-backup-lifecycle.mjs', import.meta.url), 'utf8');
   assert.ok(pattern(images));
-  assert.equal(pattern(route), pattern(images));
+  assert.match(route, /await stopAgentContainer\(id, containerId\)/);
+  assert.match(power, /return stopContainer\(containerId,/);
   assert.equal(pattern(lifecycleMock), pattern(images), 'the cold backup lifecycle mock keeps the real pattern');
 });

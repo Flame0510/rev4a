@@ -34,13 +34,24 @@ function reset() {
 reset();
 class RecreateRefusedError extends Error {}
 const json = (body, opts) => ({ body: plain(body), status: opts?.status ?? 200 });
+const powerFor = run => ({
+  resolvePowerContainer: async () => ({ id: 'original', name: 'agent_fixture' }),
+  powerCommandsSettled: async () => true,
+  runPowerCommand: (_id, argv) => run(argv),
+  stopAgentContainer: (_id, name) => run(['stop', '-t', '30', name]),
+});
 const deps = {
   'next/server': { NextResponse: { json } },
-  child_process: { execSync: command => { commands.push(command); return 'running'; } },
-  '@/lib/container': { isValidAgentId: id => id === 'agent_fixture', resolveAgentedContainer: () => 'agent_fixture', isLifecycleCoolingDown: () => false, markLifecycleCooldown() {} },
+  '@/lib/agent-power': {
+    ...powerFor(argv => commands.push(`docker ${argv.join(' ')}`)),
+    inspectRoutePower: async () => {
+      inspectHook?.();
+      return { State: { Status: state }, HostConfig: { PortBindings: ip === null ? null : { '3000/tcp': [{ HostIp: ip, HostPort: '3710' }] } } };
+    },
+  },
+  '@/lib/container': { isValidAgentId: id => id === 'agent_fixture', isLifecycleCoolingDown: () => false, markLifecycleCooldown() {} },
   '@/lib/rev4a-auth': { requireAuthJWT: async () => null }, '@/lib/agent-busy': busyDeps,
   '@/lib/agent-operation': operations, '@/lib/credentials/delivery': { reapplyWhenReady: async () => {} },
-  '@/lib/docker-socket': { dockerFetch: async () => { inspectHook?.(); return { State: { Status: state }, HostConfig: { PortBindings: ip === null ? null : { '3000/tcp': [{ HostIp: ip, HostPort: '3710' }] } } }; } },
   '@/lib/agent-ports-server': { currentAgentPortsListen: () => { settingReads++; return setting; } }, '@/lib/agent-ports': rules,
   '@/lib/agent-recreate': { RecreateRefusedError, recreateErrorStatus: () => 409, startAgentRecreate: async id => { recreates.push(id); return 73; } },
 };
@@ -104,9 +115,16 @@ for (const ports of [null, '', false, {}, []]) { reset(); assert.equal((await po
 for (const wasRunning of [false, true]) for (const failure of ['backup', 'address', 'run']) {
   reset(); let container = { Id: 'original', Name: '/agent_fixture', State: { Running: wasRunning }, Config: { Env: [], Labels: {} }, HostConfig: { NetworkMode: 'bridge', PortBindings: { '3000/tcp': [{ HostIp: '0.0.0.0', HostPort: '3710' }] } } };
   let finalRow; const dockerCommands = []; const inserts = [];
+  const runDocker = async argv => {
+    dockerCommands.push(plain(argv));
+    if (argv[0] === 'start') container.State.Running = true;
+    if (argv[0] === 'rm') container = null;
+    if (argv[0] === 'run') throw new Error('run failed');
+  };
   const worker = load('lib/agent-recreate.ts', {
     '@/lib/docker-socket': { dockerFetch: async (_method, url) => url.startsWith('/containers/json') ? (container ? [{ Id: container.Id }] : []) : container },
-    '@/lib/agent-images': { resolveRecreateImage: async () => 'image', runDocker: async argv => { dockerCommands.push(plain(argv)); if (argv[0] === 'start') container.State.Running = true; if (argv[0] === 'rm') container = null; if (argv[0] === 'run') throw new Error('run failed'); } },
+    '@/lib/agent-images': { resolveRecreateImage: async () => 'image', runDocker },
+    '@/lib/agent-power': powerFor(runDocker),
     '@/lib/agent-ports': rules, '@/lib/agent-ports-server': { agentPortsHostIp: () => '127.0.0.1', assertPortArgsHostIps: () => { if (failure === 'address') throw new Error('address disappeared'); }, getHostPortHolders: async () => new Map(), describeHolder: () => '' },
     '@/lib/agent-setup': { getMountFlags: () => [], applyRuntimeConfig: async () => {} }, '@/lib/container': { isValidAgentId: () => true },
     '@/lib/backups-volume': { pruneBackups: async () => [] },
@@ -125,7 +143,7 @@ for (const wasRunning of [false, true]) for (const failure of ['backup', 'addres
   assert.equal(finalRow?.status, 'failed');
   // was_running travels with the INSERT: no moment where the active row exists without it (dr129).
   assert.deepEqual(inserts.map((args) => args[2]), [wasRunning]);
-  const oldStartIssued = dockerCommands.some(argv => argv[0] === 'start' && argv[1] === 'agent_fixture');
+  const oldStartIssued = dockerCommands.some(argv => argv[0] === 'start' && argv[1] === 'original');
   assert.equal(oldStartIssued, wasRunning && failure !== 'run');
   console.log(`MOVE_FAILURE ${failure} wasRunning=${wasRunning} status=${finalRow.status} oldStartIssued=${oldStartIssued} error=${JSON.stringify(finalRow.error)}`);
 }
@@ -134,9 +152,14 @@ for (const wasRunning of [false, true]) for (const failure of ['backup', 'addres
 for (const [persisted, expectStart] of [[0, false], [1, true], [null, true]]) {
   const container = { Id: 'original', Name: '/agent_fixture', State: { Running: false }, Config: { Env: [], Labels: {} }, HostConfig: { NetworkMode: 'bridge', PortBindings: {} } };
   const dockerCommands = [];
+  const runDocker = async argv => {
+    dockerCommands.push(plain(argv));
+    if (argv[0] === 'start') container.State.Running = true;
+  };
   const worker = load('lib/agent-recreate.ts', {
     '@/lib/docker-socket': { dockerFetch: async (_method, url) => url.startsWith('/containers/json') ? [{ Id: container.Id }] : container },
-    '@/lib/agent-images': { resolveRecreateImage: async () => 'image', runDocker: async argv => { dockerCommands.push(plain(argv)); if (argv[0] === 'start') container.State.Running = true; } },
+    '@/lib/agent-images': { resolveRecreateImage: async () => 'image', runDocker },
+    '@/lib/agent-power': powerFor(runDocker),
     '@/lib/agent-ports': rules, '@/lib/agent-ports-server': { agentPortsHostIp: () => null, assertPortArgsHostIps: () => {}, getHostPortHolders: async () => new Map(), describeHolder: () => '' },
     '@/lib/agent-setup': { getMountFlags: () => [], applyRuntimeConfig: async () => {} }, '@/lib/container': { isValidAgentId: () => true },
     '@/lib/backups-volume': { pruneBackups: async () => [] },

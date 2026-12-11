@@ -26,8 +26,8 @@ function claudeLoginActive(agentId: string): boolean {
   return typeof hook === 'function' ? hook(agentId) : false;
 }
 
-// In-process claims held while `docker update` applies a resource limit. On globalThis
-// so every route bundle sees the same claims.
+// In-process claims held during lifecycle commands and live resource changes. On globalThis
+// so every route bundle sees the same claims, including power commands past their soft timeout.
 const g = globalThis as unknown as {
   __rev4aMemoryLimitClaims?: Set<string>;
   __rev4aCpuLimitClaims?: Set<string>;
@@ -38,7 +38,7 @@ const cpuLimitClaims: Set<string> = (g.__rev4aCpuLimitClaims ??= new Set<string>
 const lifecycleClaims = (g.__rev4aLifecycleClaims ??= new Set<ReadonlySet<string>>());
 const CPU_LIMIT_BUSY = 'A CPU limit change for this agent is being applied';
 
-/** Hold the existing lifecycle claim after synchronous admission, until the command settles. */
+/** Keep lifecycle admission closed until the holder releases its own claim. */
 export function holdAgentOperation(agentId: string): () => void {
   const claim = new Set([agentId]);
   lifecycleClaims.add(claim);
