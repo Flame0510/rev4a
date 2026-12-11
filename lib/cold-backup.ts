@@ -21,7 +21,7 @@ import * as path from 'node:path';
 import { promisify } from 'util';
 import { dockerFetch } from '@/lib/docker-socket';
 import { isValidAgentId } from '@/lib/container';
-import { runDocker } from '@/lib/agent-images';
+import { runDocker, stopContainer } from '@/lib/agent-images';
 import { BACKUPS_DIR, ensureBackupsDir } from '@/lib/rev4a-paths';
 import { BACKUP_VOLUME, dirHasBackup, removeDirFile } from '@/lib/backups';
 import { helperOwnerEnv, isDockerNotFound } from '@/lib/backups-volume';
@@ -788,11 +788,9 @@ export async function startColdBackup(
       if (!helperId) throw new Error('Docker did not return the created backup helper ID');
 
       if (wasRunning) {
-        let killed = false;
         stopAttempted = true;
         stopMayBeInFlight = true;
-        await runDocker(['stop', '-t', '30', name], { timeoutMs: 45_000 })
-          .catch(async () => { await runDocker(['kill', name], { timeoutMs: 15_000 }); killed = true; });
+        const { killed } = await stopContainer(name);
         stopMayBeInFlight = false;
         if (opts.onStopOutcome) {
           const after = killed ? null : await dockerRead<ContainerInspect>(`/containers/${encodeURIComponent(containerId)}/json`).catch(() => null);

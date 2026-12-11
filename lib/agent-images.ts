@@ -405,6 +405,43 @@ export function runDocker(
 }
 
 /**
+ * Docker's answer to a kill of a container that is already stopped:
+ * "cannot kill container: <name>: container <id> is not running" (older engines capitalise it).
+ * Anchored on the kill wording, so a daemon or connection error is never taken for a stop.
+ */
+export function isKillOfStoppedContainer(message: string): boolean {
+  return /cannot kill container:? [^\s:]+: container [0-9a-f]+ is not running/i.test(message);
+}
+
+/**
+ * Stop a running container: `docker stop -t 30`, then `docker kill` when the stop does not
+ * answer within 45 s. A stop can outlive its CLI timeout and still finish (a slow agent on a
+ * busy host, BUG-80): the kill then finds the container already stopped and Docker answers
+ * "is not running". That is the outcome the caller wanted, so it resolves; any other kill
+ * failure rejects as before. `killed` is true only when the kill itself stopped it.
+ */
+export async function stopContainer(
+  name: string,
+  run: typeof runDocker = runDocker,
+): Promise<{ killed: boolean }> {
+  try {
+    await run(['stop', '-t', '30', name], { timeoutMs: 45_000 });
+    return { killed: false };
+  } catch {
+    try {
+      await run(['kill', name], { timeoutMs: 15_000 });
+      return { killed: true };
+    } catch (error) {
+      if (isKillOfStoppedContainer((error as Error)?.message ?? '')) {
+        console.warn(`[docker] stop of ${name} outlived its timeout; the container is already stopped`);
+        return { killed: false };
+      }
+      throw error;
+    }
+  }
+}
+
+/**
  * Before `<version>` moves to the image of `incomingRef`: when the current `<version>`
  * image is a different one and has no `-rev.` tag, tag it `<version>-rev.<12 hex of its id>`.
  * Best effort: a failure here must not block the download.

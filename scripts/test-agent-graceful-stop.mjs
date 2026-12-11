@@ -19,6 +19,11 @@ function load(file, deps, names) {
   vm.runInNewContext(code, { module, exports: module.exports, console: { warn() {}, error() {} }, AbortController, AbortSignal, setTimeout, clearTimeout, require: name => deps[name] ?? {}, ...deps });
   return module.exports;
 }
+// The real stopContainer (lib/agent-images.ts) over a mocked runDocker: the cold backup stops through it.
+const stopWith = runDocker => {
+  const { stopContainer } = load('lib/agent-images.ts', { runDocker }, ['stopContainer', 'isKillOfStoppedContainer']);
+  return name => stopContainer(name, runDocker);
+};
 const container = { Id: 'fixture-id', Name: '/fixture', State: { Running: true }, HostConfig: { NetworkMode: 'bridge' }, Config: { Env: ['AGENT_ID=agent_fixture'], Labels: { AGENT_ID: 'agent_fixture' } } };
 function harness({ stopFails = false, exitCode = 0, failedRuns = 0, conflict = false, initialRunning = true, inspect, removeFails = false, onStop, timers = {} } = {}) {
   const events = [], warnings = [], deadlines = [], inspections = [];
@@ -160,17 +165,38 @@ const backupLaunchDeps = {
 };
 for (const stopFails of [false, true]) await test(`cold backup retains its 30 s stop and ${stopFails ? 'kill fallback' : 'normal archive'}`, async () => {
   const events = [];
+  const runDocker = async (argv, opts) => { events.push(plain(argv)); if (argv[0] === 'create') opts.onStdout('backup-id'); if (argv[0] === 'stop') { assert.equal(opts.timeoutMs, 45000); if (stopFails) throw new Error('timeout'); } };
   const { startColdBackup } = load('lib/cold-backup.ts', {
     ...backupLaunchDeps, owners: new Map(), isValidAgentId: () => true, agentContainerName: async () => 'fixture',
     dockerRead: async (url) => url.startsWith('/volumes/') ? { Name: 'agent-agent_fixture-data' } : { Image: 'image', State: { Running: true } },
     timestamp: () => 'fixture-time',
-    runDocker: async (argv, opts) => { events.push(plain(argv)); if (argv[0] === 'create') opts.onStdout('backup-id'); if (argv[0] === 'stop') { assert.equal(opts.timeoutMs, 45000); if (stopFails) throw new Error('timeout'); } },
+    runDocker, stopContainer: stopWith(runDocker),
     ensureBackupsDir() {}, helperName: () => 'backup-helper', LABEL_AGENT: 'agent', LABEL_FILE: 'file', LABEL_KIND: 'kind', LABEL_PREV: 'prev', LABEL_STARTED: 'started',
     helperOwnerEnv: () => [], BACKUPS_DIR: '/fixtures', SCRIPT: 'archive', finished: new Map(), watch() {},
   }, ['startColdBackup']);
   await startColdBackup('agent_fixture', { kind: 'prerecreate', leaveStopped: true });
   assert.deepEqual(events[1], ['stop', '-t', '30', 'fixture']);
   assert.deepEqual(events.map(e => e[0]), stopFails ? ['create', 'stop', 'kill', 'start'] : ['create', 'stop', 'start']);
+});
+await test('BUG-80: a stop that outlives its timeout and a kill that finds the agent stopped still start the backup', async () => {
+  const events = [], outcomes = [];
+  const runDocker = async (argv, opts) => {
+    events.push(plain(argv));
+    if (argv[0] === 'create') opts.onStdout('backup-id');
+    if (argv[0] === 'stop') throw new Error('docker stop timed out');
+    if (argv[0] === 'kill') throw new Error('Error response from daemon: cannot kill container: agent_11ebdf0b: container cf08e7213f5a is not running');
+  };
+  const { startColdBackup } = load('lib/cold-backup.ts', {
+    ...backupLaunchDeps, owners: new Map(), isValidAgentId: () => true, agentContainerName: async () => 'fixture',
+    dockerRead: async (url) => url.startsWith('/volumes/') ? { Name: 'agent-agent_fixture-data' } : { Id: 'fixture-id', Image: 'image', State: { Running: url === '/containers/fixture-id/json' ? false : true, ExitCode: 0 } },
+    timestamp: () => 'fixture-time', runDocker, stopContainer: stopWith(runDocker),
+    ensureBackupsDir() {}, helperName: () => 'backup-helper', LABEL_AGENT: 'agent', LABEL_FILE: 'file', LABEL_KIND: 'kind', LABEL_PREV: 'prev', LABEL_STARTED: 'started',
+    helperOwnerEnv: () => [], BACKUPS_DIR: '/fixtures', SCRIPT: 'archive', finished: new Map(), watch() {},
+  }, ['startColdBackup']);
+  await startColdBackup('agent_fixture', { kind: 'prerecreate', leaveStopped: true, onStopOutcome: (o) => outcomes.push(o) });
+  assert.deepEqual(events.map(e => e[0]), ['create', 'stop', 'kill', 'start']);
+  assert.deepEqual(events.at(-1), ['start', 'backup-id']);
+  assert.deepEqual(outcomes, ['stopped']);
 });
 for (const thrown of [null, undefined, 'text', new Error('observer failed')]) await test(`a throwing stop-outcome observer (${String(thrown?.message ?? thrown)}) never interrupts the backup`, async () => {
   const events = [];
@@ -180,6 +206,7 @@ for (const thrown of [null, undefined, 'text', new Error('observer failed')]) aw
     dockerRequestJson: async () => ({ State: { Running: false, ExitCode: 137 } }),
     timestamp: () => 'fixture-time',
     runDocker: async (argv, opts) => { events.push(plain(argv)); if (argv[0] === 'create') opts.onStdout('backup-id'); },
+    stopContainer: stopWith(async (argv) => { events.push(plain(argv)); }),
     ensureBackupsDir() {}, helperName: () => 'backup-helper', LABEL_AGENT: 'agent', LABEL_FILE: 'file', LABEL_KIND: 'kind', LABEL_PREV: 'prev', LABEL_STARTED: 'started',
     helperOwnerEnv: () => [], BACKUPS_DIR: '/fixtures', SCRIPT: 'archive', finished: new Map(), watch() {},
   }, ['startColdBackup']);
@@ -222,7 +249,7 @@ for (const outcome of ['clean', 'exit137', 'kill', 'unconfirmed']) {
           return inspect();
         },
         finishJob: async () => { stopped = false; return { state: { error: null } }; },
-        timestamp: () => 'fixture-time', runDocker, ensureBackupsDir() {}, helperName: () => 'backup-helper',
+        timestamp: () => 'fixture-time', runDocker, stopContainer: stopWith(runDocker), ensureBackupsDir() {}, helperName: () => 'backup-helper',
         LABEL_AGENT: 'agent', LABEL_FILE: 'file', LABEL_KIND: 'kind', LABEL_PREV: 'prev', LABEL_STARTED: 'started',
         helperOwnerEnv: () => [], BACKUPS_DIR: '/fixtures', SCRIPT: 'archive', finished: new Map(), watch() {},
       }, ['startColdBackup']);
