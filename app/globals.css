@@ -1883,7 +1883,8 @@ body > .section-loader { min-height: 100%; }
 .agents-list-controls__fields > .ui-field:first-child { flex: 1 1 180px; }
 .agents-list-controls > .agents-list-error { flex-basis: 100%; }
 .agents-list-error { color: var(--red); font-size: 11px; }
-.agents-list-empty { padding: 14px; color: var(--text-dim); font-size: 12px; overflow-wrap: anywhere; }
+.agents-list-empty { color: var(--text-dim); font-size: 12px; overflow-wrap: anywhere; }
+.agents-list-empty:not(:empty) { padding: 14px; }
 @media (max-width: 767px) {
   .agents-list-controls__fields { width: 100%; }
 }

@@ -13,6 +13,7 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
 ## Unreleased
 
+- Agents search matches the primary model label on the card as well as its raw ID. Screen readers hear a consistent pin button name and receive a polite announcement with the reason the list is empty (UX-26).
 - Screen readers announce the Costs and System time ranges as buttons and identify the selected range as pressed. Press Tab to move through the range buttons (UX-28).
 - The agent panel explains that **Roll back** returns to the previous OpenClaw version and its pre-update data. The **Restore** help and confirmation explain that the agent keeps its current version (UX-27).
 - Right after a release, the dashboard waits until npm can deliver the package before showing the update banner. If you start an update while the package is still being published, Rev4a keeps checking for up to about ten minutes. If it is still missing, Rev4a says the release is still being published and leaves the installation as it was (BUG-79).
