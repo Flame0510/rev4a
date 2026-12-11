@@ -1,10 +1,13 @@
 /**
  * GET /api/subscriptions/usage[?email=<account>][&refresh=1][&provider=<id>][&terms=1]
  *
- * `{ accounts: [{ email, plan, windows: [{ label, usedPercent, resetAt, pace }], updatedAt }], errors: [{ email, message, code? }] }`:
+ * `{ accounts: [{ email, plan, windows: [{ label, usedPercent, resetAt, pace }], updatedAt, readAt, stale, refreshing }], errors: [{ email, message, code? }] }`:
  * The quota belongs to the account and is shared by every agent signed in with it and the owner's
- * own usage. Rev4a reads it from one running connected agent per account and caches successful and
- * failed reads for 3 minutes. `refresh=1` bypasses the cache. Account failures appear in `errors`.
+ * own usage. Successful readings under 30 minutes old can answer while a read refreshes them
+ * after 3 minutes or after a refresh failed. `readAt` is the server read time in epoch milliseconds.
+ * `stale` marks a retained reading and `refreshing` marks an in-flight background refresh.
+ * `refresh=1` waits for a read started after the request, including any Claude fallback.
+ * Account failures appear in `errors`.
  * Claude errors may add `code: 'terms-required'`: the account must accept terms at claude.ai.
  *
  * The optional `provider` parameter is resolved by `providerFromParam` (lib/subscription-providers.ts):
@@ -16,6 +19,7 @@ import { requireAuthJWT } from '@/lib/rev4a-auth';
 import { SubscriptionError } from '@/lib/subscriptions';
 import { getSubscriptionUsage } from '@/lib/subscription-usage';
 import { getClaudeUsage } from '@/lib/subscription-claude-usage';
+import { subscriptionReadOrder } from '@/lib/subscriptions-parse';
 import { providerFromParam } from '@/lib/subscription-providers';
 import { paceFor, RECENT_LOOKBACK_MS, windowLengthMs } from '@/lib/subscription-pace';
 import { recentSamples, recordSamples, sampleEligible } from '@/lib/subscription-usage-samples';
@@ -27,6 +31,9 @@ export const maxDuration = 150;
 const NO_STORE = { 'Cache-Control': 'no-store' };
 
 export async function GET(request: Request): Promise<NextResponse> {
+  // Taken before the guard: a read that starts while the guard runs started after this request
+  // arrived, so a manual Refresh may share it. Only a counter moves; nothing is read.
+  const refreshAfter = subscriptionReadOrder();
   const denied = await requireAuthJWT(request);
   if (denied) return denied as any;
   try {
@@ -40,7 +47,7 @@ export async function GET(request: Request): Promise<NextResponse> {
     if (!provider.hasUsage) return NextResponse.json({ error: 'This subscription provider has no usage limits' }, { status: 400, headers: NO_STORE });
     const email = params.get('email')?.trim() || null;
     if (email && email.length > 200) return NextResponse.json({ error: 'Invalid email' }, { status: 400, headers: NO_STORE });
-    const opts = { email, refresh: params.get('refresh') === '1', terms };
+    const opts = { email, refresh: params.get('refresh') === '1', refreshAfter, terms };
     const usage = await (provider.id === 'anthropic' ? getClaudeUsage(opts, recordSamples) : getSubscriptionUsage(opts, recordSamples));
     const now = Date.now();
     const accounts = usage.accounts.map((account) => {

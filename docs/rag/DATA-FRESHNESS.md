@@ -169,9 +169,18 @@ the agent's detail panel on the Agents page.
 Each agent's status is read live. ChatGPT usually answers in about 0.5 s. Failed ChatGPT
 reads retry after 1 s and then 2 s. A timeout is retried once at most, for a worst case of
 about 27 s. Claude status is one read with a 40 s exec timeout. Read errors appear with a
-Retry button. Each provider's model list is cached for 10 minutes.
+Retry button. Each provider's model list is fresh for 10 minutes. A read can reuse a list
+under 60 minutes old while one background refresh runs per account. The response includes
+`readAt`, the oldest contributing read time in epoch milliseconds, or null for an empty list.
 
-The server caches quota results and failures for 3 minutes per account. The Subscriptions
+Quota results are fresh for 3 minutes per account. On a read, a last good result under
+30 minutes old can answer with its original `readAt` and `stale: true` while a shared
+background refresh runs or after a refresh failed. `refreshing` indicates a read in flight
+for that account (a background refresh or a manual Refresh from any tab). If a refresh fails, its request can report an error while ordinary
+polls keep the last good reading that is still under 30 minutes old. Background retries wait
+one cache interval. Once a reading reaches its maximum age, requests wait for a read unless
+a failure is already cached within the cooldown. A connect or
+disconnect invalidates quota and model entries for both providers. The Subscriptions
 page and Model tab's subscription line read usage every 60 s while visible and when the
 browser tab gets focus. **Agents → Overview** reads each connected account as soon as its
 connection check completes, then refreshes quota after 3 minutes while the browser tab is
@@ -180,14 +189,16 @@ Leaving Overview cancels its requests and timers. The container list is cached f
 the account-to-agent lookup for 60 s. The Claude login dialog polls the in-memory job every
 2 s while it runs.
 
-**Refresh** sends `refresh=1` to bypass the quota cache. **Check again**, the automatic
+**Refresh** sends `refresh=1` to wait for a quota read started after the request. **Check again**, the automatic
 checks after **Open claude.ai**, and Claude model setup send `refresh=1&terms=1`.
 `terms=1` selects a Haiku-only check, shares in-flight probes and limits new probes to
 one per 10 s per account. Ordinary Claude quota reads use the local, zero-token
 `/usage` command and fall back to Haiku on failure. Terms answers live in a separate
 in-memory register. Ordinary reads check the terms on the first read after server start,
 every 30 minutes after a "not required" answer and at most once per 60 s while a notice
-is pending. After a failed probe, ordinary reads wait 3 minutes.
+is pending. After a failed probe, ordinary reads wait 3 minutes before retrying it. An
+ordinary read with usable quotas answers while terms are checked. When a forced quota read
+falls back to Haiku, it uses a probe started after the request.
 
 The dashboard's **Subscriptions** section refreshes every three minutes while visible and when
 you return to the tab. It shows accounts with a known email and usage from a running agent.

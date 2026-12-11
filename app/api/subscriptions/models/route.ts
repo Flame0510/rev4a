@@ -1,10 +1,11 @@
 /**
  * GET /api/subscriptions/models[?provider=<id>&agentId=<id>]
  *
- * `{ models: [{ key, name, contextWindow }], error, pending }`: the models the connected
+ * `{ models: [{ key, name, contextWindow }], error, pending, readAt }`: the models the connected
  * accounts offer. Finding a connected agent uses the fast status read; the model list itself is
- * an OpenClaw CLI call (about 7 s), cached per account for 10 minutes, so the page loads it apart
- * from the agent rows and fills the Models block when it arrives.
+ * a shared OpenClaw CLI call per account. Lists under 60 minutes old can answer while a read
+ * refreshes them after 10 minutes. `readAt` is the oldest contributing read time in epoch
+ * milliseconds, or null when no list contributed.
  *
  * `provider` is resolved by `providerFromParam` (lib/subscription-providers.ts): missing or empty
  * is ChatGPT, so today's callers get today's answer; an unknown value is a 400; `anthropic`

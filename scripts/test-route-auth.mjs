@@ -26,6 +26,7 @@ const allowlist = {
 const preludes = {
   'app/api/models/route.ts GET': /^\s*const request = _req;/,
   'app/api/plugins/route.ts GET': /^\s*const arrivedAt = Date\.now\(\);/,
+  'app/api/subscriptions/usage/route.ts GET': /^\s*const refreshAfter = subscriptionReadOrder\(\);/,
   'app/api/setup/password/route.ts POST': /^\s*if \(isConfigured\(\)\)\s*\{\s*return NextResponse\.json\(\s*\{ error: '' \},\s*\{ status: 409 \},?\s*\);\s*\}/,
 };
 
