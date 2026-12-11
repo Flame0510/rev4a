@@ -1,6 +1,6 @@
 # What PULSE Can Answer
 
-> **Last updated:** 2026-12-10
+> **Last updated:** 2026-12-11
 
 PULSE is the in-dashboard AI concierge for Rev4a. This document defines what she can and cannot answer.
 
@@ -131,6 +131,7 @@ ChatGPT or Claude subscriptions without a Gateway key.
 - "How big is model X / how many parameters does it have?" — Open the **Details** modal from the model row on the Gateway page: parameter counts, architecture and benchmark numbers come from the model's card on Hugging Face, with the vendor's own claim where it makes one. Models whose weights are not published (OpenAI, Anthropic, Google, Qwen's Plus/Max line) show no parameter count: the size is not public and Rev4a does not estimate it.
 - "Can I run Rev4a on a Mac?" — Yes, for personal or local use, with Docker Desktop running. Install Node.js 22 with Homebrew or nvm, then run `npm i -g rev4a` and `rev4a serve` as your own user, without sudo (as root on macOS the data goes to root's home and Docker Desktop is usually unreachable; Rev4a prints a warning). There is no service: keep the terminal open, and the agents pause while the Mac sleeps. On a laptop set `REV4A_LISTEN=local` and `REV4A_AGENT_PORTS_LISTEN=local`. Caddy Domain mode needs Linux. For an always-on fleet, use a Linux VPS. Guide: CONNECT.md → Run on macOS.
 - "How do I update Rev4a itself?" — The "Update available" banner starts `rev4a update` in the background (the same command as from a shell). It installs the new version and Rev4a restarts itself, so the dashboard drops for a short while; every open tab shows a full-screen "Updating Rev4a" screen with the current phase (installing, restarting; on an npm install the build runs inside "installing", and "building" shows for a git checkout or a fallback build) and reloads when the new version answers; if the update fails the screen shows the error and the log with Retry, Reload and Dismiss. While it runs, changes made in the dashboard are refused with "Rev4a is updating". The update's output is written to `update.log` in the Rev4a data directory (`~/.config/rev4a/data/update.log`) — with the terminal of an update started from a shell, the place that says why an update failed.
+- "Why does Rev4a say the release is still being published on npm?" — npm has announced the version but its package is still unavailable. On npm installs, Rev4a keeps checking for the package for up to about ten minutes. If it is still missing at the end, the update stops before install, build or restart. Try again in a few minutes.
 - "Why is my Telegram bot not connecting?"
 - "Why can't I approve a pairing code?"
 - "Why is the TG badge missing from my agent?"

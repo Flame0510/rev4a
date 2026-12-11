@@ -8,6 +8,7 @@ import { SUBSCRIPTION_PROVIDERS } from '@/lib/subscription-providers';
 import { attentionReasons, hasFailingModelHealth } from '@/lib/agent-list-order';
 import { needsModelSetup } from '@/lib/agent-model-setup';
 import type { AgentPanelTab } from '@/lib/agent-panel-tabs';
+import { modelLabel } from '@/lib/model-label';
 import { useAgentSubscriptions } from './useAgentSubscriptions';
 
 export interface AgentModelSummaryRow {
@@ -22,13 +23,6 @@ export function cardModelHealth(row?: AgentModelSummaryRow): string | undefined 
   return row?.primary?.startsWith('openai/') || row?.primary?.startsWith('anthropic/')
     ? 'subscription'
     : row?.health;
-}
-
-/** Distinguish bare subscription references from the same model routed through the paid proxy. */
-function modelLabel(ref: string): string {
-  if (ref.startsWith('openai/')) return `${ref.slice('openai/'.length)} · ChatGPT`;
-  if (ref.startsWith('anthropic/')) return `${ref.slice('anthropic/'.length)} · Claude`;
-  return ref.replace(/^rev4a\//, '');
 }
 
 export function AgentModelSummary({ row }: { row?: AgentModelSummaryRow }) {

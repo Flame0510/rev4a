@@ -26,10 +26,11 @@ import { validatePortInput, type PortBindings } from '@/lib/agent-ports';
 import { agentPortsLabel, requestAgentLifecycle } from '@/lib/agent-start';
 import { needsModelSetup } from '@/lib/agent-model-setup';
 import {
-  matchesSearch, needsAttention, parseAgentFilter, parseAgentSort, sortAgents,
+  emptyListMessage, matchesSearch, needsAttention, parseAgentFilter, parseAgentSort, sortAgents,
   type AgentFilter, type AgentSort,
 } from '@/lib/agent-list-order';
 import { AGENT_PANEL_TABS, agentPanelUrl, hasLegacyModelLink, parseAgentPanelTab, visitAgentPanelTab, type AgentPanelTab } from '@/lib/agent-panel-tabs';
+import { modelLabel } from '@/lib/model-label';
 import type { AgentListPrefs } from '@/lib/rev4a-settings';
 import { GATEWAY_POLL_STUCK_MS, skipGatewayTick } from '@/lib/gateway-state';
 import {
@@ -811,7 +812,8 @@ export default function AgentsPageClient() {
       if (filter === 'running' && agent.state !== 'running') return false;
       if (filter === 'stopped' && agent.state === 'running') return false;
       if (filter === 'attention' && !attentionAgents.has(agent.agentId)) return false;
-      return matchesSearch(agent, query, mdSummary[agent.agentId]?.primary);
+      const primary = mdSummary[agent.agentId]?.primary;
+      return matchesSearch(agent, query, primary, primary ? modelLabel(primary) : undefined);
     });
     return sortAgents(visible, sort, pinnedIds);
   }, [agents, attentionAgents, filter, mdSummary, pinnedIds, query, sort]);
@@ -1082,20 +1084,23 @@ export default function AgentsPageClient() {
     );
   }
 
-  const listRows = pinned.length || others.length ? [
+  const listRows = [
     ...(pinned.length ? [
       <ListItemSeparator key="group:pinned" label="Pinned" />,
       ...pinned.map((agent) => renderAgentRow(agent, true)),
       ...(others.length ? [<ListItemSeparator key="group:all" label="All agents" />] : []),
     ] : []),
     ...others.map((agent) => renderAgentRow(agent, false)),
-  ] : (
-    <div className="agents-list-empty">
-      {query.trim() && filterCounts[filter] > 0 ? `No agents match "${query.trim()}"`
-        : filter === 'attention' && agents.length > 0
-          ? (attentionChecked.model && attentionChecked.devices && attentionChecked.gateway
-            ? 'No agents need attention' : 'Still checking which agents need attention…')
-        : 'No agents found'}
+  ];
+  const listStatus = (
+    <div className="agents-list-empty" role="status" aria-live="polite">
+      {listRows.length === 0 && emptyListMessage({
+        query,
+        filter,
+        counts: filterCounts,
+        agentsTotal: agents.length,
+        attentionChecked: attentionChecked.model && attentionChecked.devices && attentionChecked.gateway,
+      })}
     </div>
   );
 
@@ -1191,6 +1196,7 @@ export default function AgentsPageClient() {
           <ImageDownloadBanner onImageReady={handleImageReady} />
           {providersConfigured === false && <NoProviderBanner />}
           {tokenSection}
+          {listStatus}
           {listRows}
         </div>
       </div>
@@ -1217,6 +1223,7 @@ export default function AgentsPageClient() {
       {tokenSection}
       <div style={{ flex: 1, display: 'flex', minHeight: 0 }}>
         <div style={{ width: 340, minWidth: 300, flexShrink: 0, borderRight: '1px solid var(--border)', overflow: 'auto' }}>
+          {listStatus}
           {listRows}
         </div>
         <div ref={detailScrollRef} className="agent-detail-scroll">
@@ -2417,6 +2424,11 @@ function BackupSection({ active, agentName, agentId, agentBusy, onStarted, onCha
         )}
         {backups.length > 0 && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+            <div style={{ fontSize: 11, color: 'var(--text-dim)' }}>
+              Restore puts an archive&apos;s data back on this agent&apos;s current OpenClaw version.
+              Compatible older archives migrate on start. Archives from newer OpenClaw versions are refused.
+              To return to an older version, use Roll back under OpenClaw Version.
+            </div>
             {backups.map((b) => (
               // Wraps instead of crushing the name: the name asks for a 220px basis and
               // grows; when the row can no longer fit size, date and the buttons beside
@@ -2486,7 +2498,7 @@ function BackupSection({ active, agentName, agentId, agentBusy, onStarted, onCha
         onClose={() => setRestoreConfirm(null)}
         onConfirm={executeRestore}
         title="Restore Backup"
-        message={`Restore from ${restoreConfirm || ''}?\n\nThe agent container will be stopped, restored, and restarted.`}
+        message={`Restore from ${restoreConfirm || ''}?\n\nThe agent container will be stopped, restored, and restarted. The agent stays on its current OpenClaw version.`}
         confirmLabel="Restore"
         cancelLabel="Cancel"
         tone="warning"

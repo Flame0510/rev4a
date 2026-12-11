@@ -360,6 +360,12 @@ An optional file in the root of the Rev4a data directory, next to `.env`, for ex
 
 An optional file in the root of the Rev4a data directory, next to `.env`: `{ "timezone": "Europe/Rome", "agentList": { "sort": "name", "pinned": ["agent_1234abcd"] } }`. `agentList` holds the Agents page sort mode (`name` or `status`) and the pinned agents (AGENT_ID values, at most 500); a missing or invalid key reads as name order with no pins, and each write keeps every other key. The time zone is read by every dashboard page; with no file (or no valid zone in it) the zone comes from `REV4A_TIMEZONE` when that holds a valid zone, and otherwise it is the server's own zone (saved, then `REV4A_TIMEZONE`, then the server zone). A missing, unreadable or invalid file never raises. Written through a temp file and a rename (`lib/rev4a-settings.ts`). The first read imports the zone from the old `/data/rev4a/settings.json` (where the removed Tools page kept it) when the new file does not exist yet and the old one holds a valid zone; the old file is never changed.
 
+A successful pin request drops pins whose IDs are absent from the fresh Docker container list,
+except an agent with a Recreate, Edit, Update, Restore or other lifecycle operation running: it has
+no container for a moment and keeps its pin.
+Any cleanup is saved atomically with the pin, and Rev4a logs the number of entries dropped.
+The file format stays compatible with earlier releases.
+
 ## Useful Queries
 
 ```sql
