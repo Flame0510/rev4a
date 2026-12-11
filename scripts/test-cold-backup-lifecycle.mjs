@@ -728,9 +728,16 @@ await test('J: deleting the agent also deletes its restart record', async () => 
       'next/server': { NextResponse: Response }, '@/lib/rev4a-auth': { requireAuthJWT: async () => null },
       '@/lib/container': { isValidAgentId: () => true, resolveAgentedContainer: () => agentName },
       '@/lib/agent-busy': { agentBusyReason: async () => null },
+      '@/lib/agent-operation': { runAgentOperation: async (_id, operation) => operation() },
       '@/lib/agent-read-cache': { invalidateAgentReads() {} },
+      '@/lib/rev4a-settings': { forgetAgentPin() {} },
       '@/lib/credentials/assignments': { deleteAssignmentsForAgent: () => 0 },
-      'child_process': { execSync() {} }, '@/lib/cold-backup': h.backup,
+      child_process: { execFile: (_command, args, _options, callback) => {
+        // The route removes through the async Docker CLI; map it onto the socket stub's paths.
+        const url = args[0] === 'rm' ? `/containers/${args[2]}?force=true` : `/volumes/${args[1] === 'rm' ? args[2] : args[1]}`;
+        Promise.resolve().then(() => (async () => {})('DELETE', url)).then(() => callback(null, '', ''), error => callback(error, '', ''));
+        return { killed: false };
+      } }, '@/lib/cold-backup': h.backup,
       '@/lib/caddy': { removeAgentDomainPublicPorts: async () => {} },
       '@/lib/backups-volume': { deleteAgentBackups: async () => [] },
     })[name] ?? {},

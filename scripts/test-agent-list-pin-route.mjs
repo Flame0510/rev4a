@@ -34,7 +34,7 @@ function fixture(t, listContainers, { busy = new Set() } = {}) {
   function load(script, dependencies) {
     const exports = {};
     script.runInNewContext({
-      exports, globalThis: globals, console: { info, warn: console.warn },
+      exports, globalThis: globals, AbortSignal, console: { info, warn: console.warn },
       process: { pid: process.pid, env: {} }, setTimeout, clearTimeout,
       require(name) {
         assert.ok(Object.hasOwn(dependencies, name), `Unexpected dependency: ${name}`);
@@ -80,18 +80,27 @@ function fixture(t, listContainers, { busy = new Set() } = {}) {
     })),
     deleted: () => globals.__rev4aDeletedAgentIds,
     async deleteAgent(agentId, { failRemoval = false } = {}) {
-      const removal = 'docker rm -f "test-container"';
-      const execSync = mock.fn(command => {
-        if (command === removal) {
+      const removal = '/containers/test-container?force=true';
+      const dockerFetch = mock.fn(async (_method, url) => {
+        if (url === removal) {
           assert.equal(globals.__rev4aDeletedAgentIds?.has(agentId), true, 'mark before removal');
-          if (failRemoval) throw Object.assign(new Error('spawnSync docker ETIMEDOUT'), { code: 'ETIMEDOUT' });
+          if (failRemoval) throw new Error('Docker request timed out');
         }
       });
       const { DELETE } = load(deleteScript, {
         ...sharedDependencies,
-        fs, path, 'better-sqlite3': {}, child_process: { execSync },
+        fs, path, 'better-sqlite3': {}, child_process: { execFile: (_command, args, _options, callback) => {
+        // The route removes through the async Docker CLI; map it onto the socket stub's paths.
+        const url = args[0] === 'rm' ? `/containers/${args[2]}?force=true` : `/volumes/${args[1] === 'rm' ? args[2] : args[1]}`;
+        Promise.resolve().then(() => (dockerFetch)('DELETE', url)).then(() => callback(null, '', ''), error => callback(error, '', ''));
+        return { killed: false };
+      } },
         '@/lib/container': { isValidAgentId: settings.isValidAgentListId, resolveAgentedContainer: () => 'test-container' },
         '@/lib/agent-busy': { agentBusyReason: async () => null },
+        '@/lib/agent-operation': {
+          AgentOperationBusyError: class extends Error {},
+          runAgentOperation: async (_id, operation) => operation(),
+        },
         '@/lib/agent-edit': {},
         '@/lib/agent-read-cache': { invalidateAgentReads() {} },
         '@/lib/cold-backup': { removeColdBackupRestart() {} },
@@ -102,7 +111,9 @@ function fixture(t, listContainers, { busy = new Set() } = {}) {
       const response = await DELETE(new Request(`http://localhost/api/agents/${agentId}`, { method: 'DELETE' }), {
         params: Promise.resolve({ id: agentId }),
       });
-      assert.equal(execSync.mock.calls[0]?.arguments[0], removal);
+      const [method, url] = dockerFetch.mock.calls[0]?.arguments ?? [];
+      assert.equal(method, 'DELETE');
+      assert.equal(url, removal);
       return response;
     },
   };

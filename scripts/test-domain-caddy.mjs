@@ -997,16 +997,23 @@ test('DELETE bounds both preference cleanup and route removal and continues on f
     let finishSync;
     const pending = new Promise(resolve => { finishSync = resolve; });
     const route = loadRoute('app/api/agents/[id]/route.ts', {
+      AbortSignal,
       process: { env: outcome === 'off' ? {} : env },
       console: { warn: message => { warnings.push(message); effects.push('warn'); } },
       setTimeout: (fn, ms) => { timers.set(ms, fn); return ms; },
       clearTimeout: ms => { timers.delete(ms); },
     }, {
       'next/server': { NextResponse: Response },
-      'child_process': { execSync: command => effects.push(command.startsWith('docker rm') ? 'remove' : 'volume') },
+      child_process: { execFile: (_command, args, _options, callback) => {
+        // The route removes through the async Docker CLI; map it onto the socket stub's paths.
+        const url = args[0] === 'rm' ? `/containers/${args[2]}?force=true` : `/volumes/${args[1] === 'rm' ? args[2] : args[1]}`;
+        Promise.resolve().then(() => (async (_method, url) => effects.push(url.startsWith('/containers/') ? 'remove' : 'volume'))('DELETE', url)).then(() => callback(null, '', ''), error => callback(error, '', ''));
+        return { killed: false };
+      } },
       fs: {}, path: {}, 'better-sqlite3': {},
       '@/lib/container': { isValidAgentId: () => true, resolveAgentedContainer: () => 'fixture' },
       '@/lib/agent-busy': { agentBusyReason: async () => null },
+      '@/lib/agent-operation': { runAgentOperation: async (_id, operation) => operation() },
       '@/lib/agent-edit': {},
       '@/lib/rev4a-paths': { REV4A_DATA: dataDir },
       '@/lib/caddy': { removeAgentDomainPublicPorts: async options => {
