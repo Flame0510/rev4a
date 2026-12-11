@@ -4,6 +4,7 @@
  * Costs section of the agent detail panel: what this agent spent, as its own OpenClaw
  * priced it (GET /api/costs/agent, from costs.db). The Costs page has the whole fleet.
  */
+import { useVisiblePolling } from '@/lib/hooks/useVisiblePolling';
 import Link from 'next/link';
 import { useEffect, useRef, useState } from 'react';
 import { apiFetch } from '@/lib/apiFetch';
@@ -48,30 +49,27 @@ export default function CostSection({ active, container }: { active: boolean; co
     setError('');
   }, [container]);
 
+  const load = async () => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    try {
+      const res = await apiFetch(`/api/costs/agent?container=${encodeURIComponent(container)}`, { signal: controller.signal });
+      const body = await res.json();
+      if (controller.signal.aborted) return;
+      if (!res.ok) throw new Error(body?.error || `Error ${res.status}`);
+      setData(body as AgentCosts);
+      setError('');
+    } catch (e: any) {
+      if (!controller.signal.aborted && e?.name !== 'AbortError') setError(e?.message || 'Could not load the costs');
+    }
+  };
+
+  const refresh = useVisiblePolling(load, 60_000, { enabled: active, immediate: false });
   useEffect(() => {
-    if (!active) return;
-    const load = async () => {
-      abortRef.current?.abort();
-      const controller = new AbortController();
-      abortRef.current = controller;
-      try {
-        const res = await apiFetch(`/api/costs/agent?container=${encodeURIComponent(container)}`, { signal: controller.signal });
-        const body = await res.json();
-        if (controller.signal.aborted) return;
-        if (!res.ok) throw new Error(body?.error || `Error ${res.status}`);
-        setData(body as AgentCosts);
-        setError('');
-      } catch (e: any) {
-        if (!controller.signal.aborted && e?.name !== 'AbortError') setError(e?.message || 'Could not load the costs');
-      }
-    };
-    void load();
-    const timer = setInterval(load, 60_000);
-    return () => {
-      clearInterval(timer);
-      abortRef.current?.abort();
-    };
-  }, [active, container]);
+    refresh();
+    return () => abortRef.current?.abort();
+  }, [active, container, refresh]);
 
   if (error) return <div style={{ padding: '12px 14px', fontSize: 12, color: 'var(--red)' }}>{error}</div>;
   if (!data) return <div style={{ padding: '12px 14px', fontSize: 12, color: '#888' }}>Loading…</div>;

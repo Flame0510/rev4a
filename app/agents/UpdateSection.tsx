@@ -194,8 +194,69 @@ export default function UpdateSection({
   const failedId = update && showsRedFailure(update) ? update.id : null;
   useEffect(() => {
     if (!visible || followingJob || failedId === null) return;
-    const timers = [8_000, 25_000, 60_000].map((ms) => setTimeout(() => { void load(); }, ms));
-    return () => timers.forEach(clearTimeout);
+    const startedAt = Date.now();
+    let remaining = [8_000, 25_000, 60_000].map((ms) => startedAt + ms);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let stopped = false;
+    let inFlight = false;
+    let readSeq = 0;
+    let refreshOnSettle = false;
+
+    function cancelTimer() {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+
+    function schedule() {
+      cancelTimer();
+      if (stopped || document.hidden || !remaining.length) return;
+      timer = setTimeout(() => {
+        timer = undefined;
+        void read(true);
+      }, Math.max(0, remaining[0] - Date.now()));
+    }
+
+    async function read(deadline = false) {
+      if (stopped || document.hidden || !remaining.length) return;
+      // A tab return waits for the read in flight; a deadline replaces it (`load` aborts it).
+      if (inFlight && !deadline) {
+        refreshOnSettle = true;
+        if (timer === undefined) schedule();
+        return;
+      }
+      // A visibility refresh before the next deadline leaves that scheduled check intact.
+      const now = Date.now();
+      remaining = remaining.filter((due) => due > now);
+      // Arm the next deadline before waiting, so a read that never answers cannot hold it back.
+      schedule();
+      // This read also answers a tab return that was waiting on the one it replaces.
+      refreshOnSettle = false;
+      inFlight = true;
+      const seq = ++readSeq;
+      await load();
+      if (seq !== readSeq) return;
+      inFlight = false;
+      if (refreshOnSettle) {
+        refreshOnSettle = false;
+        void read();
+      } else if (timer === undefined) {
+        schedule();
+      }
+    }
+
+    function onVisibilityChange() {
+      cancelTimer();
+      if (document.hidden) refreshOnSettle = false;
+      else void read();
+    }
+
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    schedule();
+    return () => {
+      stopped = true;
+      cancelTimer();
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
   }, [failedId, followingJob, load, visible]);
 
   const run = async (action: Action) => {

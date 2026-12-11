@@ -1,6 +1,7 @@
 'use client';
 // Composes EventBus, FilterStrategy, and local state into one dashboard hook
 
+import { useVisiblePolling } from '@/lib/hooks/useVisiblePolling';
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { useRouter, useSearchParams, usePathname } from 'next/navigation';
 import type { Session, SessionEvent, Costs, FilterConfig, Period, AgentOption } from '../types';
@@ -185,29 +186,26 @@ export function useDashboard({ initialCosts, defaultPeriod: wantedDefault, remem
   // The agents: containers (docker name) with their display name. Filters work on the container.
   const [knownAgents, setKnownAgents] = useState<Array<{ container: string; label: string; running: boolean }>>([]);
   const [agentsLoaded, setAgentsLoaded] = useState(false);
-  useEffect(() => {
+  const agentsAbortRef = useRef<AbortController | null>(null);
+  useVisiblePolling(() => {
+    agentsAbortRef.current?.abort();
     const controller = new AbortController();
-    const load = () =>
-      apiFetch('/api/agents', { signal: controller.signal })
-        .then((r) => r.json())
-        .then((agents: Array<{ agentId: string; displayName?: string; name: string; state?: string }>) => {
-          if (Array.isArray(agents)) {
-            setKnownAgents(
-              agents
-                .filter((a) => a.name)
-                .map((a) => ({ container: a.name, label: a.displayName || a.name, running: a.state === 'running' })),
-            );
-            setAgentsLoaded(true);
-          }
-        })
-        .catch(() => {});
-    load();
-    const t = setInterval(load, 30_000);
-    return () => {
-      controller.abort();
-      clearInterval(t);
-    };
-  }, []);
+    agentsAbortRef.current = controller;
+    return apiFetch('/api/agents', { signal: controller.signal })
+      .then((r) => r.json())
+      .then((agents: Array<{ agentId: string; displayName?: string; name: string; state?: string }>) => {
+        if (!controller.signal.aborted && Array.isArray(agents)) {
+          setKnownAgents(
+            agents
+              .filter((a) => a.name)
+              .map((a) => ({ container: a.name, label: a.displayName || a.name, running: a.state === 'running' })),
+          );
+          setAgentsLoaded(true);
+        }
+      })
+      .catch(() => {});
+  }, 30_000);
+  useEffect(() => () => agentsAbortRef.current?.abort(), []);
 
   // The remembered period (Lineage only), read once on mount; a `?period=` in the URL wins over it.
   useEffect(() => {
@@ -223,28 +221,28 @@ export function useDashboard({ initialCosts, defaultPeriod: wantedDefault, remem
 
   // A period longer than the stream's 7 days is read from the API (and re-read, since the stream does not carry it).
   const { period } = state.filter;
+  const historyEnabled = period === 'all' || period === '30d';
+  const historyAbortRef = useRef<AbortController | null>(null);
+  const refreshHistory = useVisiblePolling(() => {
+    historyAbortRef.current?.abort();
+    const controller = new AbortController();
+    historyAbortRef.current = controller;
+    const since = period === 'all' ? 0 : Date.now() - PERIOD_MS[period];
+    return apiFetch(`/api/sessions?since=${since}`, { signal: controller.signal })
+      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
+      .then((raw: unknown) => {
+        if (!controller.signal.aborted) dispatch({ type: 'SET_HISTORY', sessions: sessionsFromResponse(raw) });
+      })
+      .catch(() => {});
+  }, 30_000, { enabled: historyEnabled, immediate: false });
   useEffect(() => {
-    if (period !== 'all' && period !== '30d') {
+    if (!historyEnabled) {
       dispatch({ type: 'SET_HISTORY', sessions: [] });
       return;
     }
-    let controller = new AbortController();
-    const load = () => {
-      controller.abort();
-      controller = new AbortController();
-      const since = period === 'all' ? 0 : Date.now() - PERIOD_MS[period];
-      apiFetch(`/api/sessions?since=${since}`, { signal: controller.signal })
-        .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
-        .then((raw: unknown) => dispatch({ type: 'SET_HISTORY', sessions: sessionsFromResponse(raw) }))
-        .catch(() => {});
-    };
-    load();
-    const t = setInterval(load, 30_000);
-    return () => {
-      controller.abort();
-      clearInterval(t);
-    };
-  }, [period]);
+    refreshHistory();
+    return () => historyAbortRef.current?.abort();
+  }, [historyEnabled, period, refreshHistory]);
 
   // A clock for the short periods: sessions leave the window even when no data arrives.
   const [now, setNow] = useState(() => Date.now());

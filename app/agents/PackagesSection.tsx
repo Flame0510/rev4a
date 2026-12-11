@@ -6,6 +6,7 @@
  * Read-only. Everything shown comes from files inside the container, so it is rendered as
  * plain text only.
  */
+import { useVisiblePolling } from '@/lib/hooks/useVisiblePolling';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { apiFetch } from '@/lib/apiFetch';
 import { splitFailed, type PackageEntry, type PackagesState, type PackagesStatus } from '@/lib/agent-packages';
@@ -76,17 +77,11 @@ export default function PackagesSection({ active, agentId }: { active: boolean; 
     }
   }, [agentId]);
 
+  const refresh = useVisiblePolling(load, polling, { enabled: active, immediate: false });
   useEffect(() => {
-    if (!active) return;
-    void load();
+    refresh();
     return () => abortRef.current?.abort();
-  }, [active, load]);
-
-  useEffect(() => {
-    if (!active) return;
-    const timer = setInterval(() => { void load(); }, polling);
-    return () => clearInterval(timer);
-  }, [active, load, polling]);
+  }, [active, agentId, refresh]);
 
   if (error && !data) return <div style={{ padding: '12px 14px', fontSize: 12, color: 'var(--red)' }}>{error}</div>;
   if (!data) return note('Loading…');

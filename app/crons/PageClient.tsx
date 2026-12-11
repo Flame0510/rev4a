@@ -6,6 +6,7 @@ import { Button, Pill, Switch } from '../components/ui';
 import { CronJobsSkeleton, CronRunsSkeleton } from '../components/Skeleton';
 import { apiFetch } from '@/lib/apiFetch';
 import { useRev4aTimezone } from '@/lib/hooks/useRev4aTimezone';
+import { useVisiblePolling } from '@/lib/hooks/useVisiblePolling';
 import { formatDateTimeInTimezone } from '@/lib/timezone';
 import Link from 'next/link';
 import { OpenControlUiButton, useControlUiPublicUrl } from '../agents/BrowserAccessSection';
@@ -285,26 +286,15 @@ export default function CronsPage() {
     return () => { cancelled = true; controller.abort(); };
   }, [selectedJob?.id, selectedJob?.containerName]);
 
-  useEffect(() => {
+  const listAbortRef = useRef<AbortController | null>(null);
+  // Keep a full gap between reads because a cron list can be slow on multi-agent hosts.
+  useVisiblePolling(() => {
+    listAbortRef.current?.abort();
     const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout> | undefined;
-
-    // Chained setTimeout rather than setInterval, deliberately.
-    //
-    // GET /api/crons reads agents concurrently with a limit on active commands.
-    // A cold list can still take longer than the poll delay when agents are slow.
-    //
-    // Scheduling the next run only once the current one has settled turns the
-    // delay into a gap between polls instead of a deadline, so the loop can
-    // never outrun the endpoint no matter how slow it gets.
-    const poll = async () => {
-      await load(controller.signal);
-      if (!controller.signal.aborted) timer = setTimeout(poll, 15_000);
-    };
-    void poll();
-
-    return () => { controller.abort(); if (timer) clearTimeout(timer); };
-  }, []);
+    listAbortRef.current = controller;
+    return load(controller.signal);
+  }, 15_000, { gapAfterSettle: true });
+  useEffect(() => () => listAbortRef.current?.abort(), []);
 
   return (
     <div className="crons-page">

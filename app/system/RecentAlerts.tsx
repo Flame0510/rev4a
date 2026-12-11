@@ -1,5 +1,6 @@
 'use client';
 
+import { useVisiblePolling } from '@/lib/hooks/useVisiblePolling';
 import { useEffect, useRef, useState } from 'react';
 import { apiFetch } from '@/lib/apiFetch';
 import { Pill, Surface } from '../components/ui';
@@ -24,33 +25,25 @@ export function RecentAlerts({ timeZone }: { timeZone: string }) {
   const [alerts, setAlerts] = useState<Alert[] | null>(null);
   const [error, setError] = useState('');
   const abortRef = useRef<AbortController | null>(null);
+  const load = async () => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    try {
+      const res = await apiFetch(`/api/metrics/alerts?limit=${LIMIT}`, { signal: controller.signal });
+      const body = await res.json();
+      if (controller.signal.aborted) return;
+      if (!res.ok) throw new Error(body?.error || `Error ${res.status}`);
+      setAlerts(body.alerts as Alert[]);
+      setError('');
+    } catch (e: any) {
+      if (e?.name !== 'AbortError') setError(e?.message || 'Could not load the alerts');
+    }
+  };
 
-  const loadRef = useRef<() => void>(() => {});
-  const snooze = useSnooze(() => loadRef.current());
-
-  useEffect(() => {
-    const load = async () => {
-      abortRef.current?.abort();
-      const controller = new AbortController();
-      abortRef.current = controller;
-      try {
-        const res = await apiFetch(`/api/metrics/alerts?limit=${LIMIT}`, { signal: controller.signal });
-        const body = await res.json();
-        if (!res.ok) throw new Error(body?.error || `Error ${res.status}`);
-        setAlerts(body.alerts as Alert[]);
-        setError('');
-      } catch (e: any) {
-        if (e?.name !== 'AbortError') setError(e?.message || 'Could not load the alerts');
-      }
-    };
-    loadRef.current = load;
-    load();
-    const timer = setInterval(load, POLL_MS);
-    return () => {
-      clearInterval(timer);
-      abortRef.current?.abort();
-    };
-  }, []);
+  const snooze = useSnooze(() => { void load(); });
+  useVisiblePolling(load, POLL_MS);
+  useEffect(() => () => abortRef.current?.abort(), []);
 
   const format = new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone });
 

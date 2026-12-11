@@ -7,7 +7,7 @@ import { SkeletonLines } from '../components/Skeleton';
 import { Accordion, Button, AgentCard, AgentStartDialog, Badge, ConfirmModal, FilterBar, Input, ListItemSeparator, Pill, Select, Surface, Tabs, type AgentStartPrompt, type Tone } from '../components/ui';
 import { showToast } from '../components/ui/Toast';
 import PasswordInput from '../components/PasswordInput';
-import ImageDownloadBanner from './ImageDownloadBanner';
+import ImageDownloadBanner, { useImageReady } from './ImageDownloadBanner';
 import ChannelManager from './ChannelManager';
 import ModelSection from './ModelSection';
 import ModelSetupModal from './ModelSetupModal';
@@ -33,6 +33,7 @@ import { AGENT_PANEL_TABS, agentPanelUrl, hasLegacyModelLink, parseAgentPanelTab
 import { modelLabel } from '@/lib/model-label';
 import type { AgentListPrefs } from '@/lib/rev4a-settings';
 import { GATEWAY_POLL_STUCK_MS, skipGatewayTick } from '@/lib/gateway-state';
+import { useVisiblePolling } from '@/lib/hooks/useVisiblePolling';
 import {
   InfoIcon, BracesIcon, KeyIcon, TrashIcon, TerminalIcon,
   LinkIcon, ArchiveIcon, RotateIcon, PackageIcon,
@@ -358,7 +359,7 @@ export default function AgentsPageClient() {
   const gwFailures = useRef(0);
   /** When the Gateway request in flight started (null: none): interval ticks skip instead of aborting it. */
   const gwInFlight = useRef<number | null>(null);
-  const [imageReady, setImageReady] = useState(true);
+  const imageReady = useImageReady();
   // Unknown status keeps the banner hidden while the agent list loads independently.
   const [providersConfigured, setProvidersConfigured] = useState<boolean | null>(null);
   const [tokenOpen, setTokenOpen] = useState(false);
@@ -371,19 +372,36 @@ export default function AgentsPageClient() {
   const lifecycleAbortRef = useRef<AbortController | null>(null);
   const listAbortRef = useRef<AbortController | null>(null);
   const listLoads = useRef(0);
+  const chSummaryAbortRef = useRef<AbortController | null>(null);
   const mdSummaryAbortRef = useRef<AbortController | null>(null);
+  const dvSummaryAbortRef = useRef<AbortController | null>(null);
+  const bkSummaryAbortRef = useRef<AbortController | null>(null);
   const [startPrompt, setStartPrompt] = useState<AgentStartPrompt | null>(null);
   const [lifecycleError, setLifecycleError] = useState('');
+  const abortSummaries = useCallback(() => {
+    chSummaryAbortRef.current?.abort();
+    mdSummaryAbortRef.current?.abort();
+    dvSummaryAbortRef.current?.abort();
+    bkSummaryAbortRef.current?.abort();
+  }, []);
   useEffect(() => () => {
     lifecycleAbortRef.current?.abort();
     listAbortRef.current?.abort();
-    mdSummaryAbortRef.current?.abort();
-  }, []);
+    abortSummaries();
+  }, [abortSummaries]);
   const skipNextPoll = useRef(false);
-  /** Guards the un-awaited channel-summary fetch against out-of-order responses. */
-  const chSummarySeq = useRef(0);
-  const dvSummarySeq = useRef(0);
-  const bkSummarySeq = useRef(0);
+
+  const refreshChannelSummary = useCallback(async () => {
+    chSummaryAbortRef.current?.abort();
+    const controller = new AbortController();
+    chSummaryAbortRef.current = controller;
+    try {
+      const res = await fetch('/api/agents/channels-summary', { signal: controller.signal });
+      if (!res.ok) return;
+      const payload = await res.json();
+      if (!controller.signal.aborted) setChSummary(payload);
+    } catch { /* badges are optional */ }
+  }, []);
 
   /**
    * Refresh the per-agent model rows that feed the card chips.
@@ -415,14 +433,17 @@ export default function AgentsPageClient() {
 
   /**
    * Refresh the "browser waiting" badges. Shared by the poll and by an approve,
-   * reject or revoke in the detail panel, and sequence-guarded against stale reads.
+   * reject or revoke in the detail panel. Cancel superseded reads.
    */
   const refreshDeviceSummary = useCallback(async () => {
-    const seq = ++dvSummarySeq.current;
+    dvSummaryAbortRef.current?.abort();
+    const controller = new AbortController();
+    dvSummaryAbortRef.current = controller;
     try {
-      const res = await fetch('/api/agents/devices-summary');
-      if (!res.ok || seq !== dvSummarySeq.current) return;
+      const res = await fetch('/api/agents/devices-summary', { signal: controller.signal });
+      if (!res.ok) return;
       const payload = await res.json();
+      if (controller.signal.aborted) return;
       // A row whose read failed carries `error: true` and no count: keep the previous
       // value instead of writing zero, which would hide a request that is really waiting.
       setDvSummary((prev) => {
@@ -442,14 +463,17 @@ export default function AgentsPageClient() {
 
   /**
    * Refresh the activity chips (`BACKUP nn%`, `RESTORING`, `RECREATING`, `EDITING`, `UPDATING`)
-   * from `/api/agents/activity-summary`. Sequence-guarded like the other summaries.
+   * from `/api/agents/activity-summary`. Cancel superseded reads.
    */
   const refreshBackupSummary = useCallback(async () => {
-    const seq = ++bkSummarySeq.current;
+    bkSummaryAbortRef.current?.abort();
+    const controller = new AbortController();
+    bkSummaryAbortRef.current = controller;
     try {
-      const res = await fetch('/api/agents/activity-summary');
-      if (!res.ok || seq !== bkSummarySeq.current) return;
+      const res = await fetch('/api/agents/activity-summary', { signal: controller.signal });
+      if (!res.ok) return;
       const payload = await res.json();
+      if (controller.signal.aborted) return;
       const byId: Record<string, AgentActivity> = {};
       for (const row of payload.agents ?? []) byId[row.agentId] = row;
       setBkSummary(byId);
@@ -589,6 +613,7 @@ export default function AgentsPageClient() {
       const res = await fetch('/api/agents/gateway', { signal: controller.signal });
       if (!res.ok) throw new Error(`Error ${res.status}`);
       const data = await res.json();
+      if (controller.signal.aborted) return;
       if (!data || typeof data.agents !== 'object' || !data.agents) throw new Error('Invalid response');
       gwFailures.current = 0;
       setGwSummary(data.agents);
@@ -610,11 +635,8 @@ export default function AgentsPageClient() {
 
   const anyGatewayStarting = Object.values(gwSummary).some((g) => g.state === 'starting');
   const gwFast = anyGatewayStarting || gwBoostUntil > 0;
-  useEffect(() => {
-    void refreshGateway();
-    const i = setInterval(() => { void refreshGateway(true); }, gwFast ? 3000 : 30000);
-    return () => clearInterval(i);
-  }, [gwFast, refreshGateway]);
+  // The gateway reader owns its in-flight deadline so a stuck probe can be replaced.
+  useVisiblePolling(() => { void refreshGateway(true); }, gwFast ? 3000 : 30000);
   useEffect(() => () => gwAbortRef.current?.abort(), []);
   useEffect(() => {
     if (gwBoostUntil === 0) return;
@@ -636,54 +658,42 @@ export default function AgentsPageClient() {
       setAgents(data);
       setError('');
 
-      // Channel summary is deliberately not awaited: it only decorates rows with
-      // a TG badge, and awaiting it here held the whole page behind a second
-      // round trip — the agent list was ready in ~0.25s but stayed hidden for
-      // ~1.15s. It now lands on its own and the badges appear when it does.
-      //
-      // Sequence-guarded: load() also runs on a 15s poll, so several of these can
-      // be in flight at once. Without the check, a slow earlier response landing
-      // after a faster later one would overwrite fresh badges with stale ones.
-      const seq = ++chSummarySeq.current;
-      void (async () => {
-        try {
-          const chRes = await fetch('/api/agents/channels-summary');
-          if (!chRes.ok || seq !== chSummarySeq.current) return;
-          setChSummary(await chRes.json());
-        } catch { /* badges are optional */ }
-      })();
-
-      // Same treatment for the model summary: it decorates rows, so it must not
-      // hold the list, and a slow earlier response must not overwrite a newer one.
+      // Optional badges refresh independently of the list and of one another.
+      setLoading(false);
+      if (document.hidden) return;
+      // Like a tick: the 15 s list poll must not abort a slow Gateway request that is still young.
+      void refreshGateway(true);
+      void refreshChannelSummary();
       void refreshModelSummary();
       void refreshDeviceSummary();
       void refreshBackupSummary();
-      // Like a tick: the 15 s list poll must not abort a slow Gateway request that is still young.
-      void refreshGateway(true);
     } catch (e: any) {
       if (controller.signal.aborted || e?.name === 'AbortError') return;
       setError(e.message || 'Loading error');
     } finally {
       if (!controller.signal.aborted) setLoading(false);
     }
-  }, [refreshGateway, refreshModelSummary]);
+  }, [refreshBackupSummary, refreshChannelSummary, refreshDeviceSummary, refreshGateway, refreshModelSummary]);
 
   useEffect(() => {
-    load();
-    const i = setInterval(() => {
-      if (skipNextPoll.current) { skipNextPoll.current = false; return; }
-      load();
-    }, 15000);
-    return () => clearInterval(i);
-  }, [load]);
-
-  // Check if agent base image exists (needed for creating agents)
-  useEffect(() => {
-    fetch('/api/agents/image-status')
-      .then((r) => r.json())
-      .then((d: { exists: boolean }) => setImageReady(d.exists))
-      .catch(() => setImageReady(false));
-  }, []);
+    const onVisibilityChange = () => {
+      if (!document.hidden) return;
+      skipNextPoll.current = false;
+      listAbortRef.current?.abort();
+      abortSummaries();
+      gwAbortRef.current?.abort();
+      gwInFlight.current = null;
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
+  }, [abortSummaries]);
+  useVisiblePolling(() => {
+    if (skipNextPoll.current) {
+      skipNextPoll.current = false;
+      return;
+    }
+    return load();
+  }, 15_000);
 
   // Check if any upstream provider is configured in the Gateway.
   useEffect(() => {
@@ -723,10 +733,6 @@ export default function AgentsPageClient() {
     const t = setTimeout(() => setTokenStatus(null), 4000);
     return () => clearTimeout(t);
   }, [tokenStatus]);
-
-  const handleImageReady = useCallback(() => {
-    setImageReady(true);
-  }, []);
 
   const handleLifecycle = useCallback(async (agent: Agent) => {
     if (lifecycleBusyRef.current || startPrompt) return;
@@ -988,7 +994,7 @@ export default function AgentsPageClient() {
       tab={panelTab}
       onTabChange={changePanelTab}
       notices={isMobile && <>
-        <ImageDownloadBanner onImageReady={handleImageReady} />
+        <ImageDownloadBanner />
         {providersConfigured === false && <NoProviderBanner />}
       </>}
       activity={bkSummary[selected.agentId]}
@@ -1193,7 +1199,7 @@ export default function AgentsPageClient() {
         {listControls}
         {/* One scrolling region: banners, the gateway token form, then the list. Header and filters stay put; the form scrolls away with the rest. */}
         <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', overscrollBehavior: 'contain', WebkitOverflowScrolling: 'touch', paddingBottom: FLOATING_CLEARANCE }} data-testid="agents-list-scroll">
-          <ImageDownloadBanner onImageReady={handleImageReady} />
+          <ImageDownloadBanner />
           {providersConfigured === false && <NoProviderBanner />}
           {tokenSection}
           {listStatus}
@@ -1218,7 +1224,7 @@ export default function AgentsPageClient() {
         </div>
       </div>
       {listControls}
-      <ImageDownloadBanner onImageReady={handleImageReady} />
+      <ImageDownloadBanner />
       {providersConfigured === false && <NoProviderBanner />}
       {tokenSection}
       <div style={{ flex: 1, display: 'flex', minHeight: 0 }}>
