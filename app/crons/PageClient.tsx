@@ -291,13 +291,8 @@ export default function CronsPage() {
 
     // Chained setTimeout rather than setInterval, deliberately.
     //
-    // GET /api/crons runs `openclaw cron list --json` inside every agent
-    // container. That command takes ~5s per agent and the route walks them in
-    // sequence, so the response time scales with the number of agents and is
-    // already well past 15s on a multi-agent host. setInterval fires on schedule
-    // whether or not the previous call has come back, so those requests pile up
-    // — and since the route blocks the server's event loop while it runs, the
-    // whole dashboard stops answering for as long as this page stays open.
+    // GET /api/crons reads agents concurrently with a limit on active commands.
+    // A cold list can still take longer than the poll delay when agents are slow.
     //
     // Scheduling the next run only once the current one has settled turns the
     // delay into a gap between polls instead of a deadline, so the loop can

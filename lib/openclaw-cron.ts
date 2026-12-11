@@ -1,5 +1,4 @@
-import { execFileSync } from 'child_process';
-import { dockerExecNoFail, buildExecArgs, clientTimeoutMs, isWrapperMissing, unwrappedContainers } from '@/lib/docker-exec';
+import { dockerExec, dockerExecNoFail } from '@/lib/docker-exec';
 import { listAgentContainersCached } from '@/lib/agent-containers';
 import { agentReadFailed, cachedAgentRead } from '@/lib/agent-read-cache';
 
@@ -7,42 +6,32 @@ import { gatewayCliArgv } from '@/lib/gateway-cli';
 import { describeAgent, CONTAINER_NAME_RE } from '@/lib/agent-names';
 import { isValidCronJobId } from '@/lib/cron-ids';
 
+const cronGatewayUrls = [
+  'http://127.0.0.1:3000',
+  'http://127.0.0.1:18789',
+];
+
+/** A history answer without an `entries` array. */
+const INVALID_ANSWER = 'Unexpected cron history response';
+
 /**
- * `docker exec` for the synchronous cron paths, with the command bounded INSIDE the
- * container (`timeout -k 5`): killing only the docker client at the host-side
- * deadline would leave the OpenClaw CLI running there. The gateway URL is not a secret.
- * An image without `timeout` is retried once without the wrapper.
+ * A short, fixed category for one failed attempt. The raw message is never logged: it carries the CLI's
+ * stderr and, for a bad answer, JSON.parse quotes the answer itself, so it can hold job output or secrets.
  */
-function dockerExecSync(containerName: string, gwUrl: string, argv: string[], timeoutMs: number): string {
-  const unwrapped = unwrappedContainers();
-  const run = (wrap: boolean) => {
-    const args = buildExecArgs({ container: containerName, argv, timeoutMs, wrap });
-    args.splice(1, 0, '-e', `OPENCLAW_GATEWAY_URL=${gwUrl}`);
-    return execFileSync('docker', args, { encoding: 'utf8', timeout: wrap ? clientTimeoutMs(timeoutMs) : timeoutMs });
-  };
-  if (unwrapped.has(containerName)) return run(false);
-  try {
-    return run(true);
-  } catch (e) {
-    const err = e as { status?: number; stdout?: string | Buffer; stderr?: string | Buffer };
-    if (!isWrapperMissing(err.status, `${err.stdout ?? ''}\n${err.stderr ?? ''}`)) throw e;
-    // The command's own output is never enough (a job id echoed in an error can hold "Usage: timeout"):
-    // a probe of the wrapper itself decides, as in runWithWrapperFallback (lib/docker-exec.ts).
-    if (!wrapperReallyMissingSync(containerName)) throw e;
-    unwrapped.add(containerName);
-    return run(false);
-  }
+export function cronFailureKind(error: unknown): string {
+  if (error instanceof SyntaxError || error === INVALID_ANSWER) return 'invalid answer';
+  const message = error instanceof Error ? error.message : '';
+  if (/: timed out\b/.test(message)) return 'timed out';
+  const exit = /: exit (\d{1,3})\b/.exec(message);
+  if (exit) return `exit ${exit[1]}`;
+  if (/Docker is not available/.test(message)) return 'Docker unavailable';
+  return 'failed';
 }
 
-/** True only when `timeout -k 1 5 true` itself fails in the container the way a missing wrapper does. */
-function wrapperReallyMissingSync(containerName: string): boolean {
-  try {
-    execFileSync('docker', ['exec', containerName, 'timeout', '-k', '1', '5', 'true'], { encoding: 'utf8', timeout: 8000 });
-    return false;
-  } catch (e) {
-    const err = e as { status?: number | null; stdout?: string | Buffer; stderr?: string | Buffer };
-    return typeof err.status === 'number' && isWrapperMissing(err.status, `${err.stdout ?? ''}\n${err.stderr ?? ''}`);
-  }
+/** One line once every port failed: the port and the failure category of each attempt, nothing else. */
+function warnCronFailure(containerName: string, operation: string, failures: Array<[string, unknown]>): void {
+  const detail = failures.map(([url, error]) => `${url.slice(url.lastIndexOf(':') + 1)}: ${cronFailureKind(error)}`).join('; ');
+  console.warn(`[cron] ${containerName}: ${operation} failed (${detail})`);
 }
 
 // ── Types ─────────────────────────────────────────────────────────────────
@@ -172,19 +161,36 @@ async function listJobsInContainer(containerName: string): Promise<OpenClawCronJ
 
 // ── PATCH helpers ────────────────────────────────────────────────────────
 
-function toggleInContainer(containerName: string, jobId: string, enabled: boolean): boolean {
+const pendingCronWrites = new Map<string, Promise<boolean>>();
+
+function queueCronWrite(containerName: string, jobId: string, write: () => Promise<boolean>): Promise<boolean> {
+  const key = `${containerName}:${jobId}`;
+  const previous = pendingCronWrites.get(key) ?? Promise.resolve();
+  // Run after either outcome. Only the last queued write can clear the entry.
+  const pending = previous.then(write, write).finally(() => {
+    if (pendingCronWrites.get(key) === pending) pendingCronWrites.delete(key);
+  });
+  pendingCronWrites.set(key, pending);
+  return pending;
+}
+
+async function toggleInContainer(containerName: string, jobId: string, enabled: boolean): Promise<boolean> {
   if (!isValidCronJobId(jobId)) return false;
-  const gatewayUrls = [
-    'http://127.0.0.1:3000',
-    'http://127.0.0.1:18789',
-  ];
-  for (const gwUrl of gatewayUrls) {
+  const failures: Array<[string, unknown]> = [];
+  for (const gwUrl of cronGatewayUrls) {
     try {
       const action = enabled ? 'enable' : 'disable';
-      dockerExecSync(containerName, gwUrl, gatewayCliArgv(['cron', action, jobId], { port: null }), 10000);
+      await dockerExec(
+        containerName,
+        gatewayCliArgv(['cron', action, jobId], { port: null }),
+        { env: { OPENCLAW_GATEWAY_URL: gwUrl }, timeoutMs: 10_000, rejectOnHostTimeout: true },
+      );
       return true;
-    } catch { /* try next gateway port */ }
+    } catch (error) {
+      failures.push([gwUrl, error]);
+    }
   }
+  warnCronFailure(containerName, 'toggle', failures);
   return false;
 }
 
@@ -271,35 +277,53 @@ export interface CronRunsResult {
   error?: string;
 }
 
-export function getCronRuns(
+const pendingCronRuns = new Map<string, Promise<CronRunsResult>>();
+
+export async function getCronRuns(
   containerName: string,
   jobId: string,
   limit: number = 20,
-): CronRunsResult {
+): Promise<CronRunsResult> {
   if (!isValidCronJobId(jobId)) return { ok: false, entries: [], error: 'Invalid job id' };
-  const gatewayUrls = [
-    'http://127.0.0.1:3000',
-    'http://127.0.0.1:18789',
-  ];
+  const key = `${containerName}:${jobId}:${limit}`;
+  const existing = pendingCronRuns.get(key);
+  if (existing) return existing;
 
-  for (const gwUrl of gatewayUrls) {
+  const pending = readCronRuns(containerName, jobId, limit).finally(() => {
+    pendingCronRuns.delete(key);
+  });
+  pendingCronRuns.set(key, pending);
+  return pending;
+}
+
+async function readCronRuns(containerName: string, jobId: string, limit: number): Promise<CronRunsResult> {
+  const failures: Array<[string, unknown]> = [];
+  for (const gwUrl of cronGatewayUrls) {
     try {
-      const raw = dockerExecSync(containerName, gwUrl, gatewayCliArgv(['cron', 'runs', '--id', jobId, '--limit', String(limit)], { port: null }), 15000);
+      const raw = await dockerExec(
+        containerName,
+        gatewayCliArgv(['cron', 'runs', '--id', jobId, '--limit', String(limit)], { port: null }),
+        { env: { OPENCLAW_GATEWAY_URL: gwUrl }, timeoutMs: 15_000, rejectOnHostTimeout: true },
+      );
 
       const parsed = JSON.parse(raw.trim()) as { entries?: CronRunEntry[] };
       // Accept both empty and populated entries arrays
       if (parsed && Array.isArray(parsed.entries)) {
         return { ok: true, entries: parsed.entries };
       }
-      // Not the expected format; try next port
-    } catch { /* try next gateway port */ }
+      failures.push([gwUrl, INVALID_ANSWER]);
+    } catch (error) {
+      failures.push([gwUrl, error]);
+    }
   }
 
+  warnCronFailure(containerName, 'history', failures);
   return { ok: false, entries: [], error: 'Cannot connect to container gateway for runs' };
 }
 
-export function patchCronJob(id: string, patch: Partial<OpenClawCronJob>): CronPatchResult {
-  if (typeof patch.enabled !== 'boolean') {
+export async function patchCronJob(id: string, patch: Partial<OpenClawCronJob>): Promise<CronPatchResult> {
+  const { enabled } = patch;
+  if (typeof enabled !== 'boolean') {
     return { ok: false, error: 'Only the enabled field can be patched' };
   }
 
@@ -310,8 +334,8 @@ export function patchCronJob(id: string, patch: Partial<OpenClawCronJob>): CronP
     return { ok: false, error: 'A valid containerName is required', badRequest: true };
   }
 
-  const ok = toggleInContainer(containerName, id, patch.enabled);
-  if (ok) return { ok: true, job: { id, enabled: patch.enabled } as OpenClawCronJob };
+  const ok = await queueCronWrite(containerName, id, () => toggleInContainer(containerName, id, enabled));
+  if (ok) return { ok: true, job: { id, enabled } as OpenClawCronJob };
   return { ok: false, error: `Failed to toggle cron in ${describeAgent(containerName)}` };
 }
 
@@ -324,27 +348,31 @@ export interface CronRemoveResult {
   badRequest?: boolean;
 }
 
-function removeInContainer(containerName: string, jobId: string): boolean {
+async function removeInContainer(containerName: string, jobId: string): Promise<boolean> {
   if (!isValidCronJobId(jobId)) return false;
-  const gatewayUrls = [
-    'http://127.0.0.1:3000',
-    'http://127.0.0.1:18789',
-  ];
-  for (const gwUrl of gatewayUrls) {
+  const failures: Array<[string, unknown]> = [];
+  for (const gwUrl of cronGatewayUrls) {
     try {
-      dockerExecSync(containerName, gwUrl, gatewayCliArgv(['cron', 'remove', jobId], { port: null }), 10000);
+      await dockerExec(
+        containerName,
+        gatewayCliArgv(['cron', 'remove', jobId], { port: null }),
+        { env: { OPENCLAW_GATEWAY_URL: gwUrl }, timeoutMs: 10_000, rejectOnHostTimeout: true },
+      );
       return true;
-    } catch { /* try next gateway port */ }
+    } catch (error) {
+      failures.push([gwUrl, error]);
+    }
   }
+  warnCronFailure(containerName, 'remove', failures);
   return false;
 }
 
-export function removeCronJob(id: string, containerName?: string): CronRemoveResult {
+export async function removeCronJob(id: string, containerName?: string): Promise<CronRemoveResult> {
   if (!isValidCronJobId(id)) return { ok: false, error: 'Invalid job id', badRequest: true };
   if (typeof containerName !== 'string' || !CONTAINER_NAME_RE.test(containerName)) {
     return { ok: false, error: 'A valid containerName is required', badRequest: true };
   }
-  const ok = removeInContainer(containerName, id);
+  const ok = await queueCronWrite(containerName, id, () => removeInContainer(containerName, id));
   if (ok) return { ok: true };
   return { ok: false, error: `Failed to remove cron job in ${describeAgent(containerName)}` };
 }

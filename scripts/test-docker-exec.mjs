@@ -6,9 +6,14 @@
  *   node scripts/test-docker-exec.mjs
  */
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { register } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import path from 'node:path';
+import { promisify } from 'node:util';
+import vm from 'node:vm';
+import ts from 'typescript';
 
 // The modules import through the `@/` alias and extensionless relative paths, as Next resolves
 // them; a small resolve hook gives plain Node the same view.
@@ -132,6 +137,60 @@ async function atest(name, fn) {
   try { await fn(); passed++; console.log(`ok   ${name}`); }
   catch (e) { console.error(`FAIL ${name}\n${e?.stack || e}`); process.exit(1); }
 }
+
+// Redirect Docker to a local Node child while keeping Node's real execFile timeout
+// and the child handle it exposes on the promisified call.
+const localExecFile = promisify(execFile);
+const dockerExecSource = ts.transpileModule(readFileSync(path.join(root, 'lib/docker-exec.ts'), 'utf8'), {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+}).outputText;
+const testDockerExec = {};
+const localDependencies = {
+  child_process: {
+    execFile: Object.assign(() => assert.fail('Expected promisified execFile'), {
+      [promisify.custom](file, args, options) {
+        assert.equal(file, 'docker');
+        return localExecFile(process.execPath, ['-e', args.at(-1)], options);
+      },
+    }),
+  },
+  util: { promisify },
+  '@/lib/docker-socket': { resolveDockerSocket: () => 'unused' },
+  './exec-timeout': { ...d.default, clientTimeoutMs: (ms) => ms },
+};
+vm.compileFunction(dockerExecSource, ['require', 'exports'])((id) => {
+  assert.ok(Object.hasOwn(localDependencies, id), `Unexpected dependency: ${id}`);
+  return localDependencies[id];
+}, testDockerExec);
+
+const exitsZeroOnSigterm = `
+  process.on('SIGTERM', () => process.exit(0));
+  process.stdout.write('partial stdout');
+  process.stderr.write('partial stderr');
+  setInterval(() => {}, 1_000);
+`;
+
+await atest('a host deadline rejects with the opt-in even when the child exits 0', async () => {
+  await assert.rejects(
+    testDockerExec.dockerExec('deadline-test', [exitsZeroOnSigterm], { timeoutMs: 1_000, rejectOnHostTimeout: true }),
+    { message: 'docker exec deadline-test: timed out — partial stderr', partialStdout: 'partial stdout' },
+  );
+});
+
+await atest('a host deadline still resolves with printed output by default when the child exits 0', async () => {
+  assert.equal(await testDockerExec.dockerExec('deadline-test', [exitsZeroOnSigterm], { timeoutMs: 1_000 }), 'partial stdout');
+});
+
+await atest('a fast success still resolves with the opt-in', async () => {
+  assert.equal(await testDockerExec.dockerExec('deadline-test', ['process.stdout.write("done")'], { rejectOnHostTimeout: true }), 'done');
+});
+
+await atest('an abort still rejects with AbortError with the opt-in', async () => {
+  await assert.rejects(
+    testDockerExec.dockerExec('deadline-test', [exitsZeroOnSigterm], { signal: AbortSignal.abort(), rejectOnHostTimeout: true }),
+    { name: 'AbortError' },
+  );
+});
 
 const suspected = (original) => Object.assign(new Error('no timeout binary'), { wrapperMissing: true, original });
 
