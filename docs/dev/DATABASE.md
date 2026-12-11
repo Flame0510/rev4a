@@ -119,7 +119,21 @@ CREATE TABLE agent_sessions_meta (id INTEGER PRIMARY KEY CHECK (id = 1), version
 `agent_sessions_meta.version` is bumped by every collector pass that changed something. The
 collector writes the events `session_started`, `subagent_spawned` (`data.parent_key`),
 `session_ended`, `session_failed` and `session_aborted` into `events` (`session_id` = the
-session key, `data.container` = the container). A session that finished and starts a new turn writes `session_started` again; a cron job's own row writes no event (its runs do). A listing is marked complete only when its distinct session keys reach the largest `totalCount` the agent reported; otherwise no row is marked gone. On start, rows of containers that are no longer running get `gone_at`. Retention: rows not returned by any listing for 30 days (`last_seen_at`), cron runs and cron job rows 7 days; a row the agent still lists is never deleted. `/api/stream` rebuilds and sends the sessions frame only when `version` changes or when `costs.db` `agent_cost_sessions` changes (one `COUNT`/`TOTAL(cost)` read per poll; costs are filled at read time), with the same window and cap (2,000) as `GET /api/sessions`. `cost_usd` is NULL when OpenClaw did not price the session (never 0); `GET /api/sessions` fills a NULL from `costs.db` `agent_cost_sessions` by `(container, session_id)` when that row has a cost above 0. That read also returns the row's `provider`: a session whose own `provider` is NULL takes it for `uses_subscription` (the Lineage shows "subscription" instead of a cost for `openai` / `openai-codex`), and a row priced under a subscription provider never fills the cost of a session that is not a subscription session — that list price is not spend, so `cost_usd` stays NULL. A costs.db without the `provider` column (an older release) is read as before: the cost fills and `uses_subscription` follows the session's own provider. A session that mixes subscription and paid calls cannot be split by either table: the session's provider decides, and that is the documented limitation.
+session key, `data.container` = the container). A session that finished and starts a new turn writes `session_started` again; a cron job's own row writes no event (its runs do). A listing is marked complete only when its distinct session keys reach the largest `totalCount` the agent reported; otherwise no row is marked gone. On start, rows of containers that are no longer running get `gone_at`. Retention: rows not returned by any listing for 30 days (`last_seen_at`), cron runs and cron job rows 7 days; a row the agent still lists is never deleted.
+
+`/api/stream` uses the same window and cap (2,000) as `GET /api/sessions`. Connections
+share a computed list for less than 5 seconds when both file identities, the collector
+version and the costs signature match. The signature uses row count, maximum row ID,
+unrounded cost and subscription totals, and row-ID-weighted totals to detect offsetting
+changes. Delta connections refresh at the next window expiry and recheck the list at
+least every 60 seconds to catch changes the signature can miss.
+
+Connections reuse read-only events and costs handles across polls and reopen them every
+60 seconds to pick up replaced files. They close the affected handle after a read failure
+and both handles on disconnect. A costs failure can still yield a session list using the
+prices stored in the events database.
+
+`cost_usd` is NULL when OpenClaw did not price the session (never 0); `GET /api/sessions` fills a NULL from `costs.db` `agent_cost_sessions` by `(container, session_id)` when that row has a cost above 0. That read also returns the row's `provider`: a session whose own `provider` is NULL takes it for `uses_subscription` (the Lineage shows "subscription" instead of a cost for `openai` / `openai-codex`), and a row priced under a subscription provider never fills the cost of a session that is not a subscription session — that list price is not spend, so `cost_usd` stays NULL. A costs.db without the `provider` column (an older release) is read as before: the cost fills and `uses_subscription` follows the session's own provider. A session that mixes subscription and paid calls cannot be split by either table: the session's provider decides, and that is the documented limitation.
 
 The daemon also writes a `system_anomaly` event (session `system`) when the machine
 crosses a threshold — see [Metrics Database](#metrics-database-metricsdb). The System

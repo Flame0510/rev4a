@@ -32,6 +32,7 @@ register('data:text/javascript,' + encodeURIComponent(hooks), pathToFileURL(root
 
 const Database = createRequire(import.meta.url)('better-sqlite3');
 const m = await import('../lib/agent-sessions-db.ts');
+const { readDashboardCosts, readDashboardSpendToday } = await import('../lib/agent-costs.ts');
 
 const DDL = `
 CREATE TABLE agent_sessions (container TEXT NOT NULL, session_key TEXT NOT NULL, agent_name TEXT, session_id TEXT, kind TEXT,
@@ -299,15 +300,42 @@ test('a running cron run is kept even when its job has newer runs', () => {
   assert.equal(keys.length, m.CRON_RUNS_PER_JOB + 1);
 });
 
-test('costsDbSignature: cheap, changes when costs.db gets a cost, empty without costs.db', () => {
+test('cost signatures support an older costs database without a provider column', () => {
   const c = new Database(':memory:');
   c.exec('CREATE TABLE agent_cost_sessions (container TEXT NOT NULL, session_id TEXT NOT NULL, cost REAL NOT NULL DEFAULT 0)');
-  const before = m.costsDbSignature(c);
-  assert.equal(before, m.costsDbSignature(c), 'stable while nothing changes');
+  const before = m.costsDbSignatures(c);
+  assert.deepEqual(before, m.costsDbSignatures(c), 'stable while nothing changes');
   c.prepare("INSERT INTO agent_cost_sessions VALUES ('a1', 'S1', 0.5)").run();
-  assert.notEqual(m.costsDbSignature(c), before);
-  assert.equal(m.costsDbSignature(null), '');
-  assert.equal(m.costsDbSignature(new Database(':memory:')), '', 'no table → empty, never throws');
+  assert.notEqual(m.costsDbSignatures(c).delta, before.delta);
+  assert.notEqual(m.costsDbSignatures(c).legacy, before.legacy);
+  c.close();
+});
+
+test('shared dashboard spend: subtract subscriptions per container and count only the selected UTC day', () => {
+  const c = new Database(':memory:');
+  c.exec(`
+    CREATE TABLE agent_cost_daily (container TEXT, date TEXT, cost REAL);
+    CREATE TABLE agent_cost_model_daily (container TEXT, date TEXT, provider TEXT, cost REAL, model TEXT, tokens INTEGER DEFAULT 0, calls INTEGER DEFAULT 0);
+    INSERT INTO agent_cost_daily VALUES ('a1', '2027-01-15', 0.6), ('a2', '2027-01-15', 0.2),
+      ('a3', '2027-01-15', 0.1), ('a1', '2027-01-14', 1);
+    INSERT INTO agent_cost_model_daily (container, date, provider, cost) VALUES ('a1', '2027-01-15', 'openai-codex', 0.3),
+      ('a1', '2027-01-15', 'deepseek', 0.3), ('a2', '2027-01-15', 'claude-cli', 0.3),
+      ('a3', '2027-01-15', 'openai', 0.09999999999999);
+  `);
+  assert.equal(readDashboardSpendToday(c, '2027-01-15').cost, 0.3);
+  assert.equal(readDashboardSpendToday(c, '2027-01-16').cost, 0);
+  const residuals = [0.999999999e-9, 1e-9, 1.000000001e-9];
+  const amounts = residuals.map((residual, index) => {
+    const date = `2027-01-2${index}`;
+    c.prepare("INSERT INTO agent_cost_daily VALUES ('a1', ?, ?)").run(date, residual);
+    c.prepare("INSERT INTO agent_cost_model_daily (container, date, provider, cost) VALUES ('a1', ?, 'openai', 0)").run(date);
+    const spend = readDashboardSpendToday(c, date).cost;
+    assert.equal(readDashboardCosts(c, Date.parse(date)).today, spend);
+    return spend;
+  });
+  assert.deepEqual(amounts, [0, 0, 1.000000001e-9]);
+  console.log(`shared spend around 1e-9: ${JSON.stringify(amounts)}`);
+  c.close();
 });
 
 console.log(`\n${passed} passed`);

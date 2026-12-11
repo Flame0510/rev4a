@@ -743,7 +743,7 @@ ChatGPT subscription (`openai` or `openai-codex`) or on a Claude plan (`claude-c
 `costs.db` `agent_cost_sessions` row for the same `(container, session_id)` decides. The Lineage shows
 `subscription` instead of a dollar amount for such a session; `cost_usd` still carries OpenClaw's
 figure and is not changed. The field is on every session object of `GET /api/sessions`,
-`GET /api/session`, `GET /api/sessions/[id]` and the SSE `sessions` frame. `id` and `parent_id` are the old field names, kept for
+`GET /api/session`, `GET /api/sessions/[id]`, and the SSE `sessions` and `sessions-delta` frames. `id` and `parent_id` are the old field names, kept for
 one release. `version` changes whenever the daemon stored a change. `total` is the real number of matching
 sessions: when it is larger than `sessions.length` the list was capped, and the Lineage page shows
 "Showing N of M sessions".
@@ -897,7 +897,7 @@ taking them out could hide an unpriced paid model.
 ### `GET /api/costs`
 The dashboard's figures (without ChatGPT subscription calls): today's spend (UTC day), all-time spend, today's calls without a
 price, and today's spend by model — from `costs.db`. The SSE stream (`GET /api/stream`)
-sends the same `today`.
+uses the same UTC-day spend calculation for `today`.
 
 **Auth:** browser cookie or Bearer
 
@@ -968,18 +968,37 @@ Each row also carries `session_label` and `agent_name` (from the session row of 
 ---
 
 ### `GET /api/stream`
-Server-Sent Events stream. Every 5 s it sends one message per kind, each `{ type, data }`:
-`events` (new rows of the `events` table, only when there are any), `sessions` (the same `Session[]` as
-`GET /api/sessions`, at most 2,000, sent on the first poll and then when the daemon changed the
-sessions table or when `costs.db` got new costs (costs are filled at read time; each poll reads only
-the version and one aggregate of `costs.db`, the list is rebuilt only when one moved); the message also carries `total`, the real number of sessions) and `costs` (`{ "today": … }`, what the agents spent
-today, UTC day — the same figure as `GET /api/costs`).
+Server-Sent Events stream. It polls immediately and every 5 s. It sends `events` for new rows of the
+`events` table when there are any, and `costs` on each poll with today's UTC spend, the same figure
+as `GET /api/costs`.
+
+The first `sessions` frame after each connection carries the default list from `GET /api/sessions`
+(at most 2,000 rows) and `total`, the number of matching sessions before trimming. With
+`?delta=1`, later updates use `sessions-delta`. Replace or insert each complete row in `upsert`
+by `uid`, delete the UIDs in `remove`, and take the new `total`. Sort by `updated_at` or
+`started_at` when `updated_at` is null (zero if both are null), newest first, then by `container`
+and `session_key` in ascending string order. An update to the total alone has empty `upsert` and
+`remove` arrays. If the combined number of upserts and removals exceeds half the current list
+length, the stream sends a full `sessions` frame. An unchanged list and total produce no sessions
+frame.
+
+Without `delta=1`, the stream sends full `sessions` frames on the first poll and when the
+collector version or the original rounded costs signature changes. A costs database that cannot
+be read leaves the sessions available with the prices stored in the events database.
+
+Connections can reuse a list computed less than 5 seconds ago for the same database files,
+collector version, and costs signature. Delta connections also refresh when rows age out of
+the default window and recheck the full list at least every 60 seconds, even if the change
+signals stay the same.
 
 **Auth:** browser cookie or Bearer
 
 **Event format:**
 ```
 data: {"type":"sessions","data":[...],"total":120}
+
+data: {"type":"sessions-delta","upsert":[],"remove":["agent_1|agent:main:session"],"total":119}
+
 data: {"type":"costs","data":{"today":0.0112}}
 ```
 

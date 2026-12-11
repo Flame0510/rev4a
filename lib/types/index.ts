@@ -82,10 +82,20 @@ export interface ModelCost {
 }
 
 // SSE streaming message shapes
+type StreamSession = import('../agent-sessions-db').Session;
+
 export type StreamMessage =
   | { type: 'sessions'; data: unknown[] | { sessions?: unknown[] }; total?: number }
+  | { type: 'sessions-delta'; upsert: StreamSession[]; remove: string[]; total: number }
   | { type: 'events'; data: unknown[] }
   | { type: 'costs'; data: { today?: number } };
+
+/** Default session list order, compared on wire values before the client normalizes timestamps. */
+export function compareSessionListOrder(a: StreamSession, b: StreamSession): number {
+  const stamp = (s: StreamSession) => s.updated_at ?? s.started_at ?? 0;
+  const compare = (x: string, y: string) => (x < y ? -1 : x > y ? 1 : 0);
+  return stamp(b) - stamp(a) || compare(a.container, b.container) || compare(a.session_key, b.session_key);
+}
 
 // Filter configuration. `agent` is a container name, or 'all'.
 export interface FilterConfig {

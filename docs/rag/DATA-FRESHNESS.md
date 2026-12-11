@@ -42,13 +42,17 @@ data that is up to a minute old.
 
 **Update frequency:** every 5 seconds (via SSE stream)
 
-The `/api/stream` endpoint pushes updates to the dashboard every 5 seconds. It
-sends exactly three things:
+The `/api/stream` endpoint checks for updates every 5 seconds. It sends:
 - New events (session_started, subagent_spawned, session_ended, session_failed, session_aborted, system_anomaly)
-- The session list
+- A session snapshot on connect, then changed or removed rows for dashboard tabs that request deltas. A large change sends a fresh snapshot.
 - Today's cost total
 
-Sessions arrive over the stream only when the daemon stored a change; the Lineage page also fetches them itself.
+Session updates can reflect changes the daemon stored, changes to session costs, or rows aging
+out of the live window. The delta stream also rechecks the list every 60 seconds to catch
+changes the cost signature can miss. Home and Lineage can display a cached snapshot while
+waiting for live data, and make a fallback request if no live session list arrives within
+4 seconds or the stream errors first. Lineage fetches additional history separately for the
+30-day and all-time periods.
 
 The event feed is as close to real-time as Rev4a gets. However, events are
 written by the daemon — session events by its reads of the agents (every 30 to 60 seconds),

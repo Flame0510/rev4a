@@ -325,25 +325,35 @@ export function readCostSummary(
   return { totals, daily, byAgent, byModel, sessions, unpriced };
 }
 
-/**
- * Today's spend (UTC day) and all-time spend, by model today — for the dashboard (subscription
- * calls left out, like everywhere). Null
- * when there is nothing to read yet; never throws, so a broken costs.db cannot fail a
- * page about something else (the reason is in `error`).
- */
-export function dashboardCosts(): {
+/** Shared UTC-day spend for the dashboard and the session stream. */
+export function readDashboardSpendToday(db: Database.Database, today: string): CostTotals {
+  return sumTotals(readSpendDaily(db, 'date = @today', { today }));
+}
+
+type DashboardCosts = {
   today: number; allTime: number; missingToday: number;
   byModelToday: ModelCostRow[]; error?: string;
-} | null {
+};
+
+/** Read the dashboard totals using a caller-owned costs handle. */
+export function readDashboardCosts(db: Database.Database, now: number): DashboardCosts {
+  const today = utcDate(now);
+  const t = readDashboardSpendToday(db, today);
+  const all = sumTotals(readSpendDaily(db, '1 = 1', {}));
+  const byModelToday = db.prepare(SPEND_MODELS_SQL.replace('%WHERE%', 'date = @today')).all({ today }) as ModelCostRow[];
+  return { today: t.cost, allTime: all.cost, missingToday: t.missing, byModelToday };
+}
+
+/**
+ * Today's spend (UTC day), all-time spend and today's spend by model, excluding subscriptions.
+ * A missing database returns null. A failed read reports the error with empty totals.
+ */
+export function dashboardCosts(): DashboardCosts | null {
   let db: Database.Database | null = null;
   try {
     db = openCostsDb();
     if (!db) return null;
-    const today = utcDate(Date.now());
-    const t = sumTotals(readSpendDaily(db, 'date = @today', { today }));
-    const all = sumTotals(readSpendDaily(db, '1 = 1', {}));
-    const byModelToday = db.prepare(SPEND_MODELS_SQL.replace('%WHERE%', 'date = @today')).all({ today }) as ModelCostRow[];
-    return { today: t.cost, allTime: all.cost, missingToday: t.missing, byModelToday };
+    return readDashboardCosts(db, Date.now());
   } catch (e) {
     return { today: 0, allTime: 0, missingToday: 0, byModelToday: [], error: (e as Error).message };
   } finally {
