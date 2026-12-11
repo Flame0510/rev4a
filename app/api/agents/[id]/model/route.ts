@@ -64,7 +64,7 @@ export async function GET(
     return NextResponse.json({ error: 'Invalid agent id' }, { status: 400 });
   }
 
-  const container = resolveAgentedContainer(id);
+  const container = await resolveAgentedContainer(id);
   if (!container) {
     return NextResponse.json({ error: `No container found with AGENT_ID '${id}'` }, { status: 404 });
   }
