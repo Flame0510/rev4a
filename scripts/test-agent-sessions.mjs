@@ -276,19 +276,126 @@ await test('at start, containers with live rows that are not running now are the
   assert.deepEqual(s.containersToMarkGone([null, '', 'a'], ['a']), []);
 });
 
-await test('paging follows nextOffset, merges pages, fails when a page fails or does not advance', async () => {
+const largeListing = Array.from({ length: 852 }, (_, i) => raw({ key: `agent:main:dashboard:${i}` }));
+
+await test('the default request reads 852 sessions in one call', async () => {
   const calls = [];
-  const pages = [
-    { sessions: [raw()], hasMore: true, nextOffset: 1, totalCount: 2 },
-    { sessions: [raw({ key: 'agent:main:cron:j' })], hasMore: false, totalCount: 2 },
-  ];
-  const r = await s.readAllSessions(async (p) => { calls.push(p); return pages[calls.length - 1]; }, ctx);
-  assert.equal(r.rows.length, 2); assert.equal(r.complete, true);
+  const listing = await s.readAllSessions(async (params) => {
+    calls.push(params);
+    return { sessions: largeListing, hasMore: false, nextOffset: null, totalCount: 852 };
+  }, ctx);
+  assert.deepEqual(calls, [{ limit: 1000, archived: 'all' }]);
+  assert.equal(listing.rows.length, 852);
+  assert.equal(listing.complete, true);
+});
+
+await test('a Gateway that caps pages at 200 still completes using the default request limit', async () => {
+  const calls = [];
+  const listing = await s.readAllSessions(async (params) => {
+    calls.push(params);
+    const offset = params.offset ?? 0;
+    const end = offset + Math.min(params.limit, 200);
+    const hasMore = end < largeListing.length;
+    return {
+      sessions: largeListing.slice(offset, end),
+      hasMore,
+      nextOffset: hasMore ? end : null,
+      totalCount: largeListing.length,
+    };
+  }, ctx);
+  assert.deepEqual(calls.map((c) => c.offset), [undefined, 200, 400, 600, 800]);
+  assert.ok(calls.every((c) => c.limit === 1000 && c.archived === 'all'));
+  assert.deepEqual(listing.rows.map((r) => r.session_key), largeListing.map((r) => r.key));
+  assert.equal(listing.complete, true);
+});
+
+await test('a rejected large limit falls back to 200 for six hours after the retry', async () => {
+  const calls = [];
+  const logs = [];
+  const state = { smallPagesUntil: 0 };
+  const WINDOW = 6 * 60 * 60 * 1000;
+  let clock = NOW;
+  let largeWorks = false;
+  const fetchPage = async (params) => {
+    calls.push(params);
+    // The large attempt takes 55 s before it fails, and its error quotes a secret: neither may leak.
+    if (params.limit > 200 && !largeWorks) { clock += 55_000; throw new Error('exit 1 — token=FAKE_CANARY_TOKEN'); }
+    clock += 8_000;
+    return { sessions: [raw()], hasMore: false, totalCount: 1 };
+  };
+  const read = () => s.readAllSessionsWithFallback(fetchPage, ctx, state, () => clock, (message) => logs.push(message));
+  const large = { limit: 1000, archived: 'all' };
+  const small = { limit: 200, archived: 'all' };
+  const message = '[SESSIONS] c1: sessions.list with limit 1000 failed, retrying with 200';
+
+  assert.equal((await read()).complete, true);
+  assert.deepEqual(calls, [large, small]);
+  assert.deepEqual(logs, [message]);
+  assert.ok(!logs.join('').includes('FAKE_CANARY_TOKEN'));
+  // The window starts when the retry succeeded, not when the pass began.
+  const expiry = NOW + 55_000 + 8_000 + WINDOW;
+  assert.equal(state.smallPagesUntil, expiry);
+
+  clock = expiry - 1;
+  assert.equal((await read()).complete, true);
+  assert.deepEqual(calls, [large, small, small]);
+  assert.equal(state.smallPagesUntil, expiry);
+
+  // Window over, the large limit still fails: retried, but not logged again.
+  clock = expiry;
+  assert.equal((await read()).complete, true);
+  assert.deepEqual(calls, [large, small, small, large, small]);
+  assert.deepEqual(logs, [message]);
+  const secondExpiry = clock + WINDOW;
+  assert.equal(state.smallPagesUntil, secondExpiry);
+
+  // The large limit works again: one call, and the next failure is logged once more.
+  clock = secondExpiry;
+  largeWorks = true;
+  assert.equal((await read()).complete, true);
+  assert.deepEqual(calls.slice(5), [large]);
+  assert.equal(state.fallbackLogged, false);
+  largeWorks = false;
+  await read();
+  assert.deepEqual(logs, [message, message]);
+});
+
+await test('a failed retry starts at the first page and propagates its own error', async () => {
+  const calls = [];
+  const logs = [];
+  const state = { smallPagesUntil: 0 };
+  const retryError = new Error('retry timed out');
+  const fetchPage = async (params) => {
+    calls.push(params);
+    if (!params.offset) return { sessions: [raw()], hasMore: true, nextOffset: 1, totalCount: 2 };
+    if (params.limit === 1000) throw new Error('first attempt timed out');
+    throw retryError;
+  };
+
+  await assert.rejects(
+    () => s.readAllSessionsWithFallback(fetchPage, ctx, state, () => NOW, (message) => logs.push(message)),
+    (error) => error === retryError,
+  );
+  assert.deepEqual(calls, [
+    { limit: 1000, archived: 'all' },
+    { limit: 1000, archived: 'all', offset: 1 },
+    { limit: 200, archived: 'all' },
+    { limit: 200, archived: 'all', offset: 1 },
+  ]);
+  assert.equal(logs.length, 1);
+  assert.equal(state.smallPagesUntil, 0);
+});
+
+await test('an interrupted listing rejects and paging must advance', async () => {
+  const calls = [];
+  const error = new Error('second page timed out');
+  await assert.rejects(() => s.readAllSessions(async (params) => {
+    calls.push(params);
+    if (params.offset === 1) throw error;
+    return { sessions: [raw()], hasMore: true, nextOffset: 1, totalCount: 2 };
+  }, ctx), (err) => err === error);
   assert.deepEqual(calls.map((c) => c.offset), [undefined, 1]);
-  assert.equal(calls[0].archived, 'all'); assert.equal(calls[0].limit, 200);
   await assert.rejects(() => s.readAllSessions(async () => ({ sessions: [raw()], hasMore: true, nextOffset: 0 }), ctx), /advance/);
-  let n = 0;
-  await assert.rejects(() => s.readAllSessions(async () => { if (n++) throw new Error('boom'); return pages[0]; }, ctx));
 });
 
 await test('cron run rows: key, parent, status, times', () => {
