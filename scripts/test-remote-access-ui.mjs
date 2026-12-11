@@ -102,6 +102,7 @@ function harness(hostname, protocol = 'http:', initial = {}, summary = false) {
       if (name.endsWith('/components/ui')) dependencies[name] = { ...ui, ...localLoad('app/components/ui/DataTable.tsx') };
       else if (name.endsWith('/components/Skeleton')) dependencies[name] = { SkeletonLines: function SkeletonLines() {} };
       else if (name.endsWith('/components/Icons')) dependencies[name] = Object.fromEntries(['GlobeIcon', 'MonitorIcon', 'ShieldIcon'].map((key) => [key, function Icon() {}]));
+      else if (name === '@/lib/hooks/useVisiblePolling') dependencies[name] = localLoad('lib/hooks/useVisiblePolling.ts');
       else if (name.startsWith('.')) {
         const base = path.join(path.dirname(file), name);
         dependencies[name] = localLoad(fs.existsSync(path.join(root, base + '.tsx')) ? base + '.tsx' : base + '.ts');

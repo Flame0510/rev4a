@@ -10,6 +10,15 @@ export interface ListenState {
 }
 interface RecreateJob { id: number; status: string; error?: string | null; backupPercent?: number | null }
 
+export function describeRemoteAccess(state: ListenState | null, settings: AccessSettings, startupSettings: AccessSettings) {
+  const mode = state ? currentAccessMode(state.panel.mode, state.agents.mode, {
+    ...settings, REV4A_TRUSTED_PROXIES: startupSettings.REV4A_TRUSTED_PROXIES,
+  }) : 'custom';
+  const label = PRESETS.find((preset) => preset.id === mode)?.title || (mode === 'default' ? 'Default (as before)' : 'Custom');
+  const pending = !!state && accessRestartPending(state.panel, settings, startupSettings);
+  return { mode, label, pending };
+}
+
 async function jsonResponse(response: Response) {
   const body = await response.json();
   if (!response.ok) throw new Error(body.error || body.message || `Request failed (HTTP ${response.status})`);
@@ -152,9 +161,7 @@ export function useRemoteAccess() {
     setRecreate({ agentId, name: agent.name, jobId: body.id }); return true;
   });
 
-  const mode = state ? currentAccessMode(state.panel.mode, state.agents.mode, { ...settings, REV4A_TRUSTED_PROXIES: startupSettings.REV4A_TRUSTED_PROXIES }) : 'custom';
-  const label = PRESETS.find((preset) => preset.id === mode)?.title || (mode === 'default' ? 'Default (as before)' : 'Custom');
-  const pending = !!state && accessRestartPending(state.panel, settings, startupSettings);
+  const { mode, label, pending } = describeRemoteAccess(state, settings, startupSettings);
   const runningDiffering = state?.agents.runningDiffering || [];
   const recreateRows = recreate && !runningDiffering.some((agent) => agent.id === recreate.agentId)
     ? [...runningDiffering, { id: recreate.agentId, name: recreate.name }] : runningDiffering;

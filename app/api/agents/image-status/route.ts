@@ -5,9 +5,10 @@
  * registry publishes a newer supported version, whether a downloaded version is an older
  * build than the one this release pins (`revisions`), and whether a download is running.
  *
- * ImageDownloadBanner polls this every 2 s. The local part is two Docker API calls;
- * the registry lookup is cached for ten minutes and shared by concurrent requests
- * (lib/agent-images.ts), so polling does not hit the network.
+ * The visible tab shares one read across all image banners every 2 s during a download
+ * or for 30 s after a download action, and every 60 s while idle. Hidden tabs pause polling.
+ * The local part is two Docker API calls. The registry lookup is cached for ten minutes
+ * and shared by concurrent requests (lib/agent-images.ts).
  */
 import { NextResponse, type NextRequest } from 'next/server';
 import { getDownloadProgress, getDownloadingVersion, getIsDownloading, getLastDownloadResult, wasDownloadCanceled } from '@/lib/buildAgentImage';

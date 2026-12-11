@@ -1,5 +1,6 @@
 'use client';
 
+import { useVisiblePolling } from '@/lib/hooks/useVisiblePolling';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import type { Costs, FilterConfig, Session, SessionEvent } from '@/lib/types';
@@ -53,33 +54,31 @@ const LEVEL_TONE: Record<MeterLevel, Tone> = { ok: 'neutral', warning: 'warning'
 function useMachineNow(): MachineNow | null {
   const [now, setNow] = useState<MachineNow | null>(null);
   const abortRef = useRef<AbortController | null>(null);
-  useEffect(() => {
-    const load = () => {
-      abortRef.current?.abort();
-      const controller = new AbortController();
-      abortRef.current = controller;
-      apiFetch('/api/metrics?range=1h', { signal: controller.signal })
-        .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
-        .then((d) => {
-          const l = d.latest;
-          if (!l) { setNow({ cpu: null, ram: null, disk: null, state: 'empty' }); return; }
-          const disks: { percent: number }[] = l.disks ?? [];
-          setNow({
-            cpu: l.cpu === null ? null : Math.round(l.cpu),
-            ram: l.ram_total_mb ? Math.round((l.ram_used_mb / l.ram_total_mb) * 100) : null,
-            disk: disks.length ? Math.max(...disks.map((x) => x.percent)) : null,
-            state: l.age_s > d.interval_s * 3 ? 'stale' : 'ok',
-          });
-        })
-        .catch((e) => {
-          if (e?.name === 'AbortError') return;
-          setNow((prev) => ({ cpu: prev?.cpu ?? null, ram: prev?.ram ?? null, disk: prev?.disk ?? null, state: 'error' }));
+  const load = () => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    return apiFetch('/api/metrics?range=1h', { signal: controller.signal })
+      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
+      .then((d) => {
+        if (controller.signal.aborted) return;
+        const l = d.latest;
+        if (!l) { setNow({ cpu: null, ram: null, disk: null, state: 'empty' }); return; }
+        const disks: { percent: number }[] = l.disks ?? [];
+        setNow({
+          cpu: l.cpu === null ? null : Math.round(l.cpu),
+          ram: l.ram_total_mb ? Math.round((l.ram_used_mb / l.ram_total_mb) * 100) : null,
+          disk: disks.length ? Math.max(...disks.map((x) => x.percent)) : null,
+          state: l.age_s > d.interval_s * 3 ? 'stale' : 'ok',
         });
-    };
-    load();
-    const t = setInterval(load, 30_000);
-    return () => { clearInterval(t); abortRef.current?.abort(); };
-  }, []);
+      })
+      .catch((e) => {
+        if (e?.name === 'AbortError') return;
+        setNow((prev) => ({ cpu: prev?.cpu ?? null, ram: prev?.ram ?? null, disk: prev?.disk ?? null, state: 'error' }));
+      });
+  };
+  useVisiblePolling(load, 30_000);
+  useEffect(() => () => abortRef.current?.abort(), []);
   return now;
 }
 
@@ -122,22 +121,26 @@ export default function SystemCockpit({
   const [systemHealth, setSystemHealth] = useState<SystemHealthPayload | null>(null);
   const machine = useMachineNow();
 
-  useEffect(() => {
-    const load = () => {
-      apiFetch('/api/system-health')
-        .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
-        .then(setSystemHealth)
-        .catch((error) => setSystemHealth({
+  const abortRef = useRef<AbortController | null>(null);
+  const load = () => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    return apiFetch('/api/system-health', { signal: controller.signal })
+      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
+      .then((data) => { if (!controller.signal.aborted) setSystemHealth(data); })
+      .catch((error) => {
+        if (controller.signal.aborted || error?.name === 'AbortError') return;
+        setSystemHealth({
           health: 'warning',
           checks: [{ id: 'system-health.api', label: 'System health API', health: 'warning', value: 'warning', details: error.message, source: 'runtime' }],
           recommendations: [{ id: 'system-health.api', severity: 'warning', source: 'runtime', title: 'System health unreadable', details: error.message, dismissible: false, createdAt: new Date().toISOString() }],
           generatedAt: new Date().toISOString(),
-        }));
-    };
-    load();
-    const t = setInterval(load, 30_000);
-    return () => clearInterval(t);
-  }, []);
+        });
+      });
+  };
+  useVisiblePolling(load, 30_000);
+  useEffect(() => () => abortRef.current?.abort(), []);
 
   const metrics = useMemo(() => {
     // Working sessions across all the agent containers (OpenClaw's own status).

@@ -1,7 +1,8 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { apiFetch } from '@/lib/apiFetch';
+import { useVisiblePolling } from '@/lib/hooks/useVisiblePolling';
 import { SnoozeButton, useSnooze } from './SnoozeButton';
 
 const POLL_MS = 60_000;
@@ -23,37 +24,38 @@ export function AgentSpendAlerts({ container, agentId }: { container: string; ag
   const loadRef = useRef<(() => void) | null>(null);
   const snooze = useSnooze(() => loadRef.current?.());
 
+  const load = useCallback(async () => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    try {
+      const res = await apiFetch(`/api/metrics/alerts?limit=20&container=${encodeURIComponent(container)}${agentId ? `&agent=${encodeURIComponent(agentId)}` : ''}`, { signal: controller.signal });
+      if (!res.ok) return;
+      const all = ((await res.json())?.alerts ?? []) as Alert[];
+      if (controller.signal.aborted) return;
+      // Newest first. A resolved note closes the earlier alarm of the same metric.
+      const closed = new Set<string>();
+      const open: Alert[] = [];
+      for (const a of all) {
+        if (!a.metric?.startsWith('spend.') || Date.now() - a.ts > DAY_MS) continue;
+        const key = `${a.metric}|${a.scope ?? ''}`;
+        if (a.resolved) closed.add(key);
+        else if (!closed.has(key)) open.push(a);
+      }
+      setLoaded({ target, alerts: open });
+    } catch { /* a missing note is not worth an error line */ }
+  }, [container, agentId, target]);
+
+  // Paused while the tab is hidden; a changed target reads at once and replaces the old read.
+  const refresh = useVisiblePolling(load, POLL_MS, { immediate: false });
   useEffect(() => {
-    const load = async () => {
-      abortRef.current?.abort();
-      const controller = new AbortController();
-      abortRef.current = controller;
-      try {
-        const res = await apiFetch(`/api/metrics/alerts?limit=20&container=${encodeURIComponent(container)}${agentId ? `&agent=${encodeURIComponent(agentId)}` : ''}`, { signal: controller.signal });
-        if (!res.ok) return;
-        const all = ((await res.json())?.alerts ?? []) as Alert[];
-        if (controller.signal.aborted) return;
-        // Newest first. A resolved note closes the earlier alarm of the same metric.
-        const closed = new Set<string>();
-        const open: Alert[] = [];
-        for (const a of all) {
-          if (!a.metric?.startsWith('spend.') || Date.now() - a.ts > DAY_MS) continue;
-          const key = `${a.metric}|${a.scope ?? ''}`;
-          if (a.resolved) closed.add(key);
-          else if (!closed.has(key)) open.push(a);
-        }
-        setLoaded({ target, alerts: open });
-      } catch { /* a missing note is not worth an error line */ }
-    };
     loadRef.current = () => { void load(); };
-    void load();
-    const timer = setInterval(() => { void load(); }, POLL_MS);
+    refresh({ replacePending: true });
     return () => {
-      clearInterval(timer);
       loadRef.current = null;
       abortRef.current?.abort();
     };
-  }, [container, agentId, target]);
+  }, [load, refresh]);
 
   // The 24-hour cutoff applies when shown too: an alert kept while the tab was hidden expires on time.
   const now = Date.now();

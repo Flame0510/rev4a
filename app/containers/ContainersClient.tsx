@@ -1,5 +1,6 @@
 'use client';
 
+import { useVisiblePolling } from '@/lib/hooks/useVisiblePolling';
 import { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { formatMb, formatSharePercent } from '@/lib/utils/format';
@@ -68,14 +69,11 @@ export default function ContainersClient() {
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
-    load(controller.signal);
+    return load(controller.signal);
   }
 
-  useEffect(() => {
-    refresh();
-    const i = setInterval(refresh, 15000);
-    return () => { abortRef.current?.abort(); clearInterval(i); };
-  }, []);
+  useVisiblePolling(refresh, 15_000);
+  useEffect(() => () => abortRef.current?.abort(), []);
 
   return (
     <div className="containers-page">

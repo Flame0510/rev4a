@@ -132,7 +132,9 @@ latest line of docker's output; a **Cancel** button, offered once the download i
 running, stops it. There is no modal, no "View Progress", no "Run in Background". The
 outcome ("ready" and "canceled" for 3 seconds, a failure until the next action) is
 reported even when it happened while the Agents page was closed or reloading, if it is
-less than 30 seconds old. Status is polled every 2 seconds.
+less than 30 seconds old. All image banners share one status read every 2 seconds during
+a download or for 30 seconds after a download action, and every 60 seconds while idle.
+Polling pauses while the tab is hidden.
 
 ### Create Agent (`/agents/create`)
 Select **Custom Agent**, then click **Next** to name your agent, pick a model if one is offered (or turn on **No model — I will use a subscription** to set it up after deployment), and set an optional port range. The default is an auto-assigned 10-port block, for example 3700–3709. The optional **memory limit** offers No limit, 1.5 to 16 GB, or a custom size in GB. The optional **CPU limit** takes decimal cores such as 0.5. Set either prefill on the Config page under Agent defaults. On OpenClaw 2026.10.10 and 2026.12.3, Create refuses a memory limit below 4 GB. On OpenClaw 2026.9.x, the picker warns below 2 GB.

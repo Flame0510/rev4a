@@ -1,5 +1,6 @@
 'use client';
 
+import { useVisiblePolling } from '@/lib/hooks/useVisiblePolling';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { apiFetch } from '@/lib/apiFetch';
 import { isStorageStale, storageAgeLabel } from '@/lib/storage-age';
@@ -92,30 +93,29 @@ export function AgentsSection({
     }
   }, []);
 
+  const load = async () => {
+    // Advance the displayed age even when another failed request has the same error text.
+    setNowS(Math.floor(Date.now() / 1000));
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    try {
+      const res = await apiFetch(`/api/metrics/containers?range=${range}`, { signal: controller.signal });
+      const body = await res.json();
+      if (controller.signal.aborted) return;
+      if (!res.ok) throw new Error(body?.error || `Error ${res.status}`);
+      setData(body as OverviewPayload);
+      setError('');
+    } catch (e: any) {
+      if (e?.name !== 'AbortError') setError(e?.message || 'Could not load the containers');
+    }
+  };
+
+  const refresh = useVisiblePolling(load, POLL_MS, { immediate: false });
   useEffect(() => {
-    const load = async () => {
-      // Advance the displayed age even when another failed request has the same error text.
-      setNowS(Math.floor(Date.now() / 1000));
-      abortRef.current?.abort();
-      const controller = new AbortController();
-      abortRef.current = controller;
-      try {
-        const res = await apiFetch(`/api/metrics/containers?range=${range}`, { signal: controller.signal });
-        const body = await res.json();
-        if (!res.ok) throw new Error(body?.error || `Error ${res.status}`);
-        setData(body as OverviewPayload);
-        setError('');
-      } catch (e: any) {
-        if (e?.name !== 'AbortError') setError(e?.message || 'Could not load the containers');
-      }
-    };
-    load();
-    const timer = setInterval(load, POLL_MS);
-    return () => {
-      clearInterval(timer);
-      abortRef.current?.abort();
-    };
-  }, [range]);
+    refresh();
+    return () => abortRef.current?.abort();
+  }, [range, refresh]);
 
   // One attempt, on the first answer: a container that is not in the list then must not pull
   // the page down later, on a poll that happens to include it.

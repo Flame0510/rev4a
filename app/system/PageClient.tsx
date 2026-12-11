@@ -1,5 +1,6 @@
 'use client';
 
+import { useVisiblePolling } from '@/lib/hooks/useVisiblePolling';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { apiFetch } from '@/lib/apiFetch';
 import { useRev4aTimezone } from '@/lib/hooks/useRev4aTimezone';
@@ -97,6 +98,7 @@ export default function SystemPageClient() {
     try {
       const res = await apiFetch(`/api/metrics?range=${r}`, { signal: controller.signal });
       const body = await res.json();
+      if (controller.signal.aborted) return;
       if (!res.ok) throw new Error(body?.error || `Error ${res.status}`);
       setData(body as MetricsPayload);
       setError('');
@@ -108,14 +110,11 @@ export default function SystemPageClient() {
     }
   }, []);
 
+  const refresh = useVisiblePolling(() => load(range), POLL_MS, { immediate: false });
   useEffect(() => {
-    load(range);
-    const timer = setInterval(() => load(range), POLL_MS);
-    return () => {
-      clearInterval(timer);
-      abortRef.current?.abort();
-    };
-  }, [range, load]);
+    refresh();
+    return () => abortRef.current?.abort();
+  }, [range, refresh]);
 
   const latest = data?.latest ?? null;
   const host = data?.host;
