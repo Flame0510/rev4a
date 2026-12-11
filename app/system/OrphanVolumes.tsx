@@ -1,5 +1,6 @@
 'use client';
 
+import { useVisiblePolling } from '@/lib/hooks/useVisiblePolling';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { apiFetch } from '@/lib/apiFetch';
 import type { OrphanVolume } from '@/lib/agent-volumes';
@@ -30,6 +31,7 @@ export function OrphanVolumes({ timeZone }: { timeZone: string }) {
     try {
       const res = await apiFetch('/api/system/orphan-volumes', { signal: controller.signal });
       const body = await res.json().catch(() => ({}));
+      if (controller.signal.aborted) return;
       if (!res.ok) return; // keep what is shown: a failed read must not hide a volume
       setVolumes(Array.isArray(body.volumes) ? body.volumes : []);
     } catch (e: any) {
@@ -37,14 +39,8 @@ export function OrphanVolumes({ timeZone }: { timeZone: string }) {
     }
   }, []);
 
-  useEffect(() => {
-    load();
-    const timer = setInterval(load, POLL_MS);
-    return () => {
-      clearInterval(timer);
-      abortRef.current?.abort();
-    };
-  }, [load]);
+  useVisiblePolling(load, POLL_MS);
+  useEffect(() => () => abortRef.current?.abort(), []);
 
   const remove = async (name: string) => {
     setConfirming(null);

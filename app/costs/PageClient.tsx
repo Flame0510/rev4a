@@ -1,5 +1,6 @@
 'use client';
 
+import { useVisiblePolling } from '@/lib/hooks/useVisiblePolling';
 import Link from 'next/link';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { apiFetch } from '@/lib/apiFetch';
@@ -147,6 +148,7 @@ export default function CostsPageClient() {
     try {
       const res = await apiFetch(`/api/costs/usage?range=${r}`, { signal: controller.signal });
       const body = await res.json();
+      if (controller.signal.aborted) return;
       if (!res.ok) throw new Error(body?.error || `Error ${res.status}`);
       setData(body as CostsPayload);
       setError('');
@@ -158,14 +160,12 @@ export default function CostsPageClient() {
     }
   }, []);
 
+  const refresh = useVisiblePolling(() => load(range), POLL_MS, { immediate: false });
   useEffect(() => {
-    load(range);
-    const timer = setInterval(() => load(range), POLL_MS);
-    return () => {
-      clearInterval(timer);
-      abortRef.current?.abort();
-    };
-  }, [range, load]);
+    // `load` aborts the read for the previous range: the new range must not wait behind it.
+    refresh({ replacePending: true });
+    return () => abortRef.current?.abort();
+  }, [range, refresh]);
 
   const firstLoad = data === null && !error;
   const stale = loading && data !== null && data.range !== range;

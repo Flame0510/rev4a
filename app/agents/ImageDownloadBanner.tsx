@@ -22,7 +22,7 @@
  * is shown once per page load, even though the Agents page renders this component in
  * more than one place (mobile list, mobile detail, desktop).
  */
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { useState, useEffect, useCallback, useRef, useSyncExternalStore } from 'react';
 import { Button } from '../components/ui';
 
 interface ImageStatus {
@@ -53,7 +53,180 @@ interface ImageStatus {
   outdatedVersions?: string[];
 }
 
-const POLL_MS = 2000;
+const FAST_POLL_MS = 2_000;
+const IDLE_POLL_MS = 60_000;
+const FAST_WINDOW_MS = 30_000;
+/** Progress stays live across a few slow reads (production reads take about a second). */
+const DOWNLOAD_LIVE_MS = 10_000;
+/** A read that has not answered by then is dropped, so the poll never stops on it. */
+const REQUEST_TIMEOUT_MS = 30_000;
+
+const DEFAULT_STATUS: ImageStatus = {
+  exists: true, needsUpdate: false, downloading: false, downloadingVersion: null,
+  downloadPercent: null, downloadMessage: null, canceled: false, lastResult: null,
+  localVersions: [], newestLocal: null, available: null,
+};
+interface ImageSnapshot {
+  status: ImageStatus;
+  receivedAt: number | null;
+  failed: boolean;
+  /** Counts the reads that landed: a banner trusts only reads made after it mounted. */
+  seq: number;
+}
+const INITIAL_SNAPSHOT: ImageSnapshot = { status: DEFAULT_STATUS, receivedAt: null, failed: false, seq: 0 };
+let imageSnapshot: ImageSnapshot = INITIAL_SNAPSHOT;
+const imageListeners = new Set<() => void>();
+let bannerCount = 0;
+let imageTimer: ReturnType<typeof setTimeout> | undefined;
+let imageRequest: AbortController | null = null;
+let imageDeadline: ReturnType<typeof setTimeout> | undefined;
+let imageTeardown: ReturnType<typeof setTimeout> | undefined;
+let listeningForVisibility = false;
+let fastUntil = 0;
+
+export function imageStatusPollInterval(now: number, downloading: boolean, boostUntil: number, subscribers: number) {
+  if (subscribers === 0) return null;
+  return downloading || now < boostUntil ? FAST_POLL_MS : IDLE_POLL_MS;
+}
+
+function stopImageTimer() {
+  clearTimeout(imageTimer);
+  imageTimer = undefined;
+}
+
+function canPollImages() {
+  return bannerCount > 0 && typeof document !== 'undefined' && !document.hidden;
+}
+
+function scheduleImageStatus() {
+  stopImageTimer();
+  if (!canPollImages() || imageRequest) return;
+  const delay = imageStatusPollInterval(Date.now(), imageSnapshot.status.downloading, fastUntil, bannerCount);
+  if (delay !== null) {
+    imageTimer = setTimeout(() => {
+      imageTimer = undefined;
+      void refreshImageStatus();
+    }, delay);
+  }
+}
+
+/** Aborts the read in flight and forgets it at once: its late answer is ignored. */
+function dropImageRequest() {
+  clearTimeout(imageDeadline);
+  imageDeadline = undefined;
+  const controller = imageRequest;
+  imageRequest = null;
+  controller?.abort();
+}
+
+async function refreshImageStatus() {
+  if (!canPollImages()) return;
+  stopImageTimer();
+  if (imageRequest) return;
+  const controller = new AbortController();
+  imageRequest = controller;
+  imageDeadline = setTimeout(() => {
+    dropImageRequest();
+    scheduleImageStatus();
+  }, REQUEST_TIMEOUT_MS);
+  try {
+    const res = await fetch('/api/agents/image-status', { signal: controller.signal });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const status: ImageStatus = await res.json();
+    if (controller.signal.aborted) return;
+    imageSnapshot = { status, receivedAt: Date.now(), failed: false, seq: imageSnapshot.seq + 1 };
+    imageListeners.forEach((listener) => listener());
+  } catch {
+    if (!controller.signal.aborted && imageSnapshot === INITIAL_SNAPSHOT) {
+      imageSnapshot = { ...INITIAL_SNAPSHOT, failed: true };
+      imageListeners.forEach((listener) => listener());
+    }
+  } finally {
+    if (imageRequest === controller) {
+      clearTimeout(imageDeadline);
+      imageDeadline = undefined;
+      imageRequest = null;
+      scheduleImageStatus();
+    }
+  }
+}
+
+function onImageVisibilityChange() {
+  if (document.hidden) {
+    stopImageTimer();
+    dropImageRequest();
+  } else {
+    void refreshImageStatus();
+  }
+}
+
+function subscribeImageStatus(listener: () => void) {
+  imageListeners.add(listener);
+  return () => { imageListeners.delete(listener); };
+}
+
+function subscribeImageBanner(listener: () => void) {
+  const unsubscribe = subscribeImageStatus(listener);
+  bannerCount++;
+  clearTimeout(imageTeardown);
+  imageTeardown = undefined;
+  if (!listeningForVisibility) {
+    document.addEventListener('visibilitychange', onImageVisibilityChange);
+    listeningForVisibility = true;
+  }
+  if (imageSnapshot.receivedAt === null || Date.now() - imageSnapshot.receivedAt > FAST_POLL_MS) {
+    void refreshImageStatus();
+  } else if (imageTimer === undefined && !imageRequest) {
+    scheduleImageStatus();
+  }
+  return () => {
+    unsubscribe();
+    if (--bannerCount > 0) return;
+    // React swaps banners (mobile list -> detail) by unsubscribing the old one before
+    // subscribing the new one in the same commit: stop only if no banner follows at once.
+    clearTimeout(imageTeardown);
+    imageTeardown = setTimeout(stopImagePolling, 0);
+  };
+}
+
+function stopImagePolling() {
+  imageTeardown = undefined;
+  if (bannerCount > 0) return;
+  document.removeEventListener('visibilitychange', onImageVisibilityChange);
+  listeningForVisibility = false;
+  stopImageTimer();
+  dropImageRequest();
+  if (imageSnapshot.status.downloading) {
+    // The next mount reads again at once, and shows nothing for this download until then.
+    imageSnapshot = { ...imageSnapshot, receivedAt: null };
+  }
+}
+
+export function requestImageStatusRefresh() {
+  fastUntil = Date.now() + FAST_WINDOW_MS;
+  dropImageRequest();
+  void refreshImageStatus();
+}
+
+/** The read sequence a new banner counts from. While another banner is mounted (or the
+ * last one left in this same commit) the shared poll is live, so its recent read is trusted
+ * and a mobile list -> detail swap keeps the progress; otherwise the new banner waits for a
+ * read of its own. */
+function seqTrustedAtMount() {
+  const { seq, receivedAt } = imageSnapshot;
+  const live = (bannerCount > 0 || imageTeardown !== undefined) && receivedAt !== null && Date.now() - receivedAt <= DOWNLOAD_LIVE_MS;
+  return live ? seq - 1 : seq;
+}
+
+const getImageSnapshot = () => imageSnapshot;
+const getInitialImageSnapshot = () => INITIAL_SNAPSHOT;
+const getImageReady = () => imageSnapshot.status.exists && !imageSnapshot.failed;
+const getInitialImageReady = () => INITIAL_SNAPSHOT.status.exists;
+
+export function useImageReady() {
+  return useSyncExternalStore(subscribeImageStatus, getImageReady, getInitialImageReady);
+}
+
 /** How long a late-arriving result (this component instance missed the live transition)
  * is still worth showing. Long enough to cover switching screens and coming right back;
  * short enough that reopening the page an hour later shows nothing stale. */
@@ -68,90 +241,87 @@ const LATE_RESULT_WINDOW_MS = 30_000;
 let lastShownResultAt = 0;
 
 export default function ImageDownloadBanner({ onImageReady }: { onImageReady?: () => void }) {
-  const [status, setStatus] = useState<ImageStatus>({
-    exists: true, needsUpdate: false, downloading: false, downloadingVersion: null,
-    downloadPercent: null, downloadMessage: null, canceled: false, lastResult: null,
-    localVersions: [], newestLocal: null, available: null,
-  });
+  const seqAtMount = useRef(seqTrustedAtMount());
+  const snapshot = useSyncExternalStore(subscribeImageBanner, getImageSnapshot, getInitialImageSnapshot);
+  const { status, receivedAt } = snapshot;
+  const readSinceMount = snapshot.seq > seqAtMount.current;
+  const [expiredDownload, setExpiredDownload] = useState<typeof snapshot | null>(null);
+  // Live while reads keep confirming it; a hidden tab or failing reads let it expire.
+  const liveDownload = readSinceMount && status.downloading && receivedAt !== null
+    && snapshot !== expiredDownload && Date.now() - receivedAt <= DOWNLOAD_LIVE_MS;
   const [error, setError] = useState<string | null>(null);
-  const [justCompleted, setJustCompleted] = useState<string | null>(null);
-  const [justCanceled, setJustCanceled] = useState(false);
+  const [justCompleted, setJustCompleted] = useState<ImageStatus['lastResult']>(null);
+  const [justCanceled, setJustCanceled] = useState<ImageStatus['lastResult']>(null);
   const [actionLoading, setActionLoading] = useState(false);
   const [canceling, setCanceling] = useState(false);
   const [cancelError, setCancelError] = useState<string | null>(null);
   const wasDownloadingRef = useRef<string | null>(null);
-  const completedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const canceledTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const onImageReadyRef = useRef(onImageReady);
+  useEffect(() => { onImageReadyRef.current = onImageReady; }, [onImageReady]);
 
   useEffect(() => {
-    let active = true;
-
-    const tick = async () => {
-      try {
-        const res = await fetch('/api/agents/image-status');
-        if (!active) return;
-        if (!res.ok) return;
-        const data: ImageStatus = await res.json();
-        setStatus(data);
-
-        const result = data.lastResult;
-        const unseen = !!result && result.at > lastShownResultAt;
-        const showOutcome = (r: NonNullable<ImageStatus['lastResult']>) => {
-          lastShownResultAt = r.at;
-          if (r.result === 'canceled') {
-            setJustCanceled(true);
-            if (canceledTimerRef.current) clearTimeout(canceledTimerRef.current);
-            canceledTimerRef.current = setTimeout(() => setJustCanceled(false), 3000);
-          } else if (r.result === 'succeeded') {
-            setJustCompleted(r.version);
-            onImageReady?.();
-            if (completedTimerRef.current) clearTimeout(completedTimerRef.current);
-            completedTimerRef.current = setTimeout(() => setJustCompleted(null), 3000);
-          } else {
-            setError(r.message || `The OpenClaw ${r.version} download did not complete.`);
-          }
-        };
-
-        if (data.downloading) {
-          setError(null);
-          wasDownloadingRef.current = data.downloadingVersion ?? wasDownloadingRef.current ?? 'image';
-          // The record on file is from before this run: not news any more.
-          if (result) lastShownResultAt = Math.max(lastShownResultAt, result.at);
-        } else if (wasDownloadingRef.current) {
-          // Live transition: this instance watched the download run and stop.
-          const finished = wasDownloadingRef.current;
-          wasDownloadingRef.current = null;
-          setActionLoading(false);
-          setCanceling(false);
-          setCancelError(null);
-          if (result && unseen) showOutcome(result);
-          else if (!result) {
-            setError(`The OpenClaw ${finished} download did not complete. Check the Docker connection and try again.`);
-          }
-          // result present but already seen: another instance (or a late pass) announced it.
-        } else if (result && unseen && (data.serverTime ?? Date.now()) - result.at < LATE_RESULT_WINDOW_MS) {
-          // Arrived late: it ended while this instance was not mounted or not yet
-          // watching (a reload, a return from another page, a very fast download).
-          showOutcome(result);
-        } else if (result) {
-          // Already shown, or too old to matter: just remember it so it cannot retrigger.
-          lastShownResultAt = Math.max(lastShownResultAt, result.at);
-        }
-      } catch { /* ignore */ }
-
-      if (active) setTimeout(tick, POLL_MS);
-    };
-
-    tick();
-    return () => { active = false; };
-  }, []);
+    if (!liveDownload || receivedAt === null) return;
+    const timer = setTimeout(() => setExpiredDownload(snapshot), DOWNLOAD_LIVE_MS + 1 - (Date.now() - receivedAt));
+    return () => clearTimeout(timer);
+  }, [liveDownload, receivedAt, snapshot]);
 
   useEffect(() => {
-    return () => {
-      if (completedTimerRef.current) clearTimeout(completedTimerRef.current);
-      if (canceledTimerRef.current) clearTimeout(canceledTimerRef.current);
+    const { status: data, receivedAt } = snapshot;
+    if (!readSinceMount || receivedAt === null) return;
+    const result = data.lastResult;
+    const unseen = !!result && result.at > lastShownResultAt;
+    const showOutcome = (r: NonNullable<ImageStatus['lastResult']>) => {
+      lastShownResultAt = r.at;
+      if (r.result === 'canceled') {
+        setJustCanceled(r);
+      } else if (r.result === 'succeeded') {
+        setJustCompleted(r);
+        onImageReadyRef.current?.();
+      } else {
+        setError(r.message || `The OpenClaw ${r.version} download did not complete.`);
+      }
     };
-  }, []);
+
+    if (data.downloading) {
+      if (Date.now() - receivedAt > DOWNLOAD_LIVE_MS) return;
+      setError(null);
+      wasDownloadingRef.current = data.downloadingVersion ?? wasDownloadingRef.current ?? 'image';
+      // The record on file is from before this run: not news any more.
+      if (result) lastShownResultAt = Math.max(lastShownResultAt, result.at);
+    } else if (wasDownloadingRef.current) {
+      // Live transition: this instance watched the download run and stop.
+      const finished = wasDownloadingRef.current;
+      wasDownloadingRef.current = null;
+      setActionLoading(false);
+      setCanceling(false);
+      setCancelError(null);
+      if (result && unseen) showOutcome(result);
+      else if (!result) {
+        setError(`The OpenClaw ${finished} download did not complete. Check the Docker connection and try again.`);
+      }
+      // result present but already seen: another instance (or a late pass) announced it.
+    } else if (result && unseen && (data.serverTime ?? receivedAt) + (Date.now() - receivedAt) - result.at < LATE_RESULT_WINDOW_MS) {
+      // Arrived late: it ended while this instance was not mounted or not yet
+      // watching (a reload, a return from another page, a very fast download).
+      showOutcome(result);
+    } else if (result) {
+      // Already shown, or too old to matter: just remember it so it cannot retrigger.
+      lastShownResultAt = Math.max(lastShownResultAt, result.at);
+    }
+  }, [readSinceMount, snapshot]);
+
+  useEffect(() => {
+    if (!justCompleted) return;
+    const timer = setTimeout(() => setJustCompleted(null), 3000);
+    return () => clearTimeout(timer);
+  }, [justCompleted]);
+
+  useEffect(() => {
+    if (!justCanceled) return;
+    const timer = setTimeout(() => setJustCanceled(null), 3000);
+    return () => clearTimeout(timer);
+  }, [justCanceled]);
 
   const handleDownload = useCallback(async (version: string | null) => {
     setActionLoading(true);
@@ -173,6 +343,8 @@ export default function ImageDownloadBanner({ onImageReady }: { onImageReady?: (
     } catch (e: unknown) {
       setError((e as Error).message || 'Download failed');
       setActionLoading(false);
+    } finally {
+      requestImageStatusRefresh();
     }
   }, []);
 
@@ -195,19 +367,23 @@ export default function ImageDownloadBanner({ onImageReady }: { onImageReady?: (
     } catch (e: unknown) {
       setCancelError((e as Error).message || 'Failed to cancel');
       setCanceling(false);
+    } finally {
+      requestImageStatusRefresh();
     }
   }, []);
 
-  const isDownloading = status.downloading || actionLoading;
+  const isDownloading = liveDownload || actionLoading;
   const outdated = status.exists ? (status.outdatedVersions ?? [])[0] ?? null : null;
   const showBanner = status.needsUpdate || outdated !== null || isDownloading || justCompleted || justCanceled || error;
 
+  // Wait for confirmation before offering an action against an unverified download.
+  if (status.downloading && !isDownloading) return null;
   if (!showBanner && status.exists && !isDownloading) return null;
 
   // ─── Downloading ───
   if (isDownloading) {
-    const version = status.downloadingVersion ?? status.available;
-    const percent = status.downloadPercent;
+    const version = (liveDownload ? status.downloadingVersion : null) ?? status.available;
+    const percent = liveDownload ? status.downloadPercent : null;
     return (
       <Banner downloading>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 2, flex: 1, minWidth: 0 }}>
@@ -224,7 +400,7 @@ export default function ImageDownloadBanner({ onImageReady }: { onImageReady?: (
               {percent !== null ? ` ${percent}%` : ''}
             </span>
           </div>
-          {status.downloadMessage && (
+          {liveDownload && status.downloadMessage && (
             <span style={{ color: 'var(--text-dim)', fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
               {status.downloadMessage}
             </span>
@@ -247,7 +423,7 @@ export default function ImageDownloadBanner({ onImageReady }: { onImageReady?: (
         </div>
         {/* Offered only once the server reports the download running: before that there
             is nothing to cancel, and a DELETE would answer 404. */}
-        {status.downloading ? (
+        {liveDownload ? (
           <Button variant="secondary" size="sm" onClick={() => { void handleCancel(); }} loading={canceling} disabled={canceling}>
             {canceling ? 'Canceling…' : 'Cancel'}
           </Button>
@@ -263,7 +439,7 @@ export default function ImageDownloadBanner({ onImageReady }: { onImageReady?: (
     return (
       <Banner success>
         <div style={{ flex: 1 }}>
-          <span style={{ color: 'var(--green)', fontWeight: 500 }}>✓ OpenClaw {justCompleted} agent image ready</span>
+          <span style={{ color: 'var(--green)', fontWeight: 500 }}>✓ OpenClaw {justCompleted.version} agent image ready</span>
         </div>
       </Banner>
     );

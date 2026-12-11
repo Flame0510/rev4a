@@ -1,5 +1,6 @@
 'use client';
 
+import { useVisiblePolling } from '@/lib/hooks/useVisiblePolling';
 import Link from 'next/link';
 import { useEffect, useRef, useState } from 'react';
 import { apiFetch } from '@/lib/apiFetch';
@@ -43,51 +44,49 @@ export function MemoryLimitWarning() {
   const [warning, setWarning] = useState<Warning | null>(null);
   const abortRef = useRef<AbortController | null>(null);
 
-  useEffect(() => {
-    const load = async () => {
-      abortRef.current?.abort();
-      const controller = new AbortController();
-      abortRef.current = controller;
-      try {
-        const res = await apiFetch('/api/metrics/containers?range=1h', { signal: controller.signal });
-        const body = (await res.json()) as Overview;
-        const total = body.host?.mem_total_mb;
-        // A daemon that stopped must not keep an old alarm on screen: same three-intervals rule as the cards.
-        const stale = body.age_s != null && body.age_s > body.interval_s * 3;
-        if (!res.ok || !body.available || stale || !total || total <= 0) { setWarning(null); return; }
-        const rows = body.containers ?? [];
-        const used = rows.reduce((sum, r) => sum + (r.running && r.now?.mem_mb ? r.now.mem_mb : 0), 0);
-        // Compared unrounded: 84.5 % is below the threshold; rounding is for display only.
-        const ratio = used / total;
-        if (ratio * 100 < WARN_PERCENT) { setWarning(null); return; }
-        const percent = Math.round(ratio * 100);
+  const load = async () => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    try {
+      const res = await apiFetch('/api/metrics/containers?range=1h', { signal: controller.signal });
+      const body = (await res.json()) as Overview;
+      if (controller.signal.aborted) return;
+      const total = body.host?.mem_total_mb;
+      // A daemon that stopped must not keep an old alarm on screen: same three-intervals rule as the cards.
+      const stale = body.age_s != null && body.age_s > body.interval_s * 3;
+      if (!res.ok || !body.available || stale || !total || total <= 0) { setWarning(null); return; }
+      const rows = body.containers ?? [];
+      const used = rows.reduce((sum, r) => sum + (r.running && r.now?.mem_mb ? r.now.mem_mb : 0), 0);
+      // Compared unrounded: 84.5 % is below the threshold; rounding is for display only.
+      const ratio = used / total;
+      if (ratio * 100 < WARN_PERCENT) { setWarning(null); return; }
+      const percent = Math.round(ratio * 100);
 
-        const agents = rows.filter((r) => r.is_agent && r.running && r.agent_id);
-        const limits = await Promise.all(agents.map(async (r) => {
-          try {
-            const lr = await apiFetch(`/api/agents/${encodeURIComponent(r.agent_id as string)}/memory-limit`, { signal: controller.signal });
-            if (!lr.ok) return { row: r, limitMb: null };
-            return { row: r, limitMb: ((await lr.json()) as { limitMb: number | null }).limitMb };
-          } catch (e: any) {
-            if (e?.name === 'AbortError') throw e;
-            return { row: r, limitMb: null }; // unreadable: counted as "limit unknown"
-          }
-        }));
-        const unlimited = limits
-          .filter((l) => l.limitMb === null)
-          .map((l) => ({ agentId: l.row.agent_id as string, label: l.row.name || l.row.container }));
-        setWarning(unlimited.length > 0 ? { percent, unlimited } : null);
-      } catch (e: any) {
-        if (e?.name !== 'AbortError') setWarning(null);
-      }
-    };
-    load();
-    const timer = setInterval(load, POLL_MS);
-    return () => {
-      clearInterval(timer);
-      abortRef.current?.abort();
-    };
-  }, []);
+      if (document.hidden) return;
+      const agents = rows.filter((r) => r.is_agent && r.running && r.agent_id);
+      const limits = await Promise.all(agents.map(async (r) => {
+        try {
+          const lr = await apiFetch(`/api/agents/${encodeURIComponent(r.agent_id as string)}/memory-limit`, { signal: controller.signal });
+          if (!lr.ok) return { row: r, limitMb: null };
+          return { row: r, limitMb: ((await lr.json()) as { limitMb: number | null }).limitMb };
+        } catch (e: any) {
+          if (e?.name === 'AbortError') throw e;
+          return { row: r, limitMb: null }; // unreadable: counted as "limit unknown"
+        }
+      }));
+      if (controller.signal.aborted) return;
+      const unlimited = limits
+        .filter((l) => l.limitMb === null)
+        .map((l) => ({ agentId: l.row.agent_id as string, label: l.row.name || l.row.container }));
+      setWarning(unlimited.length > 0 ? { percent, unlimited } : null);
+    } catch (e: any) {
+      if (e?.name !== 'AbortError') setWarning(null);
+    }
+  };
+
+  useVisiblePolling(load, POLL_MS);
+  useEffect(() => () => abortRef.current?.abort(), []);
 
   if (!warning) return null;
   const n = warning.unlimited.length;

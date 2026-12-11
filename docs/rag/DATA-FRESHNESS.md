@@ -1,8 +1,10 @@
 # Data Freshness in Rev4a
 
-> **Last updated:** 2026-12-10
+> **Last updated:** 2026-12-11
 
 Understanding how current the data in Rev4a is — and what is truly real-time vs. periodically updated.
+
+Dashboard background polls pause in hidden tabs and refresh on return.
 
 ## Domain mode
 
@@ -197,13 +199,13 @@ five minutes. History is kept about eight days and pruned on the next write.
 
 ## Agent base image
 
-**Update frequency:** polled every 2 seconds, continuously
+**Update frequency:** every 2 seconds during a download or for 30 seconds after a download action, otherwise every 60 seconds
 
 `GET /api/agents/image-status` lists the supported OpenClaw versions downloaded and
 compares them with the versions the registry publishes, and checks that each downloaded version is the image build this release expects (a newer build of the same version shows as outdated). The registry list is refreshed
 at most every 10 minutes, so a newly published version can take that long to appear.
-The banner polls the endpoint every 2 seconds for as long as the page is open, not only
-while something is running.
+All image banners share one status read per poll. Polling pauses while the tab is hidden.
+A read with no answer after 30 seconds is dropped and the next one follows on schedule.
 
 The operation the banner triggers is a **`docker pull`**, not a build (unless the
 pull fails and this repository's own Dockerfile builds that exact version, a

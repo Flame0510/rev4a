@@ -1,5 +1,6 @@
 'use client';
 
+import { useVisiblePolling } from '@/lib/hooks/useVisiblePolling';
 import { useEffect, useRef, useState } from 'react';
 import { apiFetch } from '@/lib/apiFetch';
 import { Surface } from '../components/ui';
@@ -23,31 +24,22 @@ export function BackupsMigrationNotice() {
   const [state, setState] = useState<MigrationState | null>(null);
   const abortRef = useRef<AbortController | null>(null);
 
-  useEffect(() => {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let stopped = false;
-    const load = async () => {
-      abortRef.current?.abort();
-      const controller = new AbortController();
-      abortRef.current = controller;
-      let next: MigrationState | null = null;
-      try {
-        const res = await apiFetch('/api/system/backups-migration', { signal: controller.signal });
-        if (res.ok) next = (await res.json()) as MigrationState;
-      } catch (e: any) {
-        if (e?.name === 'AbortError') return;
-      }
-      if (stopped) return;
-      setState(next);
-      if (next?.status !== 'done') timer = setTimeout(load, POLL_MS);
-    };
-    load();
-    return () => {
-      stopped = true;
-      if (timer) clearTimeout(timer);
-      abortRef.current?.abort();
-    };
-  }, []);
+  const load = async () => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    let next: MigrationState | null = null;
+    try {
+      const res = await apiFetch('/api/system/backups-migration', { signal: controller.signal });
+      if (res.ok) next = (await res.json()) as MigrationState;
+    } catch (e: any) {
+      if (e?.name === 'AbortError') return;
+    }
+    if (!controller.signal.aborted) setState(next);
+  };
+
+  useVisiblePolling(load, POLL_MS, { enabled: state?.status !== 'done', gapAfterSettle: true });
+  useEffect(() => () => abortRef.current?.abort(), []);
 
   if (!state || state.status === 'done') return null;
   const text = state.status === 'stopped'

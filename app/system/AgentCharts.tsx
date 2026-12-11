@@ -1,5 +1,6 @@
 'use client';
 
+import { useVisiblePolling } from '@/lib/hooks/useVisiblePolling';
 import { useEffect, useRef, useState } from 'react';
 import { apiFetch } from '@/lib/apiFetch';
 import { formatMb } from '@/lib/utils/format';
@@ -38,31 +39,30 @@ export function AgentCharts({
   const [error, setError] = useState('');
   const abortRef = useRef<AbortController | null>(null);
 
+  const load = async () => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    try {
+      const res = await apiFetch(
+        `/api/metrics/containers?container=${encodeURIComponent(container)}&range=${range}`,
+        { signal: controller.signal },
+      );
+      const body = await res.json();
+      if (controller.signal.aborted) return;
+      if (!res.ok) throw new Error(body?.error || `Error ${res.status}`);
+      setData(body as ContainerHistoryPayload);
+      setError('');
+    } catch (e: any) {
+      if (e?.name !== 'AbortError') setError(e?.message || 'Could not load the history');
+    }
+  };
+
+  const refresh = useVisiblePolling(load, POLL_MS, { immediate: false });
   useEffect(() => {
-    const load = async () => {
-      abortRef.current?.abort();
-      const controller = new AbortController();
-      abortRef.current = controller;
-      try {
-        const res = await apiFetch(
-          `/api/metrics/containers?container=${encodeURIComponent(container)}&range=${range}`,
-          { signal: controller.signal },
-        );
-        const body = await res.json();
-        if (!res.ok) throw new Error(body?.error || `Error ${res.status}`);
-        setData(body as ContainerHistoryPayload);
-        setError('');
-      } catch (e: any) {
-        if (e?.name !== 'AbortError') setError(e?.message || 'Could not load the history');
-      }
-    };
-    load();
-    const timer = setInterval(load, POLL_MS);
-    return () => {
-      clearInterval(timer);
-      abortRef.current?.abort();
-    };
-  }, [container, range]);
+    refresh();
+    return () => abortRef.current?.abort();
+  }, [container, range, refresh]);
 
   const to = Math.floor(Date.now() / 1000);
   const from = to - span;

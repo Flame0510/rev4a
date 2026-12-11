@@ -6,6 +6,7 @@
  * on the System page — one place, linked from here. It also holds the agent's optional
  * memory and CPU limits.
  */
+import { useVisiblePolling } from '@/lib/hooks/useVisiblePolling';
 import Link from 'next/link';
 import { Activity, useEffect, useRef, useState, type ReactNode } from 'react';
 import { apiFetch } from '@/lib/apiFetch';
@@ -123,16 +124,11 @@ function MemoryLimitRow({ active, agentId, container, agentBusy, onStarted, open
     setOomAt(null);
   }, [agentId, container]);
 
+  const refresh = useVisiblePolling(load, 30_000, { enabled: active, immediate: false });
   useEffect(() => {
-    if (!active) return;
-    void load();
-    const timer = setInterval(() => { void load(); }, 30_000);
-    return () => {
-      clearInterval(timer);
-      abortRef.current?.abort();
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active, agentId, container]);
+    refresh();
+    return () => abortRef.current?.abort();
+  }, [active, agentId, container, refresh]);
 
   // After a removal was started the container is being rebuilt: follow the edit job itself
   // (GET /api/agents/[id]) and stop when it is done, failed or interrupted, so a failed
@@ -395,44 +391,48 @@ function CpuLimitRow({ active, agentId, agentBusy, onStarted }: {
   }, [agentId]);
 
   const shouldPoll = active || jobId !== null;
-  useEffect(() => {
-    if (!shouldPoll) return;
-    const poll = async () => {
-      if (applyRef.current || pollInFlight.current) return;
-      const controller = new AbortController();
-      const generation = pollGeneration.current;
-      pollInFlight.current = controller;
-      try {
-        const res = await apiFetch(jobId === null ? url : agentUrl, { signal: controller.signal });
-        const body = await res.json();
-        if (controller.signal.aborted || generation !== pollGeneration.current) return;
-        if (!res.ok) throw new Error(body?.error || `Error ${res.status}`);
-        setLoadError('');
-        if (jobId === null) {
-          setInfo(body as CpuLimitInfo);
-          return;
-        }
-        const edit = body.edit as { id: number; status: string; error: string | null } | null;
-        if (edit?.id === jobId && edit.status === 'rebuilding') return;
-        if (!edit || edit.id < jobId) setJobError('The CPU limit rebuild could not be found.');
-        else if (edit.id === jobId && edit.status !== 'done') setJobError(edit.error || 'The CPU limit rebuild did not finish.');
-        setJobId(null);
-      } catch (e) {
-        if (!controller.signal.aborted && generation === pollGeneration.current && (e as Error).name !== 'AbortError') {
-          setLoadError((e as Error).message);
-        }
-      } finally {
-        if (pollInFlight.current === controller) pollInFlight.current = null;
+  const poll = async () => {
+    if (applyRef.current) return;
+    // The poller calls again only once a read is stalled: replace it rather than wait on it.
+    pollInFlight.current?.abort();
+    const controller = new AbortController();
+    const generation = pollGeneration.current;
+    pollInFlight.current = controller;
+    try {
+      const res = await apiFetch(jobId === null ? url : agentUrl, { signal: controller.signal });
+      const body = await res.json();
+      if (controller.signal.aborted || generation !== pollGeneration.current) return;
+      if (!res.ok) throw new Error(body?.error || `Error ${res.status}`);
+      setLoadError('');
+      if (jobId === null) {
+        setInfo(body as CpuLimitInfo);
+        return;
       }
-    };
-    void poll();
-    const timer = setInterval(poll, jobId === null ? 30_000 : 3_000);
+      const edit = body.edit as { id: number; status: string; error: string | null } | null;
+      if (edit?.id === jobId && edit.status === 'rebuilding') return;
+      if (!edit || edit.id < jobId) setJobError('The CPU limit rebuild could not be found.');
+      else if (edit.id === jobId && edit.status !== 'done') setJobError(edit.error || 'The CPU limit rebuild did not finish.');
+      setJobId(null);
+    } catch (e) {
+      if (!controller.signal.aborted && generation === pollGeneration.current && (e as Error).name !== 'AbortError') {
+        setLoadError((e as Error).message);
+      }
+    } finally {
+      if (pollInFlight.current === controller) pollInFlight.current = null;
+    }
+  };
+  const refresh = useVisiblePolling(poll, jobId === null ? 30_000 : 3_000, {
+    enabled: shouldPoll,
+    immediate: false,
+    pauseWhenHidden: jobId === null,
+  });
+  useEffect(() => {
+    refresh();
     return () => {
-      clearInterval(timer);
       pollInFlight.current?.abort();
       pollInFlight.current = null;
     };
-  }, [agentUrl, jobId, shouldPoll, url]);
+  }, [agentId, jobId, refresh, shouldPoll]);
 
   const apply = async () => {
     if (applyRef.current || agentBusy || draft === null || parsed.error || parsed.cores === info?.limitCores) return;
@@ -547,31 +547,27 @@ export default function ResourceSection({ active, container, agentId, agentBusy 
     setError('');
   }, [container]);
 
+  const load = async () => {
+    setNowS(Math.floor(Date.now() / 1000));
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    try {
+      const res = await apiFetch('/api/metrics/containers?range=24h', { signal: controller.signal });
+      const body = await res.json();
+      if (controller.signal.aborted) return;
+      if (!res.ok) throw new Error(body?.error || `Error ${res.status}`);
+      setData(body as Overview);
+      setError('');
+    } catch (e: any) {
+      if (!controller.signal.aborted && e?.name !== 'AbortError') setError(e?.message || 'Could not load the resources');
+    }
+  };
+  const refresh = useVisiblePolling(load, 60_000, { enabled: active, immediate: false });
   useEffect(() => {
-    if (!active) return;
-    const load = async () => {
-      setNowS(Math.floor(Date.now() / 1000));
-      abortRef.current?.abort();
-      const controller = new AbortController();
-      abortRef.current = controller;
-      try {
-        const res = await apiFetch('/api/metrics/containers?range=24h', { signal: controller.signal });
-        const body = await res.json();
-        if (controller.signal.aborted) return;
-        if (!res.ok) throw new Error(body?.error || `Error ${res.status}`);
-        setData(body as Overview);
-        setError('');
-      } catch (e: any) {
-        if (!controller.signal.aborted && e?.name !== 'AbortError') setError(e?.message || 'Could not load the resources');
-      }
-    };
-    void load();
-    const timer = setInterval(load, 60_000);
-    return () => {
-      clearInterval(timer);
-      abortRef.current?.abort();
-    };
-  }, [active, container]);
+    refresh();
+    return () => abortRef.current?.abort();
+  }, [active, container, refresh]);
 
   const limitRows = <>
     <MemoryLimitRow active={active} agentId={agentId} container={container} agentBusy={agentBusy} onStarted={onStarted} openclawVersion={openclawVersion} />

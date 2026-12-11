@@ -1,5 +1,6 @@
 'use client';
 
+import { useVisiblePolling } from '@/lib/hooks/useVisiblePolling';
 import Link from 'next/link';
 import { useEffect, useRef, useState } from 'react';
 import type { UsageAccount, UsageResponse } from '@/app/subscriptions/usage';
@@ -19,40 +20,43 @@ interface ProviderUsage {
 
 export default function SubscriptionsSummary() {
   const [results, setResults] = useState<Partial<Record<SubscriptionProviderId, ProviderUsage>>>({});
-  const abortRef = useRef<AbortController | null>(null);
+  const requests = useRef(new Map<SubscriptionProviderId, AbortController>());
 
+  async function refreshProvider(id: SubscriptionProviderId) {
+    requests.current.get(id)?.abort();
+    const controller = new AbortController();
+    requests.current.set(id, controller);
+    let result: ProviderUsage;
+    try {
+      const response = await apiFetch(`/api/subscriptions/usage?provider=${encodeURIComponent(id)}`, { signal: controller.signal });
+      if (!response.ok) throw new Error('Usage unavailable');
+      const json = (await response.json().catch(() => ({}))) as Partial<UsageResponse>;
+      const accounts = Array.isArray(json.accounts) ? json.accounts : [];
+      result = { accounts, failed: !Array.isArray(json.accounts) || (Array.isArray(json.errors) && json.errors.length > 0) };
+    } catch (error) {
+      if ((error as Error)?.name === 'AbortError') return;
+      result = { accounts: [], failed: true };
+    } finally {
+      if (requests.current.get(id) === controller) requests.current.delete(id);
+    }
+    if (!controller.signal.aborted) setResults((previous) => ({ ...previous, [id]: result }));
+  }
+
+  useVisiblePolling(() => {
+    for (const { id } of providers) void refreshProvider(id);
+  }, REFRESH_MS);
   useEffect(() => {
-    const refresh = () => {
-      if (document.visibilityState !== 'visible') return;
-      abortRef.current?.abort();
-      const controller = new AbortController();
-      abortRef.current = controller;
-
-      for (const { id } of providers) {
-        void (async () => {
-          let result: ProviderUsage;
-          try {
-            const response = await apiFetch(`/api/subscriptions/usage?provider=${encodeURIComponent(id)}`, { signal: controller.signal });
-            if (!response.ok) throw new Error('Usage unavailable');
-            const json = (await response.json().catch(() => ({}))) as Partial<UsageResponse>;
-            const accounts = Array.isArray(json.accounts) ? json.accounts : [];
-            result = { accounts, failed: !Array.isArray(json.accounts) || (Array.isArray(json.errors) && json.errors.length > 0) };
-          } catch (error) {
-            if ((error as Error)?.name === 'AbortError') return;
-            result = { accounts: [], failed: true };
-          }
-          if (!controller.signal.aborted) setResults((previous) => ({ ...previous, [id]: result }));
-        })();
-      }
+    const abortRequests = () => {
+      for (const request of requests.current.values()) request.abort();
+      requests.current.clear();
     };
-
-    refresh();
-    const timer = setInterval(refresh, REFRESH_MS);
-    document.addEventListener('visibilitychange', refresh);
+    const onVisibilityChange = () => {
+      if (document.hidden) abortRequests();
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
     return () => {
-      clearInterval(timer);
-      document.removeEventListener('visibilitychange', refresh);
-      abortRef.current?.abort();
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      abortRequests();
     };
   }, []);
 
