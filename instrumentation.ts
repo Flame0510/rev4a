@@ -16,40 +16,39 @@ export async function register() {
     } catch {
       console.warn('[rev4a] Could not check the credential vault file mode');
     }
-    let startupSynced = false;
+    let startupSync;
     try {
       const { syncAllAgents } = await import('./app/api/gateway/sync');
-      // The outcome used to be discarded. syncAllAgents reports failures instead of
-      // throwing, so the catch below never saw a sync that reached no container —
-      // Docker not yet up at boot left the fleet stale with nothing in the log.
-      const outcome = await syncAllAgents();
-      startupSynced = outcome.ok;
+      startupSync = syncAllAgents();
+    } catch (e) {
+      startupSync = Promise.reject(e);
+    }
+    // Let the dashboard start while Docker syncs the fleet. Log incomplete
+    // outcomes too, including a sync that found Docker unavailable at boot.
+    void startupSync.then((outcome) => {
       if (outcome.ok) {
         console.log(`[rev4a] Startup sync: ${outcome.summary}`);
       } else {
         console.warn(`[rev4a] Startup sync incomplete: ${outcome.summary} Run Sync All Agents once the cause is fixed.`);
       }
-    } catch {
-      // Best-effort — don't block startup if sync fails
+      return outcome.ok;
+    }).catch(() => {
       console.warn('[rev4a] Failed to sync agents on startup');
-    }
-    // Repair credentials left failed by the old 30-second kill or a rotated Gateway token.
-    // Never await the deliveries: a slow Gateway must not delay dashboard startup.
-    import('./lib/credentials/delivery')
-      .then(({ repairCredentialTimeoutsAtStartup }) => repairCredentialTimeoutsAtStartup())
-      .catch(() => console.warn('[rev4a] Could not check credentials for startup repair'));
-    import('./lib/credentials/retry')
-      .then(({ startCredentialRetry }) => startCredentialRetry())
-      .catch(() => console.warn('[rev4a] Could not start credential retries'));
-    // Prices that change with the time of day (DeepSeek off-peak): write the new rates
-    // into every agent at each change, so OpenClaw prices each call at the rate it ran at.
-    // A startup sync that missed an agent is written again by the first check.
-    try {
+      return false;
+    }).then(async (startupSynced) => {
+      // Repair credentials left failed by the old 30-second kill or a rotated Gateway token.
+      // Queue the repair and retry without awaiting credential delivery.
+      import('./lib/credentials/delivery')
+        .then(({ repairCredentialTimeoutsAtStartup }) => repairCredentialTimeoutsAtStartup())
+        .catch(() => console.warn('[rev4a] Could not check credentials for startup repair'));
+      import('./lib/credentials/retry')
+        .then(({ startCredentialRetry }) => startCredentialRetry())
+        .catch(() => console.warn('[rev4a] Could not start credential retries'));
+      // Write time-of-day prices at each change. The first check also retries a
+      // startup sync that missed an agent.
       const { startPriceScheduleSync } = await import('./lib/price-schedule-sync');
-      startPriceScheduleSync(startupSynced);
-    } catch {
-      console.warn('[rev4a] Could not start the price schedule re-sync');
-    }
+      return startPriceScheduleSync(startupSynced);
+    }).catch(() => console.warn('[rev4a] Could not start the price schedule re-sync'));
     // Updates cut off by the restart: no job runs in a fresh process, so any update
     // still marked active becomes `interrupted` and waits for the operator.
     const updateRecovery = import('./lib/agent-update')

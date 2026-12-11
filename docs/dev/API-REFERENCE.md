@@ -334,6 +334,12 @@ reports separately whether the agents received it.
 }
 ```
 
+Provider saves, model toggles and Sync All wait for their own sync outcome. Docker
+I/O is asynchronous, so other requests can proceed. Calls made during an active
+fleet sync share the outcome of the next run. The lists in each outcome follow
+fleet discovery order. Model toggle requests run their preflight and save in
+arrival order. The next toggle can save while the previous one awaits propagation.
+
 `sync.ok` is true only when every agent container received the catalogue; zero
 agents counts as ok. "Every" includes agents that are not running (stopped, paused,
 created). Rev4a uses `docker cp` and verifies the result byte for byte. If the
@@ -342,8 +348,10 @@ outcome in `failed`; a copy that left the file unchanged, or a file that cannot 
 read back, is reported without a second copy. Verified copies are listed in both `stopped` and `synced`
 and apply when the container starts or resumes. A container whose config
 cannot be read is listed in `failed` and left untouched — the sync never writes a
-config it did not read. When Docker cannot be reached, `total` is `0`, `dockerError`
-carries the cause and `ok` is false. For this toggle that case is refused up front
+config it did not read. An agent with a busy operation or cold backup detected
+before its read or write is also listed in `failed`. When Docker cannot be reached
+or discovery times out, `total` is `0`, `dockerError` carries the cause and
+`ok` is false. For this toggle that case is refused up front
 with `503`, so it appears here only if Docker drops between the check and the sync;
 on a provider key save (`POST`) it is reported, not refused. `configError` is set,
 and nothing is attempted, when the gateway key is missing or `models.config.json`
@@ -3680,7 +3688,7 @@ Delivery holds the agent config lock until the result is settled. GitHub late co
 has its own 15-second deadline. The UI keeps the active row in a loading state (switch spinner or action-button
 spinner) and sibling actions disabled until the request settles.
 
-After startup sync, a background repair checks running agents for enabled assignments
+Once the background startup provider sync settles, a repair checks running agents for enabled assignments
 whose `last_error` contains "timed out or was killed" or "exit 137" (the old 30-second
 kill). One agent at a time it waits for the agent's Gateway (up to 2 minutes, else the next
 start retries), switches each such credential on again through the Switch's own path (a success

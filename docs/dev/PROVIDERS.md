@@ -64,7 +64,8 @@ upstream credentials by the proxy, not as client tokens.
 
 ### Gateway key startup seeding
 
-`rev4a serve` seeds the Gateway key before startup sync. A generated key is 48
+`rev4a serve` seeds the Gateway key before the dashboard launches its background
+startup provider sync. A generated key is 48
 lowercase hexadecimal characters. New and updated key files have mode `0600`
 on POSIX.
 
@@ -352,17 +353,18 @@ Key points:
 ### SEC-20 update and rollback notes
 
 Existing shared-key agents continue to work through the legacy path until sync or
-patch replaces their provider block. Startup Sync All rewrites both running and
+patch replaces their provider block. The background startup sync rewrites both running and
 stopped containers (`docker ps -a`), except agents skipped for an active operation
-or backup, or whose config cannot be read/written; its outcome is logged. Those
+or backup, or whose config cannot be read/written. The dashboard can accept
+connections while the sync runs and logs its outcome when it finishes. Those
 missed keep working with the shared key until a later successful sync or patch.
 The rewrite is idempotent and uses the existing bounded per-container operations;
 there is no table scan, schema migration, new dependency, or change to `.env` or
 `<REV4A_DATA_DIR>/data/provider-keys.json`. Older OpenClaw agents receive the same provider shape and
 version-specific model fields; only the opaque API credential changes.
 
-Rollback to the previous release (`v1.24.0`, verified in local tagged code)
-self-heals on a successful startup sync: `instrumentation.ts` calls
+Rollback of SEC-20 to `v1.24.0` (verified in local tagged code)
+self-heals on a successful startup sync in that release. Its instrumentation calls
 `syncAllAgents()`, which replaces the whole block, including `apiKey`, with the
 shared key. That release also includes stopped containers, so they are rewritten
 on that sync too. Skipped/failed agents need a later successful sync or provider
@@ -397,7 +399,7 @@ count (OpenClaw 2026.12.3 writes the same token twice there, at host level and u
 unreadable file, or conflicting tokens across matching directories prevent confirmation. If confirmation fails, Rev4a attempts to remove
 the handoff and reports the redacted error.
 
-After startup sync, Rev4a retries enabled GitHub assignments with the previous
+Once the background startup provider sync settles, Rev4a retries enabled GitHub assignments with the previous
 `failed — command output hidden` error, using the existing timeout repair's
 per-agent queue and one-candidate-per-provider rule. The repair skips busy or
 unavailable agents and uses the same sibling check as the timer below. Success

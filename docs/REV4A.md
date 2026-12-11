@@ -13,6 +13,7 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
 ## Unreleased
 
+- The dashboard can accept connections as soon as it is ready after a restart or update, while the provider catalogue syncs in the background. Sync All, key saves, model toggles and scheduled price changes also wait for Docker asynchronously while the dashboard serves other requests. Model toggle requests save in arrival order, and a timed-out Docker listing is reported as unavailable (PERF-5).
 - Slow Docker power commands keep actions on that agent locked (409) while Docker is still answering. A pending Start blocks new backups, and backup recovery and rebuilds wait for a pending Stop before starting the agent. If the fallback Kill also times out, Rev4a checks whether the container is stopped. Start, Stop and Restart give Docker up to 15 more seconds to reply after a command timeout. They return 504 if the result is still unconfirmed or 500 with Docker's error if it failed during that wait. A late restart is confirmed by a new container start time, and a container still restarting is not counted as running. When the command succeeds, credentials and domain routes are brought in line even if the confirming read fails, and also when it succeeds after the 504. Backup start and status can wait up to about a minute for a pending Stop, and up to about two minutes when the agent's own Start is slow, before recovery continues in the background. A Stop whose Kill also hangs can take about 75 to 90 seconds to answer: behind a reverse proxy with a 60-second timeout the page shows an error while the agent stays locked until Docker answers. A Docker command that never answers keeps the agent locked for up to 20 minutes (the 10-minute CLI limit, then up to 10 minutes watching the container state); 1.43.1 released it after about 30 seconds. Before starting an agent after a Restore, an Edit or a failed Update, Rev4a reads the container from Docker: if that read does not answer in 10 seconds, the agent stays stopped with "Docker did not answer before the start" instead of being started by name (BUG-76 and BUG-80 follow-up).
 - The Agents list refreshes running session counts faster on installations with large session histories (PERF-15). Rev4a builds the new indexes once during daemon startup or the first shared database initialization: about half a second to one second per 400,000 session rows. If the build fails (for example on a full disk), Rev4a logs it, keeps working with the previous query and retries at most every 10 minutes.
 - The Agents page refuses stale pin requests for deleted agents and automatically clears previously saved invisible pins on the next successful pin request. Pinning now reads the container list from Docker, so it fails while Docker is not answering; unpinning never needs Docker (BUG-77).
@@ -717,8 +718,8 @@ waiting; a negative or non-numeric value means 90). It asks the daemon itself wi
 read from the process environment, not from the `.env` file.
 
 If the daemon never answers, `serve` starts anyway, skips the network and image
-checks, and says so in the log. The startup sync then reaches no agent, and logs
-that too; run Sync All Agents once Docker is up.
+checks, and says so in the log. The background startup provider sync also logs
+when it cannot reach the agents. Run Sync All Agents once Docker is up.
 
 ### Updating Rev4a itself
 
@@ -908,7 +909,7 @@ Store third-party service credentials and install them into agent containers.
   saved PAT. MongoDB CLI install allows up to 5 minutes. One switch can take a few minutes on a slow agent. Self-hosted
   Rev4a does not enforce the route's serverless `maxDuration`. The UI keeps the active
   row loading and sibling actions disabled until the request settles.
-  After startup sync, a background repair switches on again, through the Switch's own path, the
+  Once the background startup provider sync settles, repair switches on again, through the Switch's own path, the
   enabled assignments on running agents whose error contains "timed out or was killed" or
   "exit 137", one agent at a time once its Gateway is ready, with a success/failure log per agent.
   Two such credentials of the same service on one agent are left for the user to choose. This never delays dashboard startup. A success clears the
@@ -1296,8 +1297,9 @@ current rate. An open page refreshes those figures after the next band change.
 - Reads the model catalogue from `models.config.json`, merged with user toggles in
   `<data dir>/model-overrides.json`
 - Scans providers with keys in `<REV4A_DATA_DIR>/data/provider-keys.json`
-- `PUT /api/gateway/provider` runs `syncAllAgents()`, which writes
-  `models.providers.rev4a` into every agent container
+- Model toggles, key saves and Sync All wait for an asynchronous fleet sync that
+  writes `models.providers.rev4a` into eligible running and stopped containers.
+  The dashboard continues to serve requests during the sync
 - **Does NOT touch** `agents.defaults.model` or `agents.list[].model` — those are
   per-agent settings
 
