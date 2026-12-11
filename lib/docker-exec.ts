@@ -41,6 +41,11 @@ export interface DockerExecOptions {
   maxBuffer?: number;
   signal?: AbortSignal;
   /**
+   * Reject when the host deadline kills `docker exec`, even if it exits 0. Off by
+   * default, so an exit 0 after the deadline still resolves with what it printed.
+   */
+  rejectOnHostTimeout?: boolean;
+  /**
    * Only for the `…NoFail` variants: on a deadline hit, return what the command had printed
    * instead of ''. Off by default, so a caller that treats any output as success is never
    * handed half an answer; the credentials probe opts in (its sentinel proves completeness).
@@ -95,7 +100,7 @@ function execFailure(e: unknown, container: string, wrapped: boolean): Error {
 async function execOnce(container: string, argv: string[], opts: DockerExecOptions | undefined, wrap: boolean): Promise<string> {
   const timeoutMs = opts?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   try {
-    const { stdout } = await execFileAsync(
+    const pending = execFileAsync(
       'docker',
       buildExecArgs({ container, argv, envKeys: envKeys(opts), timeoutMs, wrap }),
       {
@@ -106,6 +111,10 @@ async function execOnce(container: string, argv: string[], opts: DockerExecOptio
         ...(opts?.env ? { env: { ...process.env, ...opts.env } } : {}),
       },
     );
+    const { stdout, stderr } = await pending;
+    // execFile calls child.kill() at its deadline, which sets killed even when
+    // the client handles SIGTERM and exits 0. Abort and buffer errors already reject.
+    if (opts?.rejectOnHostTimeout && pending.child.killed) throw { killed: true, stdout, stderr };
     return stdout;
   } catch (e) {
     const err = e as { code?: number; stderr?: string; stdout?: string };
@@ -125,7 +134,9 @@ async function execOnce(container: string, argv: string[], opts: DockerExecOptio
  *
  * The command runs under `timeout` inside the container, so a deadline kills it
  * there too (see exec-timeout.js). Rejects when the command fails, the
- * container is missing, or the timeout hits.
+ * container is missing, or the in-container deadline hits. A host-side kill whose
+ * Docker client exits 0 resolves with what it printed, unless `rejectOnHostTimeout`
+ * is set.
  */
 export async function dockerExec(
   container: string,

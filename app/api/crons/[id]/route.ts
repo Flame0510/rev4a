@@ -39,7 +39,7 @@ export async function PATCH(
   const target = await checkTarget(id, allowed.containerName);
   if (!target.ok) return NextResponse.json({ error: target.error }, { status: target.status });
 
-  const result = patchCronJob(id, allowed);
+  const result = await patchCronJob(id, allowed);
   if (!result.ok) {
     const status = result.badRequest ? 400
       : result.error?.includes('not found') ? 404
@@ -68,7 +68,7 @@ export async function DELETE(
   const target = await checkTarget(id, containerName);
   if (!target.ok) return NextResponse.json({ error: target.error }, { status: target.status });
 
-  const result = removeCronJob(id, containerName);
+  const result = await removeCronJob(id, containerName);
   if (!result.ok) {
     const status = result.badRequest ? 400 : result.error?.includes('not found') ? 404 : 502;
     return NextResponse.json({ error: result.error }, { status });
