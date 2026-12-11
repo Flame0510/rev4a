@@ -1,24 +1,21 @@
 'use client';
 // Observer + Singleton: manages one shared SSE connection; components subscribe as observers
 
-import type { StreamMessage, Session, SessionEvent } from '../types';
+import { compareSessionListOrder, type StreamMessage, type Session, type SessionEvent } from '../types';
 import { SessionFactory, EventFactory } from './SessionFactory';
 
 // ── Observer interface ─────────────────────────────────────────────────────
 
 export interface IDashboardObserver {
-  onSessions?(sessions: Session[], total?: number | null): void;
+  onSessions?(sessions: Session[], total: number | null, replay: boolean): void;
+  /** A live frame matched the cached list and total. */
+  onSessionsConfirmed?(sessions: Session[], total: number | null): void;
   onEvents?(events: SessionEvent[]): void;
   onCostUpdate?(today: number): void;
+  onStreamError?(): void;
 }
 
 // ── Singleton EventBus ─────────────────────────────────────────────────────
-
-function sessionsFingerprint(list: unknown[]): string {
-  return (list as Partial<Record<string, unknown>>[])
-    .map((s) => [s.uid ?? s.id, s.parent_uid ?? s.parent_id, s.status, s.cost_usd, s.uses_subscription, s.label, s.updated_at, s.ended_at, s.gone_at, s.total_tokens, s.agent_name].join('|'))
-    .join('\n');
-}
 
 /** The sessions frame carries the Session list, bare or wrapped in { sessions }. */
 function framedSessions(data: unknown): unknown[] {
@@ -32,7 +29,9 @@ class Rev4aEventBusClass {
   private observers = new Set<IDashboardObserver>();
   private source: EventSource | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-  private lastSessionsHash = '';
+  private hasSnapshot = false;
+  private latestWireSessions: unknown[] = [];
+  private lastSessionsFingerprint = '';
   private latestSessions: Session[] | null = null;
   private latestTotal: number | null = null;
   private latestEvents: SessionEvent[] | null = null;
@@ -59,9 +58,11 @@ class Rev4aEventBusClass {
 
   private connect(): void {
     this.disconnect();
-    this.source = new EventSource('/api/stream');
+    const source = new EventSource('/api/stream?delta=1');
+    this.source = source;
 
-    this.source.onmessage = (e: MessageEvent<string>) => {
+    source.onmessage = (e: MessageEvent<string>) => {
+      if (this.source !== source) return;
       try {
         const msg = JSON.parse(e.data) as StreamMessage;
         this.dispatch(msg);
@@ -70,10 +71,11 @@ class Rev4aEventBusClass {
       }
     };
 
-    this.source.onerror = () => {
-      this.source?.close();
-      this.source = null;
+    source.onerror = () => {
+      if (this.source !== source) return;
+      this.disconnect();
       this.reconnectTimer = setTimeout(() => this.connect(), 5000);
+      for (const obs of this.observers) obs.onStreamError?.();
     };
   }
 
@@ -84,22 +86,40 @@ class Rev4aEventBusClass {
     }
     this.source?.close();
     this.source = null;
+    this.hasSnapshot = false;
   }
 
   private replayTo(observer: IDashboardObserver): void {
-    if (this.latestSessions && observer.onSessions) observer.onSessions(this.latestSessions, this.latestTotal);
+    if (this.latestSessions) observer.onSessions?.(this.latestSessions, this.latestTotal, true);
     if (this.latestEvents && observer.onEvents) observer.onEvents(this.latestEvents);
     if (this.latestCostToday !== null && observer.onCostUpdate) observer.onCostUpdate(this.latestCostToday);
   }
 
   private dispatch(msg: StreamMessage): void {
-    if (msg.type === 'sessions') {
-      const list = framedSessions(msg.data);
+    if (msg.type === 'sessions' || msg.type === 'sessions-delta') {
+      let list: unknown[];
+      if (msg.type === 'sessions') {
+        list = framedSessions(msg.data);
+        this.hasSnapshot = true;
+      } else {
+        if (!this.hasSnapshot) return;
+        // A server sending deltas always starts with wire rows carrying a uid.
+        const rows = this.latestWireSessions as typeof msg.upsert;
+        const byUid = new Map(rows.map((s) => [s.uid, s]));
+        for (const uid of msg.remove) byUid.delete(uid);
+        for (const row of msg.upsert) byUid.set(row.uid, row);
+        list = [...byUid.values()].sort(compareSessionListOrder);
+      }
+      this.latestWireSessions = list;
       const total = typeof msg.total === 'number' && Number.isFinite(msg.total) ? msg.total : null;
-      const hash = `${total ?? ''}#${sessionsFingerprint(list)}`;
-      if (hash === this.lastSessionsHash) return;
-      this.lastSessionsHash = hash;
-      this.latestSessions = SessionFactory.createMany(list);
+      const sessions = SessionFactory.createMany(list);
+      const fingerprint = JSON.stringify([total, sessions]);
+      if (fingerprint === this.lastSessionsFingerprint && this.latestSessions) {
+        for (const obs of this.observers) obs.onSessionsConfirmed?.(this.latestSessions, total);
+        return;
+      }
+      this.lastSessionsFingerprint = fingerprint;
+      this.latestSessions = sessions;
       this.latestTotal = total;
     } else if (msg.type === 'events') {
       this.latestEvents = EventFactory.createMany(msg.data);
@@ -108,8 +128,8 @@ class Rev4aEventBusClass {
     }
 
     for (const obs of this.observers) {
-      if (msg.type === 'sessions' && obs.onSessions && this.latestSessions) {
-        obs.onSessions(this.latestSessions, this.latestTotal);
+      if ((msg.type === 'sessions' || msg.type === 'sessions-delta') && obs.onSessions && this.latestSessions) {
+        obs.onSessions(this.latestSessions, this.latestTotal, false);
       } else if (msg.type === 'events' && obs.onEvents && this.latestEvents) {
         obs.onEvents(this.latestEvents);
       } else if (msg.type === 'costs' && obs.onCostUpdate && this.latestCostToday !== null) {

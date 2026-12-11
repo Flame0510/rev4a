@@ -131,12 +131,8 @@ export function useDashboard({ initialCosts, defaultPeriod: wantedDefault, remem
     hasCostLoaded: false,
   });
 
-  const hasSessionsLoadedRef = useRef(false);
+  const sessionsAbortRef = useRef<AbortController | null>(null);
   const hasCostLoadedRef = useRef(false);
-
-  useEffect(() => {
-    hasSessionsLoadedRef.current = state.hasSessionsLoaded;
-  }, [state.hasSessionsLoaded]);
 
   useEffect(() => {
     hasCostLoadedRef.current = state.hasCostLoaded;
@@ -144,21 +140,52 @@ export function useDashboard({ initialCosts, defaultPeriod: wantedDefault, remem
 
   useEffect(() => {
     const controller = new AbortController();
+    let receivedLiveSessions = false;
+    let requestedSessions = false;
+    let appliedFallback = false;
+    const fallback = () => {
+      if (receivedLiveSessions || requestedSessions) return;
+      requestedSessions = true;
+      clearTimeout(sessionsTimer);
+      sessionsAbortRef.current?.abort();
+      const sessionsController = new AbortController();
+      sessionsAbortRef.current = sessionsController;
+      apiFetch('/api/sessions', { signal: sessionsController.signal })
+        .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
+        .then((raw: unknown) => {
+          if (!receivedLiveSessions && !sessionsController.signal.aborted) {
+            appliedFallback = true;
+            dispatch({ type: 'SET_SESSIONS', sessions: sessionsFromResponse(raw), total: sessionsTotalFromResponse(raw) });
+          }
+        })
+        .catch(() => {});
+    };
+    const sessionsTimer = setTimeout(fallback, 4000);
+    const acceptLiveSessions = () => {
+      receivedLiveSessions = true;
+      clearTimeout(sessionsTimer);
+      sessionsAbortRef.current?.abort();
+    };
 
     const unsubscribe = Rev4aEventBus.subscribe({
-      onSessions: (sessions, total) => dispatch({ type: 'SET_SESSIONS', sessions, total }),
+      onSessions: (sessions, total, replay) => {
+        if (!replay) {
+          acceptLiveSessions();
+          appliedFallback = false;
+        }
+        dispatch({ type: 'SET_SESSIONS', sessions, total });
+      },
+      onSessionsConfirmed: (sessions, total) => {
+        acceptLiveSessions();
+        if (appliedFallback) {
+          appliedFallback = false;
+          dispatch({ type: 'SET_SESSIONS', sessions, total });
+        }
+      },
+      onStreamError: fallback,
       onEvents: (events) => dispatch({ type: 'PREPEND_EVENTS', events }),
       onCostUpdate: (today) => dispatch({ type: 'UPDATE_COST_TODAY', today }),
     });
-
-    apiFetch('/api/sessions', { signal: controller.signal })
-      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
-      .then((raw: unknown) => {
-        if (!hasSessionsLoadedRef.current) {
-          dispatch({ type: 'SET_SESSIONS', sessions: sessionsFromResponse(raw), total: sessionsTotalFromResponse(raw) });
-        }
-      })
-      .catch(() => {});
 
     apiFetch('/api/events?limit=20', { signal: controller.signal })
       .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
@@ -178,6 +205,8 @@ export function useDashboard({ initialCosts, defaultPeriod: wantedDefault, remem
       .catch(() => {});
 
     return () => {
+      clearTimeout(sessionsTimer);
+      sessionsAbortRef.current?.abort();
       controller.abort();
       unsubscribe();
     };

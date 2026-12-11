@@ -156,12 +156,20 @@ source for recovery after navigating away or reloading. No new browser storage o
 
 Already used:
 
-- **Observer + Singleton**: `EventBus` owns one SSE stream and fan-outs updates.
+- **Observer + Singleton**: `EventBus` owns one `EventSource('/api/stream?delta=1')` per tab while
+  subscribed. It applies session upserts and removals by UID, restores the server's sort order,
+  and sends the full resulting list to each observer. It marks cached replays so that
+  observers can tell when a list arrived on the current connection. Identical live frames
+  confirm freshness without delivering the same list again, including after a reconnect or rollback.
 - **Factory**: `SessionFactory` / `EventFactory` normalize raw runtime data.
 - **Adapter**: `ApiAdapter` converts raw API payloads to domain types.
 - **Strategy + Composite**: `FilterStrategy` composes dashboard filtering.
 
-Lineage page (`/lineage`) and the dashboard's session figures read the sessions of every agent container (`agent_sessions`, via `GET /api/sessions` and the SSE `sessions` frame):
+Lineage (`/lineage`) and the Home dashboard read sessions for every agent container from the
+stream. `useDashboard` can display a cached replay immediately. It calls `GET /api/sessions`
+once if no live sessions frame arrives within 4 s of subscribing or the stream errors before
+one arrives. A live frame, including an identical snapshot, cancels the fallback and supersedes
+any result it already displayed. Unmounting cancels the timer and any pending request.
 
 - **Identity is `uid`** = `<container>|<session_key>`; two containers can hold the same key. The drawer asks `/api/session?container=&key=` from the uid.
 - **The tree** (`buildSessionTree` in `lib/patterns/sessionPresentation.ts`) is container (agent display name, "stopped" marked) → `main` → sessions → sub-agents at any depth → cron runs, by `parent_uid`. A missing parent or a loop hangs the session from `main`.

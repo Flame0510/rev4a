@@ -3,7 +3,8 @@
 // Every read is defensive: when the table does not exist yet (collector not shipped or not run),
 // the answer is empty, never an error.
 import type Database from 'better-sqlite3';
-import { isSubscriptionProvider } from './agent-costs';
+import { isSubscriptionProvider, SUBSCRIPTION_PROVIDERS } from './agent-costs';
+import { compareSessionListOrder } from './types/index';
 
 export type Session = {
   uid: string;
@@ -56,19 +57,21 @@ export function sessionUid(container: string, key: string): string {
   return `${container}|${key}`;
 }
 
-function hasSessionsTable(db: Database.Database): boolean {
+function hasSessionsTable(db: Database.Database, strict = false): boolean {
   try {
     return !!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'agent_sessions'").get();
-  } catch {
+  } catch (e) {
+    if (strict) throw e;
     return false;
   }
 }
 
-export function sessionsVersion(db: Database.Database): number {
+export function sessionsVersion(db: Database.Database, strict = false): number {
   try {
     const row = db.prepare('SELECT version FROM agent_sessions_meta WHERE id = 1').get() as { version?: number } | undefined;
     return typeof row?.version === 'number' ? row.version : 0;
-  } catch {
+  } catch (e) {
+    if (strict && !/no such table/i.test(String((e as Error)?.message))) throw e;
     return 0;
   }
 }
@@ -140,7 +143,7 @@ type CostSessionRow = { session_id: string; cost: number | null; provider?: stri
  * leaves the sessions as they are, and an older table without the `provider` column is read as
  * before (the session's own provider alone decides).
  */
-export function fillCostsFromCostsDb(costsDb: Database.Database | null | undefined, sessions: Session[]): Session[] {
+export function fillCostsFromCostsDb(costsDb: Database.Database | null | undefined, sessions: Session[], strict = false): Session[] {
   if (!costsDb) return sessions;
   try {
     // A session is looked up when it may need a price OR when its provider is unknown (the row's
@@ -192,48 +195,56 @@ export function fillCostsFromCostsDb(costsDb: Database.Database | null | undefin
         cost_usd: s.cost_usd === null && copyCost ? row.cost : s.cost_usd,
       };
     });
-  } catch {
+  } catch (e) {
+    if (strict) throw e;
     return sessions;
   }
 }
 
-function toSessions(db: Database.Database, rows: Row[], costsDb?: Database.Database | null): Session[] {
+function toSessions(db: Database.Database, rows: Row[], costsDb?: Database.Database | null, strict = false): Session[] {
   const parents = existingParents(db, rows);
   const sessions = rows.map((r) => {
     const pk = str(r.parent_key);
     return toSession(r, !!pk && parents.has(sessionUid(r.container, pk)));
   });
-  return fillCostsFromCostsDb(costsDb, sessions);
+  return fillCostsFromCostsDb(costsDb, sessions, strict);
 }
 
 export type ListOptions = {
   container?: string; since?: number; kind?: string; active?: boolean; limit?: number; now?: number;
   /** Read-only costs.db handle, to price rows the listing left unpriced. Optional. */
   costsDb?: Database.Database | null;
+  /** Streams retry failed reads and cache the list only until the next window expiry. */
+  stream?: true;
 };
-export type ListResult = { sessions: Session[]; total: number; version: number; error?: true };
+export type ListResult = { sessions: Session[]; total: number; version: number; error?: true; validThrough?: number };
+
+const SESSION_ACTIVITY = 'COALESCE(updated_at, started_at, 0)';
+const SESSION_RUNNING = "(status = 'running' AND gone_at IS NULL)";
 
 /** Active OR updated in the window (default 7 days); `since` replaces the window; newest first. */
 export function listSessions(db: Database.Database, opts: ListOptions = {}): ListResult {
-  if (!hasSessionsTable(db)) return { sessions: [], total: 0, version: 0 };
   const now = opts.now ?? Date.now();
   const where: string[] = [];
   const args: (string | number)[] = [];
   if (opts.container) { where.push('container = ?'); args.push(opts.container); }
   if (opts.kind) { where.push('kind = ?'); args.push(opts.kind); }
-  const running = "(status = 'running' AND gone_at IS NULL)";
   if (opts.active) {
-    where.push(running);
+    where.push(SESSION_RUNNING);
   } else {
     const since = opts.since !== undefined && Number.isFinite(opts.since) ? opts.since : now - DEFAULT_WINDOW_MS;
-    where.push(`(${running} OR COALESCE(updated_at, started_at, 0) >= ?)`);
+    where.push(`(${SESSION_RUNNING} OR ${SESSION_ACTIVITY} >= ?)`);
     args.push(since);
   }
   const limit = Math.min(Math.max(Math.floor(opts.limit ?? SESSIONS_CAP) || SESSIONS_CAP, 1), SESSIONS_CAP);
   const clause = where.length ? `WHERE ${where.join(' AND ')}` : '';
   try {
-    const total = (db.prepare(`SELECT COUNT(*) AS n FROM agent_sessions ${clause}`).get(...args) as { n: number }).n;
-    const order = 'ORDER BY COALESCE(updated_at, started_at, 0) DESC, container, session_key';
+    if (!hasSessionsTable(db, opts.stream)) return { sessions: [], total: 0, version: 0 };
+    // Include capped and trimmed rows in the expiry check, since their expiry changes total too.
+    const expiry = opts.stream ? `, MIN(CASE WHEN ${SESSION_RUNNING} THEN NULL ELSE ${SESSION_ACTIVITY} END) AS oldest` : '';
+    const { n: total, oldest } = db.prepare(`SELECT COUNT(*) AS n${expiry} FROM agent_sessions ${clause}`)
+      .get(...args) as { n: number; oldest?: number | null };
+    const order = `ORDER BY ${SESSION_ACTIVITY} DESC, container, session_key`;
     let rows: Row[];
     if (opts.kind) {
       // An explicit kind filter is a direct question: no per-job trimming.
@@ -253,17 +264,20 @@ export function listSessions(db: Database.Database, opts: ListOptions = {}): Lis
             `SELECT ${COLUMNS}, parent_key FROM (
                SELECT ${COLUMNS}, parent_key,
                  ROW_NUMBER() OVER (PARTITION BY container, COALESCE(cron_job_id, session_key)
-                                    ORDER BY COALESCE(updated_at, started_at, 0) DESC, session_key) AS rn
+                                    ORDER BY ${SESSION_ACTIVITY} DESC, session_key) AS rn
                FROM agent_sessions ${base} kind = 'cron_run'
              ) WHERE rn <= ${CRON_RUNS_PER_JOB} OR (status = 'running' AND gone_at IS NULL) ${order} LIMIT ?`,
           )
           .all(...args, room) as Row[];
       }
-      const stamp = (r: Row) => num(r.updated_at) ?? num(r.started_at) ?? 0;
-      const cmp = (x: string, y: string) => (x < y ? -1 : x > y ? 1 : 0);
-      rows = [...others, ...cron].sort((p, q) => stamp(q) - stamp(p) || cmp(p.container, q.container) || cmp(p.session_key, q.session_key));
+      rows = [...others, ...cron];
     }
-    return { sessions: toSessions(db, rows, opts.costsDb), total, version: sessionsVersion(db) };
+    const sessions = toSessions(db, rows, opts.costsDb, opts.stream);
+    if (!opts.kind) sessions.sort(compareSessionListOrder);
+    const result: ListResult = { sessions, total, version: sessionsVersion(db, opts.stream) };
+    const oldestActivity = num(oldest);
+    if (oldestActivity !== null) result.validThrough = oldestActivity + DEFAULT_WINDOW_MS;
+    return result;
   } catch {
     // `error` lets a caller tell a failed read from an empty table (the stream keeps its last frame).
     return { sessions: [], total: 0, version: 0, error: true };
@@ -312,23 +326,32 @@ export function getSession(db: Database.Database, q: { container?: string | null
   }
 }
 
-/** True when the sessions frame must be sent: the collector bumped the version since the last frame. */
+/** Legacy streams send a full frame on connect or when the collector version changes. */
 export function sessionsChanged(lastSent: number | null, version: number): boolean {
   return lastSent === null || version !== lastSent;
 }
 
-/**
- * What the costs.db side of the listing looks like, cheaply (one aggregate, no listing): the stream
- * rebuilds its sessions frame only when this or the collector's version changes. '' without costs.db.
- */
-export function costsDbSignature(costsDb: Database.Database | null | undefined): string {
-  if (!costsDb) return '';
+/** Cost change signals from one aggregate. The rounded signal gates frames for older tabs. */
+export function costsDbSignatures(db: Database.Database): { legacy: string; delta: string } {
+  const totals = 'COUNT(*) AS n, MAX(rowid) AS last, TOTAL(cost) AS cost, TOTAL(rowid * cost) AS weighted';
+  const subscription = `CASE WHEN provider IN (${SUBSCRIPTION_PROVIDERS.map(() => '?').join(', ')}) THEN 1 ELSE 0 END`;
+  let row: { n: number; last: number | null; cost: number; weighted: number; subscriptions?: number; weightedSubscriptions?: number };
   try {
-    const r = costsDb.prepare('SELECT COUNT(*) AS n, TOTAL(cost) AS s FROM agent_cost_sessions').get() as { n: number; s: number };
-    return `${r.n}:${Number(r.s).toFixed(6)}`;
-  } catch {
-    return '';
+    row = db.prepare(`
+      SELECT ${totals}, TOTAL(${subscription}) AS subscriptions,
+        TOTAL(rowid * (${subscription})) AS weightedSubscriptions
+      FROM agent_cost_sessions
+    `).get(...SUBSCRIPTION_PROVIDERS, ...SUBSCRIPTION_PROVIDERS) as typeof row;
+  } catch (e) {
+    // Older databases have no provider column. A failed read of either schema is retried by the stream.
+    if (!/no such column: provider\b/i.test(String((e as Error)?.message))) throw e;
+    row = db.prepare(`SELECT ${totals} FROM agent_cost_sessions`).get() as typeof row;
   }
+  // Row weighting catches offsetting price changes and subscription flags trading places.
+  return {
+    legacy: `${row.n}:${row.cost.toFixed(6)}`,
+    delta: [row.n, row.last, row.cost, row.weighted, row.subscriptions ?? 0, row.weightedSubscriptions ?? 0].join(':'),
+  };
 }
 
 /** Cheap check for a new-session-state count, used by system health. */
