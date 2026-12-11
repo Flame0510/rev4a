@@ -27,7 +27,7 @@ function load(file, dependencies, globals = {}) {
     fileName: file, compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
   }).outputText;
   const module = { exports: {} };
-  vm.runInNewContext(code, { module, exports: module.exports, Buffer, Response, Headers, console, process: { env: {} },
+  vm.runInNewContext(code, { module, exports: module.exports, Buffer, Response, Headers, console, setTimeout, clearTimeout, process: { env: {} },
     require: (name) => {
       if (name === '@/lib/agent-read-cache' && !Object.hasOwn(dependencies, name)) return { invalidate() {}, invalidatePrefix() {}, invalidateAgentReadKind() {}, invalidateAgentReads() {}, cachedAgentRead: (_key, _ttl, load) => load() };
       assert.ok(Object.hasOwn(dependencies, name), `Unexpected dependency: ${name}`);
@@ -281,24 +281,20 @@ let stoppedBody = null;
 const invalidatedModels = [];
 const config = { agents: { defaults: { model: 'unchanged' } }, padding: 'x'.repeat(400_000), models: { providers: { custom: { apiKey: 'fixture-custom' } } } };
 const sync = load('app/api/gateway/sync.ts', {
+  util: { promisify: (fn) => (...args) => Object.assign(
+    fn(...args).then((stdout) => ({ stdout })),
+    { child: { killed: false } },
+  ) },
   child_process: {
-    execSync: (command) => {
-      if (command.startsWith('docker ps -a')) {
-        if (dockerUnavailable) throw new Error('fixture Docker unavailable');
+    async execFile(command, args) {
+      assert.equal(command, 'docker'); // Intercepted here; no process is launched.
+      if (args[0] === 'ps' && args[1] === '-a') {
+        if (dockerUnavailable) throw Object.assign(new Error('fixture Docker unavailable'), { stderr: 'fixture Docker unavailable' });
         return containerListing;
       }
-      if (command.startsWith('docker ps --filter')) return backup;
-      assert.fail(`Unexpected mock command: ${command}`);
-    },
-    execFileSync: (command, args, options) => {
-      assert.equal(command, 'docker'); // Intercepted here; no process is launched.
+      if (args[0] === 'ps' && args.includes('label=rev4a.backup.agent')) return backup;
       if (args[0] === 'inspect') return args[2].includes('.Config.Labels') ? 'atlas' : 'fixture:2026.11.2';
-      if (args[0] === 'exec' && args[2] === 'cat') {
-        if (failRead) throw new Error('fixture read failure');
-        return JSON.stringify(config);
-      }
       if (args[0] === 'exec' && args[2] === 'rm') return '';
-      if (args[0] === 'exec' && args[1] === '-i') { writes.set(args[2], JSON.parse(options.input)); return ''; }
       if (args[0] === 'cp' && args.at(-1) === '-') {
         if (failRead) throw new Error('fixture read failure');
         return Buffer.from(stoppedBody ?? JSON.stringify(config));
@@ -315,11 +311,19 @@ const sync = load('app/api/gateway/sync.ts', {
   fs: stagingFs, os: { tmpdir: () => '/virtual/sec20' }, path,
   '@/lib/agent-config-lock': { withAgentConfigLock: async (_, fn) => fn() },
   '@/lib/gateway-cli': { gatewayCliArgv },
-  '@/lib/docker-exec': { dockerExecWithInput: async (...args) => { patches.push(args); } },
+  '@/lib/docker-exec': {
+    dockerExecWithInput: async (...args) => { patches.push(args); },
+    async dockerExec(_container, argv) {
+      assert.equal(argv[0], 'cat');
+      if (failRead) throw new Error('fixture read failure');
+      return JSON.stringify(config);
+    },
+    mapWithConcurrency: (items, _limit, fn) => Promise.all(items.map(fn)),
+  },
   './provider/keys': { readProviderKeys: () => stored },
   '@/lib/model-catalogue': { bundledCatalogueStatus: () => catalogueStatus, loadOfferedModels: () => [] },
   '@/lib/container-file': { singleFileFromTar: (body) => ({ body: Buffer.from(body), mode: 0o600 }) },
-  '@/lib/container-file-write': { ContainerConfigError, writeContainerFileAtomic: (container, file, content, opts) => {
+  '@/lib/container-file-write': { ContainerConfigError, writeContainerFileAtomicAsync: async (container, file, content, opts) => {
     writes.set(container, JSON.parse(content));
     assert.equal(file, '/root/.openclaw/openclaw.json');
     assert.equal(opts.timeoutMs, 10000);
@@ -331,6 +335,8 @@ const sync = load('app/api/gateway/sync.ts', {
   '@/lib/agent-recreate-state': { activeRecreateAgentIds: () => [] },
   '@/lib/agent-restore-state': { activeRestoreAgentIds: () => [] },
   '@/lib/agent-edit-state': { activeEditAgentIds: () => [] },
+  '@/lib/agent-busy': { currentBusyReason: () => null },
+  '@/lib/cold-backup': { isColdBackupClaimed: () => false, isColdBackupRunning: async () => false },
   '@/lib/agent-names': { getAgentDisplayNames: async () => new Map() },
   '@/lib/model-pricing': {}, '@/lib/proxy-usage': usage, '@/lib/agent-proxy-token': tokens,
 }, {

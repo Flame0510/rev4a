@@ -17,7 +17,7 @@
  * The check runs whether or not a scheduled model is on offer, and skips the sync when
  * none is: enabling a DeepSeek model later needs no restart to be priced right. A sync
  * that did not reach every agent is retried every few minutes, not every check — a full
- * sync holds the server for a few seconds — and at most a few times: an agent busy with
+ * sync reads and writes agent configs — and at most a few times: an agent busy with
  * an update, recreate, restore or edit writes the prices itself when it finishes, and one
  * that stays broken must not keep the server syncing every agent around the clock. A new
  * change of band is applied at once, whatever retry was pending.

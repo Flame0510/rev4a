@@ -273,38 +273,50 @@ export async function POST(request: NextRequest) {
   }
 }
 
+let modelToggleQueue = Promise.resolve();
+
+async function saveModelToggle(request: NextRequest) {
+  const body: { modelId?: string; enabled?: boolean } = await request.json();
+  const { modelId, enabled } = body;
+  if (!modelId) return { response: NextResponse.json({ status: 'error', error: 'modelId is required' }, { status: 400 }) };
+  if (typeof enabled !== 'boolean') {
+    return { response: NextResponse.json({ status: 'error', error: 'enabled (boolean) is required' }, { status: 400 }) };
+  }
+
+  const model = loadModelsConfig().find((m) => m.id === modelId);
+  if (!model) return { response: NextResponse.json({ status: 'error', error: `Model not found: ${modelId}` }, { status: 404 }) };
+
+  // Refuse up front when the sync cannot happen at all. Saving anyway would leave
+  // the checkbox on /gateway saying one thing and every agent holding another.
+  // Individual container failures are reported in `sync` after the save. Provider
+  // key saves can run before Docker is up, including in the first-run wizard.
+  const unreachable = await dockerUnreachableReason();
+  if (unreachable) {
+    return {
+      response: NextResponse.json({
+        status: 'error',
+        error: `Not changed: Docker is unreachable (${unreachable}). Nothing was saved, so the Gateway still matches the agents.`,
+      }, { status: 503 }),
+    };
+  }
+
+  toggleModelOverride(modelId, enabled);
+  return { modelId, enabled, provider: model.provider };
+}
+
 export async function PUT(request: NextRequest) {
   const denied = await requireAuthJWT(request);
   if (denied) return denied;
+  // Queue right after the guard, before the body read can reorder two requests.
+  const saving = modelToggleQueue.then(() => saveModelToggle(request));
+  modelToggleQueue = saving.then(() => undefined, () => undefined);
   try {
-    const body: { modelId?: string; enabled?: boolean } = await request.json();
-    const { modelId, enabled } = body;
-    if (!modelId) return NextResponse.json({ status: 'error', error: 'modelId is required' }, { status: 400 });
-    if (typeof enabled !== 'boolean') return NextResponse.json({ status: 'error', error: 'enabled (boolean) is required' }, { status: 400 });
-
-    const models = loadModelsConfig();
-    const idx = models.findIndex((m) => m.id === modelId);
-    if (idx === -1) return NextResponse.json({ status: 'error', error: `Model not found: ${modelId}` }, { status: 404 });
-
-    // Refuse up front when the sync cannot happen at all. Saving anyway would leave
-    // the checkbox on /gateway saying one thing and every agent holding another.
-    // Only a whole-fleet outage is refused this way: once Docker answers, a container
-    // that fails individually is reported in `sync`, because undoing the override
-    // would not undo the containers that did receive it. Provider key saves are not
-    // gated like this because the first-run wizard may run before Docker is up.
-    const unreachable = dockerUnreachableReason();
-    if (unreachable) {
-      return NextResponse.json({
-        status: 'error',
-        error: `Not changed: Docker is unreachable (${unreachable}). Nothing was saved, so the Gateway still matches the agents.`,
-      }, { status: 503 });
-    }
-
-    toggleModelOverride(modelId, enabled);
+    const change = await saving;
+    if (change.response) return change.response;
     // `status` is the toggle, committed at this point. `sync` is whether the fleet
     // got it — reported alongside, not folded into `status`.
     const sync = await runSync();
-    return NextResponse.json({ status: 'ok', modelId, enabled, provider: models[idx].provider, sync });
+    return NextResponse.json({ status: 'ok', modelId: change.modelId, enabled: change.enabled, provider: change.provider, sync });
   } catch (e: unknown) {
     return NextResponse.json({ status: 'error', error: e instanceof Error ? e.message : String(e) }, { status: 500 });
   }

@@ -81,6 +81,15 @@ If startup could not seed a missing Gateway key, the sync still reports the
 missing key when agents exist or Docker cannot be reached. When Docker confirms
 there are no agents, the sync reports `No agent containers to sync.`
 
+The startup provider sync runs in the background while the dashboard starts
+accepting connections. Agents use their previous provider block until their
+write succeeds. Fleet sync reads and writes the agent files asynchronously and processes up
+to three agents at a time. One run is active per dashboard process. Calls made
+during it wait for the same follow-up run and receive its result. A key save or
+model toggle thus waits for a run that starts after the change was saved.
+Model toggle requests check Docker and save in arrival order. Once a toggle
+is saved, the next request can proceed while the first awaits its sync result.
+
 When a provider key is saved, a model toggle is changed, Sync All is pressed, Rev4a
 starts, or a time-of-day price changes (see [Costs](#costs-openclaw-prices-every-call)),
 the Gateway:
@@ -92,7 +101,8 @@ the Gateway:
    model IDs), each model carrying the `cost` in force now
 3. **Lists** every container with the `AGENT_ID` Docker label, **running or
    not**. Stopped agents are included so that starting one later does not bring
-   back an old catalogue
+   back an old catalogue. A listing that hits the Docker client deadline is an
+   error, including when the client exits successfully with some or no output
 4. **Reads** each container's `/root/.openclaw/openclaw.json` — through
    `docker exec` when running, through `docker cp` otherwise (stopped, paused, created), since `exec`
    cannot reach them. An unreadable file, invalid JSON, or empty object stops
@@ -113,9 +123,13 @@ the Gateway:
    verified update when started or resumed
 7. **Does NOT restart** the gateway
 
-Steps 4–6 for one container run inside that agent's `openclaw.json` write queue
+Steps 4–6 run in order inside each agent's `openclaw.json` write queue
 (`lib/agent-config-lock.ts`), as does `patchRev4aProvider`: a credential, subscription, Telegram or
 model write to the same agent waits its turn instead of racing the sync and losing an update.
+The sync takes an initial snapshot of active jobs and backups. It also checks
+current lifecycle claims and cold backup state inside the queue before reading,
+cleaning up legacy files, and writing. An agent skipped by these checks appears
+in `sync.failed`. The outcome lists follow Docker's discovery order.
 
 ### Agent proxy identity (proxy metering)
 
@@ -135,7 +149,7 @@ The `rev4a` block also carries `headers: { "x-rev4a-agent": "<AGENT_ID of that c
 (`buildRev4aProviderConfig(version, agentId)`; one value per container, from the AGENT_ID label, the
 container name when it has none; `patchRev4aProvider` reads the same label, so every path writes the same id).
 OpenClaw sends it for compatibility with older Rev4a readers and the upgrade skill.
-Startup sync, Sync All and per-agent patch (create, update, edit, recreate) write both
+The background startup sync, Sync All and per-agent patch (create, update, edit, recreate) write both
 token and header. Sync All already includes stopped containers too; agents skipped
 or missed keep their old shared key and continue on the legacy path until synced.
 See [PROVIDERS.md](PROVIDERS.md#sec-20-update-and-rollback-notes) for update, backup
@@ -169,7 +183,8 @@ its own Control UI too. Rev4a computes no cost: the daemon reads OpenClaw's figu
 - **Time-of-day prices.** DeepSeek bills half its rates off-peak (peak 01:00–04:00 and
   06:00–10:00 UTC, Monday–Friday). `PRICE_SCHEDULES` in `lib/model-pricing.ts` holds
   that schedule; `priceAt()` writes the rate of the moment, and
-  `lib/price-schedule-sync.ts` (started by `instrumentation.ts`) checks at most every
+  `lib/price-schedule-sync.ts` starts once the background startup provider sync
+  settles and checks at most every
   minute — and exactly at a change due within the minute — whether the bands in force
   differ from the ones last written, and runs a full sync when they do; a sync that
   missed an agent is retried every 5 minutes, at most 3 times for one band — an agent busy

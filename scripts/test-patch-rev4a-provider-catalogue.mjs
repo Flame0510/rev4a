@@ -16,7 +16,7 @@ function load(file, dependencies) {
   });
   const module = { exports: {} };
   vm.runInNewContext(outputText, {
-    module, exports: module.exports, Buffer, console, process,
+    module, exports: module.exports, Buffer, console, process, setTimeout, clearTimeout,
     __dirname: '/fixture/lib',
     require(name) {
       assert.ok(Object.hasOwn(dependencies, name), `Unmocked dependency: ${name}`);
@@ -50,17 +50,23 @@ function freshCatalogue(readable) {
 function loadSync(catalogue, writes, dockerCalls = []) {
   return load('app/api/gateway/sync.ts', {
     fs: {}, os: {}, path,
+    util: { promisify: (fn) => (...args) => Object.assign(
+      fn(...args).then((stdout) => ({ stdout })),
+      { child: { killed: false } },
+    ) },
     child_process: {
-      execSync: () => '',
-      execFileSync: (_command, args) => { dockerCalls.push(args[0]); throw new Error('no docker in this test'); },
+      execFile: async (_command, args) => { dockerCalls.push(args[0]); throw new Error('no docker in this test'); },
     },
     './provider/keys': providerKeys,
     '@/lib/agent-config-lock': { withAgentConfigLock: async (_name, fn) => fn() },
-    '@/lib/docker-exec': { dockerExecWithInput: async (container, argv, input) => { writes.push({ container, argv, input }); return ''; } },
+    '@/lib/docker-exec': {
+      dockerExec: async () => { dockerCalls.push('exec'); throw new Error('no docker in this test'); },
+      dockerExecWithInput: async (container, argv, input) => { writes.push({ container, argv, input }); return ''; },
+    },
     '@/lib/gateway-cli': { gatewayCliArgv: (args) => ['sh', '-c', 'openclaw', 'sh', ...args] },
     '@/lib/model-catalogue': catalogue,
     '@/lib/container-file': {},
-    '@/lib/container-file-write': { ContainerConfigError, writeContainerFileAtomic: () => assert.fail('Unexpected atomic write') },
+    '@/lib/container-file-write': { ContainerConfigError, writeContainerFileAtomicAsync: async () => assert.fail('Unexpected atomic write') },
     '@/lib/redact-secret': { configErrorSummary },
     '@/lib/docker-utils': { detectProviderGatewayUrl: () => 'http://fixture.test/api/provider/v1' },
     '@/lib/agent-versions': { parseOpenClawVersion: () => null, isSupportedVersion: () => false, newestSupportedVersion: () => null },
@@ -68,6 +74,8 @@ function loadSync(catalogue, writes, dockerCalls = []) {
     '@/lib/agent-recreate-state': { activeRecreateAgentIds: () => [] },
     '@/lib/agent-restore-state': { activeRestoreAgentIds: () => [] },
     '@/lib/agent-edit-state': { activeEditAgentIds: () => [] },
+    '@/lib/agent-busy': { currentBusyReason: () => null },
+    '@/lib/cold-backup': { isColdBackupClaimed: () => false, isColdBackupRunning: async () => false },
     '@/lib/agent-names': { getAgentDisplayNames: async () => new Map() },
     '@/lib/model-pricing': { priceAt: () => null },
     '@/lib/proxy-usage': { AGENT_HEADER: 'X-Rev4a-Agent' },
