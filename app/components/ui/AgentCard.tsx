@@ -102,7 +102,7 @@ export function AgentCard({
               variant="ghost"
               size="sm"
               aria-pressed={pinned}
-              aria-label={pinned ? `Unpin ${name}` : `Pin ${name} to the top`}
+              aria-label={`Pin ${name}`}
               title={pinned ? 'Unpin' : 'Pin to the top'}
               loading={pinSaving}
               disabled={pinDisabled}

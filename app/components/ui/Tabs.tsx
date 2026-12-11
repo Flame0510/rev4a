@@ -16,9 +16,11 @@ interface TabsProps {
   className?: string;
   variant?: 'fill' | 'scroll';
   ariaLabel?: string;
+  semantics?: 'tabs' | 'toggle';
 }
 
-export function Tabs({ items, className, variant = 'fill', ariaLabel }: TabsProps) {
+export function Tabs({ items, className, variant = 'fill', ariaLabel, semantics = 'tabs' }: TabsProps) {
+  const isToggle = semantics === 'toggle';
   const activeIndex = items.findIndex((item) => item.active);
   const stripRef = useRef<HTMLDivElement>(null);
 
@@ -48,7 +50,7 @@ export function Tabs({ items, className, variant = 'fill', ariaLabel }: TabsProp
     <div
       ref={stripRef}
       className={['ui-tabs', `ui-tabs--${variant}`, className].filter(Boolean).join(' ')}
-      role="tablist"
+      role={isToggle ? 'group' : 'tablist'}
       aria-label={ariaLabel}
     >
       {items.map((item, index) => (
@@ -56,12 +58,13 @@ export function Tabs({ items, className, variant = 'fill', ariaLabel }: TabsProp
           type="button"
           key={item.id ?? item.label}
           id={item.id}
-          role="tab"
-          aria-selected={item.active}
-          aria-controls={item['aria-controls']}
-          tabIndex={index === Math.max(activeIndex, 0) ? 0 : -1}
+          role={isToggle ? undefined : 'tab'}
+          aria-selected={isToggle ? undefined : item.active}
+          aria-controls={isToggle ? undefined : item['aria-controls']}
+          aria-pressed={isToggle ? item.active : undefined}
+          tabIndex={isToggle || index === Math.max(activeIndex, 0) ? 0 : -1}
           onClick={item.onClick}
-          onKeyDown={(event) => moveFocus(event, index)}
+          onKeyDown={isToggle ? undefined : (event) => moveFocus(event, index)}
           className={`ui-tabs__tab${item.active ? ' ui-tabs__tab--active' : ''}`}
         >
           {item.label}

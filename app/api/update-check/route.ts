@@ -6,6 +6,7 @@ import { join } from 'path';
 import { requireAuthJWT } from '@/lib/rev4a-auth';
 import { REV4A_DATA } from '@/lib/rev4a-paths';
 import { adoptPid, claimUpdate, CLAIM_ENV, failClaimed } from '@/lib/update-state';
+import { checkTarball, REGISTRY, updateOffer, type TarballStatus } from '@/lib/npm-release';
 
 // Fallback used only when package.json cannot be read — the published npm
 // package name is the single source of truth, so never hardcode it elsewhere.
@@ -35,12 +36,31 @@ function getPackageInfo(): { version: string | null; name: string } {
 
 interface CachedResult {
   latest: string | null;
-  updateAvailable: boolean;
+  tarball: TarballStatus;
   checkedAt: number;
+  ttlMs: number;
 }
 
 let cache: CachedResult | null = null;
 const CACHE_TTL_MS = 15 * 60 * 1000;
+const PUBLISHING_TTL_MS = 60_000;
+let refreshing: Promise<CachedResult | null> | null = null;
+
+/** Ask npm for the latest version and, when it differs, whether its tarball downloads. Null when npm failed. */
+async function refresh(pkgName: string, installed: string, now: number): Promise<CachedResult | null> {
+  let latest: string;
+  try {
+    latest = execSync(
+      `npm view ${pkgName} version --registry ${REGISTRY} 2>/dev/null`,
+      { stdio: 'pipe', timeout: 10_000 },
+    ).toString().trim();
+  } catch {
+    return null;
+  }
+  const tarball: TarballStatus = latest && latest !== installed ? await checkTarball(pkgName, latest) : 'unknown';
+  cache = { latest, tarball, checkedAt: now, ttlMs: tarball === 'missing' ? PUBLISHING_TTL_MS : CACHE_TTL_MS };
+  return cache;
+}
 
 /**
  * GET /api/update-check
@@ -54,40 +74,34 @@ export async function GET(request: Request): Promise<NextResponse> {
   const pkg = getPackageInfo();
   const installed = pkg.version;
   let latest: string | null = null;
-  let updateAvailable = false;
+  let tarball: TarballStatus = 'unknown';
 
   // Nothing to compare when the installed version is unknown: answer that, rather than
   // offering an update against a placeholder.
   if (check && installed) {
     const now = Date.now();
-    if (cache && now - cache.checkedAt < CACHE_TTL_MS) {
+    if (cache && now - cache.checkedAt < cache.ttlMs) {
       latest = cache.latest;
-      // Recomputed against the version reading us now: `installed` is not cached, and
-      // reusing the cached flag made the banner offer an update that had just been
-      // installed, for up to the cache's fifteen minutes (seen right after an update).
-      updateAvailable = !!latest && latest !== installed;
+      tarball = cache.tarball;
     } else {
-      try {
-        const pkgName = pkg.name || FALLBACK_PKG_NAME;
-        latest = execSync(
-          `npm view ${pkgName} version --registry https://registry.npmjs.org 2>/dev/null`,
-          { stdio: 'pipe', timeout: 10_000 },
-        ).toString().trim();
-
-        if (latest && latest !== installed) {
-          updateAvailable = true;
-        }
-        cache = { latest, updateAvailable, checkedAt: now };
-      } catch {
-        if (cache) {
-          latest = cache.latest;
-          updateAvailable = cache.updateAvailable;
-        }
+      // Requests that arrive while a refresh runs share it: one `npm view` and one tarball
+      // check, and every caller gets the same answer.
+      refreshing ??= refresh(pkg.name || FALLBACK_PKG_NAME, installed, now).finally(() => { refreshing = null; });
+      const fresh = await refreshing;
+      if (fresh) {
+        latest = fresh.latest;
+        tarball = fresh.tarball;
+      } else if (cache) {
+        latest = cache.latest;
+        // `npm view` failed: an expired "still publishing" answer must not keep hiding the
+        // update; the updater waits for the tarball itself.
+        tarball = cache.tarball === 'missing' ? 'unknown' : cache.tarball;
       }
     }
   }
 
-  return NextResponse.json({ installed, latest, updateAvailable, package: getPackageInfo().name, log: 'update.log' });
+  // Compare even cached results against the installed version read for this request.
+  return NextResponse.json({ installed, latest, ...updateOffer({ installed, latest, tarball }), package: getPackageInfo().name, log: 'update.log' });
 }
 
 /**

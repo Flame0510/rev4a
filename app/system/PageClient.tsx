@@ -219,7 +219,11 @@ export default function SystemPageClient() {
       </div>
       )}
 
-      <Tabs items={RANGES.map((r) => ({ label: r.label, active: range === r.id, onClick: () => setRange(r.id) }))} />
+      <Tabs
+        semantics="toggle"
+        ariaLabel="Time range"
+        items={RANGES.map((r) => ({ label: r.label, active: range === r.id, onClick: () => setRange(r.id) }))}
+      />
 
       {firstLoad ? <SystemChartsSkeleton /> : (
       <div className="system-charts">
