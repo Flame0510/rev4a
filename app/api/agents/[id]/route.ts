@@ -40,10 +40,19 @@ export async function DELETE(request: Request,
       return NextResponse.json({ error: `No container found with AGENT_ID '${id}'` }, { status: 404 });
     }
 
-    execSync(`docker rm -f "${containerName}"`, {
-      encoding: 'utf-8',
-      timeout: 30000,
-    });
+    // A pin may still be waiting for a container list that includes this agent.
+    const deleted = (globalThis.__rev4aDeletedAgentIds ??= new Set());
+    deleted.add(id);
+    try {
+      execSync(`docker rm -f "${containerName}"`, {
+        encoding: 'utf-8',
+        timeout: 30000,
+      });
+    } catch (e) {
+      // The agent may still exist: a failed delete must not block pinning it until the dashboard restarts.
+      deleted.delete(id);
+      throw e;
+    }
     invalidateAgentReads(containerName);
     try {
       forgetAgentPin(REV4A_DATA, id);

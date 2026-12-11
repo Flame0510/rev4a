@@ -1076,6 +1076,18 @@ object. Pinning and unpinning the same ID repeatedly is safe.
 
 **Auth:** browser cookie or Bearer token
 
+Pinning checks a fresh Docker container list. A successful pin request removes saved
+pins for missing containers (not for an agent whose Recreate, Edit, Update or Restore is
+running) before applying the 500-pin limit. When a newer pin or unpin of the same agent
+arrives while a pin is still waiting for Docker, the newer request wins and the older one
+answers with the saved preferences without writing. Unpinning works while
+Docker is unavailable.
+
+- `404` with `{ "error": "This agent no longer exists" }` when the agent is absent or has been marked for deletion.
+- `503` with `{ "error": "Docker is not answering; try again" }` when the container list is unavailable.
+
+Both errors leave saved preferences intact.
+
 Invalid JSON, fields, sort modes and agent IDs return 400, and so does a pin past the
 limit of 500 pinned agents. A failed save returns 500.
 
