@@ -13,6 +13,7 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
 ## Unreleased
 
+- **Copy tunnel link** finishes across agent panel tab switches and shows its result when you return to Access (unless the Ports list fails to reload on return). Spend alerts stay visible when you return to Resources while the list refreshes (UX-29).
 - Agents search matches the primary model label on the card as well as its raw ID. Screen readers hear a consistent pin button name and receive a polite announcement with the reason the list is empty (UX-26).
 - Screen readers announce the Costs and System time ranges as buttons and identify the selected range as pressed. Press Tab to move through the range buttons (UX-28).
 - The agent panel explains that **Roll back** returns to the previous OpenClaw version and its pre-update data. The **Restore** help and confirmation explain that the agent keeps its current version (UX-27).
