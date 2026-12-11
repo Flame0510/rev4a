@@ -13,6 +13,8 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
 ## Unreleased
 
+- The Agents list refreshes running session counts faster on installations with large session histories (PERF-15). Rev4a builds the new indexes once during daemon startup or the first shared database initialization.
+
 ## 1.43.1 — Updates and backups survive an agent that is slow to stop
 
 - An agent that takes longer than its stop timeout to shut down no longer fails with "cannot kill container … is not running". Update, Rollback, a manual cold backup, the backup before Recreate or Edit, and the Stop button now treat an agent that stopped on its own during the kill fallback as stopped, and carry on (BUG-80). An agent whose update failed this way was restarted and left untouched: run the Update again. A Rollback that failed this way left the agent stopped with its backup intact: run Rollback again from the same panel.
