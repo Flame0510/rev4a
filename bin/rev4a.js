@@ -1201,6 +1201,11 @@ if (cmd === 'restart') {
 }
 
 if (cmd === 'update') {
+  runUpdate();
+  return;
+}
+
+async function runUpdate() {
   const inheritedClaim = process.env[UPDATE_STATE.CLAIM_ENV] || '';
   // The version npm announces. It is the one installed below (not @latest), so a release
   // published in between cannot make a correct update read as "restarted on X+1, not X".
@@ -1284,6 +1289,18 @@ if (cmd === 'update') {
       updateGitCheckout(root);
       try { target = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).version || latest; } catch { /* keep latest */ }
     } else {
+      const { waitForTarball } = require(join(ROOT, 'lib', 'npm-release.js'));
+      const tarball = await waitForTarball(PKG_NAME, latest, {
+        onWait: ({ attempt, attempts, intervalMs }) => console.log(
+          `v${latest} is still being published on npm (tarball not downloadable yet); checking again in ${intervalMs / 1000} s (${attempt + 1}/${attempts})…`,
+        ),
+      });
+      if (tarball === 'missing') {
+        throw new Error(`Rev4a v${latest} is still being published on npm. Try again in a few minutes.`);
+      }
+      // The wait can take minutes: write the phase again so the 30-minute stale rule counts
+      // from the start of the install, not from before the wait.
+      UPDATE_STATE.writeUpdate(DATA_DIR, 'installing', { from: pkg.version, to: latest });
       console.log('Using npm global install…');
       execFileSync('npm', ['install', '-g', `${PKG_NAME}@${latest}`], {
         stdio: 'inherit',
