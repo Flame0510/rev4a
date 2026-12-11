@@ -40,6 +40,8 @@ import {
   findAgentContainer,
   invalidateSubscriptions,
   listAgentContainers,
+  mergeSubscriptionModels,
+  readSubscriptionModels,
   revertAgentSubscriptionModels,
   runsSupportedVersion,
   statusReadFailedMessage,
@@ -75,6 +77,7 @@ import {
 import {
   normalizeModel,
   statusFailureReason,
+  withSubscriptionGeneration,
   type AgentModelRef,
   type SubscriptionModel,
 } from '@/lib/subscriptions-parse';
@@ -95,7 +98,6 @@ const LOGIN_DEADLINE_S = INSTALL_TIMEOUT_S + LOGIN_TIMEOUT_S + 60;
 const LOGOUT_TIMEOUT_S = 60;
 const READ_TIMEOUT_MS = 40_000;
 const CLI_TIMEOUT_MS = 25_000;
-const MODELS_TTL_MS = 10 * 60_000;
 const SOURCES_TTL_MS = 60_000;
 const CONCURRENCY = 4;
 const OUTPUT_KEEP_HEAD = 8_000;
@@ -289,21 +291,13 @@ interface SourcesCache {
   gen: number;
   sources: Map<string, string>;
 }
-interface SharedModelsCache {
-  at: number;
-  models: SubscriptionModel[];
-}
-
 const g = globalThis as unknown as {
   __rev4aClaudeLogins?: Map<string, Job>;
   __rev4aClaudeSources?: SourcesCache;
-  __rev4aClaudeSourcesInflight?: Promise<Map<string, string>>;
+  __rev4aClaudeSourcesInflight?: { gen: number; promise: Promise<Map<string, string>> };
   /** The plan label per account email, from the same discovery (for the usage block). */
   __rev4aClaudePlans?: Map<string, string | null>;
-  __rev4aSubModels?: Map<string, SharedModelsCache>;
 };
-
-const sharedModels = (): Map<string, SharedModelsCache> => (g.__rev4aSubModels ??= new Map());
 
 /** `openclaw models list --provider anthropic --json` → the models the plan offers. */
 function parseClaudeModels(input: string): SubscriptionModel[] | null {
@@ -322,36 +316,30 @@ function parseClaudeModels(input: string): SubscriptionModel[] | null {
     }));
 }
 
-async function readClaudeModels(container: string, email: string | null, anonymousKey = 'claude:'): Promise<SubscriptionModel[]> {
-  const key = email ? `claude:${email}` : anonymousKey;
-  const gen = subscriptionGeneration();
-  const hit = sharedModels().get(key);
-  if (hit && hit.models.length > 0 && Date.now() - hit.at < MODELS_TTL_MS) return hit.models;
-  const out = await dockerExec(
-    container,
-    gatewayCliArgv(['models', 'list', '--provider', 'anthropic', '--json']),
-    { timeoutMs: CLI_TIMEOUT_MS },
-  );
-  const models = parseClaudeModels(out);
-  if (!models) throw new Error('unreadable');
-  // An empty answer is never cached: it would hide the models for the whole TTL once they exist.
-  if (models.length > 0 && subscriptionGeneration() === gen) sharedModels().set(key, { at: Date.now(), models });
-  return models;
+function readClaudeModels(container: string, email: string | null, gen: number) {
+  const key = email ? `claude:${email}` : `claude-agent:${container}`;
+  return readSubscriptionModels(key, gen, async () => {
+    const out = await dockerExec(
+      container,
+      gatewayCliArgv(['models', 'list', '--provider', 'anthropic', '--json']),
+      { timeoutMs: CLI_TIMEOUT_MS },
+    );
+    const models = parseClaudeModels(out);
+    if (!models) throw new Error('unreadable');
+    return models;
+  });
 }
 
 /** Read the catalogue of the Claude plan connected to this agent. */
-export async function getAgentClaudeModels(agentId: string): ReturnType<typeof getClaudeModels> {
-  const agent = await readClaudeAgent(agentId);
-  if (agent.error && !agent.claude.apiAccount) {
-    throw new SubscriptionError(agent.error === UNSUPPORTED_AGENT_MESSAGE ? 409 : 503, agent.error);
-  }
-  if (!agent.connected) return { models: [], error: 'This agent is not connected.', pending: false };
-  try {
-    const models = await readClaudeModels(agent.container, agent.email, `claude-agent:${agent.container}`);
-    return { models, error: null, pending: models.length === 0 };
-  } catch {
-    return { models: [], error: 'Could not read the model list from a connected agent.', pending: false };
-  }
+export function getAgentClaudeModels(agentId: string): ReturnType<typeof getClaudeModels> {
+  return withSubscriptionGeneration(subscriptionGeneration, async (gen) => {
+    const agent = await readClaudeAgent(agentId);
+    if (agent.error && !agent.claude.apiAccount) {
+      throw new SubscriptionError(agent.error === UNSUPPORTED_AGENT_MESSAGE ? 409 : 503, agent.error);
+    }
+    if (!agent.connected) return { models: [], readAt: null, error: 'This agent is not connected.', pending: false };
+    return mergeSubscriptionModels([readClaudeModels(agent.container, agent.email, gen)]);
+  });
 }
 
 /** One connected agent per account email ('' when Claude Code reports none). */
@@ -373,51 +361,37 @@ async function discoverClaudeSources(): Promise<Map<string, string>> {
   for (const row of found) if (row && !sources.has(row.email)) sources.set(row.email, row.container);
   const plans = new Map<string, string | null>();
   for (const row of found) if (row && !plans.has(row.email)) plans.set(row.email, row.plan);
-  g.__rev4aClaudePlans = plans;
-  if (subscriptionGeneration() === gen) g.__rev4aClaudeSources = { at: Date.now(), gen, sources };
+  if (subscriptionGeneration() === gen) {
+    g.__rev4aClaudePlans = plans;
+    g.__rev4aClaudeSources = { at: Date.now(), gen, sources };
+  }
   return sources;
 }
 
 /** Cached 60 s; concurrent callers share one discovery; a connect or disconnect drops it. */
 export async function findClaudeSources(): Promise<Map<string, string>> {
+  const gen = subscriptionGeneration();
   const hit = g.__rev4aClaudeSources;
-  if (hit && hit.gen === subscriptionGeneration() && Date.now() - hit.at < SOURCES_TTL_MS) return hit.sources;
+  if (hit && hit.gen === gen && Date.now() - hit.at < SOURCES_TTL_MS) return hit.sources;
   const pending = g.__rev4aClaudeSourcesInflight;
-  if (pending) return pending;
+  if (pending?.gen === gen) return pending.promise;
   const p = discoverClaudeSources().finally(() => {
-    if (g.__rev4aClaudeSourcesInflight === p) g.__rev4aClaudeSourcesInflight = undefined;
+    if (g.__rev4aClaudeSourcesInflight?.promise === p) g.__rev4aClaudeSourcesInflight = undefined;
   });
-  g.__rev4aClaudeSourcesInflight = p;
+  g.__rev4aClaudeSourcesInflight = { gen, promise: p };
   return p;
 }
 
 /**
- * The models the connected Claude accounts offer: one CLI read per distinct account (cached 10
- * minutes; a connect or disconnect drops it), keeping only models Claude Code can run
+ * The models the connected Claude accounts offer: one CLI read per distinct account, keeping
+ * only models Claude Code can run
  * (`available === true`). `pending` is true while a connected account still lists none.
  */
-export async function getClaudeModels(): Promise<{ models: SubscriptionModel[]; error: string | null; pending: boolean }> {
-  const sources = await findClaudeSources();
-  if (sources.size === 0) return { models: [], error: null, pending: false };
-  let failed = false;
-  let pending = false;
-  const lists = await Promise.all([...sources].map(async ([email, container]) => {
-    try {
-      const models = await readClaudeModels(container, email || null);
-      if (models.length === 0) pending = true;
-      return models;
-    } catch {
-      failed = true;
-      return [] as SubscriptionModel[];
-    }
-  }));
-  const merged = new Map<string, SubscriptionModel>();
-  for (const list of lists) for (const m of list) if (!merged.has(m.key)) merged.set(m.key, m);
-  return {
-    models: [...merged.values()],
-    error: failed && merged.size === 0 ? 'Could not read the model list from a connected agent.' : null,
-    pending,
-  };
+export function getClaudeModels(): ReturnType<typeof mergeSubscriptionModels> {
+  return withSubscriptionGeneration(subscriptionGeneration, async (gen) => {
+    const sources = await findClaudeSources();
+    return mergeSubscriptionModels([...sources].map(([email, container]) => readClaudeModels(container, email, gen)));
+  });
 }
 
 // ---- login job ---------------------------------------------------------------------------

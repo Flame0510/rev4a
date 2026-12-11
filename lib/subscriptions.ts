@@ -11,7 +11,7 @@
  * An `openclaw` CLI call boots every plugin (about 7 s), so the CLI is only the way to
  * list models, disconnect and write the model:
  *
- *   models list --provider openai --json     the models the account offers (cached 10 min)
+ *   models list --provider openai --json     the models the account offers (fresh for 10 min)
  *   gateway call models.authLogout --params … --json   disconnect
  *   config patch --stdin                     `agents.defaults.model` only
  *
@@ -50,8 +50,12 @@ import {
   writeThenVerify,
   isSubscriptionModel,
   normalizeModel,
+  subscriptionReadOnce,
+  usageCacheAction,
+  withSubscriptionGeneration,
   type AuthProfile,
   type SubscriptionModel,
+  type SubscriptionRead,
   type AgentModelRef,
   type ModelPair,
   type SubscriptionProfileReference,
@@ -73,6 +77,7 @@ const IMPLEMENTED_PROVIDERS: readonly SubscriptionProviderId[] = [DEFAULT_SUBSCR
 
 const CONFIG_PATH = '/root/.openclaw/openclaw.json';
 const MODELS_TTL_MS = 10 * 60_000;
+const MODELS_MAX_AGE_MS = 60 * 60_000;
 const CLI_TIMEOUT_MS = 25_000;
 const CONCURRENCY = 4;
 const CONTAINERS_TTL_MS = 5_000;
@@ -349,25 +354,37 @@ interface SourcesCache {
 
 interface ModelsCache {
   at: number;
+  gen: number;
   models: SubscriptionModel[];
+  failedAt?: number;
 }
+interface ModelRead {
+  models: SubscriptionModel[];
+  readAt: number | null;
+}
+interface ModelsResponse extends ModelRead {
+  error: string | null;
+  pending: boolean;
+}
+
 const g = globalThis as unknown as {
   __rev4aSubGen?: number;
   __rev4aSubModels?: Map<string, ModelsCache>;
+  __rev4aSubModelsInflight?: Map<string, SubscriptionRead<ModelRead>>;
   __rev4aSubMutating?: Set<string>;
   __rev4aSubSources?: SourcesCache;
   __rev4aSubSourcesInflight?: Promise<Map<string, SourceAgent>>;
 };
 const generation = (): number => (g.__rev4aSubGen ??= 0);
 const modelsCache = (): Map<string, ModelsCache> => (g.__rev4aSubModels ??= new Map());
+const modelsInflight = () => (g.__rev4aSubModelsInflight ??= new Map());
 
 /**
  * Drop the cached model lists and the email -> container map: called after a connect or
  * disconnect (a different account may now be signed in). The generation counter keeps a read
  * that started before this call from writing its stale result back. Status itself is not
- * cached: the fast read is cheap. The usage cache (lib/subscription-usage.ts) is NOT dropped:
- * the quota belongs to the account, which a connect or disconnect does not change; a result
- * read before this call is merely not stored (it uses the same counter).
+ * cached: the fast read is cheap. Both providers' usage caches use the same counter and
+ * ignore results from previous generations.
  */
 export function invalidateSubscriptions(): void {
   g.__rev4aSubGen = generation() + 1;
@@ -436,39 +453,55 @@ export async function getProviderList(): Promise<ProviderListView[]> {
     .map((p) => ({ id: p.id, name: p.name, agents }));
 }
 
-/** The models one signed-in account offers, read from one of its agents, cached per account email. */
-async function readAccountModels(container: string, email: string | null, anonymousKey = ''): Promise<SubscriptionModel[]> {
-  const key = email || anonymousKey;
-  const gen = generation();
-  const hit = modelsCache().get(key);
-  if (hit && hit.models.length > 0 && Date.now() - hit.at < MODELS_TTL_MS) return hit.models;
-  const out = await dockerExec(
-    container,
-    // Reaches the Gateway: the token must be the one it runs with (see lib/gateway-cli.ts).
-    gatewayCliArgv(['models', 'list', '--provider', PROVIDER_ID, '--json']),
-    { timeoutMs: CLI_TIMEOUT_MS },
-  );
-  const models = parseModelList(out);
-  if (!models) throw new Error('unreadable');
-  // Right after Connect, OpenClaw installs the Codex plugin and hot-reloads its config (about a
-  // minute); until then the list is empty. An empty answer is never cached: it would hide the
-  // models for the whole TTL once they exist.
-  if (models.length > 0 && generation() === gen) modelsCache().set(key, { at: Date.now(), models });
-  return models;
+/** Share cache policy across providers and across scoped and unscoped reads. */
+export function readSubscriptionModels(key: string, gen: number, load: () => Promise<SubscriptionModel[]>): Promise<ModelRead> {
+  const entry = modelsCache().get(key);
+  const hit = entry?.gen === gen && entry.models.length > 0 ? entry : undefined;
+  const now = Date.now();
+  const action = usageCacheAction(hit, now, false, MODELS_TTL_MS, MODELS_MAX_AGE_MS);
+  const read = () => subscriptionReadOnce(modelsInflight(), `${key}\u0000${gen}`, async () => {
+    if (generation() !== gen) return { models: [], readAt: null };
+    try {
+      const models = await load();
+      const readAt = models.length > 0 ? Date.now() : null;
+      if (generation() === gen) {
+        // An empty catalogue is pending and must be tried again on the next read.
+        if (readAt === null) modelsCache().delete(key);
+        else modelsCache().set(key, { at: readAt, gen, models });
+      }
+      return { models, readAt };
+    } catch (e) {
+      if (action === 'stale' && hit && generation() === gen) hit.failedAt = Date.now();
+      throw e;
+    }
+  });
+  if (!hit || action === 'read') return read();
+  if (action === 'stale' && (hit.failedAt === undefined || now - hit.failedAt >= MODELS_TTL_MS)) void read().catch(() => {});
+  return Promise.resolve({ models: hit.models, readAt: hit.at });
+}
+
+function readAccountModels(container: string, email: string | null, gen: number): Promise<ModelRead> {
+  return readSubscriptionModels(email || `openai-agent:${container}`, gen, async () => {
+    const out = await dockerExec(
+      container,
+      // Reaches the Gateway: the token must be the one it runs with (see lib/gateway-cli.ts).
+      gatewayCliArgv(['models', 'list', '--provider', PROVIDER_ID, '--json']),
+      { timeoutMs: CLI_TIMEOUT_MS },
+    );
+    const models = parseModelList(out);
+    if (!models) throw new Error('unreadable');
+    return models;
+  });
 }
 
 /** Read the catalogue of the account connected to this agent. */
-export async function getAgentSubscriptionModels(agentId: string): ReturnType<typeof getSubscriptionModels> {
-  const agent = await getAgentStatus(agentId);
-  if (agent.error) throw new SubscriptionError(agent.error === UNSUPPORTED_AGENT_MESSAGE ? 409 : 503, agent.error);
-  if (!agent.connected) return { models: [], error: 'This agent is not connected.', pending: false };
-  try {
-    // Without an email, the container is the only way to distinguish anonymous profiles.
-    const models = await readAccountModels(agent.container, agent.email, `openai-agent:${agent.container}`);
-    return { models, error: null, pending: models.length === 0 };
-  } catch {
-    return { models: [], error: 'Could not read the model list from a connected agent.', pending: false };
-  }
+export function getAgentSubscriptionModels(agentId: string): Promise<ModelsResponse> {
+  return withSubscriptionGeneration(generation, async (gen) => {
+    const agent = await getAgentStatus(agentId);
+    if (agent.error) throw new SubscriptionError(agent.error === UNSUPPORTED_AGENT_MESSAGE ? 409 : 503, agent.error);
+    if (!agent.connected) return { models: [], readAt: null, error: 'This agent is not connected.', pending: false };
+    return mergeSubscriptionModels([readAccountModels(agent.container, agent.email, gen)]);
+  });
 }
 
 async function discoverSources(): Promise<Map<string, SourceAgent>> {
@@ -506,30 +539,40 @@ export async function findAccountSources(): Promise<Map<string, SourceAgent>> {
 }
 
 /**
- * The models the connected accounts offer (one CLI read per distinct account, cached 10 min),
+ * The models the connected accounts offer (one CLI read per distinct account, fresh for 10 min),
  * merged by model id. Finding a connected agent per account uses the cached fast discovery.
  * `pending` is true when an account is connected but its agent offers no model yet (OpenClaw is
  * still loading the ChatGPT catalogue after Connect): callers show it as loading and ask again.
  */
-export async function getSubscriptionModels(): Promise<{ models: SubscriptionModel[]; error: string | null; pending: boolean }> {
-  const sources = await findAccountSources();
-  if (sources.size === 0) return { models: [], error: null, pending: false };
+export function getSubscriptionModels(): Promise<ModelsResponse> {
+  return withSubscriptionGeneration(generation, async (gen) => {
+    const sources = await findAccountSources();
+    return mergeSubscriptionModels([...sources].map(([email, src]) => readAccountModels(src.container, email, gen)));
+  });
+}
+
+/** Report the oldest contributing read time when merging several accounts. */
+export async function mergeSubscriptionModels(reads: Promise<ModelRead>[]): Promise<ModelsResponse> {
   let failed = false;
   let pending = false;
-  const lists = await Promise.all([...sources].map(async ([email, src]) => {
-    try {
-      const models = await readAccountModels(src.container, email || null);
-      if (models.length === 0) pending = true;
-      return models;
-    } catch {
-      failed = true;
-      return [] as SubscriptionModel[];
-    }
-  }));
+  let readAt: number | null = null;
   const merged = new Map<string, SubscriptionModel>();
-  for (const list of lists) for (const m of list) if (!merged.has(m.key)) merged.set(m.key, m);
+  for (const result of await Promise.allSettled(reads)) {
+    if (result.status === 'rejected') {
+      failed = true;
+      continue;
+    }
+    const list = result.value;
+    if (list.models.length === 0) pending = true;
+    const before = merged.size;
+    for (const m of list.models) if (!merged.has(m.key)) merged.set(m.key, m);
+    if (merged.size > before && list.readAt !== null) {
+      readAt = readAt === null ? list.readAt : Math.min(readAt, list.readAt);
+    }
+  }
   return {
     models: [...merged.values()],
+    readAt,
     error: failed && merged.size === 0 ? 'Could not read the model list from a connected agent.' : null,
     pending,
   };

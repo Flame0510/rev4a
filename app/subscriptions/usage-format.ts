@@ -48,9 +48,10 @@ export function reachedWindow(windows: UsageWindow[]): UsageWindow | null {
   return windows.find((w) => w.usedPercent >= 100 && !w.label.startsWith('Week · ')) ?? null;
 }
 
-export function agoText(iso: string | null, now = Date.now()): string {
-  if (!iso) return 'Updated just now';
-  const min = Math.floor((now - new Date(iso).getTime()) / 60_000);
+export function agoText(readAt: number | string | null, now = Date.now()): string {
+  if (readAt === null) return 'Updated just now';
+  const at = typeof readAt === 'number' ? readAt : Date.parse(readAt);
+  const min = Math.floor((now - at) / 60_000);
   if (!Number.isFinite(min) || min < 1) return 'Updated just now';
   if (min < 60) return `Updated ${min} min ago`;
   return `Updated ${Math.floor(min / 60)} h ago`;

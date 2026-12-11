@@ -230,6 +230,7 @@ test('the usage route samples fresh successful reads, preserves cache hits and p
   }, globals);
   const { GET } = load('app/api/subscriptions/usage/route.ts', {
     'next/server': require('next/server'),
+    '@/lib/subscriptions-parse': parse,
     '@/lib/rev4a-auth': { requireAuthJWT: async () => null },
     '@/lib/subscriptions': { SubscriptionError: class extends Error {} },
     '@/lib/subscription-usage': openai,
@@ -280,8 +281,13 @@ test('the usage route samples fresh successful reads, preserves cache hits and p
   probe = { failed: true };
   for (const provider of ['openai', 'anthropic']) {
     assert.equal((await read(provider, '&refresh=1')).errors.length, 1);
-    assert.equal((await read(provider)).errors.length, 1);
   }
+  const retained = await read('openai');
+  assert.deepEqual(retained.errors, []);
+  assert.equal(retained.accounts[0].windows[0].usedPercent, 34);
+  assert.equal(retained.accounts[0].stale, true);
+  assert.equal(retained.accounts[0].refreshing, false);
+  assert.equal((await read('anthropic')).errors.length, 1, 'the last Claude reading is already over 30 minutes old');
   claudeWindow = { ...account.windows[0], label: '5 hours' };
   probe = { termsRequired: true };
   termsAnswer = undefined;
@@ -309,6 +315,7 @@ test('the usage route looks up history at observation time and refuses cross-sit
   const calls = [];
   const { GET } = load('app/api/subscriptions/usage/route.ts', {
     'next/server': require('next/server'),
+    '@/lib/subscriptions-parse': require('../lib/subscriptions-parse.js'),
     '@/lib/rev4a-auth': { requireAuthJWT: async () => null },
     '@/lib/subscriptions': { SubscriptionError: class extends Error {} },
     '@/lib/subscription-usage': { getSubscriptionUsage: assert.fail },
@@ -372,6 +379,7 @@ test('a ChatGPT reading relabelled from another account never looks up the reque
   Object.defineProperty(relabelled, 'unverifiedAccount', { value: true });
   const { GET } = load('app/api/subscriptions/usage/route.ts', {
     'next/server': require('next/server'),
+    '@/lib/subscriptions-parse': require('../lib/subscriptions-parse.js'),
     '@/lib/rev4a-auth': { requireAuthJWT: async () => null },
     '@/lib/subscriptions': { SubscriptionError: class extends Error {} },
     '@/lib/subscription-usage': { getSubscriptionUsage: async () => ({ accounts: [relabelled], errors: [] }) },

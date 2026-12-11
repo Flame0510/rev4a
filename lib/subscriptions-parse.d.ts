@@ -96,6 +96,10 @@ export interface UsageAccount {
   plan: string | null;
   windows: UsageWindow[];
   updatedAt: string | null;
+  /** Present on the usage API response. Raw provider reads omit these fields. */
+  readAt?: number;
+  stale?: boolean;
+  refreshing?: boolean;
   /** Internal server observation time when the provider did not supply updatedAt. */
   observedAt?: number;
   insights?: ClaudeUsageInsight[];
@@ -105,12 +109,26 @@ export interface UsageAccount {
   emailClipped?: true;
 }
 
+export interface UsageReading extends UsageAccount {
+  readAt: number;
+  stale: boolean;
+  refreshing: boolean;
+}
+
 export function parseUsageStatus(text: unknown): { accounts: UsageAccount[] };
 
 /** Seconds after its start a login job that has not finished counts as expired. */
 export const LOGIN_DEADLINE_S: number;
 export function loginDeadlineAt(startedAt: number): number;
-export function usageCacheAction(entry: { at: number } | null | undefined, now: number, refresh: boolean, ttlMs: number): 'use' | 'read';
+export function usageCacheAction(entry: { at: number } | null | undefined, now: number, refresh: boolean, ttlMs: number, maxAgeMs?: number): 'use' | 'stale' | 'read';
+export interface SubscriptionRead<T> {
+  started: number | null;
+  background: boolean;
+  promise: Promise<T>;
+}
+export function subscriptionReadOrder(): number;
+export function subscriptionReadOnce<T>(inflight: Map<string, SubscriptionRead<T>>, key: string, read: (started: number) => Promise<T>, after?: number, background?: boolean): Promise<T>;
+export function withSubscriptionGeneration<T>(generation: () => number, read: (gen: number) => Promise<T>): Promise<T>;
 export function subscriptionChip(primary: string | null | undefined, fallbackCount: number): 'NO FALLBACK' | null;
 export function revertSubscriptionModel(
   model: AgentModelRef,

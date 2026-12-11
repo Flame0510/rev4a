@@ -4,8 +4,8 @@
  * The usage limits of the connected accounts of one provider, at the top of the accordion body:
  * one block per account with a Meter for each window the provider reports, plus advice when
  * Claude Code supplies it. The quota is shared by every agent signed in with the account and
- * by the owner's own use. It loads apart from the agent rows and is cached for 3 minutes on
- * the server. The provider picks the usage route's `provider` parameter.
+ * by the owner's own use. It loads apart from the agent rows and shows the age of the server
+ * reading while the server refreshes stale values. The provider picks the usage route's `provider` parameter.
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Accordion, Button, UsageWindowRow } from '@/app/components/ui';
@@ -87,8 +87,7 @@ export default function UsageBlock({ provider, emails, fallbackName }: {
   useEffect(() => {
     if (!key) { setData(null); return; }
     void load(null);
-    // Every minute while the page is visible, and at once when the tab comes back. The server
-    // caches both reads and failures for 3 minutes per account.
+    // Every minute while the page is visible, and at once when the tab comes back.
     const timer = setInterval(() => { if (document.visibilityState === 'visible') void load(null, true); }, AUTO_REFRESH_MS);
     const onVisible = () => { if (document.visibilityState === 'visible') void load(null, true); };
     document.addEventListener('visibilitychange', onVisible);
@@ -178,7 +177,10 @@ function AccountUsage({ account, provider, reachedText, fallbackName, refreshing
       <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', justifyContent: 'space-between' }}>
         <div style={{ fontSize: 12, fontWeight: 600, overflowWrap: 'anywhere' }}>{account.email}{account.plan ? ` · ${account.plan}` : ''}</div>
         <div style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
-          <span style={{ fontSize: 11, color: DIM }}>{agoText(account.updatedAt)}</span>
+          <span style={{ fontSize: 11, color: DIM }}>
+            {agoText(account.readAt ?? account.updatedAt)}
+            {account.stale && (account.refreshing ? ' · refreshing' : ' · update failed, retrying')}
+          </span>
           <Button type="button" variant="secondary" size="sm" loading={refreshing} disabled={disabled} onClick={onRefresh}>
             {refreshing ? 'Refreshing…' : 'Refresh'}
           </Button>
