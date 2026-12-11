@@ -190,6 +190,11 @@ export function OpenControlUiButton({
   const lookupRef = useRef<AbortController | null>(null);
   const starting = gateway === 'starting' && blocksOpen === true;
   const path = validJob ? controlUiOpenPath(agentId, jobId) : '';
+  const [previousPath, setPreviousPath] = useState(path);
+  if (path !== previousPath) {
+    setPreviousPath(path);
+    setWarning(null);
+  }
   const openTab = () => { window.open(path, '_blank', 'noopener'); };
   const retryPublicUrl = async (reason: ReturnType<typeof controlUiOpenWarning>) => {
     const controller = new AbortController();
@@ -261,7 +266,8 @@ export function OpenControlUiButton({
     {/* Rendered in the click's own subtree: a click inside the modal must not reach a clickable row. */}
     <span onClick={(e) => e.stopPropagation()} style={{ display: 'contents' }}>
       <ControlUiExposureModal
-        open={active && !publicUrl && warning !== null}
+        open={!publicUrl && warning !== null}
+        visible={active}
         agentId={agentId}
         jobId={jobId}
         hostIp={hostIp}

@@ -15,10 +15,13 @@ interface Alert { ts: number; metric: string | null; message: string; displayMes
  * From `GET /api/metrics/alerts?container=<name>&agent=<id>`.
  */
 export function AgentSpendAlerts({ container, agentId }: { container: string; agentId?: string }) {
-  const [alerts, setAlerts] = useState<Alert[]>([]);
+  // Alerts are kept with the target they were read for, so a changed container or agent never shows
+  // the previous target's alerts, not even for the one render before the new read starts.
+  const target = `${container}|${agentId ?? ''}`;
+  const [loaded, setLoaded] = useState<{ target: string; alerts: Alert[] }>({ target, alerts: [] });
   const abortRef = useRef<AbortController | null>(null);
-  const loadRef = useRef<() => void>(() => {});
-  const snooze = useSnooze(() => loadRef.current());
+  const loadRef = useRef<(() => void) | null>(null);
+  const snooze = useSnooze(() => loadRef.current?.());
 
   useEffect(() => {
     const load = async () => {
@@ -29,6 +32,7 @@ export function AgentSpendAlerts({ container, agentId }: { container: string; ag
         const res = await apiFetch(`/api/metrics/alerts?limit=20&container=${encodeURIComponent(container)}${agentId ? `&agent=${encodeURIComponent(agentId)}` : ''}`, { signal: controller.signal });
         if (!res.ok) return;
         const all = ((await res.json())?.alerts ?? []) as Alert[];
+        if (controller.signal.aborted) return;
         // Newest first. A resolved note closes the earlier alarm of the same metric.
         const closed = new Set<string>();
         const open: Alert[] = [];
@@ -38,19 +42,22 @@ export function AgentSpendAlerts({ container, agentId }: { container: string; ag
           if (a.resolved) closed.add(key);
           else if (!closed.has(key)) open.push(a);
         }
-        setAlerts(open);
+        setLoaded({ target, alerts: open });
       } catch { /* a missing note is not worth an error line */ }
     };
-    setAlerts([]);
     loadRef.current = () => { void load(); };
     void load();
     const timer = setInterval(() => { void load(); }, POLL_MS);
     return () => {
       clearInterval(timer);
+      loadRef.current = null;
       abortRef.current?.abort();
     };
-  }, [container, agentId]);
+  }, [container, agentId, target]);
 
+  // The 24-hour cutoff applies when shown too: an alert kept while the tab was hidden expires on time.
+  const now = Date.now();
+  const alerts = loaded.target === target ? loaded.alerts.filter((a) => now - a.ts <= DAY_MS) : [];
   if (!alerts.length) return null;
   return (
     <div style={{ borderTop: '1px solid var(--border)' }}>

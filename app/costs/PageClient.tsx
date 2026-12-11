@@ -203,7 +203,11 @@ export default function CostsPageClient() {
     <Page>
       <PageHeader eyebrow="Spend" title="Costs" description={COSTS_DESCRIPTION} action={bandPill} />
 
-      <Tabs items={RANGES.map((r) => ({ label: r.label, active: range === r.id, onClick: () => setRange(r.id) }))} />
+      <Tabs
+        semantics="toggle"
+        ariaLabel="Time range"
+        items={RANGES.map((r) => ({ label: r.label, active: range === r.id, onClick: () => setRange(r.id) }))}
+      />
 
       {error && <Surface tone="danger"><span style={{ color: 'var(--red)', fontSize: 12 }}>{error}</span></Surface>}
 
