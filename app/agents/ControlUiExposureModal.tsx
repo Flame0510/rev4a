@@ -36,6 +36,7 @@ async function copyText(text: string): Promise<boolean> {
 
 export function ControlUiExposureModal({
   open,
+  visible = true,
   agentId,
   jobId,
   hostIp,
@@ -44,6 +45,7 @@ export function ControlUiExposureModal({
   onOpenAnyway,
 }: {
   open: boolean;
+  visible?: boolean;
   agentId: string;
   jobId?: string;
   /** The address the agent's port is published on; the tunnel command targets it when it is not loopback. */
@@ -64,11 +66,8 @@ export function ControlUiExposureModal({
 
   const hostname = typeof location === 'undefined' ? '' : location.hostname;
 
-  const fetchTunnel = useCallback(async (ref: { current: AbortController | null }, what: 'link' | 'port'): Promise<{ url: string; port: string }> => {
-    ref.current?.abort();
-    const controller = new AbortController();
-    ref.current = controller;
-    const res = await fetch(controlUiTunnelPath(agentId, jobId, what), { credentials: 'same-origin', cache: 'no-store', signal: controller.signal });
+  const fetchTunnel = useCallback(async (what: 'link' | 'port', signal: AbortSignal): Promise<{ url: string; port: string }> => {
+    const res = await fetch(controlUiTunnelPath(agentId, jobId, what), { credentials: 'same-origin', cache: 'no-store', signal });
     const body = await res.json().catch(() => ({}));
     if (!res.ok || (what === 'link' ? typeof body?.url !== 'string' : body?.port == null)) throw new Error(typeof body?.error === 'string' ? body.error : `Error ${res.status}`);
     return { url: what === 'link' ? body.url : '', port: String(body.port) };
@@ -80,45 +79,59 @@ export function ControlUiExposureModal({
     setPort(null);
     setPortError('');
     setLinkError('');
+    setBusy(null);
     setManual(null);
     setCopied(null);
-    fetchTunnel(portAbortRef, 'port')
-      .then((answer) => setPort(answer.port))
+    const controller = new AbortController();
+    portAbortRef.current = controller;
+    fetchTunnel('port', controller.signal)
+      .then((answer) => {
+        if (!controller.signal.aborted) setPort(answer.port);
+      })
       .catch((e: { name?: string; message?: string }) => {
-        if (e?.name !== 'AbortError') setPortError(e?.message || 'Could not read the agent port');
+        if (!controller.signal.aborted && e?.name !== 'AbortError') setPortError(e?.message || 'Could not read the agent port');
       });
-    return () => { portAbortRef.current?.abort(); abortRef.current?.abort(); };
+    return () => { controller.abort(); abortRef.current?.abort(); };
   }, [open, fetchTunnel]);
 
   const command = port ? controlUiTunnelCommand(port, hostname, hostIp) : null;
 
   const copyCommand = async () => {
     if (!command) return;
+    const signal = portAbortRef.current?.signal;
     setBusy('command');
     const ok = await copyText(command);
+    if (signal?.aborted) return;
     setBusy(null);
     setCopied(ok ? 'command' : null);
     if (!ok) setManual(command);
   };
 
   const copyLink = async () => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const { signal } = controller;
     setBusy('link');
+    setCopied(null);
     setManual(null);
     setLinkError('');
     try {
-      const { url } = await fetchTunnel(abortRef, 'link');
+      const { url } = await fetchTunnel('link', signal);
+      if (signal.aborted) return;
       const ok = await copyText(url);
+      if (signal.aborted) return;
       setCopied(ok ? 'link' : null);
       if (!ok) setManual(url);
     } catch (e) {
-      if ((e as { name?: string })?.name !== 'AbortError') setLinkError((e as Error).message || 'Could not build the tunnel link');
+      if (!signal.aborted && (e as { name?: string })?.name !== 'AbortError') setLinkError((e as Error).message || 'Could not build the tunnel link');
     } finally {
-      setBusy(null);
+      if (!signal.aborted) setBusy(null);
     }
   };
 
   return (
-    <Modal open={open} onClose={onClose} title="Open the Control UI" tone="warning" maxWidth={560}>
+    <Modal open={open && visible} onClose={onClose} title="Open the Control UI" tone="warning" maxWidth={560}>
       {localOnly ? (
         <p style={{ fontSize: 12, margin: '0 0 12px' }}>
           This agent&apos;s port is open only on the server itself. Use an SSH tunnel:
