@@ -13,6 +13,8 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
 ## Unreleased
 
+## 1.43.0 — Tabbed agent panel with live spend, Agents list search and pins, cold backups that wait on progress
+
 - The agent detail panel now opens on an **Overview** with subscription usage, model and fallback, and items that need attention. A sticky header keeps **Open**, **Edit**, running job progress and the tab bar within reach while you scroll. The other details are grouped into five shareable tabs. The **Gateway token** form starts collapsed on desktop and phones.
 - Each agent tab loads on first visit and keeps its drafts and results until you close the panel or select another agent. Background refresh pauses while the tab is hidden and runs once when you return. Actions continue across tab switches. **Overview** waits for the attention checks and lists updates separately. Today's spend combines calls recorded under the agent ID and container name.
 - Agents rows show today's estimated USD spend through the Rev4a proxy and the latest running session count, including how many are sub-agents. Missing session readings or readings older than ten minutes appear as a dash. The row dims these figures if the dashboard has gone more than 60 seconds without a fresh snapshot.
