@@ -114,6 +114,8 @@ function harness({
     return '';
   };
   const writer = loadModule('lib/container-file-write.ts', {
+    // This path writes synchronously; the async writer is built at load time and must stay unused.
+    util: { promisify: () => () => assert.fail('Unexpected async file write') },
     child_process: { execFileSync(command, args, options) {
       assert.equal(command, 'docker');
       assert.deepEqual(Array.from(args), [

@@ -9,6 +9,6 @@ export async function GET(request: NextRequest,
 ): Promise<NextResponse> {
   const denied = await requireAuthJWT(request); if (denied) return denied as any;
   const { id } = await params;
-  const result = getChannels(id);
+  const result = await getChannels(id);
   return NextResponse.json(result);
 }

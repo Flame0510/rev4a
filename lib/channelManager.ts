@@ -21,11 +21,11 @@
  *     - gateway/config-channels.md
  *     - concepts/multi-agent.md (bindings)
  */
-import { execSync } from 'child_process';
 import { dockerExec, dockerExecShellNoFail } from '@/lib/docker-exec';
+import { dockerFetch } from '@/lib/docker-socket';
 import { gatewayCliArgv, gatewayShellScript } from '@/lib/gateway-cli';
 import { withAgentConfigLock } from '@/lib/agent-config-lock';
-import { writeContainerFileAtomic } from '@/lib/container-file-write';
+import { writeContainerFileAtomicAsync } from '@/lib/container-file-write';
 import { invalidatePrefix } from '@/lib/agent-read-cache';
 import { PAIRING_STORE_SCRIPT, parsePairingStoreOutput, type PairingStoreResult } from '@/lib/channel-pairing-store';
 
@@ -45,37 +45,27 @@ export interface AgentChannels {
 
 // ── Helpers ──────────────────────────────────
 
-function containerExec(containerName: string, cmd: string): string {
-  return execSync(
-    `docker exec ${escapeShellArg(containerName)} sh -c ${escapeShellArg(cmd)}`,
-    { encoding: 'utf-8', timeout: 15000, maxBuffer: 1024 * 1024 * 5 },
-  ).trim();
-}
-
-function containerExecNoFail(containerName: string, cmd: string): string {
-  try { return containerExec(containerName, cmd); } catch { return ''; }
-}
-
 function escapeShellArg(arg: string): string {
   return `'${arg.replace(/'/g, "'\\''")}'`;
 }
 
-function readConfigJson(containerName: string): Record<string, unknown> | null {
+async function readConfigJson(containerName: string): Promise<Record<string, unknown> | null> {
   try {
-    const raw = containerExecNoFail(containerName, 'cat /root/.openclaw/openclaw.json 2>/dev/null');
-    if (!raw) return null;
+    const raw = await dockerExec(containerName, ['sh', '-c', 'cat /root/.openclaw/openclaw.json 2>/dev/null'], {
+      timeoutMs: 15_000, maxBuffer: 1024 * 1024 * 5, rejectOnHostTimeout: true,
+    });
     return JSON.parse(raw);
   } catch {
     return null;
   }
 }
 
-function writeConfigJson(containerName: string, config: Record<string, unknown>): void {
+async function writeConfigJson(containerName: string, config: Record<string, unknown>): Promise<void> {
   const json = JSON.stringify(config, null, 2);
   if (!json || json === 'null') {
     throw new Error('Refusing to write empty or invalid config');
   }
-  writeContainerFileAtomic(containerName, '/root/.openclaw/openclaw.json', json, { timeoutMs: 15000 });
+  await writeContainerFileAtomicAsync(containerName, '/root/.openclaw/openclaw.json', json, { timeoutMs: 15_000 });
 }
 
 function maskToken(token: string): string {
@@ -83,15 +73,15 @@ function maskToken(token: string): string {
   return token.slice(0, 4) + '...' + token.slice(-4);
 }
 
-function findContainerById(agentId: string): string | null {
+async function findContainerById(agentId: string): Promise<string | null> {
   // Sanitize: only allow alphanumeric, hyphens, and underscores
   if (!/^[a-zA-Z0-9_-]+$/.test(agentId)) return null;
   try {
-    const out = execSync(
-      `docker ps --filter "label=AGENT_ID=${agentId}" --format "{{.Names}}" 2>/dev/null`,
-      { encoding: 'utf-8', timeout: 3000 },
-    ).trim();
-    return out || null;
+    const filters = encodeURIComponent(JSON.stringify({ label: [`AGENT_ID=${agentId}`], status: ['running'] }));
+    const containers = await dockerFetch<{ Names?: string[] }[]>(
+      'GET', `/containers/json?filters=${filters}`, 3_000, AbortSignal.timeout(3_000),
+    );
+    return containers[0]?.Names?.[0]?.replace(/^\//, '') || null;
   } catch {
     return null;
   }
@@ -121,13 +111,13 @@ export function parseTelegramChannel(config: Record<string, unknown>): TelegramC
   };
 }
 
-export function getChannels(agentId: string): AgentChannels {
-  const container = findContainerById(agentId);
+export async function getChannels(agentId: string): Promise<AgentChannels> {
+  const container = await findContainerById(agentId);
   const result: AgentChannels = { agentId, telegram: null };
 
   if (!container) return result;
 
-  const config = readConfigJson(container);
+  const config = await readConfigJson(container);
   if (!config) return result;
 
   result.telegram = parseTelegramChannel(config);
@@ -144,7 +134,7 @@ export async function setTelegramConfig(
     allowFrom?: string[];
   },
 ): Promise<{ success: boolean; error?: string }> {
-  const container = findContainerById(agentId);
+  const container = await findContainerById(agentId);
   if (!container) return { success: false, error: `Agent container not found: ${agentId}` };
 
   try {
@@ -152,7 +142,7 @@ export async function setTelegramConfig(
     return await withAgentConfigLock(container, async () => {
     // A failed read is not an empty config: writing `{}` back would replace the agent's
     // whole openclaw.json with the channel block (the historical defect this route had).
-    const config = readConfigJson(container);
+    const config = await readConfigJson(container);
     if (!config) return { success: false, error: 'Could not read the agent configuration' };
 
     // Ensure channels.telegram structure
@@ -187,8 +177,9 @@ export async function setTelegramConfig(
     // Ensure a binding exists for this agent → telegram
     ensureBinding(config, agentId, 'telegram', undefined);
 
-    writeConfigJson(container, config);
+    await writeConfigJson(container, config);
     invalidatePrefix(`channels:${container}:`);
+    forgetPairingReads(container);
     return { success: true };
     });
   } catch (e) {
@@ -197,12 +188,12 @@ export async function setTelegramConfig(
 }
 
 export async function removeTelegram(agentId: string): Promise<{ success: boolean; error?: string }> {
-  const container = findContainerById(agentId);
+  const container = await findContainerById(agentId);
   if (!container) return { success: false, error: `Agent container not found: ${agentId}` };
 
   try {
     return await withAgentConfigLock(container, async () => {
-    const config = readConfigJson(container);
+    const config = await readConfigJson(container);
     if (!config) return { success: false, error: 'No config found' };
 
     const channels = config.channels as Record<string, unknown> | undefined;
@@ -221,8 +212,9 @@ export async function removeTelegram(agentId: string): Promise<{ success: boolea
     await clearChannelAllowlist(container, 'telegram');
 
     removeBindings(config, agentId, 'telegram');
-    writeConfigJson(container, config);
+    await writeConfigJson(container, config);
     invalidatePrefix(`channels:${container}:`);
+    forgetPairingReads(container);
     return { success: true };
     });
   } catch (e) {
@@ -330,22 +322,18 @@ async function clearChannelAllowlist(container: string, channel: string): Promis
   }
 }
 
-/** Get pending + approved pairings for a channel */
-export async function getPairings(agentId: string, channel: string = 'telegram'): Promise<PairingState> {
-  const container = findContainerById(agentId);
-  const fallback: PairingState = { pending: [], approved: [] };
-  if (!container || !isSafeChannel(channel)) return fallback;
-
+async function readPendingPairings(container: string, channel: string): Promise<{
+  pending: PendingPairing[];
+  pendingError: string | null;
+}> {
   // A failed/malformed pending list must not look like a successful empty read.
-  const pending: PendingPairing[] = [];
-  let pendingError: string | null = null;
   try {
     const raw = await dockerExec(container, gatewayCliArgv(['pairing', 'list', '--channel', channel, '--json']), { timeoutMs: 20_000 });
     const parsed: unknown = JSON.parse(raw);
     if (!parsed || typeof parsed !== 'object' || !Array.isArray((parsed as { requests?: unknown }).requests)) {
       throw new Error('Invalid pending list');
     }
-    const rows = (parsed as { requests: unknown[] }).requests.map((req): PendingPairing => {
+    const pending = (parsed as { requests: unknown[] }).requests.map((req): PendingPairing => {
       if (!req || typeof req !== 'object') throw new Error('Invalid pending request');
       const row = req as { code?: unknown; id?: unknown; senderId?: unknown };
       const code = row.code ?? row.id;
@@ -354,14 +342,47 @@ export async function getPairings(agentId: string, channel: string = 'telegram')
       }
       return { code, senderId: row.senderId ?? null };
     });
-    pending.push(...rows);
+    return { pending, pendingError: null };
   } catch {
-    pendingError = 'The pending pairing requests could not be read';
+    return { pending: [], pendingError: 'The pending pairing requests could not be read' };
   }
+}
 
+/** Get pending + approved pairings for a channel */
+// One pairing read per container and channel at a time. A browser that hides and shows the tab
+// aborts its own request, but the server-side commands keep running: a new request joins the read
+// in flight instead of starting another pair of CLI calls. Mutations drop the entry, so the next
+// read after an approve, revoke or token change starts fresh. Shared by every route bundle.
+const pairingGlobals = globalThis as typeof globalThis & { __rev4aPairingReads?: Map<string, Promise<PairingState>> };
+const pendingPairingReads = (pairingGlobals.__rev4aPairingReads ??= new Map<string, Promise<PairingState>>());
+
+function forgetPairingReads(container: string): void {
+  for (const key of [...pendingPairingReads.keys()]) {
+    if (key.startsWith(`${container}:`)) pendingPairingReads.delete(key);
+  }
+}
+
+export async function getPairings(agentId: string, channel: string = 'telegram'): Promise<PairingState> {
+  const container = await findContainerById(agentId);
+  if (!container || !isSafeChannel(channel)) return { pending: [], approved: [] };
+
+  const key = `${container}:${channel}`;
+  const inFlight = pendingPairingReads.get(key);
+  if (inFlight) return inFlight;
+  const read = readPairings(container, channel);
+  pendingPairingReads.set(key, read);
+  const forget = () => { if (pendingPairingReads.get(key) === read) pendingPairingReads.delete(key); };
+  read.then(forget, forget);
+  return read;
+}
+
+async function readPairings(container: string, channel: string): Promise<PairingState> {
+  const [{ pending, pendingError }, store] = await Promise.all([
+    readPendingPairings(container, channel),
+    runPairingStore(container, 'read', channel),
+  ]);
   // Approved: OpenClaw's pairing store (2026.9.x keeps it in SQLite).
   const approved: ApprovedPairing[] = [];
-  const store = await runPairingStore(container, 'read', channel);
   if (store.status === 'ok') {
     for (const entry of store.entries ?? []) approved.push({ senderId: entry });
   }
@@ -377,7 +398,7 @@ export async function getPairings(agentId: string, channel: string = 'telegram')
 
 /** Approve a pending pairing code */
 export async function approvePairing(agentId: string, code: string, channel: string = 'telegram'): Promise<{ success: boolean; error?: string }> {
-  const container = findContainerById(agentId);
+  const container = await findContainerById(agentId);
   if (!container) return { success: false, error: `Agent container not found: ${agentId}` };
   if (!isSafeChannel(channel)) return { success: false, error: 'Invalid channel id' };
 
@@ -393,6 +414,7 @@ export async function approvePairing(agentId: string, code: string, channel: str
     }
 
     invalidatePrefix(`channels:${container}:`);
+    forgetPairingReads(container);
     return { success: true };
   } catch (e) {
     return { success: false, error: (e as Error).message };
@@ -410,12 +432,15 @@ export async function approvePairing(agentId: string, code: string, channel: str
  * `openclaw pairing revoke` probe did).
  */
 export async function revokePairing(agentId: string, senderId: string, channel: string = 'telegram'): Promise<{ success: boolean; error?: string }> {
-  const container = findContainerById(agentId);
+  const container = await findContainerById(agentId);
   if (!container) return { success: false, error: `Agent container not found: ${agentId}` };
   if (!isSafeChannel(channel)) return { success: false, error: 'Invalid channel id' };
 
   const result = await runPairingStore(container, 'remove', channel, senderId);
-  if (result.status === 'ok' || result.status === 'absent') invalidatePrefix(`channels:${container}:`);
+  if (result.status === 'ok' || result.status === 'absent') {
+    invalidatePrefix(`channels:${container}:`);
+    forgetPairingReads(container);
+  }
   if (result.status === 'ok') return { success: true };
   if (result.status === 'absent') return { success: true }; // already gone — the desired state
   if (result.status === 'unsupported') {

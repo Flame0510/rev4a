@@ -1,6 +1,7 @@
 'use client';
 
 import { useState, useEffect, useCallback, useRef } from 'react';
+import { useVisiblePolling } from '@/lib/hooks/useVisiblePolling';
 import { Button, Modal, Input, Badge } from '../components/ui';
 import { SkeletonLines } from '../components/Skeleton';
 
@@ -35,7 +36,8 @@ interface Props {
   onClose: () => void;
 }
 
-const PAIRING_POLL_MS = 5000;
+const PAIRING_POLL_MS = 5_000;
+const SLOW_PAIRING_POLL_MS = 15_000;
 
 export default function ChannelManager({ active, agentId, displayName, modelMissing = false, open, onClose }: Props) {
   const [channels, setChannels] = useState<ChannelsData | null>(null);
@@ -55,7 +57,8 @@ export default function ChannelManager({ active, agentId, displayName, modelMiss
   const [pending, setPending] = useState<PendingPairing[]>([]);
   const [approved, setApproved] = useState<ApprovedPairing[]>([]);
   const [pairingError, setPairingError] = useState<string | null>(null);
-  const pollRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [pairingPollMs, setPairingPollMs] = useState(PAIRING_POLL_MS);
+  const pairingReadRef = useRef<Promise<void> | null>(null);
   const pairingsAbortRef = useRef<AbortController | null>(null);
   const channelsAbortRef = useRef<AbortController | null>(null);
 
@@ -79,11 +82,11 @@ export default function ChannelManager({ active, agentId, displayName, modelMiss
   }, [agentId]);
 
   // Shared fetch helper for pairings — cancels previous in-flight request
-  const doFetchPairings = useCallback(async (showLoading: boolean) => {
+  const doFetchPairings = useCallback(async () => {
     pairingsAbortRef.current?.abort();
     const controller = new AbortController();
     pairingsAbortRef.current = controller;
-    if (showLoading) setPairingsLoading(true);
+    const startedAt = performance.now();
     try {
       const res = await fetch(`/api/agents/${encodeURIComponent(agentId)}/channels/pairing?channel=telegram`, { signal: controller.signal });
       if (res.ok) {
@@ -92,8 +95,6 @@ export default function ChannelManager({ active, agentId, displayName, modelMiss
         setPending(data.pending ?? []);
         setApproved(data.approved ?? []);
         setPairingError(data.error ?? null);
-        // Any answer ends the first-load spinner, also when that first read was aborted by a hide.
-        setPairingsLoading(false);
       }
     } catch (e: any) {
       if (e?.name !== 'AbortError') { /* ignore aborted */ }
@@ -101,15 +102,13 @@ export default function ChannelManager({ active, agentId, displayName, modelMiss
     finally {
       if (pairingsAbortRef.current === controller) {
         pairingsAbortRef.current = null;
-        if (!controller.signal.aborted && showLoading) setPairingsLoading(false);
+        if (!controller.signal.aborted) {
+          setPairingsLoading(false);
+          setPairingPollMs(performance.now() - startedAt > PAIRING_POLL_MS ? SLOW_PAIRING_POLL_MS : PAIRING_POLL_MS);
+        }
       }
     }
   }, [agentId]);
-
-  const refreshChannels = useCallback(async () => {
-    const data = await fetchChannels();
-    if (data?.telegram?.connected) await doFetchPairings(true);
-  }, [fetchChannels, doFetchPairings]);
 
   useEffect(() => {
     if (open) {
@@ -126,30 +125,44 @@ export default function ChannelManager({ active, agentId, displayName, modelMiss
 
   const visible = active && open;
   useEffect(() => {
-    if (!visible) return;
-    void refreshChannels();
+    if (!visible) {
+      setChannels(null);
+      setChannelsLoading(true);
+      setPairingsLoading(true);
+      return;
+    }
+    void fetchChannels();
+    return () => channelsAbortRef.current?.abort();
+  }, [visible, fetchChannels]);
+
+  const pairingsEnabled = visible && channels?.agentId === agentId && channels.telegram?.connected === true;
+  const refreshPairings = useVisiblePolling(() => {
+    const read = doFetchPairings();
+    pairingReadRef.current = read;
+    return read;
+  }, pairingPollMs, { enabled: pairingsEnabled, immediate: false, gapAfterSettle: true });
+
+  const refreshPairingsNow = useCallback(async () => {
+    pairingsAbortRef.current?.abort();
+    refreshPairings({ replacePending: true });
+    await pairingReadRef.current;
+  }, [refreshPairings]);
+
+  useEffect(() => {
+    if (!pairingsEnabled) return;
+    // Let enabling the poll own the first read. A cadence change only reschedules the timer.
+    void refreshPairingsNow();
+    const onVisibilityChange = () => {
+      if (document.hidden) pairingsAbortRef.current?.abort();
+      // The poller normally refreshes on return. Replace a cancelled read if it is still settling.
+      else if (pairingsAbortRef.current?.signal.aborted) void refreshPairingsNow();
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
     return () => {
-      channelsAbortRef.current?.abort();
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       pairingsAbortRef.current?.abort();
     };
-  }, [visible, refreshChannels]);
-
-  // Poll pairings when on the active tab and connected/linked. One request at a time:
-  // each reads the OpenClaw pairing store inside the container and can take seconds on a
-  // slow agent, so the next tick waits for the previous response instead of stacking.
-  useEffect(() => {
-    if (!visible || !channels?.telegram?.connected) return;
-    let alive = true;
-    const tick = async () => {
-      if (!pairingsAbortRef.current) await doFetchPairings(false);
-      if (alive) pollRef.current = setTimeout(() => { void tick(); }, PAIRING_POLL_MS);
-    };
-    pollRef.current = setTimeout(() => { void tick(); }, PAIRING_POLL_MS);
-    return () => {
-      alive = false;
-      if (pollRef.current) clearTimeout(pollRef.current);
-    };
-  }, [visible, channels?.telegram?.connected, doFetchPairings]);
+  }, [pairingsEnabled, refreshPairingsNow]);
 
   const handleTelegramConnect = async () => {
     if (modelMissing) return;
@@ -167,7 +180,7 @@ export default function ChannelManager({ active, agentId, displayName, modelMiss
         setSuccess('Token saved. Restart the agent to activate the bot.');
         setTgToken('');
         setPairingsLoading(true);
-        void refreshChannels();
+        void fetchChannels();
       }
     } catch { setError('Network error'); }
     finally { setLoading(false); }
@@ -188,7 +201,7 @@ export default function ChannelManager({ active, agentId, displayName, modelMiss
       } else {
         setSuccess('Telegram disconnected.');
         setPending([]);
-        void refreshChannels();
+        void fetchChannels();
       }
     } catch { setError('Network error'); }
     finally { setDisconnecting(false); }
@@ -203,7 +216,12 @@ export default function ChannelManager({ active, agentId, displayName, modelMiss
         setError(data.error || 'Failed to restart agent');
       } else {
         setSuccess('Agent restarted. The bot is now active. Send /start on Telegram to get a pairing code.');
-        void refreshChannels();
+        void fetchChannels().then((data) => {
+          if (data?.telegram?.connected) {
+            setPairingsLoading(true);
+            void refreshPairingsNow();
+          }
+        });
       }
     } catch { setError('Network error'); }
     finally { setRestarting(false); }
@@ -222,7 +240,7 @@ export default function ChannelManager({ active, agentId, displayName, modelMiss
         setError(data.error || 'Failed to approve');
       } else {
         setSuccess(`Pairing ${code} approved.`);
-        await doFetchPairings(false);
+        await refreshPairingsNow();
       }
     } catch { setError('Network error'); }
     finally { setApprovingCode(null); }
@@ -245,7 +263,7 @@ export default function ChannelManager({ active, agentId, displayName, modelMiss
         setError(data.error || 'Failed to revoke');
       } else {
         setSuccess(`Revoked ${senderId}.`);
-        await doFetchPairings(false);
+        await refreshPairingsNow();
       }
     } catch { setError('Network error'); }
     finally { setRevokingId(null); }
@@ -426,6 +444,7 @@ function PairingSection({
   onApprove: (code: string) => void;
   onRevoke: (senderId: string) => void;
 }) {
+  const pairingActionBusy = approvingCode !== null || revokingId !== null;
   return (
     <div style={{ marginTop: 16, borderTop: '1px solid var(--border)', paddingTop: 12 }}>
       <div style={{
@@ -456,7 +475,7 @@ function PairingSection({
                     fontFamily: 'var(--font-mono)', fontSize: 12,
                     color: 'var(--blue)', minWidth: 72,
                   }}>{p.code}</code>
-                  <Button variant="primary" size="sm" onClick={() => onApprove(p.code)} loading={approvingCode === p.code} disabled={approvingCode !== null}>{approvingCode === p.code ? 'Approving…' : 'Approve'}</Button>
+                  <Button variant="primary" size="sm" onClick={() => onApprove(p.code)} loading={approvingCode === p.code} disabled={pairingActionBusy}>{approvingCode === p.code ? 'Approving…' : 'Approve'}</Button>
                 </div>
               ))}
             </div>
@@ -481,7 +500,7 @@ function PairingSection({
                   <span style={{ fontFamily: 'var(--font-mono)', color: 'var(--text)' }}>
                     {a.senderId}
                   </span>
-                  <Button variant="danger" size="sm" onClick={() => onRevoke(a.senderId)} loading={revokingId === a.senderId} disabled={revokingId !== null}>{revokingId === a.senderId ? 'Revoking…' : 'Revoke'}</Button>
+                  <Button variant="danger" size="sm" onClick={() => onRevoke(a.senderId)} loading={revokingId === a.senderId} disabled={pairingActionBusy}>{revokingId === a.senderId ? 'Revoking…' : 'Revoke'}</Button>
                 </div>
               ))}
             </div>
