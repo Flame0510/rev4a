@@ -2424,6 +2424,11 @@ function BackupSection({ active, agentName, agentId, agentBusy, onStarted, onCha
         )}
         {backups.length > 0 && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+            <div style={{ fontSize: 11, color: 'var(--text-dim)' }}>
+              Restore puts an archive&apos;s data back on this agent&apos;s current OpenClaw version.
+              Compatible older archives migrate on start. Archives from newer OpenClaw versions are refused.
+              To return to an older version, use Roll back under OpenClaw Version.
+            </div>
             {backups.map((b) => (
               // Wraps instead of crushing the name: the name asks for a 220px basis and
               // grows; when the row can no longer fit size, date and the buttons beside
@@ -2493,7 +2498,7 @@ function BackupSection({ active, agentName, agentId, agentBusy, onStarted, onCha
         onClose={() => setRestoreConfirm(null)}
         onConfirm={executeRestore}
         title="Restore Backup"
-        message={`Restore from ${restoreConfirm || ''}?\n\nThe agent container will be stopped, restored, and restarted.`}
+        message={`Restore from ${restoreConfirm || ''}?\n\nThe agent container will be stopped, restored, and restarted. The agent stays on its current OpenClaw version.`}
         confirmLabel="Restore"
         cancelLabel="Cancel"
         tone="warning"

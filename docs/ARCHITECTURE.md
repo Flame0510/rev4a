@@ -656,6 +656,14 @@ is never written, and the command hangs with no error to point at.
   matters. Its output goes to `update.log` in the data directory, since nothing else can
   report the outcome: the banner records what it asked for, waits for the running
   version to change and only then reloads (see `VersionBanner`).
+- **npm release availability.** After `npm view` reports a different version, the
+  update-check route uses `lib/npm-release.js` to fetch the npm version manifest and
+  send a `HEAD` request to its tarball URL. A missing tarball suppresses the banner for
+  a 60-second cache period. In the npm install path, `rev4a update` uses the same check
+  up to 13 times, with 30 seconds between checks while the tarball is missing. The wait
+  uses the `installing` phase. If the tarball stays missing, the CLI records `failed`
+  and exits before npm install, build or restart. An inconclusive check leaves npm to
+  decide, and git checkouts continue through the pull and build path.
 - **Update state and screen.** `lib/update-state.js` (CommonJS, shared by the CLI and the
   server) keeps `update-state.json` next to `update.log` in the data directory:
   `{ phase, from, to, startedAt, updatedAt, pid, claim?, error? }`, written atomically.
@@ -776,8 +784,8 @@ Rechecking alert/notification senders found only the two GET callers of `maybeSe
 listed above. It delegates to `sendTelegramMessage`; that sender's other production
 caller is the daemon (`daemon.js:1525`), outside the HTTP GET handlers. Metrics alert
 reads list existing alarms and snoozes; they do not send notifications.
-`GET /api/update-check?check=1` also runs `npm view` (`app/api/update-check/route.ts:72`),
-which can populate npm's disk cache; it does not start the update (that remains POST).
+`GET /api/update-check?check=1` also runs `npm view` (`app/api/update-check/route.ts`),
+which can populate npm's disk cache. Starting the update requires POST.
 
 ### 3.2 Agent Container Template (`openclaw-agent-base`)
 
