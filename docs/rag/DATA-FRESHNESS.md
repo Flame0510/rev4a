@@ -253,10 +253,14 @@ and the Dashboard's Machine card instead.
 
 The Dashboard's cron check shares a 60-second freshness TTL with the Crons
 page and can show its last result while a refresh runs, even after a cron
-change. The agent-list summaries for browser access, model configuration and
-Telegram status use a 30-second TTL. The first poll after a TTL can show the
-previous value while Rev4a refreshes it in the background. Browser access
-details are read live.
+change. Model configuration and Telegram status use a 30-second TTL. The Agents
+list browser approval badge uses a 120-second TTL. An outside pairing change
+can take about 2.5 minutes to appear on the visible list under normal
+conditions. The first 15-second poll after the TTL can show the previous count
+while a roughly 8-second read runs in the background. A subsequent poll shows
+the fresh count. The Browser access panel reads live and shares successful
+results with the badge cache. Approving, rejecting, renaming or revoking a
+browser invalidates the cached device list and triggers a badge refresh.
 
 To check directly on the server:
 ```bash

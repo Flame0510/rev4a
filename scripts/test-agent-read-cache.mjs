@@ -39,7 +39,7 @@ register('data:text/javascript,' + encodeURIComponent(hooks), pathToFileURL(root
 
 const cacheUrl = new URL('../lib/agent-read-cache.ts', import.meta.url);
 const readCache = await import(cacheUrl.href);
-const { cachedRead, cachedAgentRead, invalidate, invalidatePrefix, invalidateAgentReads } = readCache;
+const { cachedRead, cachedAgentRead, readAndPrimeAgentRead, invalidate, invalidatePrefix, invalidateAgentReads } = readCache;
 const workspace = await import('../lib/workspace-fs.ts');
 
 let now = Date.now();
@@ -79,10 +79,46 @@ await test('stale hits return immediately and start one refresh', async () => {
   assert.equal(load.mock.callCount(), 1);
 });
 
+await test('devices stay fresh for 120 seconds and then start one background refresh', async () => {
+  const container = identity('device-ttl');
+  assert.equal(await cachedAgentRead('devices', container, async () => 'old'), 'old');
+  const refresh = Promise.withResolvers();
+  const load = mock.fn(() => refresh.promise);
+  advance(119_000);
+  assert.equal(await cachedAgentRead('devices', container, load), 'old');
+  await flush();
+  assert.equal(load.mock.callCount(), 0);
+  advance(1_000);
+  const reads = Array.from({ length: 10 }, () => cachedAgentRead('devices', container, load));
+  assert.deepEqual(await Promise.all(reads), Array(10).fill('old'));
+  assert.equal(load.mock.callCount(), 1);
+  refresh.resolve('new');
+  await flush();
+  assert.equal(await cachedAgentRead('devices', container, load), 'new');
+  assert.equal(load.mock.callCount(), 1);
+});
+
+await test('cron, model config and channels keep their freshness TTLs', async () => {
+  for (const [kind, ttlMs] of [['cron', 60_000], ['model-config', 30_000], ['channels', 30_000]]) {
+    const container = identity('other-ttl');
+    const load = mock.fn(async () => 'new');
+    assert.equal(await cachedAgentRead(kind, container, async () => 'old'), 'old');
+    advance(ttlMs - 1);
+    assert.equal(await cachedAgentRead(kind, container, load), 'old');
+    await flush();
+    assert.equal(load.mock.callCount(), 0, kind);
+    advance(1);
+    assert.equal(await cachedAgentRead(kind, container, load), 'old');
+    await flush();
+    assert.equal(load.mock.callCount(), 1, kind);
+    assert.equal(await cachedAgentRead(kind, container, load), 'new');
+  }
+});
+
 await test('stale device refreshes keep the three-agent concurrency limit', async () => {
   const agents = ['one', 'two', 'three', 'four', 'five'];
   await Promise.all(agents.map((name) => cachedAgentRead('devices', identity(name), async () => 'old')));
-  advance(30_000);
+  advance(120_000);
   const refresh = Promise.withResolvers();
   const load = mock.fn(() => refresh.promise);
   const reads = agents.map((name) => cachedAgentRead('devices', identity(name), load));
@@ -95,6 +131,70 @@ await test('stale device refreshes keep the three-agent concurrency limit', asyn
     Array(agents.length).fill('new'),
   );
   assert.equal(load.mock.callCount(), agents.length);
+});
+
+await test('a fresh panel result satisfies a queued summary without running its loader', async (t) => {
+  const slots = Promise.withResolvers();
+  const hold = mock.fn(() => slots.promise);
+  const active = ['slot-a', 'slot-b', 'slot-c'].map((name) => cachedAgentRead('devices', identity(name), hold));
+  const container = identity('device-queued-prime');
+  const load = mock.fn(async () => 'summary');
+  const queued = cachedAgentRead('devices', container, load);
+  await flush();
+  assert.equal(hold.mock.callCount(), 3);
+  const before = load.mock.callCount();
+  await readAndPrimeAgentRead('devices', container, async () => 'panel');
+  advance(119_999);
+  assert.equal(await cachedAgentRead('devices', container, load), 'panel');
+  slots.resolve('done');
+  await Promise.all(active);
+  const reply = await queued;
+  assert.equal(reply, 'panel');
+  const after = load.mock.callCount();
+  assert.deepEqual([before, after], [0, 0]);
+  t.diagnostic(JSON.stringify({ queuedLoaderCalls: [before, after], reply }));
+
+  advance(1);
+  assert.equal(await cachedAgentRead('devices', container, load), 'panel');
+  await flush();
+  assert.equal(load.mock.callCount(), 1, 'reusing the panel result must preserve its original expiry');
+});
+
+await test('a live device read primes the summary and supersedes an older flight', async () => {
+  const container = identity('device-prime');
+  const pending = Promise.withResolvers();
+  const load = mock.fn(() => pending.promise);
+  const older = cachedAgentRead('devices', container, load);
+  await flush();
+  assert.equal(load.mock.callCount(), 1);
+
+  const unexpected = mock.fn(async () => 'unexpected');
+  assert.equal(await readAndPrimeAgentRead('devices', container, async () => 'live'), 'live');
+  assert.equal(await cachedAgentRead('devices', container, unexpected), 'live');
+  pending.resolve('old');
+  await older;
+  advance(119_000);
+  assert.equal(await cachedAgentRead('devices', container, unexpected), 'live');
+  await flush();
+  assert.equal(unexpected.mock.callCount(), 0);
+
+  invalidatePrefix(`devices:${container.name}:`);
+  assert.equal(await cachedAgentRead('devices', container, async () => 'after mutation'), 'after mutation');
+});
+
+await test('a device mutation prevents an earlier panel read from priming the cache', async (t) => {
+  const container = identity('device-prime-invalidation');
+  const pending = Promise.withResolvers();
+  const panel = readAndPrimeAgentRead('devices', container, () => pending.promise);
+  invalidatePrefix(`devices:${container.name}:`);
+  pending.resolve('before mutation');
+  const panelReply = await panel;
+  const load = mock.fn(async () => 'after mutation');
+  const badge = await cachedAgentRead('devices', container, load);
+  assert.equal(panelReply, 'before mutation');
+  assert.equal(badge, 'after mutation');
+  assert.equal(load.mock.callCount(), 1);
+  t.diagnostic(JSON.stringify({ panel: panelReply, badge, summaryLoads: load.mock.callCount() }));
 });
 
 await test('values past the max stale age wait for a new read', async () => {
@@ -381,23 +481,28 @@ await test('malformed cron rows produce a warning on cold and background reads',
   assert.equal((await crons()).jobs[0].id, 'watchdog');
 });
 
-await test('device detail stays live and summary preserves the Docker socket error', async () => {
-  let pending = [];
-  let socketExists = true;
-  const container = identity('device-fixture', 'd'.repeat(64));
+function devicesFixture(name) {
+  const fixture = { pending: [], socketExists: true };
+  const container = identity(name, 'd'.repeat(64));
   const agentId = 'atlas';
+  const listDevices = mock.fn(async (target, args) => {
+    assert.equal(target, container.containerId);
+    assert.deepEqual(Array.from(args), ['devices', 'list', '--json']);
+    return JSON.stringify({ pending: await fixture.pending, paired: [] });
+  });
+  const dockerSocket = {
+    resolveDockerSocket: () => fixture.socketExists ? '/fixture/docker.sock' : null,
+    dockerFetch: async () => {
+      if (!fixture.socketExists) throw new Error('Docker socket not found');
+      return [{ Id: container.containerId, Names: [`/${container.name}`], State: 'running' }];
+    },
+  };
   const devices = loadFixture('lib/agent-devices.ts', {
     '@/lib/docker-exec': {
-      dockerExec: async () => JSON.stringify({ pending, paired: [] }),
+      dockerExec: listDevices,
       dockerExecNoFail: async () => '{"version":"fixture"}',
     },
-    '@/lib/docker-socket': {
-      resolveDockerSocket: () => socketExists ? '/fixture/docker.sock' : null,
-      dockerFetch: async () => {
-        if (!socketExists) throw new Error('Docker socket not found');
-        return [{ Id: container.containerId, Names: [`/${container.name}`], State: 'running' }];
-      },
-    },
+    '@/lib/docker-socket': dockerSocket,
     '@/lib/container': { isValidAgentId: () => true },
     '@/lib/gateway-cli': { gatewayCliArgv: (args) => args },
     '@/lib/agent-containers': { listAgentContainersCached: async () => [{ ...container, agentId, running: true }] },
@@ -405,18 +510,98 @@ await test('device detail stays live and summary preserves the Docker socket err
   const dependencies = {
     'next/server': { NextResponse: Response }, '@/lib/rev4a-auth': { requireAuthJWT: async () => null },
     '@/lib/agent-read-cache': readCache, '@/lib/agent-devices': devices,
+    '@/lib/docker-socket': dockerSocket,
   };
   const summary = loadFixture('app/api/agents/devices-summary/route.ts', dependencies);
   const detail = loadFixture('app/api/agents/[id]/devices/route.ts', dependencies);
-  assert.equal((await (await summary.GET({})).json()).agents[0].pending, 0);
-  pending = [{ requestId: 'new-pairing', deviceId: 'new-device' }];
-  const result = await detail.GET({}, { params: Promise.resolve({ id: agentId }) });
+  const readSummaryResponse = () => summary.GET({});
+  const readSummary = async () => (await (await readSummaryResponse()).json()).agents[0];
+  const readDetail = () => detail.GET({}, { params: Promise.resolve({ id: agentId }) });
+  return { fixture, listDevices, container, agentId, readSummaryResponse, readSummary, readDetail };
+}
+
+await test('device detail reads live, primes the summary on success and preserves Docker socket errors', async () => {
+  const { fixture, listDevices, agentId, readSummaryResponse, readSummary, readDetail } = devicesFixture('device-fixture');
+  assert.deepEqual(await readSummary(), { agentId, requiresApproval: true, pending: 0 });
+  fixture.pending = [{ requestId: 'new-pairing', deviceId: 'new-device' }];
+  const result = await readDetail();
   assert.equal((await result.json()).pending[0].requestId, 'new-pairing');
-  assert.equal((await (await summary.GET({})).json()).agents[0].pending, 0);
-  socketExists = false;
-  const failed = await summary.GET({});
+  assert.deepEqual(await readSummary(), { agentId, requiresApproval: true, pending: 1 });
+  assert.equal(listDevices.mock.callCount(), 2);
+
+  const failure = Promise.withResolvers();
+  fixture.pending = failure.promise;
+  const request = readDetail();
+  await flush();
+  failure.reject(new Error('device list failed'));
+  assert.equal((await request).status, 502);
+  assert.equal((await readSummary()).pending, 1);
+  assert.equal(listDevices.mock.callCount(), 3);
+
+  fixture.socketExists = false;
+  const failed = await readSummaryResponse();
   assert.equal(failed.status, 503);
   assert.deepEqual(await failed.json(), { agents: [], error: 'Docker is unreachable: Docker socket not found' });
+});
+
+await test('a later panel failure preserves an older successful read in either completion order', async (t) => {
+  const firstBrowser = { requestId: 'first', deviceId: 'first-device' };
+  const secondBrowser = { requestId: 'second', deviceId: 'second-device' };
+  for (const failureFirst of [true, false]) {
+    const { fixture, listDevices, readSummary, readDetail } = devicesFixture(`device-later-failure-${failureFirst}`);
+    fixture.pending = [firstBrowser];
+    assert.equal((await readSummary()).pending, 1);
+
+    const success = Promise.withResolvers();
+    fixture.pending = success.promise;
+    const older = readDetail();
+    await flush();
+    assert.equal(listDevices.mock.callCount(), 2);
+    const failure = Promise.withResolvers();
+    fixture.pending = failure.promise;
+    const newer = readDetail();
+    await flush();
+    assert.equal(listDevices.mock.callCount(), 3);
+
+    if (failureFirst) {
+      failure.reject(new Error('mock timeout'));
+      await newer;
+    }
+    success.resolve([firstBrowser, secondBrowser]);
+    const successful = await older;
+    const successfulCount = (await successful.json()).pending.length;
+    if (!failureFirst) failure.reject(new Error('mock timeout'));
+    const failed = await newer;
+    const badge = (await readSummary()).pending;
+    assert.equal(successful.status, 200);
+    assert.equal(successfulCount, 2);
+    assert.equal(failed.status, 502);
+    assert.equal(badge, 2);
+    const cliCalls = listDevices.mock.callCount();
+    assert.equal(cliCalls, 3);
+    t.diagnostic(JSON.stringify({ failureFirst, panelPending: successfulCount, failedPanel: failed.status, badge, cliCalls }));
+  }
+});
+
+await test('a delayed older panel cannot overwrite a summary started later', async (t) => {
+  const { fixture, listDevices, readSummary, readDetail } = devicesFixture('device-delayed-panel');
+  const firstBrowser = { requestId: 'first', deviceId: 'first-device' };
+  const secondBrowser = { requestId: 'second', deviceId: 'second-device' };
+  const pending = Promise.withResolvers();
+  fixture.pending = pending.promise;
+  const panel = readDetail();
+  await flush();
+  assert.equal(listDevices.mock.callCount(), 1);
+
+  fixture.pending = [firstBrowser, secondBrowser];
+  const newSummary = (await readSummary()).pending;
+  pending.resolve([firstBrowser]);
+  const delayedOldPanel = (await (await panel).json()).pending.length;
+  const nextSummary = (await readSummary()).pending;
+  assert.deepEqual({ newSummary, delayedOldPanel, nextSummary }, { newSummary: 2, delayedOldPanel: 1, nextSummary: 2 });
+  const cliCalls = listDevices.mock.callCount();
+  assert.equal(cliCalls, 2);
+  t.diagnostic(JSON.stringify({ newSummary, delayedOldPanel, nextSummary, cliCalls }));
 });
 
 await test('a persistent failure stays reported after the stale window, until a read succeeds', async () => {

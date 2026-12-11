@@ -11,7 +11,8 @@
  */
 import { NextResponse, type NextRequest } from 'next/server';
 import { requireAuthJWT } from '@/lib/rev4a-auth';
-import { invalidatePrefix } from '@/lib/agent-read-cache';
+import { invalidatePrefix, readAndPrimeAgentRead } from '@/lib/agent-read-cache';
+import { dockerFetch } from '@/lib/docker-socket';
 import {
   approveBrowser,
   cleanDeviceName,
@@ -28,17 +29,25 @@ import {
 export const dynamic = 'force-dynamic';
 
 type Ctx = { params: Promise<{ id: string }> };
+type ResolvedAgent = AgentContainer & { containerId?: string };
 
 /** The agent's container, or the response that explains why there is none to act on. */
-async function resolveAgent(id: string): Promise<AgentContainer | NextResponse> {
+async function resolveAgent(id: string): Promise<ResolvedAgent | NextResponse> {
   let agent: AgentContainer | null;
+  let containerId: string | undefined;
   try {
-    agent = await findAgentContainer(id);
+    agent = await findAgentContainer(id, async <T>(method: string, path: string) => {
+      const rows = await dockerFetch<T>(method, path);
+      // Keep the full ID from the same Engine lookup, which also supplies the name.
+      const dockerId: unknown = Array.isArray(rows) ? rows[0]?.Id : undefined;
+      if (typeof dockerId === 'string') containerId = dockerId;
+      return rows;
+    });
   } catch (e) {
     return NextResponse.json({ error: `Docker is unreachable: ${(e as Error).message}` }, { status: 503 });
   }
   if (!agent) return NextResponse.json({ error: `No agent '${id}'` }, { status: 404 });
-  return agent;
+  return { ...agent, containerId };
 }
 
 const failed = (e: unknown) => NextResponse.json({ error: (e as Error).message || 'OpenClaw command failed' }, { status: 502 });
@@ -50,7 +59,11 @@ export async function GET(request: NextRequest, { params }: Ctx): Promise<NextRe
   if (agent instanceof NextResponse) return agent;
   if (!agent.running) return NextResponse.json({ running: false, requiresApproval: null, pending: [], approved: [] });
   try {
-    return NextResponse.json({ running: true, ...(await listBrowserAccess(agent.name)) });
+    const { name, containerId } = agent;
+    const access = containerId
+      ? await readAndPrimeAgentRead('devices', { name, containerId }, () => listBrowserAccess(containerId))
+      : await listBrowserAccess(name);
+    return NextResponse.json({ running: true, ...access });
   } catch (e) {
     return failed(e);
   }
