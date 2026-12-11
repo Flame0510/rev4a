@@ -50,10 +50,29 @@ function foldForSearch(value: string): string {
   return value.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
 }
 
-export function matchesSearch(agent: AgentIdentity, query: string, primaryModel?: string | null): boolean {
+export function matchesSearch(
+  agent: AgentIdentity, query: string, primaryModel?: string | null, primaryModelLabel?: string,
+): boolean {
   const term = foldForSearch(query.trim());
-  return !term || [agent.displayName, agent.name, agent.agentId, primaryModel]
+  return !term || [agent.displayName, agent.name, agent.agentId, primaryModel, primaryModelLabel]
     .some((value) => !!value && foldForSearch(value).includes(term));
+}
+
+export function emptyListMessage({ query, filter, counts, agentsTotal, attentionChecked }: {
+  query: string;
+  filter: AgentFilter;
+  counts: Readonly<Record<AgentFilter, number>>;
+  agentsTotal: number;
+  attentionChecked: boolean;
+}): string {
+  const term = query.trim();
+  if (term && counts[filter] > 0) return `No agents match "${term}"`;
+  if (filter === 'attention') {
+    return attentionChecked ? 'No agents need attention' : 'Still checking which agents need attention…';
+  }
+  if (filter === 'running') return 'No running agents';
+  if (filter === 'stopped') return 'No stopped agents';
+  return agentsTotal === 0 ? 'No agents yet' : 'No agents found';
 }
 
 export function hasFailingModelHealth(health?: string): boolean {
