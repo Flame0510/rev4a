@@ -4,7 +4,7 @@
 
 Understanding how current the data in Rev4a is — and what is truly real-time vs. periodically updated.
 
-Dashboard background polls pause in hidden tabs and refresh on return.
+Most dashboard background polls pause in hidden tabs and refresh on return. The `/remote-access` page and the polls that follow a running job (backups, restores, recreates, updates, edits and sign-ins) still poll while hidden.
 
 ## Domain mode
 
@@ -185,7 +185,8 @@ for that account (a background refresh or a manual Refresh from any tab). If a r
 polls keep the last good reading that is still under 30 minutes old. Background retries wait
 one cache interval. Once a reading reaches its maximum age, requests wait for a read unless
 a failure is already cached within the cooldown. A connect or
-disconnect invalidates quota and model entries for both providers. The Subscriptions
+disconnect drops the model lists and the Claude quota readings; a ChatGPT quota reading stays,
+because the quota belongs to the account. The Subscriptions
 page and Model tab's subscription line read usage every 60 s while visible and when the
 browser tab gets focus. **Agents → Overview** reads each connected account as soon as its
 connection check completes, then refreshes quota after 3 minutes while the browser tab is

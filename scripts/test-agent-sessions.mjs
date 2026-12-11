@@ -309,7 +309,7 @@ await test('a Gateway that caps pages at 200 still completes using the default r
   assert.equal(listing.complete, true);
 });
 
-await test('a rejected large limit falls back to 200 for six hours after the retry', async () => {
+await test('a rejected large limit falls back to 200, and for six hours after the second retry in a row', async () => {
   const calls = [];
   const logs = [];
   const state = { smallPagesUntil: 0 };
@@ -332,8 +332,14 @@ await test('a rejected large limit falls back to 200 for six hours after the ret
   assert.deepEqual(calls, [large, small]);
   assert.deepEqual(logs, [message]);
   assert.ok(!logs.join('').includes('FAKE_CANARY_TOKEN'));
-  // The window starts when the retry succeeded, not when the pass began.
-  const expiry = NOW + 55_000 + 8_000 + WINDOW;
+  // One failed large listing may be a passing timeout: the next pass tries the large limit again.
+  assert.equal(state.smallPagesUntil, 0);
+  const firstPassEnd = clock;
+  assert.equal((await read()).complete, true);
+  assert.deepEqual(calls, [large, small, large, small]);
+  calls.splice(2, 2);
+  // The window starts when the second retry succeeded, not when the pass began.
+  const expiry = firstPassEnd + 55_000 + 8_000 + WINDOW;
   assert.equal(state.smallPagesUntil, expiry);
 
   clock = expiry - 1;
@@ -341,10 +347,13 @@ await test('a rejected large limit falls back to 200 for six hours after the ret
   assert.deepEqual(calls, [large, small, small]);
   assert.equal(state.smallPagesUntil, expiry);
 
-  // Window over, the large limit still fails: retried, but not logged again.
+  // Window over, the large limit still fails twice: retried, but not logged again.
   clock = expiry;
   assert.equal((await read()).complete, true);
-  assert.deepEqual(calls, [large, small, small, large, small]);
+  assert.equal(state.smallPagesUntil, expiry);
+  assert.equal((await read()).complete, true);
+  assert.deepEqual(calls, [large, small, small, large, small, large, small]);
+  calls.splice(3, 2);
   assert.deepEqual(logs, [message]);
   const secondExpiry = clock + WINDOW;
   assert.equal(state.smallPagesUntil, secondExpiry);
@@ -355,6 +364,7 @@ await test('a rejected large limit falls back to 200 for six hours after the ret
   assert.equal((await read()).complete, true);
   assert.deepEqual(calls.slice(5), [large]);
   assert.equal(state.fallbackLogged, false);
+  assert.equal(state.smallPagesStreak, 0);
   largeWorks = false;
   await read();
   assert.deepEqual(logs, [message, message]);

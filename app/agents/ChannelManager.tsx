@@ -181,6 +181,8 @@ export default function ChannelManager({ active, agentId, displayName, modelMiss
         setTgToken('');
         setPairingsLoading(true);
         void fetchChannels();
+        // A bot that was already connected keeps its pairing poll running: read the pairings now.
+        if (pairingsEnabled) void refreshPairingsNow();
       }
     } catch { setError('Network error'); }
     finally { setLoading(false); }

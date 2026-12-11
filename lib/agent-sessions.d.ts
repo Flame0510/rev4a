@@ -72,7 +72,7 @@ export function readAllSessions(
 export function readAllSessionsWithFallback(
   fetchPage: (params: Record<string, unknown>) => Promise<unknown>,
   ctx: { container: string; agentName?: string | null },
-  state: { smallPagesUntil: number; fallbackLogged?: boolean },
+  state: { smallPagesUntil: number; smallPagesStreak?: number; fallbackLogged?: boolean },
   clock: () => number,
   log: (message: string) => void,
 ): Promise<{ rows: AgentSessionRow[]; complete: boolean }>;

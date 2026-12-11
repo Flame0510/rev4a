@@ -294,10 +294,19 @@ for (const provider of ['openai', 'anthropic']) {
 
       h.invalidate();
       const next = h.read();
-      await assertBlocked(next);
-      assert.equal(h.commands.length, 3, 'a new generation can read while the old one is pending');
-      h.finish(2, 39);
-      checkReading(await next, kind, 39, h.clock.now, false);
+      if (provider === 'openai' && kind === 'usage') {
+        // The ChatGPT quota belongs to the account: the last reading is still served while a read of
+        // the new generation runs.
+        checkReading(await next, kind, 25, START, true);
+        assert.equal(h.commands.length, 3, 'a new generation can read while the old one is pending');
+        h.finish(2, 39);
+        await flush();
+      } else {
+        await assertBlocked(next);
+        assert.equal(h.commands.length, 3, 'a new generation can read while the old one is pending');
+        h.finish(2, 39);
+        checkReading(await next, kind, 39, h.clock.now, false);
+      }
       h.finish(1, 32);
       await flush();
       checkReading(await h.read(), kind, 39, h.clock.now, false);
@@ -586,4 +595,37 @@ test('UsageBlock renders the age and the refresh state for an epoch-zero reading
     assert.equal(html.match(/Updated [^<]+/)?.[0], expected);
     t.diagnostic(expected);
   }
+});
+
+test('openai usage: a failure cached before a connect is not served after it', async () => {
+  const h = harness('openai', 'usage');
+  const first = h.read();
+  await assertBlocked(first);
+  h.finish(0, 'fail');
+  assert.equal((await first).errors.length, 1);
+  h.invalidate();
+  const next = h.read();
+  await assertBlocked(next);
+  assert.equal(h.commands.length, 2, 'the new sign-in gets a fresh read');
+  h.finish(1, 41);
+  checkReading(await next, 'usage', 41, h.clock.now, false);
+});
+
+test('openai usage: a failed refresh before a connect does not delay the read after it', async () => {
+  const h = harness('openai', 'usage');
+  await warm(h, 'usage');
+  h.clock.now = START + 3 * MINUTE;
+  checkReading(await h.read(), 'usage', 25, START, true);
+  h.finish(1, 'fail');
+  await flush();
+  // Within the cooldown: the last reading, no new read.
+  checkReading(await h.read(), 'usage', 25, START, true, false);
+  assert.equal(h.commands.length, 2);
+  h.invalidate();
+  // After a connect the reading is still shown, and a read for the new sign-in starts at once.
+  checkReading(await h.read(), 'usage', 25, START, true, true);
+  assert.equal(h.commands.length, 3);
+  h.finish(2, 44);
+  await flush();
+  checkReading(await h.read(), 'usage', 44, h.clock.now, false);
 });

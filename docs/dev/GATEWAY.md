@@ -1,6 +1,6 @@
 # Gateway Page
 
-> **Last updated:** 2026-12-08
+> **Last updated:** 2026-12-11
 
 The Gateway page (`/gateway`) is the control panel for provider configuration:
 API keys and the model catalogue offered to every agent container. It does not
@@ -188,7 +188,8 @@ its own Control UI too. Rev4a computes no cost: the daemon reads OpenClaw's figu
   minute — and exactly at a change due within the minute — whether the bands in force
   differ from the ones last written, and runs a full sync when they do; a sync that
   missed an agent is retried every 5 minutes, at most 3 times for one band — an agent busy
-  with an update, recreate, restore or edit writes the prices itself when it finishes; the
+  with an update, recreate or edit writes the prices itself when it finishes, and one in a
+  restore or a subscription sign-in gets a fleet sync once that ends; the
   bands count as written after any sync, since a sync that misses one agent writes all the
   others — and a new change is written at once, whatever retry was pending. A check rather than one timer to the next
   change: a timer fires late after the machine sleeps, a check a minute after it wakes
@@ -575,7 +576,7 @@ The wizard uses this authenticated endpoint at Finish; Setup restart retains its
    to the file directly without restarting the gateway.
 
    The model `input` list follows each agent's OpenClaw version
-   (`lib/agent-versions.json`, resolved by `containerVersionSync()`): 2026.9.3 and 2026.9.9 accept
+   (`lib/agent-versions.json`, resolved by `containerVersion()`): 2026.9.3 and 2026.9.9 accept
    `text | image | audio | video`, an older release may accept less, and one unknown
    value makes it discard the whole generated catalogue
    (`model catalog load issue`). That is why a version stays in the table while agents
