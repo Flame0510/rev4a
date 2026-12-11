@@ -13,6 +13,7 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
 ## Unreleased
 
+- The Agents list refreshes running session counts faster on installations with large session histories (PERF-15). Rev4a builds the new indexes once during daemon startup or the first shared database initialization.
 - The Agents page refuses stale pin requests for deleted agents and automatically clears previously saved invisible pins on the next successful pin request (BUG-77).
 - **Copy tunnel link** finishes across agent panel tab switches and shows its result when you return to Access (unless the Ports list fails to reload on return). Spend alerts stay visible when you return to Resources while the list refreshes (UX-29).
 - Agents search matches the primary model label on the card as well as its raw ID. Screen readers hear a consistent pin button name and receive a polite announcement with the reason the list is empty (UX-26).

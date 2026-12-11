@@ -26,10 +26,65 @@ const row = (over = {}) => ({ ...s.mapListRow(raw(), ctx), last_seen_at: NOW - 6
 
 await test('DDL runs twice and seeds one meta row', () => {
   const db = new Database(':memory:');
-  db.exec(s.CREATE_TABLES_SQL); db.exec(s.CREATE_TABLES_SQL);
+  db.exec(s.CREATE_TABLES_SQL + s.LIVE_INDEXES_SQL); db.exec(s.CREATE_TABLES_SQL + s.LIVE_INDEXES_SQL);
   assert.equal(db.prepare('SELECT COUNT(*) n FROM agent_sessions_meta').get().n, 1);
   const cols = db.prepare('PRAGMA table_info(agent_sessions)').all().map((c) => c.name);
   assert.deepEqual([...cols].sort(), [...s.ALL_COLUMNS].sort());
+});
+
+await test('a failed live index build is logged once and never stops the schema setup', () => {
+  const db = new Database(':memory:');
+  try {
+    db.exec(s.CREATE_TABLES_SQL);
+    const warnings = [];
+    const warn = console.warn;
+    console.warn = (m) => warnings.push(String(m));
+    const full = {
+      prepare: (sql) => db.prepare(sql),
+      exec(sql) {
+        if (sql === s.LIVE_INDEXES_SQL) throw new Error('database or disk is full');
+        return db.exec(sql);
+      },
+    };
+    try {
+      assert.doesNotThrow(() => s.ensureAddedColumns(full));
+      assert.equal(s.ensureLiveIndexes(full), false);
+    } finally {
+      console.warn = warn;
+    }
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /could not build the Agents list indexes.*disk is full/);
+    assert.equal(db.pragma('index_list(agent_sessions)').filter(({ name }) => name.startsWith('idx_agent_sessions_open_')).length, 0);
+  } finally {
+    db.close();
+  }
+});
+
+await test('DDL adds the partial live indexes to an existing store and preserves rows', () => {
+  const db = new Database(':memory:');
+  try {
+    db.exec(s.CREATE_TABLES_SQL);
+    db.exec(`INSERT INTO agent_sessions (container, session_key, started_at, last_seen_at, gone_at)
+      VALUES ('c1', 'open', 123, 456, NULL), ('c1', 'gone', 234, 567, 678)`);
+    db.exec('UPDATE agent_sessions_meta SET version = 42 WHERE id = 1');
+    const rows = db.prepare('SELECT * FROM agent_sessions ORDER BY session_key');
+    const before = rows.all();
+    // The startup path of the daemon and the dashboard bootstrap, run twice.
+    for (let i = 0; i < 2; i++) { db.exec(s.CREATE_TABLES_SQL); s.ensureAddedColumns(db); }
+    assert.deepEqual(rows.all(), before);
+    assert.equal(db.prepare('SELECT version FROM agent_sessions_meta WHERE id = 1').get().version, 42);
+    const indexes = db.pragma('index_list(agent_sessions)')
+      .filter(({ name }) => name.startsWith('idx_agent_sessions_open_'))
+      .map(({ name, partial }) => [name, partial])
+      .sort();
+    assert.deepEqual(indexes, [
+      ['idx_agent_sessions_open_activity', 1],
+      ['idx_agent_sessions_open_seen', 1],
+      ['idx_agent_sessions_open_status_seen', 1],
+    ]);
+  } finally {
+    db.close();
+  }
 });
 
 await test('mapListRow maps fields; unknown cost stays null, not 0', () => {
@@ -177,7 +232,7 @@ await test('done -> running (a new turn) writes session_started once', () => {
 
 await test('retention keeps rows the listing still returns; prunes by last_seen_at, cron runs by updated_at, only new-format cron events', () => {
   const db = new Database(':memory:');
-  db.exec(s.CREATE_TABLES_SQL);
+  db.exec(s.CREATE_TABLES_SQL + s.LIVE_INDEXES_SQL);
   db.exec('CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, session_id TEXT, type TEXT, data TEXT)');
   const DAY = 86_400_000;
   const ins = db.prepare(`INSERT INTO agent_sessions (container, session_key, kind, updated_at, last_seen_at) VALUES (?, ?, ?, ?, ?)`);
