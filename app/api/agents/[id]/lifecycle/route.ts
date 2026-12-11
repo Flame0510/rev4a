@@ -121,7 +121,14 @@ export async function POST(
         try {
           execSync(`docker stop -t 30 ${containerName}`, { timeout: 35000 });
         } catch {
-          execSync(`docker kill ${containerName}`, { timeout: 10000 });
+          try {
+            execSync(`docker kill ${containerName}`, { timeout: 10000 });
+          } catch (error) {
+            // The stop outlived its timeout but finished: the agent is stopped (BUG-80, same rule as
+            // isKillOfStoppedContainer in lib/agent-images.ts).
+            const text = `${(error as { stderr?: unknown }).stderr ?? ''} ${(error as Error).message}`;
+            if (!/cannot kill container:? [^\s:]+: container [0-9a-f]+ is not running/i.test(text)) throw error;
+          }
         }
       } else {
         execSync(`docker ${action} ${containerName}`, { timeout: 30000 });

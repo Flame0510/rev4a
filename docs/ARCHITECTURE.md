@@ -1,7 +1,7 @@
 # Rev4a Architecture — Design & Vision
 
 > **Status:** Active — `main` branch
-> **Last updated:** 2026-12-10
+> **Last updated:** 2026-12-11
 > **Goal:** Transform Rev4a from a monitoring dashboard into a central orchestrator for a distributed multi-container agency.
 
 ---
@@ -352,6 +352,11 @@ The central container, running the Next.js dashboard + orchestration API.
   before archiving, including when the backup itself later fails. Only this caller opts
   into observing the backup stop. Update/Rollback, cold backup (30 s stop), Restore,
   Delete and failed-run/create cleanup keep their previous shutdown/removal behavior.
+  The cold backup and Rollback stop the agent through `stopContainer()` (`lib/agent-images.ts`):
+  `docker stop -t 30` with a 45 s CLI limit, then `docker kill`. A stop can outlive that limit
+  and still finish on a busy host; the kill then answers "is not running", which counts as a
+  stop, not a failure (BUG-80, 1.43.1). The Stop button (`app/api/agents/[id]/lifecycle/route.ts`,
+  35 s stop then a 10 s kill) applies the same rule with the same pattern.
   No lease file is deleted: an existing stale lease must expire, because clearing an
   unproven owner could permit concurrent volume writers.
   `agentBusyReason()` (`lib/agent-busy.ts`) covers it for every route that changes an agent.

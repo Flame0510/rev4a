@@ -192,7 +192,18 @@ function fixture({ running = false, startedRunning = true } = {}) {
         '@/lib/docker-socket': { dockerFetch }, '@/lib/docker-socket-path': { dockerRequestJson: dockerFetch },
         '@/lib/container': { isValidAgentId: value => value === agentId },
         '@/lib/agent-busy': { currentBusyReason: (...args) => h.busy?.currentBusyReason(...args) ?? null },
-        '@/lib/agent-images': { runDocker }, '@/lib/rev4a-paths': { BACKUPS_DIR: '/backups', ensureBackupsDir() {} },
+        '@/lib/agent-images': {
+          runDocker,
+          // Same contract as lib/agent-images.ts stopContainer (tested in test-agent-stop-container.mjs).
+          async stopContainer(name) {
+            try { await runDocker(['stop', '-t', '30', name], { timeoutMs: 45_000 }); return { killed: false }; } catch {
+              try { await runDocker(['kill', name], { timeoutMs: 15_000 }); return { killed: true }; } catch (error) {
+                if (/cannot kill container:? [^\s:]+: container [0-9a-f]+ is not running/i.test(error.message)) return { killed: false };
+                throw error;
+              }
+            }
+          },
+        }, '@/lib/rev4a-paths': { BACKUPS_DIR: '/backups', ensureBackupsDir() {} },
       })[name] ?? {},
     });
     return h.backup;
