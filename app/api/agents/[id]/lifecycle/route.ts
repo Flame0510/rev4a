@@ -145,7 +145,10 @@ export async function POST(
         timedOut = true;
       }
 
+      // The CLI reported success, at once or within the reply wait: credentials and routes follow it
+      // even when the confirming read below fails or does not show the requested state.
       invalidateAgentReads(containerName);
+      afterPower();
       const final = await inspectRoutePower(containerId).catch(error => {
         if (!timedOut) throw error;
       });
@@ -158,7 +161,6 @@ export async function POST(
         if (!reached) return unconfirmed();
       }
 
-      afterPower();
       return NextResponse.json({ status: final?.State?.Status, containerName });
     });
 

@@ -74,7 +74,8 @@ export async function PUT(request: Request): Promise<NextResponse> {
       // A newer pin or unpin of this agent arrived while Docker answered: it wins, this one writes nothing.
       if (!isLatest()) return NextResponse.json(readAgentListPrefs(REV4A_DATA));
       const existingIds = new Set(containers.map(({ agentId }) => agentId));
-      // An agent in a Recreate, Edit, Update or Restore has no container for a moment: keep its pin.
+      // A Recreate, Edit or Update replaces the container, so it is missing for a moment: an agent with any
+      // operation running keeps its pin.
       const keepMissing = (id: string) => currentBusyReason(id, { includePreparing: true }) !== null;
       return NextResponse.json(setAgentPinned(REV4A_DATA, body.agentId, true, { existingIds, keepMissing }));
     }

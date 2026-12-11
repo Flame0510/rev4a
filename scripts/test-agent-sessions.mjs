@@ -39,22 +39,35 @@ await test('a failed live index build is logged once and never stops the schema 
     const warnings = [];
     const warn = console.warn;
     console.warn = (m) => warnings.push(String(m));
+    let builds = 0;
+    let diskFull = true;
     const full = {
       prepare: (sql) => db.prepare(sql),
       exec(sql) {
-        if (sql === s.LIVE_INDEXES_SQL) throw new Error('database or disk is full');
+        if (sql === s.LIVE_INDEXES_SQL) {
+          builds++;
+          if (diskFull) throw new Error('database or disk is full');
+        }
         return db.exec(sql);
       },
     };
+    const openIndexes = () => db.pragma('index_list(agent_sessions)').filter(({ name }) => name.startsWith('idx_agent_sessions_open_')).length;
+    const t0 = Date.now();
     try {
       assert.doesNotThrow(() => s.ensureAddedColumns(full));
-      assert.equal(s.ensureLiveIndexes(full), false);
+      assert.equal(builds, 1);
+      // Within 10 minutes of a failure, the build is not tried again (each try costs time on a full disk).
+      assert.equal(s.ensureLiveIndexes(full, t0 + 60_000), false);
+      assert.equal(builds, 1);
+      diskFull = false;
+      assert.equal(s.ensureLiveIndexes(full, t0 + 10 * 60_000 + 1), true);
+      assert.equal(builds, 2);
     } finally {
       console.warn = warn;
     }
     assert.equal(warnings.length, 1);
     assert.match(warnings[0], /could not build the Agents list indexes.*disk is full/);
-    assert.equal(db.pragma('index_list(agent_sessions)').filter(({ name }) => name.startsWith('idx_agent_sessions_open_')).length, 0);
+    assert.equal(openIndexes(), 3);
   } finally {
     db.close();
   }

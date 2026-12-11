@@ -1077,8 +1077,8 @@ object. Pinning and unpinning the same ID repeatedly is safe.
 **Auth:** browser cookie or Bearer token
 
 Pinning checks a fresh Docker container list. A successful pin request removes saved
-pins for missing containers (not for an agent whose Recreate, Edit, Update or Restore is
-running) before applying the 500-pin limit. When a newer pin or unpin of the same agent
+pins for missing containers (not for an agent with an operation running: a Recreate, Edit or
+Update replaces its container) before applying the 500-pin limit. When a newer pin or unpin of the same agent
 arrives while a pin is still waiting for Docker, the newer request wins and the older one
 answers with the saved preferences without writing. Unpinning works while
 Docker is unavailable.
@@ -1998,8 +1998,9 @@ While a timed-out command is still pending, the route returns **504** with
 `{ "error": "Docker has not finished the <action> yet. Other actions on this agent stay locked until it does; refresh in a minute." }`
 A pending command keeps its lifecycle claim in the background, so competing actions return **409**.
 If the CLI finished and the requested state could not be confirmed, the 504 asks the caller to refresh and check the agent.
-A container that reports `Restarting` is never confirmed as running. When a Start or Restart
-CLI succeeds after the 504, the credential re-apply and the domain route sync run then.
+A container that reports `Restarting` is never confirmed as running. The credential re-apply and the
+domain route sync run whenever the Start or Restart CLI exits 0: also when the confirming read
+fails or shows no new start, and when the CLI succeeds after the 504.
 Stop's waits add up: 45 s for Stop, 15 s for the fallback Kill, its inspection and the
 15 s reply wait, so a Stop whose Kill also hangs answers after about 75 to 90 s.
 Move uses the [Recreate failure handling](#post-apiagentsidrecreate).

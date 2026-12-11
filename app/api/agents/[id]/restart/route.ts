@@ -95,12 +95,16 @@ export async function POST(request: Request,
           return NextResponse.json({ error: powerCommandTimeoutMessage(id, 'restart') }, { status: 504 });
         };
         if (!(await waitForPowerCommandCompletion(error))) return unconfirmed();
+        // The CLI reported success within the reply wait: credentials and routes follow it even when
+        // the confirming read fails or shows no new start.
+        afterRestart();
         const final = await inspectRoutePower(containerId).catch(() => undefined);
         // A crash-looping container reports Running and Restarting together: not a confirmed restart.
         if (agentPortContainerState(final?.State) !== 'running' || final?.State?.Restarting === true || !inspect.State?.StartedAt
           || !final?.State?.StartedAt || final.State.StartedAt === inspect.State.StartedAt) {
           return NextResponse.json({ error: powerCommandTimeoutMessage(id, 'restart') }, { status: 504 });
         }
+        return NextResponse.json({ success: true });
       }
 
       afterRestart();

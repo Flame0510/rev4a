@@ -345,6 +345,7 @@ function routeFixture(endpoint, action, options) {
   let syncs = 0;
   let unrelatedRunning = true;
   const commands = [];
+  let inspections = 0;
   const spawn = (_bin, args) => {
     const [cmd] = args;
     const target = args.at(-1);
@@ -375,6 +376,7 @@ function routeFixture(endpoint, action, options) {
   const dockerFetch = async (_method, url, timeout, signal) => {
     if (url.startsWith('/containers/json?')) return [{ Id: containerId, Names: [`/${name}`] }];
     assert.equal(url, `/containers/${containerId}/json`);
+    if (options.failFinalInspect && ++inspections > 1) throw new Error('Docker read timed out');
     if (options.stalledInspect) {
       assert.equal(timeout, 5_000);
       assert.ok(signal);
@@ -450,7 +452,9 @@ for (const [endpoint, action, options] of routeCases) {
     await request;
     assert.equal(response.status, options.status);
     const success = response.status === 200;
-    assert.deepEqual(h.effects(), { reapplies: success && action !== 'stop' ? 1 : 0, syncs: success ? 1 : 0 });
+    // Side effects follow a CLI that exited 0, even when the confirming read shows no new start.
+    const ran = success || !!options.sameProcess;
+    assert.deepEqual(h.effects(), { reapplies: ran && action !== 'stop' ? 1 : 0, syncs: ran ? 1 : 0 });
     assert.equal(h.power.hasPendingPowerCommand(agentId), !!options.pending);
     assert.equal(h.commands.every(({ target }) => target === containerId), true);
     if (options.stalledInspect) assert.deepEqual(h.commands, []);
@@ -786,6 +790,18 @@ for (const endpoint of ['lifecycle', 'restart']) {
     void h.post().then(result => { response = result; });
     await h.advance(40_000);
     assert.equal(response?.status, 504);
-    assert.deepEqual(h.effects(), { reapplies: 0, syncs: 0 });
+    // Not confirmed as restarted, but the CLI exited 0: credentials and routes still follow it.
+    assert.deepEqual(h.effects(), { reapplies: 1, syncs: 1 });
+  });
+}
+
+for (const action of ['start', 'restart']) {
+  test(`lifecycle ${action}: a CLI that succeeds brings credentials and routes in line even when the final read fails`, async () => {
+    const h = routeFixture('lifecycle', action, { replyAt: { [action]: 1_000 }, failFinalInspect: true });
+    let response;
+    void h.post().then(result => { response = result; });
+    await h.advance(1_000);
+    assert.equal(response?.status, 500);
+    assert.deepEqual(h.effects(), { reapplies: 1, syncs: 1 });
   });
 }

@@ -212,7 +212,7 @@ export class AgentNotFoundError extends Error {
 /**
  * Pinning requires a fresh container snapshot. Unpinning is independent of Docker.
  * A pin of an agent with no container is dropped in the same write, unless `keepMissing` says the
- * agent is only between containers (a Recreate, Edit, Update or Restore removes the old one first).
+ * agent is only between containers (a Recreate, Edit or Update replaces the container, so it is missing for a moment).
  */
 export function setAgentPinned(
   dir: string,
