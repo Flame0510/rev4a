@@ -105,6 +105,12 @@ CREATE TABLE agent_sessions (
   PRIMARY KEY (container, session_key)
 );
 -- indexes (container, updated_at) and (container, parent_key)
+CREATE INDEX IF NOT EXISTS idx_agent_sessions_open_activity
+  ON agent_sessions(container, COALESCE(updated_at, started_at) DESC) WHERE gone_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_agent_sessions_open_seen
+  ON agent_sessions(container, last_seen_at DESC) WHERE gone_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_agent_sessions_open_status_seen
+  ON agent_sessions(container, status, last_seen_at) WHERE gone_at IS NULL;
 CREATE TABLE agent_sessions_meta (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL);
 ```
 
@@ -125,14 +131,24 @@ the generic event feeds.
 `GET /api/agents/live-summary` reads `events.db.agent_sessions` and
 `costs.db.proxy_usage_hourly` with independent read-only handles. It does not need
 `metrics.db` or the daemon's other cost tables. A missing file or table makes that
-source unavailable. There is no schema change.
+source unavailable.
 
-The session rollup groups rows with `gone_at IS NULL` by container. SQLite can
-use the existing container-leading indexes for grouping and matching running
-rows. Activity is `MAX(COALESCE(updated_at, started_at))`, and the observation
-time is `MAX(last_seen_at)`, both in Unix milliseconds. Running rows must have
-been seen within ten minutes of that container's latest observation. The proxy
-rollup uses the leading `hour` column of the primary key to sum `cost` by `agent`
+The session rollup seeks directly to each successive container with open rows.
+For each container it seeks the greatest `COALESCE(updated_at, started_at)` and
+`last_seen_at`, both in Unix milliseconds. It counts only open running rows
+seen within ten minutes of that container's latest observation, including the
+exact cutoff. A container with only NULL observation times has zero running rows.
+The three partial indexes are built once by the daemon at startup or by the
+shared database bootstrap, whichever reaches the schema first
+(`ensureLiveIndexes`, called by `ensureAddedColumns`). The build is best effort:
+a failure (a full disk, a read-only connection) is logged once as
+`[SESSIONS] could not build the Agents list indexes` and never stops the schema
+setup or the session collector. Until the indexes exist, the live summary uses the
+grouped query of earlier releases (`UNINDEXED_RUNNING_SESSIONS_SQL`), which needs
+no index. The indexes add a few milliseconds to each collector pass on a large
+store (about 2 ms on 400,000 rows, measured in memory).
+
+The proxy rollup uses the leading `hour` column of the primary key to sum `cost` by `agent`
 from the UTC hour bucket that contains dashboard midnight. In zones with a
 fractional-hour offset, activity within that starting bucket can precede midnight.
 The estimates use the Rev4a price catalogue. Unpriced models and calls with no

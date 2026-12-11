@@ -49,9 +49,63 @@ export const SPEND_TODAY_SQL = `
    WHERE hour >= ?
    GROUP BY agent`;
 
-// Roll up only rows with gone_at IS NULL. A row can remain after an incomplete listing
-// or a cron run, so compare its observation time with the latest for its own container.
+// Seek to the first open container and then past each container's rows to the next.
+// The empty string is the lower bound for the non-NULL TEXT container key.
+// The open-row indexes also supply both maxima and the running rows in the freshness range.
 export const RUNNING_SESSIONS_SQL = `
+  WITH RECURSIVE containers(container) AS (
+    SELECT (
+      SELECT container FROM agent_sessions INDEXED BY idx_agent_sessions_open_seen
+       WHERE gone_at IS NULL AND container >= ''
+       ORDER BY container LIMIT 1
+    )
+    UNION ALL
+    SELECT (
+      SELECT container FROM agent_sessions INDEXED BY idx_agent_sessions_open_seen
+       WHERE gone_at IS NULL AND container > containers.container
+       ORDER BY container LIMIT 1
+    )
+      FROM containers
+     WHERE containers.container IS NOT NULL
+  ),
+  latest AS MATERIALIZED (
+    SELECT containers.container,
+           (SELECT COALESCE(updated_at, started_at)
+              FROM agent_sessions INDEXED BY idx_agent_sessions_open_activity
+             WHERE gone_at IS NULL AND container = containers.container
+             ORDER BY COALESCE(updated_at, started_at) DESC LIMIT 1) AS lastActivityAt,
+           (SELECT last_seen_at FROM agent_sessions INDEXED BY idx_agent_sessions_open_seen
+             WHERE gone_at IS NULL AND container = containers.container
+             ORDER BY last_seen_at DESC LIMIT 1) AS seenAt
+      FROM containers
+     WHERE containers.container IS NOT NULL
+  )
+  SELECT latest.container,
+         COUNT(s.session_key) AS running,
+         COUNT(*) FILTER (WHERE s.kind = 'subagent' OR s.session_key LIKE 'agent:%:subagent:%') AS subagents,
+         latest.lastActivityAt,
+         latest.seenAt
+    FROM latest
+    LEFT JOIN agent_sessions s INDEXED BY idx_agent_sessions_open_status_seen
+      ON s.container = latest.container AND s.gone_at IS NULL AND s.status = 'running'
+     AND s.last_seen_at >= latest.seenAt - ${SESSION_FRESH_MS}
+   GROUP BY latest.container`;
+
+function hasTable(db: Database.Database, name: string): boolean {
+  return Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name));
+}
+
+export function readSpendToday(db: Database.Database | null, dayStartMs: number): AgentsLive['costs'] {
+  if (!db || !hasTable(db, 'proxy_usage_hourly')) return null;
+  const hour = Math.floor(dayStartMs / HOUR_MS) * (HOUR_MS / 1000);
+  const rows = db.prepare(SPEND_TODAY_SQL).all(hour) as (AgentSpend & { agent: string })[];
+  return Object.fromEntries(rows.map(({ agent, today }) => [agent, { today }]));
+}
+
+// The rollup without the open-row indexes (the query before PERF-15). Roll up only rows with
+// gone_at IS NULL. A row can remain after an incomplete listing or a cron run, so compare its
+// observation time with the latest for its own container.
+export const UNINDEXED_RUNNING_SESSIONS_SQL = `
   WITH latest AS (
     SELECT container, MAX(COALESCE(updated_at, started_at)) AS lastActivityAt,
            MAX(last_seen_at) AS seenAt
@@ -70,17 +124,6 @@ export const RUNNING_SESSIONS_SQL = `
      AND s.last_seen_at >= latest.seenAt - ${SESSION_FRESH_MS}
    GROUP BY latest.container`;
 
-function hasTable(db: Database.Database, name: string): boolean {
-  return Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name));
-}
-
-export function readSpendToday(db: Database.Database | null, dayStartMs: number): AgentsLive['costs'] {
-  if (!db || !hasTable(db, 'proxy_usage_hourly')) return null;
-  const hour = Math.floor(dayStartMs / HOUR_MS) * (HOUR_MS / 1000);
-  const rows = db.prepare(SPEND_TODAY_SQL).all(hour) as (AgentSpend & { agent: string })[];
-  return Object.fromEntries(rows.map(({ agent, today }) => [agent, { today }]));
-}
-
 export function spendTodayFor(
   costs: AgentsLive['costs'] | undefined, agentId: string, containerName: string,
 ): number | undefined {
@@ -92,8 +135,19 @@ export function spendTodayFor(
 
 export function readRunningSessions(db: Database.Database | null): AgentsLive['sessions'] {
   if (!db || !hasTable(db, 'agent_sessions')) return null;
+  let statement: Database.Statement;
+  try {
+    statement = db.prepare(RUNNING_SESSIONS_SQL);
+  } catch (error) {
+    // The indexes are missing: the writer has not built them yet, or the build failed (a full disk).
+    // The grouped query is faster than the seeks without their indexes.
+    if (!(error instanceof Error) || !error.message.startsWith('no such index: idx_agent_sessions_open_')) {
+      throw error;
+    }
+    statement = db.prepare(UNINDEXED_RUNNING_SESSIONS_SQL);
+  }
   // The collector stores the activity timestamps and its own last_seen_at in Unix milliseconds.
-  const rows = db.prepare(RUNNING_SESSIONS_SQL).all() as
+  const rows = statement.all() as
     (AgentRunningSessions & { container: string })[];
   return Object.fromEntries(rows.map(({ container, ...sessions }) => [container, sessions]));
 }

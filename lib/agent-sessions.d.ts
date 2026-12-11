@@ -43,9 +43,12 @@ export interface SessionDiff {
 }
 
 export const CREATE_TABLES_SQL: string;
+export const LIVE_INDEXES_SQL: string;
 export const CONTENT_COLUMNS: string[];
 export const ADDED_COLUMNS: [string, string][];
 export function ensureAddedColumns(db: { prepare(sql: string): { all(): { name: string }[] }; exec(sql: string): unknown }): void;
+/** Builds the live-rollup indexes; false (logged once) when the build failed. Never throws. */
+export function ensureLiveIndexes(db: { exec(sql: string): unknown }): boolean;
 export const ALL_COLUMNS: string[];
 export const TERMINAL: Set<string>;
 export const FRESH_EVENT_MS: number;
