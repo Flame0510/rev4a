@@ -102,9 +102,10 @@ new version (which converts its data), and checks that no conversation history o
 went missing. **Roll back to …** returns the agent to the version and data it had just before the latest
 update. Anything the agent did after that backup is lost, including a recreate or restore done since
 (the confirmation names the backup date and any such job). The agent
-must be running to start an update. Clicking Update right after Start is fine: the update waits up to 5 minutes for the
-agent to finish starting ("Waiting for the agent to finish starting…") before it reads anything, and
-fails without stopping or backing up the agent only if it never becomes ready.
+must be running to start an update. While Docker is still handling the Start command, other
+actions return 409. Once Start finishes, the update waits up to 5 minutes for the agent to finish
+starting ("Waiting for the agent to finish starting…") before it reads anything, and fails without
+stopping or backing up the agent only if it never becomes ready.
 
 **Restore** under **Maintenance → Backup** puts back the selected archive's data on the agent's current
 OpenClaw version. Compatible data from older OpenClaw versions migrates on start, and Rev4a refuses archives

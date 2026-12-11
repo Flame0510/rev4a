@@ -170,6 +170,17 @@ function fixture({ running = false, startedRunning = true } = {}) {
     unlinkSync(file) { records.delete(file); },
     readdirSync() { return [...records.keys()].map(file => path.basename(file)); },
   };
+  // Same contract as lib/agent-images.ts stopContainer (tested in test-agent-stop-container.mjs).
+  const stopContainer = async name => {
+    try { await runDocker(['stop', '-t', '30', name], { timeoutMs: 45_000 }); return { killed: false }; } catch {
+      try { await runDocker(['kill', name], { timeoutMs: 15_000 }); return { killed: true }; } catch (error) {
+        if (/cannot kill container:? [^\s:]+: container [0-9a-f]+ is not running/i.test(error.message)) return { killed: false };
+        const state = await dockerFetch('GET', `/containers/${name}/json`, 10_000).catch(() => undefined);
+        if (state?.State?.Running === false && state.State.Restarting !== true) return { killed: false };
+        throw error;
+      }
+    }
+  };
   h.reload = () => {
     timers = [];
     h.backup = load('lib/cold-backup.ts', {
@@ -192,18 +203,14 @@ function fixture({ running = false, startedRunning = true } = {}) {
         '@/lib/docker-socket': { dockerFetch }, '@/lib/docker-socket-path': { dockerRequestJson: dockerFetch },
         '@/lib/container': { isValidAgentId: value => value === agentId },
         '@/lib/agent-busy': { currentBusyReason: (...args) => h.busy?.currentBusyReason(...args) ?? null },
-        '@/lib/agent-images': {
-          runDocker,
-          // Same contract as lib/agent-images.ts stopContainer (tested in test-agent-stop-container.mjs).
-          async stopContainer(name) {
-            try { await runDocker(['stop', '-t', '30', name], { timeoutMs: 45_000 }); return { killed: false }; } catch {
-              try { await runDocker(['kill', name], { timeoutMs: 15_000 }); return { killed: true }; } catch (error) {
-                if (/cannot kill container:? [^\s:]+: container [0-9a-f]+ is not running/i.test(error.message)) return { killed: false };
-                throw error;
-              }
-            }
-          },
-        }, '@/lib/rev4a-paths': { BACKUPS_DIR: '/backups', ensureBackupsDir() {} },
+        '@/lib/agent-images': { runDocker, stopContainer },
+        '@/lib/agent-power': {
+          hasPendingPowerCommand: () => false,
+          powerCommandsSettled: async () => { await h.pendingAgentStart; return true; },
+          runPowerCommand: (_id, args, { softTimeoutMs }) => runDocker(args, { timeoutMs: softTimeoutMs }),
+          stopAgentContainer: (_id, name) => stopContainer(name),
+        },
+        '@/lib/rev4a-paths': { BACKUPS_DIR: '/backups', ensureBackupsDir() {} },
       })[name] ?? {},
     });
     return h.backup;
@@ -1001,6 +1008,7 @@ if (!base) {
     h.onCommand = async args => {
       if (args[0] !== 'start') return false;
       h.clock.setTimeout(() => { void h.startAgent(); }, 25_000);
+      h.pendingAgentStart = new Promise(resolve => h.clock.setTimeout(resolve, 60_001));
       throw new Error('docker start timed out');
     };
     const cancel = h.backup.cancelColdBackup(agentId, original);
@@ -1181,10 +1189,12 @@ for (const code of ['EACCES', 'EIO']) await test(`R3.7: startup quarantines an u
 
 await test('R3.8: docs describe late power commands and manual Docker outage cancellation', () => {
   const architecture = source('docs/ARCHITECTURE.md');
-  assert.match(architecture, /late Start can\s+run during a subsequent backup/);
-  assert.match(architecture, /late Stop can take the agent down after a successful\s+fallback Kill/);
-  assert.match(architecture, /confirm state from Docker\s+events/);
+  assert.match(architecture, /power commands and inspections use the immutable container ID/);
+  assert.match(architecture, /lifecycle claim beyond its soft timeout/);
+  assert.match(architecture, /replacement `docker run`\s+calls wait up to the 20-minute claim limit/);
   const notes = source('docs/REV4A.md').split('## Unreleased')[1].split('\n## 1.42.0')[0]; // every note newer than 1.42.0, released or not
+  assert.match(notes, /pending Start blocks new backups/);
+  assert.match(notes, /rebuilds wait for a pending Stop/);
   assert.match(notes, /Manual backups are cancelled after a full stall window with no answer from Docker/);
 });
 

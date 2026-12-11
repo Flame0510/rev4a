@@ -21,7 +21,8 @@ import * as path from 'node:path';
 import { promisify } from 'util';
 import { dockerFetch } from '@/lib/docker-socket';
 import { isValidAgentId } from '@/lib/container';
-import { runDocker, stopContainer } from '@/lib/agent-images';
+import { runDocker } from '@/lib/agent-images';
+import { EARLIER_POWER_COMMAND_ERROR, POWER_HOLD_MAX_MS, hasPendingPowerCommand, powerCommandsSettled, runPowerCommand, stopAgentContainer } from '@/lib/agent-power';
 import { BACKUPS_DIR, ensureBackupsDir } from '@/lib/rev4a-paths';
 import { BACKUP_VOLUME, dirHasBackup, removeDirFile } from '@/lib/backups';
 import { helperOwnerEnv, isDockerNotFound } from '@/lib/backups-volume';
@@ -398,23 +399,25 @@ interface ContainerInspect {
   Id?: string;
   Name?: string;
   Image?: string;
-  State?: { Running?: boolean; ExitCode?: number };
+  State?: { Running?: boolean; Restarting?: boolean; ExitCode?: number };
 }
 
-async function agentContainerName(agentId: string): Promise<string | null> {
+async function findAgentContainer(agentId: string): Promise<{ id: string; name: string } | null> {
   const filters = encodeURIComponent(JSON.stringify({ label: [`AGENT_ID=${agentId}`] }));
-  const list = await dockerRead<{ Names?: string[] }[]>(`/containers/json?all=true&filters=${filters}`);
+  const list = await dockerRead<{ Id?: string; Names?: string[] }[]>(`/containers/json?all=true&filters=${filters}`);
   if (!Array.isArray(list)) throw new Error('Docker did not return the agent container list');
   if (!list.length) return null;
   const name = list[0]?.Names?.[0]?.replace(/^\//, '');
-  if (!name) throw new Error('Docker did not return the agent container name');
-  return name;
+  const id = list[0]?.Id;
+  if (!id || !name) throw new Error('Docker did not return the agent container identity');
+  return { id, name };
 }
 
 async function restorePower(agentId: string, record: RestartRecord): Promise<FinalResult | undefined> {
   if (owners.get(agentId) === record.helperId) return record.result;
-  if (record.settleUntil && record.settleUntil > Date.now()) {
-    // Let an issued power command settle before checking the container.
+  const pendingPowerError = () => new Error(`${EARLIER_POWER_COMMAND_ERROR} ${COLD_BACKUP_START_GUIDANCE}`);
+  if (!hasPendingPowerCommand(agentId) && record.settleUntil && record.settleUntil > Date.now()) {
+    // Keep the persisted grace period for a command whose registry was lost on server restart.
     await pause(Math.min(60_000 + POWER_SETTLE_MS, record.settleUntil - Date.now()));
   }
   const replacement = await readAgentHelper(agentId);
@@ -422,11 +425,15 @@ async function restorePower(agentId: string, record: RestartRecord): Promise<Fin
     stopRunningSince.delete(agentId);
     throw new Error('Could not confirm the backup helper is gone');
   }
+  // An outstanding Stop can change the state even after a successful fallback Kill.
+  if (!(await powerCommandsSettled(agentId, { maxWaitMs: POWER_SETTLE_MS }))) {
+    throw pendingPowerError();
+  }
   if (readRestart(agentId)?.helperId !== record.helperId) return record.result;
-  const container = record.containerId ?? await agentContainerName(agentId).catch(error => {
+  const container = record.containerId ?? (await findAgentContainer(agentId).catch(error => {
     stopRunningSince.delete(agentId);
     throw error;
-  });
+  }))?.id;
   const url = `/containers/${encodeURIComponent(container ?? '')}/json`;
   const current = container ? await dockerRead<ContainerInspect>(url).catch(error => {
     if (isDockerNotFound(error)) return 'absent' as const;
@@ -453,18 +460,26 @@ async function restorePower(agentId: string, record: RestartRecord): Promise<Fin
   }
   stopRunningSince.delete(agentId);
   if (!current.State.Running) {
+    if (!current.Id) throw new Error('Docker did not return the container ID for backup recovery');
+    // Older restart records can contain the name. Verify the agent label before using its ID.
+    if (current.Id !== container && (await findAgentContainer(agentId))?.id !== current.Id) {
+      throw new Error('The previous container no longer belongs to this agent');
+    }
     if ((await readAgentHelper(agentId)).kind !== 'absent') throw new Error('Could not confirm the backup helper is gone before restarting the agent');
     if (readRestart(agentId)?.helperId !== record.helperId) return record.result;
-    saveRestart(agentId, { ...record, stopUnconfirmed: false, settleUntil: Date.now() + 60_000 + POWER_SETTLE_MS });
-    try {
-      let startError: unknown;
-      try { await runDocker(['start', container], { timeoutMs: 60_000 }); }
-      catch (error) {
-        // A timed-out start can still have succeeded on Docker's side.
-        startError = error;
-        await settleColdBackupStart(error);
+    const powerUrl = `/containers/${encodeURIComponent(current.Id)}/json`;
+    saveRestart(agentId, { ...record, containerId: current.Id, stopUnconfirmed: false, settleUntil: Date.now() + 60_000 + POWER_SETTLE_MS });
+    let startError: unknown;
+    try { await runPowerCommand(agentId, ['start', current.Id], { softTimeoutMs: 60_000 }); }
+    catch (error) {
+      // A timed-out start can still succeed. Keep the restart record if it is still pending.
+      startError = error;
+      if (/^docker start timed out$/i.test(errorText(error)) && !(await settleColdBackupStart(agentId, error, POWER_SETTLE_MS))) {
+        throw pendingPowerError();
       }
-      const after = await dockerRead<ContainerInspect>(url);
+    }
+    try {
+      const after = await dockerRead<ContainerInspect>(powerUrl);
       if (!after?.State?.Running) throw startError ?? new Error('The previous container is not running');
     } catch (error) {
       const message = `The backup ended, but the agent did not restart: ${errorText(error)}. ${COLD_BACKUP_START_GUIDANCE}`;
@@ -493,10 +508,9 @@ function errorText(error: unknown): string {
 }
 
 /** Hold the caller's power reservation while Docker settles a timed-out start. */
-export async function settleColdBackupStart(error: unknown): Promise<boolean> {
+export async function settleColdBackupStart(agentId: string, error: unknown, maxWaitMs = POWER_HOLD_MAX_MS): Promise<boolean> {
   if (!/^docker start timed out$/i.test(errorText(error))) return false;
-  await pause(POWER_SETTLE_MS);
-  return true;
+  return powerCommandsSettled(agentId, { maxWaitMs });
 }
 
 async function removePartial(file: string): Promise<void> {
@@ -570,7 +584,7 @@ function finishJob(
     let willRestart = restorePreviousPower && labels[LABEL_PREV] === 'running';
     if (willRestart && !prior && !settlePower && helper.State?.Status === 'created') {
       // Create precedes Stop. Recover an already stopped agent, but do not infer a pending Stop.
-      const container = labels[LABEL_CONTAINER] ?? await agentContainerName(agentId);
+      const container = labels[LABEL_CONTAINER] ?? (await findAgentContainer(agentId))?.id;
       const current = container ? await readHelper(container) : { kind: 'absent' as const };
       if (current.kind === 'unknown') throw current.error;
       willRestart = current.kind === 'exited';
@@ -738,11 +752,12 @@ export async function startColdBackup(
       }
     }
 
-    const name = await agentContainerName(agentId);
-    if (!name) throw new Error(`No container found with AGENT_ID '${agentId}'`);
-    const url = `/containers/${encodeURIComponent(name)}/json`;
+    const target = await findAgentContainer(agentId);
+    if (!target) throw new Error(`No container found with AGENT_ID '${agentId}'`);
+    const { id: containerId, name } = target;
+    const url = `/containers/${encodeURIComponent(containerId)}/json`;
     const container = await dockerRead<ContainerInspect>(url);
-    if (!container?.Image || typeof container.State?.Running !== 'boolean') throw new Error(`Container '${name}' could not be inspected`);
+    if (container?.Id !== containerId || !container.Image || typeof container.State?.Running !== 'boolean') throw new Error(`Container '${name}' could not be inspected`);
     const volume = `agent-${agentId}-data`;
     const vol = await dockerRead<{ Name?: string }>(`/volumes/${volume}`).catch((error) => {
       if (!isDockerNotFound(error)) throw error;
@@ -756,8 +771,7 @@ export async function startColdBackup(
       : opts.kind === 'prerecreate'
         ? `agent-${agentId}-prerecreate-${timestamp()}.tar.gz`
         : `agent-${agentId}-cold-${timestamp()}.tar.gz`;
-    const wasRunning = container.State.Running;
-    const containerId = container.Id ?? name;
+    const wasRunning = container.State.Running || container.State.Restarting === true;
     const launch = randomUUID();
     let helperId: string | undefined;
     let stopAttempted = false;
@@ -790,13 +804,14 @@ export async function startColdBackup(
       if (wasRunning) {
         stopAttempted = true;
         stopMayBeInFlight = true;
-        const { killed } = await stopContainer(name);
-        stopMayBeInFlight = false;
+        const { killed } = await stopAgentContainer(agentId, containerId);
+        // A successful Kill does not settle a separate Stop that is still in flight.
+        stopMayBeInFlight = killed && hasPendingPowerCommand(agentId);
         if (opts.onStopOutcome) {
-          const after = killed ? null : await dockerRead<ContainerInspect>(`/containers/${encodeURIComponent(containerId)}/json`).catch(() => null);
+          const after = killed ? null : await dockerRead<ContainerInspect>(url).catch(() => null);
           try {
             opts.onStopOutcome(killed || after?.State?.ExitCode === 137 ? 'killed'
-              : after?.State?.Running === false ? 'stopped' : 'unconfirmed');
+              : after?.State?.Running === false && after.State.Restarting !== true ? 'stopped' : 'unconfirmed');
           } catch (error) {
             console.warn(`[cold-backup] stop outcome observer failed: ${errorText(error)}`);
           }
@@ -821,7 +836,9 @@ export async function startColdBackup(
           if (result?.state.error?.includes(COLD_BACKUP_START_GUIDANCE)) throw new Error(result.state.error);
         } catch (cleanupError) {
           watch(agentId, helperId);
-          throw new Error(`Could not start the backup: ${errorText(error)}. Backup cleanup could not be confirmed: ${errorText(cleanupError)}. ${COLD_BACKUP_START_GUIDANCE}`);
+          const detail = errorText(cleanupError);
+          const recovery = detail.includes(COLD_BACKUP_START_GUIDANCE) ? detail : `${detail}. ${COLD_BACKUP_START_GUIDANCE}`;
+          throw new Error(`Could not start the backup: ${errorText(error)}. Backup cleanup could not be confirmed: ${recovery}`);
         }
       }
       const msg = errorText(error);
@@ -1064,9 +1081,9 @@ function scanRestartRecords(): void {
 
 /** A previous release could restart the agent while its timed-out backup still read the volume. */
 async function cancelLegacyBackupOfRunningAgent(agentId: string, helperId: string): Promise<void> {
-  const name = await agentContainerName(agentId);
-  if (!name) return;
-  const agent = await dockerRead<ContainerInspect>(`/containers/${encodeURIComponent(name)}/json`);
+  const container = await findAgentContainer(agentId);
+  if (!container) return;
+  const agent = await dockerRead<ContainerInspect>(`/containers/${encodeURIComponent(container.id)}/json`);
   if (!agent?.State?.Running) return;
   if (await cancelColdBackup(agentId, helperId)) {
     console.warn(`[cold-backup] ${agentId}: cancelled a backup from the previous release because the agent had already restarted`);

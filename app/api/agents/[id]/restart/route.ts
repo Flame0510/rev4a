@@ -1,15 +1,14 @@
 import { NextResponse } from 'next/server';
-import { execSync } from 'child_process';
-import { resolveAgentedContainer, isValidAgentId } from '@/lib/container';
+import { isValidAgentId } from '@/lib/container';
 import { requireAuthJWT } from '@/lib/rev4a-auth';
 import { agentBusyReason } from '@/lib/agent-busy';
 import { reapplyWhenReady } from '@/lib/credentials/delivery';
-import { dockerFetch } from '@/lib/docker-socket';
 import { currentAgentPortsListen } from '@/lib/agent-ports-server';
-import { agentPortContainerState, publishesDifferently, type PortBindings } from '@/lib/agent-ports';
+import { agentPortContainerState, publishesDifferently } from '@/lib/agent-ports';
 import { startAgentRecreate, recreateErrorStatus } from '@/lib/agent-recreate';
 import { invalidateAgentReads } from '@/lib/agent-read-cache';
 import { AgentOperationBusyError, runAgentOperation } from '@/lib/agent-operation';
+import { EARLIER_POWER_COMMAND_ERROR, inspectRoutePower, PowerCommandTimeout, powerCommandTimeoutMessage, powerCommandsSettled, resolvePowerContainer, runPowerCommand, waitForPowerCommandCompletion } from '@/lib/agent-power';
 
 export const dynamic = 'force-dynamic';
 
@@ -27,10 +26,11 @@ export async function POST(request: Request,
     if (!id) return NextResponse.json({ error: 'Agent name required' }, { status: 400 });
     if (!isValidAgentId(id)) return NextResponse.json({ error: 'Invalid agent id' }, { status: 400 });
 
-    const containerName = resolveAgentedContainer(id);
-    if (!containerName) {
+    const container = await resolvePowerContainer(id);
+    if (!container) {
       return NextResponse.json({ error: `No container found with AGENT_ID '${id}'` }, { status: 404 });
     }
+    const { id: containerId, name: containerName } = container;
 
     // A restart during an update, recreate, restore, edit or backup would cut it in half.
     const busy = await agentBusyReason(id);
@@ -46,9 +46,9 @@ export async function POST(request: Request,
     if (body?.ports !== undefined && body.ports !== 'as_is' && body.ports !== 'move') {
       return NextResponse.json({ error: 'ports must be one of: as_is, move' }, { status: 400 });
     }
-    let inspect: { State?: { Status?: string; Running?: boolean }; HostConfig?: { PortBindings?: PortBindings } };
+    let inspect: Awaited<ReturnType<typeof inspectRoutePower>>;
     try {
-      inspect = await dockerFetch('GET', `/containers/${encodeURIComponent(containerName)}/json`);
+      inspect = await inspectRoutePower(containerId);
     } catch {
       return NextResponse.json({ error: `Container ${containerName} not found` }, { status: 404 });
     }
@@ -72,15 +72,40 @@ export async function POST(request: Request,
       }
     }
 
-    await runAgentOperation(id, () => execSync(`docker restart ${containerName}`, { timeout: 30000 }));
-    invalidateAgentReads(containerName);
-    if (process.env.REV4A_DOMAIN?.trim()) {
-      void import('@/lib/domain-sync').then(({ syncDomainRoutes }) => syncDomainRoutes())
-        .catch(() => console.warn('[restart] Could not start the Caddy sync'));
-    }
-    void reapplyWhenReady(containerName).catch((e) => console.warn(`[restart] credential re-apply failed on ${containerName}:`, (e as Error).message));
+    return await runAgentOperation(id, async () => {
+      if (!(await powerCommandsSettled(id, { maxWaitMs: 600_000 }))) {
+        throw new Error(EARLIER_POWER_COMMAND_ERROR);
+      }
+      const afterRestart = () => {
+        invalidateAgentReads(containerName);
+        if (process.env.REV4A_DOMAIN?.trim()) {
+          void import('@/lib/domain-sync').then(({ syncDomainRoutes }) => syncDomainRoutes())
+            .catch(() => console.warn('[restart] Could not start the Caddy sync'));
+        }
+        void reapplyWhenReady(containerName).catch((e) => console.warn(`[restart] credential re-apply failed on ${containerName}:`, (e as Error).message));
+      };
+      try {
+        await runPowerCommand(id, ['restart', containerId], { softTimeoutMs: 30_000 });
+      } catch (error) {
+        if (!(error instanceof PowerCommandTimeout)) throw error;
+        invalidateAgentReads(containerName);
+        const unconfirmed = () => {
+          // The restart may still succeed after this answer: credentials and routes follow it then.
+          error.completion.then(afterRestart, () => {});
+          return NextResponse.json({ error: powerCommandTimeoutMessage(id, 'restart') }, { status: 504 });
+        };
+        if (!(await waitForPowerCommandCompletion(error))) return unconfirmed();
+        const final = await inspectRoutePower(containerId).catch(() => undefined);
+        // A crash-looping container reports Running and Restarting together: not a confirmed restart.
+        if (agentPortContainerState(final?.State) !== 'running' || final?.State?.Restarting === true || !inspect.State?.StartedAt
+          || !final?.State?.StartedAt || final.State.StartedAt === inspect.State.StartedAt) {
+          return NextResponse.json({ error: powerCommandTimeoutMessage(id, 'restart') }, { status: 504 });
+        }
+      }
 
-    return NextResponse.json({ success: true });
+      afterRestart();
+      return NextResponse.json({ success: true });
+    });
   } catch (e: unknown) {
     return NextResponse.json({ error: (e as Error).message }, { status: e instanceof AgentOperationBusyError ? 409 : 500 });
   }

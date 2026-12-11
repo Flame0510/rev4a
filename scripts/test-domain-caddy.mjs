@@ -1879,17 +1879,24 @@ test('lifecycle start, stop and both restart routes request a sync after the Doc
     '@/lib/rev4a-auth': { requireAuthJWT: async () => null },
     '@/lib/agent-busy': { agentBusyReason: async () => null },
     '@/lib/credentials/delivery': { reapplyWhenReady: async () => {} },
-    '@/lib/docker-socket': { dockerFetch: async () => ({ State: { Status: statuses[action] } }) },
     '@/lib/agent-ports-server': { currentAgentPortsListen: () => ({ hostIp: '127.0.0.1' }) },
     '@/lib/agent-ports': { agentPortContainerState: state => state.Status === 'exited' ? 'stopped' : 'running', publishesDifferently: () => false },
     '@/lib/agent-recreate': {},
     '@/lib/agent-operation': { runAgentOperation: async (_id, operation) => operation() },
     '@/lib/domain-sync': { syncDomainRoutes: async () => effects.push('sync') },
+    // BUG-76: the routes run power commands through lib/agent-power.ts; record them as docker command lines.
+    '@/lib/agent-power': {
+      powerCommandsSettled: async () => true,
+      resolvePowerContainer: async () => ({ id: 'fixture-id', name: 'fixture' }),
+      inspectRoutePower: async () => ({ State: { Status: statuses[action] } }),
+      runPowerCommand: async (_id, args) => { effects.push(`docker ${args.join(' ')}`); },
+      stopAgentContainer: async (_id, name) => { effects.push(`docker stop -t 30 ${name}`); return { killed: false }; },
+    },
   };
   for (const [endpoint, operation] of [['lifecycle', 'start'], ['lifecycle', 'stop'], ['lifecycle', 'restart'], ['restart', 'restart']]) {
     effects.length = 0;
     action = operation;
-    const route = loadRoute(`app/api/agents/[id]/${endpoint}/route.ts`, { console, process: { env } }, modules);
+    const route = loadRoute(`app/api/agents/[id]/${endpoint}/route.ts`, { console, process: { env }, AbortSignal }, modules);
     const result = await route.POST(new Request('http://localhost/', { method: 'POST', body: JSON.stringify({ action }) }), {
       params: Promise.resolve({ id: 'fixture' }),
     });
