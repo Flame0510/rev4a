@@ -71,8 +71,10 @@ function harness(sample, { legacy = false, removal = 'normal', agentRunning = fa
       '@/lib/backups-volume': { isDockerNotFound: (error) => /^Docker error 404\b/.test(error.message) },
       '@/lib/docker-socket': { dockerFetch: async (_method, path) => {
         if (path.includes('rev4a.backup.agent')) return removed ? [] : [{ Id: backupId, Labels: { 'rev4a.backup.agent': agentId } }];
-        if (path.startsWith('/containers/json?')) return [{ Names: ['/fixture'] }];
-        if (path === '/containers/fixture/json') return { State: { Running: agentRunning } };
+        if (path.startsWith('/containers/json?')) return [{ Id: 'fixture-id', Names: ['/fixture'] }];
+        if (['/containers/fixture/json', '/containers/fixture-id/json'].includes(path)) {
+          return { Id: 'fixture-id', State: { Running: agentRunning } };
+        }
         assert.ok([`/containers/${name}/json`, `/containers/${backupId}/json`].includes(path), path);
         if (removalRequested && removal === 'delayed' && ++pollingAfterRemoval === 3) {
           events.push(['helper gone']);
@@ -91,13 +93,21 @@ function harness(sample, { legacy = false, removal = 'normal', agentRunning = fa
       '@/lib/agent-images': { runDocker: async (argv) => {
         events.push(Array.from(argv));
         if (argv[0] === 'run' && partial === 'denied') throw new Error('Unable to find image alpine:latest locally');
-        if (argv[0] === 'start') agentRunning = true;
         if (argv[0] !== 'rm') return;
         assert.equal(argv[2], backupId);
         removalRequested = true;
         if (removal !== 'normal') throw new Error('docker rm timed out');
         removed = true;
       } },
+      '@/lib/agent-power': {
+        hasPendingPowerCommand: () => false,
+        powerCommandsSettled: async () => true,
+        runPowerCommand: async (_id, argv) => {
+          assert.equal(argv[0], 'start');
+          events.push(Array.from(argv));
+          agentRunning = true;
+        },
+      },
     })[specifier] ?? {},
   });
   return { backup, events, warnings, now: () => now };
@@ -186,11 +196,12 @@ await test('startup recovery waits for a legacy helper to finish before starting
     withColdBackupRestart: (_id, _container, start, check) => { check(); return start(); },
     currentBusyReason: () => null,
     inspectAgentContainer: async () => ({ Id: 'original', Name: '/fixture', State: { Running: false } }),
-    startAndVerifyContainer: async () => { h.events.push(['start agent']); return { ok: true }; },
+    // The ID read before the restart record is the only container recovery may start.
+    startAndVerifyContainer: async (_id, name, afterBackup, expectedId) => { h.events.push(['start agent', name, afterBackup, expectedId]); return { ok: true }; },
   }, ['startAndVerifyContainerAfterBackup']);
   assert.equal((await recovery.startAndVerifyContainerAfterBackup(agentId, 'fixture')).ok, true);
   assert.equal(h.now(), 33 * minute);
-  assert.deepEqual(h.events, [['rm', '-f', backupId], ['start agent']]);
+  assert.deepEqual(h.events, [['rm', '-f', backupId], ['start agent', 'fixture', true, 'original']]);
 });
 
 await test('startup reconciliation cancels a legacy helper whose agent already restarted, once', async () => {

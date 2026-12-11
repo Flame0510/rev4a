@@ -1552,6 +1552,15 @@ Running restart does not read the port setting and keeps its existing success re
 
 **Error (404):** `{ "error": "No container found with AGENT_ID '...'" }`
 
+After the 30 s soft timeout, the route waits up to 15 more seconds for the Docker CLI.
+A late success requires a running container with a new start time. A late CLI failure
+during that wait returns **500** with Docker's error.
+
+**Error (504):** If the CLI is still pending, the route returns
+`{ "error": "Docker has not finished the restart yet. Other actions on this agent stay locked until it does; refresh in a minute." }`
+The pending Docker command continues to hold the agent's lifecycle claim. If the CLI
+finished and the restart could not be confirmed, the 504 asks the caller to refresh and check the agent.
+
 ---
 
 ### `GET /api/agents/[id]/backup`
@@ -1615,6 +1624,8 @@ agent, reporting it in `sync.failed`.
 **Errors:** `404` no container or no volume; `409` a backup of this agent is already
 running or its state could not be confirmed. `500` the helper could not start. If
 cleanup or the agent restart could not be confirmed, the error gives recovery steps.
+During cleanup, the request can wait up to 60 s for a pending Stop before the watcher
+continues recovery in the background.
 
 ### `GET /api/agents/[id]/cold-backup`
 The running or last job; `{ "backup": null }` when there is none since Rev4a started.
@@ -1635,6 +1646,7 @@ The running or last job; `{ "backup": null }` when there is none since Rev4a sta
 `status` is `running`, `succeeded` or `failed`; `error` is `cancelled` for a cancelled job.
 `phase` is `archiving` or `verifying` when reported by the helper and may be absent.
 Returns `502` when Docker cannot confirm the backup status or finish cleanup.
+Status can wait up to 60 s for a pending Stop when finishing the backup.
 The Backup panel retries this read at its two-second polling interval even if the first request fails.
 
 ### `DELETE /api/agents/[id]/cold-backup`
@@ -1964,6 +1976,20 @@ backup probe. Owners are revalidated inside a short SQLite IMMEDIATE transaction
 lifecycle claim); the Docker command runs right after it, outside the transaction, so other
 writers are never blocked while Docker works.
 A backup that becomes busy during inspect returns **409** with no Docker mutation.
+The Docker container lookup and initial inspection have five-second deadlines on both routes.
+After a soft timeout, the route waits up to 15 more seconds for its Docker command.
+It returns **200** if Docker reports success and the container reached the requested
+state. A late Restart also requires a new container start time. A late CLI failure
+during the wait returns **500** with Docker's error. A Stop confirmed by its fallback
+Kill or inspection returns without waiting for the original Stop CLI.
+While a timed-out command is still pending, the route returns **504** with
+`{ "error": "Docker has not finished the <action> yet. Other actions on this agent stay locked until it does; refresh in a minute." }`
+A pending command keeps its lifecycle claim in the background, so competing actions return **409**.
+If the CLI finished and the requested state could not be confirmed, the 504 asks the caller to refresh and check the agent.
+A container that reports `Restarting` is never confirmed as running. When a Start or Restart
+CLI succeeds after the 504, the credential re-apply and the domain route sync run then.
+Stop's waits add up: 45 s for Stop, 15 s for the fallback Kill, its inspection and the
+15 s reply wait, so a Stop whose Kill also hangs answers after about 75 to 90 s.
 Move uses the [Recreate failure handling](#post-apiagentsidrecreate).
 
 ---

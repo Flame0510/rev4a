@@ -237,14 +237,10 @@ The central container, running the Next.js dashboard + orchestration API.
   initial Docker reads for up to two minutes. Legacy helpers with silent
   read-back use the 6-hour ceiling. Rev4a cancels and logs a legacy pre-operation helper
   if its agent has already restarted.
-  Docker can execute a command long after its CLI timed out. A late Start can
-  run during a subsequent backup, and a late Stop can take the agent down after a successful
-  fallback Kill, backup and restart. The planned direction is to confirm state from Docker
-  events instead of relying on CLI timeouts (card BUG-76). Two more known trade-offs: once
-  Update or Recreate has removed the old container, two minutes of unanswered helper reads let
-  the rebuild proceed (abandoning it would leave the agent without a container; only a confirmed
-  helper stops it), and a same-name helper created outside Rev4a between the startup listing and
-  its first inspect is finished only by the next status read of the Backups panel.
+  Once Update or Recreate has removed the old container, two minutes of unanswered helper
+  reads let the rebuild proceed. Abandoning it would leave the agent without a container.
+  A same-name helper created outside Rev4a between the startup listing and its first inspect
+  is finished by the next status read of the Backups panel.
 - **Agent backups are plain files** (`lib/backups.ts`, `lib/backups-volume.ts`): `BACKUPS_DIR` is
   `<REV4A_DATA>/backups` (0700, created by `ensurePaths()` / `ensureHostDirs()`). Listing, size/mtime,
   existence, deletion and the pre-recreate pruning are `fs` calls on validated names (no request path, symlinks
@@ -350,13 +346,19 @@ The central container, running the Next.js dashboard + orchestration API.
   the agent, that existing 30 s stop is its graceful stop; no second stop is issued.
   Recreate observes the backup's exit status/kill fallback and persists a lease warning
   before archiving, including when the backup itself later fails. Only this caller opts
-  into observing the backup stop. Update/Rollback, cold backup (30 s stop), Restore,
-  Delete and failed-run/create cleanup keep their previous shutdown/removal behavior.
-  The cold backup and Rollback stop the agent through `stopContainer()` (`lib/agent-images.ts`):
-  `docker stop -t 30` with a 45 s CLI limit, then `docker kill`. A stop can outlive that limit
-  and still finish on a busy host; the kill then answers "is not running", which counts as a
-  stop, not a failure (BUG-80, 1.43.1). The Stop button (`app/api/agents/[id]/lifecycle/route.ts`,
-  35 s stop then a 10 s kill) applies the same rule with the same pattern.
+  into observing the backup stop. Cold backup, Rollback and lifecycle Stop use
+  `stopAgentContainer()` in `lib/agent-power.ts`. It gives `docker stop -t 30` 45 s before
+  trying `docker kill` with a 15 s soft timeout. Docker's "is not running" reply or a
+  socket inspection that confirms the container is stopped and outside a restart satisfies the stop (BUG-80).
+  Tracked power commands and inspections use the immutable container ID. Each power CLI
+  keeps an in-process lifecycle claim beyond its soft timeout. The lifecycle routes give
+  their own timed-out command another 15 s to report its result. Cold-backup recovery
+  waits up to 60 s for a pending command and keeps the restart record for the watcher
+  if Docker still has work in progress. Background starts and replacement `docker run`
+  calls wait up to the 20-minute claim limit.
+  After the 10-minute hard limit sends SIGKILL to the CLI, observation starts without
+  waiting for the CLI's close event. The claim remains until 60 s of stable power
+  observations or another 10 minutes elapse (BUG-76).
   No lease file is deleted: an existing stale lease must expire, because clearing an
   unproven owner could permit concurrent volume writers.
   `agentBusyReason()` (`lib/agent-busy.ts`) covers it for every route that changes an agent.
