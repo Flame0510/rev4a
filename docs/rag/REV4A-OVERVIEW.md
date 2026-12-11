@@ -57,7 +57,7 @@ The create page checks Docker memory before Create and explains a refusal with t
 **Custom template:** starts with no preset identity. On first run, the agent runs a bootstrap ritual (BOOTSTRAP.md): introduces itself, asks who the user is, and together they define name, personality, tone, and boundaries. No AI generation needed — it's a native OpenClaw feature.
 
 **Channel Manager:** Each agent detail panel has a "CHANNELS" section with TG status badge and a "Manage Channels" button. The modal lets you:
-- **Telegram:** connect a bot (paste bot token → save → restart agent), disconnect, and manage pairings (approve pending codes, revoke approved senders). Pairings are polled every 5 seconds.
+- **Telegram:** connect a bot (paste bot token → save → restart agent), disconnect, and manage pairings (approve pending codes, revoke approved senders). Pairings refresh when the connected modal opens or becomes visible again. While visible, it waits 5 seconds after a read, or 15 seconds after a read that took more than 5 seconds. Successful approvals and revocations refresh the visible list immediately.
 
 The agent list also shows a compact TG chip next to each agent name (green = connected, hidden if not configured).
 

@@ -2009,7 +2009,7 @@ Move uses the [Recreate failure handling](#post-apiagentsidrecreate).
 
 ## Channels
 
-Channel APIs read/write agent channel configuration (Telegram) directly inside agent containers via `docker exec`. All endpoints require the agent container to be running.
+Channel APIs use the Docker Engine API to find running agent containers by label. They read and write Telegram configuration asynchronously via `docker exec`. Telegram config changes hold the per-agent config lock from the read through the atomic write.
 
 ### `GET /api/agents/[id]/channels`
 Get channel configuration for an agent.
@@ -2029,7 +2029,7 @@ Get channel configuration for an agent.
 }
 ```
 
-- `telegram` is `null` if not configured
+- `telegram` is `null` if the config is absent or unreadable, Telegram is not configured, or no running container is found
 - `botToken` is masked (first 4 + last 4 chars)
 - `allowFrom` lists approved sender IDs
 
@@ -2087,10 +2087,9 @@ Disconnect Telegram from an agent.
 Get pending and approved pairings for a channel.
 
 Pending requests come from `openclaw pairing list --channel <channel> --json`. Approved
-senders come from OpenClaw's pairing store — on 2026.9.x the SQLite
-`channel_pairing_allow_entries` rows in `~/.openclaw/state/openclaw.sqlite`, read through
-the store's own `readChannelAllowFromStoreSync` (the credentials JSON files older
-releases used are gone, and reading those returned nothing).
+senders come from OpenClaw's pairing store via the public pairing SDK when available,
+with a legacy reader for older builds. The two reads start in parallel on each request
+and each has a 20-second command deadline.
 
 **Auth:** browser cookie
 
@@ -2099,9 +2098,10 @@ releases used are gone, and reading those returned nothing).
 |---|---|---|
 | `channel` | no | Channel name (default: `telegram`) |
 
-**Response:** `{ pending: [...], approved: [...], error: null }` — `error` carries why the
-approved list is empty when that is not simply "none" (the store could not be read); the
-panel shows it instead of "No approved senders". A missing store is not an error.
+**Response:** `{ pending: [...], approved: [...], error: null }` on success. If either read
+fails, its list is empty and `error` describes the failure alongside any rows from the
+other read. A missing store gives an empty approved list. If no running container is
+found, the response contains two empty lists and omits `error`.
 
 ```json
 {
@@ -2110,7 +2110,8 @@ panel shows it instead of "No approved senders". A missing store is not an error
   ],
   "approved": [
     { "senderId": "123456789" }
-  ]
+  ],
+  "error": null
 }
 ```
 

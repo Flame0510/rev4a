@@ -487,7 +487,10 @@ probe. A conflict is an explicit refusal before either job can mutate the agent.
    and its host is the request's `Host` header (`hostnameFromHostHeader()`), never a
    caller-supplied value.
 - **Telegram DM pairing** lives in `lib/channelManager.ts` and the operation-specific
-  `lib/channel-pairing-store.js`. Config contains the bot binding; approved senders use OpenClaw's
+  `lib/channel-pairing-store.js`. The channels routes find the running agent through the
+  Docker Engine API and read its config asynchronously. Each pairing request starts the
+  pending CLI read and the approved store read in parallel with separate 20-second
+  command deadlines. Config contains the bot binding; approved senders use OpenClaw's
   native store. Reads prefer the public async `openclaw/plugin-sdk/channel-pairing` export resolved
   from the installed global package, with a legacy sync fallback for older builds. Removal remains
   an isolated private native capability; a read does not require removal support. Clear preflights
@@ -583,7 +586,7 @@ the rules for anything you touch, not as a description of the whole tree:
   **Not yet covered** (card BUG-7): `app/api/skills/`
   (save, delete, promote), `app/api/gateway/sync.ts` (including the `config patch`
   over stdin) and the gateway agent route, `app/api/agents/` (`config-json`, `token`,
-  `create`), `lib/channelManager.ts`,
+  `create`), the Telegram atomic config write in `lib/container-file-write.ts`,
   `lib/subscription-login.ts` (bounded by its own
   `timeout 900`) and `terminal-ws-server.js`.
 - **A host-side kill resolves by default.** `docker exec` exits 0 on the SIGTERM Node sends
@@ -1046,7 +1049,9 @@ Different agents never wait for each other. Test: `npm run test:agent-config-loc
 Whole-file rewrites of running configs and container skill saves share
 `lib/container-file-write.ts`. The script stages stdin in a unique temporary
 file in the target directory, checks the UTF-8 byte count, sets the original
-mode (0600 for a new file), and renames it over the target. For stopped-agent
+mode (0600 for a new file), and renames it over the target. Telegram connect and
+disconnect use the async writer and treat a host-side deadline as a failure even
+when the Docker client exits successfully. For stopped-agent
 sync, Docker copies the file in and Rev4a verifies it by reading it back. Only a
 read-back that shows a damaged file triggers a copy and verification of the
 original bytes; an unchanged or unreadable file is reported and left alone.
