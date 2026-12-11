@@ -55,6 +55,7 @@ export const FRESH_EVENT_MS: number;
 export const RETENTION_MS: number;
 export const CRON_RETENTION_MS: number;
 export const PAGE_LIMIT: number;
+export const FALLBACK_PAGE_LIMIT: number;
 export const MAX_PAGES: number;
 
 export function cronJobIdOf(key: unknown): string | null;
@@ -66,6 +67,14 @@ export function parseListPage(answer: unknown): { sessions: unknown[]; hasMore: 
 export function readAllSessions(
   fetchPage: (params: Record<string, unknown>) => Promise<unknown>,
   ctx: { container: string; agentName?: string | null },
+  opts?: { pageLimit?: number },
+): Promise<{ rows: AgentSessionRow[]; complete: boolean }>;
+export function readAllSessionsWithFallback(
+  fetchPage: (params: Record<string, unknown>) => Promise<unknown>,
+  ctx: { container: string; agentName?: string | null },
+  state: { smallPagesUntil: number; fallbackLogged?: boolean },
+  clock: () => number,
+  log: (message: string) => void,
 ): Promise<{ rows: AgentSessionRow[]; complete: boolean }>;
 export function parseCronRuns(answer: unknown): unknown[];
 export function validJobId(id: unknown): boolean;

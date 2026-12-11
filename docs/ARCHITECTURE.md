@@ -1410,11 +1410,16 @@ The Rev4a daemon (`daemon.js`) is a standalone Node.js process that bridges the 
 
 The host `openclaw` is not read any more: a Mac's own OpenClaw no longer feeds the Lineage
 page, only the agents (containers) do. Per running agent, one at a time and never two passes
-at once, the daemon calls `sessions.list` (`limit 200`, `archived: all`, paged by
-`nextOffset`) through the agent's Gateway CLI, with the token read inside the container.
+at once, the daemon calls `sessions.list` with `limit: 1000` and `archived: all` through the
+agent's Gateway CLI, with the token read inside the container. A listing that fits in one page
+takes one CLI call per pass. The daemon follows `nextOffset` when the Gateway returns more pages,
+including when it caps the page size. If the listing with limit 1000 throws, the daemon
+retries from the first page with `limit: 200` and logs one line without the error text, once
+until a 1000-row listing works again. A successful retry keeps that container on 200-row pages
+for six hours, counted from the retry, before the daemon tries 1000 again.
 Only the `main` OpenClaw agent's sessions are kept. A call costs 5-12 s (a CLI start-up), so an
-agent is read every 30 s while one of its sessions runs and every 60 s when idle; an agent that
-fails is read less often (doubling up to 10 min) and logged once.
+agent is read every 30 s while one of its sessions runs and every 60 s when idle. Listings that
+still fail use the usual backoff, doubling up to 10 min, and log when the failure reason changes.
 Cron runs are not in `sessions.list`: for each cron job whose row moved, `cron runs` is read
 (at most 5 jobs per pass, 5 min apart) and stored as kind `cron_run`.
 
