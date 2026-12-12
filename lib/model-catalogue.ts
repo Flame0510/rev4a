@@ -120,27 +120,120 @@ function loadBundledModels(): ModelConfigEntry[] {
   }
 }
 
-export function loadOverrides(): Record<string, boolean> {
+/** Returns null for invalid content and propagates unexpected filesystem errors. */
+function readOverridesFile(file: string): Record<string, boolean> | null {
+  let bytes: Buffer;
   try {
-    if (!fs.existsSync(overridesPath())) return {};
-    const raw = fs.readFileSync(overridesPath(), 'utf-8');
-    const parsed = JSON.parse(raw);
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      const out: Record<string, boolean> = {};
-      for (const [k, v] of Object.entries(parsed)) {
-        if (typeof v === 'boolean') out[k] = v;
-      }
-      return out;
+    bytes = fs.readFileSync(file);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return {};
+    throw error;
+  }
+  return parseOverrides(bytes);
+}
+
+function parseOverrides(bytes: Buffer): Record<string, boolean> | null {
+  const raw = bytes.toString('utf-8');
+  // Node substitutes invalid UTF-8. Reject it even if the resulting text parses.
+  if (raw.includes('\uFFFD') && !bytes.equals(Buffer.from(raw, 'utf-8'))) return null;
+  if (!raw.trim()) return {};
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  return Object.fromEntries(Object.entries(parsed).filter(([, value]) => typeof value === 'boolean'));
+}
+
+let lastGoodOverrides: Record<string, boolean> | null = null;
+let overridesStatus: 'ok' | 'invalid' | 'unreadable' = 'ok';
+
+export function loadOverrides(): Record<string, boolean> {
+  let status: 'invalid' | 'unreadable' = 'invalid';
+  try {
+    const overrides = readOverridesFile(overridesPath());
+    if (overrides) {
+      lastGoodOverrides = overrides;
+      overridesStatus = 'ok';
+      return overrides;
     }
-  } catch { /* ignore */ }
-  return {};
+  } catch {
+    status = 'unreadable';
+  }
+  if (overridesStatus !== status) {
+    const fallback = lastGoodOverrides ? 'the last good copy' : 'bundled defaults';
+    console.warn(`[model-catalogue] model-overrides.json is ${status}, using ${fallback}`);
+  }
+  overridesStatus = status;
+  return lastGoodOverrides ?? {};
+}
+
+function readOverridesForWrite(): { overrides: Record<string, boolean>; backup?: string; warning?: string } {
+  const file = overridesPath();
+  let bytes: Buffer;
+  try {
+    bytes = fs.readFileSync(file);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { overrides: {} };
+    throw error;
+  }
+  const overrides = parseOverrides(bytes);
+  if (overrides) return { overrides };
+
+  // Keep a copy of the damaged bytes (COPYFILE_EXCL never replaces an existing backup; a copy,
+  // not a hard link, works on every filesystem) while the damaged file stays where it is until the new one is renamed over
+  // it. A crash at any point leaves model-overrides.json present, so the next start still logs
+  // it and the next toggle still sets it aside with a warning.
+  const backup = `${file}.corrupt-${Date.now()}`;
+  try {
+    fs.copyFileSync(file, backup, fs.constants.COPYFILE_EXCL);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
+      throw new Error(`Could not set aside model-overrides.json because ${path.basename(backup)} already exists. Try again.`);
+    }
+    throw error;
+  }
+  // A valid file written by hand between the read and the copy must not be replaced by the
+  // toggle: compare what was copied with what was judged invalid.
+  let copied: Buffer | null = null;
+  try { copied = fs.readFileSync(backup); } catch { /* treated as changed */ }
+  if (!copied || !copied.equals(bytes)) {
+    try { fs.unlinkSync(backup); } catch { /* best effort */ }
+    throw new Error('model-overrides.json changed while it was being saved. Nothing was changed: try again.');
+  }
+  const notice = `model-overrides.json was invalid and was set aside as ${path.basename(backup)}`;
+  console.warn(`[model-catalogue] ${notice}`);
+  // The read paths have been serving the last good copy this process saw (loadOverrides):
+  // continue from it, so the other models keep the choices the Gateway page shows.
+  if (lastGoodOverrides) {
+    return { overrides: { ...lastGoodOverrides }, backup, warning: `${notice}. The other models keep the choices Rev4a last read.` };
+  }
+  return { overrides: {}, backup, warning: `${notice}. The other models are back to their defaults.` };
 }
 
 export function writeOverrides(overrides: Record<string, boolean>): void {
   if (!fs.existsSync(REV4A_DATA)) {
     fs.mkdirSync(REV4A_DATA, { recursive: true });
   }
-  fs.writeFileSync(overridesPath(), JSON.stringify(overrides, null, 2), 'utf-8');
+  const file = overridesPath();
+  const random = Math.floor(Math.random() * Number.MAX_SAFE_INTEGER).toString(16);
+  const temporary = `${file}.${process.pid}.${random}.tmp`;
+  const fd = fs.openSync(temporary, 'wx', 0o600);
+  try {
+    try {
+      fs.writeFileSync(fd, JSON.stringify(overrides, null, 2), 'utf-8');
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(temporary, file);
+  } catch (error) {
+    try { fs.unlinkSync(temporary); } catch { /* Preserve the original save error. */ }
+    throw error;
+  }
 }
 
 /**
@@ -163,11 +256,11 @@ export function loadModelsConfig(): ModelConfigEntry[] {
 }
 
 /** Save a single model toggle (writes to model-overrides.json). */
-export function toggleModelOverride(modelId: string, enabled: boolean): boolean {
-  const overrides = loadOverrides();
+export function toggleModelOverride(modelId: string, enabled: boolean): false | { warning?: string } {
   const bundled = loadBundledModels();
   const bm = bundled.find((m) => m.id === modelId);
   if (!bm) return false; // unknown model
+  const { overrides, backup, warning } = readOverridesForWrite();
 
   if (enabled === bm.enabled) {
     // Reset to default → remove key (keeps file clean)
@@ -184,8 +277,15 @@ export function toggleModelOverride(modelId: string, enabled: boolean): boolean 
     for (const id of Object.keys(overrides)) if (!ids.has(id)) delete overrides[id];
   }
 
-  writeOverrides(overrides);
-  return true;
+  try {
+    writeOverrides(overrides);
+  } catch (error) {
+    // The damaged file is still in place (it is only replaced by the final rename): drop the
+    // extra name so a failed save leaves the directory as it found it.
+    if (backup) { try { fs.unlinkSync(backup); } catch { /* the backup is harmless */ } }
+    throw error;
+  }
+  return warning ? { warning } : {};
 }
 
 /**

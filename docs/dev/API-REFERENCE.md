@@ -311,11 +311,18 @@ Enable or disable a single model in the catalogue, then sync every agent.
 
 **Body:** `{ "modelId": "deepseek/deepseek-flash", "enabled": true }` — both
 required. Missing either returns `400`; an unknown `modelId` returns `404`.
+If the model disappears from the catalogue before the save, the route returns `409`
+with `error: "Not changed: the model is no longer in the catalogue"` and skips sync.
 If Docker cannot be reached the toggle is refused with `503` and nothing is saved,
-so a whole-fleet outage never leaves the checkboxes out of step with the agents.
+so a whole-fleet outage never leaves the switches out of step with the agents.
 
 **Response:** `status` is the toggle, which is saved before the sync runs. `sync`
-reports separately whether the agents received it.
+reports separately whether the agents received it. When a damaged overrides file
+was set aside, the success response also includes a `warning` string with its backup
+filename and says whether the other models keep the choices Rev4a last read or are back
+to their bundled defaults. A save refused because the file changed while it was being
+saved returns `500` with nothing changed.
+A filesystem error during the save returns `500` and skips sync.
 ```json
 {
   "status": "ok",
