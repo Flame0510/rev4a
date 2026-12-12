@@ -99,6 +99,28 @@ Last 24h · 137 requests · 12 sessions
   assert.deepEqual(insights, []);
 });
 
+test('reads every window when Claude Code adds a progress part before the reset (2.1.346+)', () => {
+  const text = `You are currently using your subscription to power your Claude Code usage
+
+Current session: 89% used · 4h 56m of 5h · resets Dec 4, 7:15pm (Europe/Rome)
+Current week (all models): 52% used · day 2 of 7 · resets Dec 7, 9pm (Europe/Rome)
+Current week (Fable): 75% used · resets Dec 8, 3:59pm (Europe/Rome)`;
+  assert.deepEqual(read(text).windows, [
+    { label: '5 hours', usedPercent: 89, resetAt: '2026-12-04T18:15:00.000Z' },
+    { label: 'Week', usedPercent: 52, resetAt: '2026-12-07T20:00:00.000Z' },
+    { label: 'Week · Fable', usedPercent: 75, resetAt: '2026-12-08T14:59:00.000Z' },
+  ]);
+  // The reset part is found wherever it sits; unknown parts are ignored; a window without a reset still counts.
+  assert.deepEqual(read('Current session: 10% used · resets Dec 4, 7:15pm (Europe/Rome) · new part').windows,
+    [{ label: '5 hours', usedPercent: 10, resetAt: '2026-12-04T18:15:00.000Z' }]);
+  assert.deepEqual(read('Current session: 10% used · 1h of 5h').windows, [{ label: '5 hours', usedPercent: 10, resetAt: null }]);
+  assert.deepEqual(read('Current session: 10% used').windows, [{ label: '5 hours', usedPercent: 10, resetAt: null }]);
+  // An empty part is not a quota line.
+  for (const line of ['Current session: 10% used · ', 'Current session: 10% used ·  · resets 7:15pm (UTC)', 'Current session: 10% usedx']) {
+    assert.equal(read(line), null, line);
+  }
+});
+
 test('requires a usable quota line in a successful usage or result envelope', () => {
   for (const stdout of [
     undefined, null, {}, '', 'garbage', SESSION, '{not JSON}', envelope(SESSION, { is_error: true }),
