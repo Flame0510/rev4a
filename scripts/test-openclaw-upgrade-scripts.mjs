@@ -757,6 +757,8 @@ await test('neutralize-backup.mjs: channels, cron, tokens, credentials and sign-
   const otherDbPath = './.openclaw/agents/worker/agent/openclaw-agent.sqlite';
   const agentDbFile = path.join(TMP, 'nb-agent.sqlite');
   const otherDbFile = path.join(TMP, 'nb-other-agent.sqlite');
+  const clientDbPath = './.openclaw/client/credentials.sqlite';
+  const clientDbFile = path.join(TMP, 'nb-client.sqlite');
   const dbEntries = [];
   const tokens = ['sk-models-json-key', 'PROXYKEY', 'SECRETVALUE123', 'OAUTHSECRET', 'STATE_AUTH_SECRET', 'AGENT_ACCESS_FIXTURE',
     'AGENT_REFRESH_FIXTURE', 'AGENT_STATE_FIXTURE', 'OTHER_AGENT_ACCESS_FIXTURE',
@@ -810,6 +812,24 @@ await test('neutralize-backup.mjs: channels, cron, tokens, credentials and sign-
     other.prepare('INSERT INTO transcript_events VALUES (1, ?)').run(workerTranscript);
     other.close();
     dbEntries.push([otherDbPath, fs.readFileSync(otherDbFile)]);
+
+    // The CLI client credential store (2026.12.x): scrubbed, not dropped, because a 2026.12.3
+    // Gateway whose store is missing refuses to start (OC-12 rehearsal).
+    const client = new sqlite.DatabaseSync(clientDbFile);
+    client.exec(`
+      CREATE TABLE device_identities (id TEXT PRIMARY KEY, private_key TEXT);
+      CREATE TABLE device_auth_tokens (id TEXT PRIMARY KEY, token TEXT);
+      CREATE TABLE gateway_origin_device_tokens (origin TEXT PRIMARY KEY, token TEXT);
+      CREATE TABLE native_exec_socket_credentials (id TEXT PRIMARY KEY, secret TEXT);
+      CREATE TABLE client_credential_migration (id INTEGER PRIMARY KEY, migrated_at TEXT);
+      INSERT INTO device_identities VALUES ('d', 'CLIENT_CRED_FIXTURE');
+      INSERT INTO device_auth_tokens VALUES ('t', 'CLIENT_CRED_FIXTURE');
+      INSERT INTO gateway_origin_device_tokens VALUES ('o', 'CLIENT_CRED_FIXTURE');
+      INSERT INTO native_exec_socket_credentials VALUES ('n', 'CLIENT_CRED_FIXTURE');
+      INSERT INTO client_credential_migration VALUES (1, 'migration-marker');
+    `);
+    client.close();
+    dbEntries.push([clientDbPath, fs.readFileSync(clientDbFile)]);
   }
   const cfg = { channels: { telegram: { botToken: '1:x', enabled: true } }, bindings: [{ agentId: 'main', match: { channel: 'telegram' } }], gateway: { auth: { token: 'real' } },
     models: { providers: { rev4a: { apiKey: 'k', headers: { 'x-rev4a-agent': 'agent_real' }, models: [{ id: 'm' }] },
@@ -826,10 +846,9 @@ await test('neutralize-backup.mjs: channels, cron, tokens, credentials and sign-
     ['./.openclaw.update-captures/doctor-1/payload/1', '{"refresh":"CAPTURE_REFRESH_FIXTURE"}'],
     ['./.openclaw/state/openclaw.sqlite.pre-startup-migration-abc.bak', 'PREMIGRATION_FIXTURE'],
     ['./.openclaw/agents/main/agent/codex-home/logs_2.sqlite', 'CODEX_HOME_FIXTURE'],
-    // Claude Code's sign-in, the CLI client credential store and OpenClaw's temporary captures (seen on 2026.12.3).
+    // Claude Code's sign-in and OpenClaw's temporary captures (seen on 2026.12.3).
     ['./.claude/.credentials.json', '{"claudeAiOauth":{"refreshToken":"CLAUDE_CRED_FIXTURE"}}'],
     ['./.claude.json', '{"oauthAccount":"CLAUDE_JSON_FIXTURE"}'], ['./.claude.json.backup.1', 'CLAUDE_JSON_FIXTURE'],
-    ['./.openclaw/client/credentials.sqlite', 'CLIENT_CRED_FIXTURE'], ['./.openclaw/client/credentials.sqlite-wal', 'CLIENT_CRED_FIXTURE'],
     ['./.openclaw/tmp/plugin-captures/x/owner.sqlite', 'PLUGIN_CAPTURE_FIXTURE'],
     ...dbEntries,
   ]));
@@ -846,8 +865,20 @@ await test('neutralize-backup.mjs: channels, cron, tokens, credentials and sign-
     './.openclaw/agents/main/agent/models.json', './.openclaw/.env', './.openclaw/openclaw.json.bak', './.openclaw/openclaw.json.bak.2',
     './.openclaw/openclaw.json.last-good', './.openclaw.update-captures/doctor-1/payload/1',
     './.openclaw/state/openclaw.sqlite.pre-startup-migration-abc.bak', './.openclaw/agents/main/agent/codex-home/logs_2.sqlite',
-    './.claude/.credentials.json', './.claude.json', './.claude.json.backup.1', './.openclaw/client/credentials.sqlite',
-    './.openclaw/client/credentials.sqlite-wal', './.openclaw/tmp/plugin-captures/x/owner.sqlite']) assert.ok(!files.has(gone), gone);
+    './.claude/.credentials.json', './.claude.json', './.claude.json.backup.1',
+    './.openclaw/tmp/plugin-captures/x/owner.sqlite']) assert.ok(!files.has(gone), gone);
+  if (sqlite) {
+    assert.ok(files.has(clientDbPath), 'the client credential store is kept');
+    const kept = path.join(TMP, 'nb-client-out.sqlite');
+    fs.writeFileSync(kept, files.get(clientDbPath));
+    const k = new sqlite.DatabaseSync(kept, { readOnly: true });
+    try {
+      for (const table of ['device_identities', 'device_auth_tokens', 'gateway_origin_device_tokens', 'native_exec_socket_credentials']) {
+        assert.equal(k.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get().n, 0, table);
+      }
+      assert.equal(k.prepare('SELECT migrated_at FROM client_credential_migration').get().migrated_at, 'migration-marker');
+    } finally { k.close(); }
+  }
   assert.ok(!r.stdout.includes('sk-models-json-key') && !r.stdout.includes('PROXYKEY'), 'no dropped secret is printed');
   assert.equal(files.get('./.openclaw/agents/main/sessions/s.jsonl').toString(), 'transcript');
   const c = JSON.parse(files.get('./.openclaw/openclaw.json').toString());
