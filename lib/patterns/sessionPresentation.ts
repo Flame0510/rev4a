@@ -42,6 +42,16 @@ export function resolvePeriod(urlValue: string | null | undefined, storedValue: 
   return parsePeriod(urlValue) ?? parsePeriod(storedValue) ?? DEFAULT_PERIOD;
 }
 
+/** The periods under 15 minutes: Lineage only (the home page ignores them in its URL), with a faster window clock. */
+export function isFinePeriod(period: Period): boolean {
+  return period !== 'all' && PERIOD_MS[period] < PERIOD_MS['15m'];
+}
+
+/** How often the window of a short period is re-evaluated: 10 s under 15 minutes, 30 s otherwise. */
+export function windowClockMs(period: Period): number {
+  return isFinePeriod(period) ? 10_000 : 30_000;
+}
+
 /** The periods shorter than a day: their window moves fast enough that a clock must re-evaluate it. */
 export function isShortPeriod(period: Period): boolean {
   return period !== 'all' && PERIOD_MS[period] < PERIOD_MS['1d'];
@@ -191,17 +201,28 @@ export function deriveSessionDisplayLabel(
 
 // ── Agents ─────────────────────────────────────────────────────────────────
 
-/** The toolbar's agents: the known containers, then containers that only have sessions left (removed agents). */
+/**
+ * The toolbar's agents: the known containers, then containers that only have sessions left. Those are
+ * removed agents once /api/agents has answered (`agentsKnown`); before that, or while it fails, they are
+ * listed by name without the removed mark, running when a session of theirs is still live.
+ */
 export function buildAgentOptions(
   agents: Array<{ container: string; label: string; running: boolean }>,
   sessions: Session[],
+  agentsKnown = true,
 ): AgentOption[] {
   const out: AgentOption[] = agents.map((a) => ({ value: a.container, label: a.label, running: a.running }));
   const known = new Set(out.map((a) => a.value));
   for (const s of sessions) {
     if (!s.container || known.has(s.container)) continue;
     known.add(s.container);
-    out.push({ value: s.container, label: `${s.agent_name || s.container} (removed)`, running: false, removed: true });
+    const name = s.agent_name || s.container;
+    if (agentsKnown) {
+      out.push({ value: s.container, label: `${name} (removed)`, running: false, removed: true });
+    } else {
+      const live = sessions.some((x) => x.container === s.container && !x.gone_at);
+      out.push({ value: s.container, label: name, running: live });
+    }
   }
   return out;
 }
@@ -210,7 +231,8 @@ export function groupAgentOptions(agents: AgentOption[]) {
   return [
     { label: 'Running', options: agents.filter((a) => !a.removed && a.running) },
     { label: 'Stopped', options: agents.filter((a) => !a.removed && !a.running) },
-    { label: 'Removed', options: agents.filter((a) => a.removed) },
+    // The group already says it: the option drops the " (removed)" suffix the label keeps for the title.
+    { label: 'Removed', options: agents.filter((a) => a.removed).map((a) => ({ ...a, label: a.label.replace(/ \(removed\)$/, '') })) },
   ];
 }
 
