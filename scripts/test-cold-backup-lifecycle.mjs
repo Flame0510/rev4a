@@ -337,7 +337,7 @@ function restore(h, { onRow, onExtractCreated, ...overrides } = {}) {
     inspectAgentContainer: async () => h.inspectAgent(),
     safeFailure: error => error.message, updateRestoreRow: (_id, row) => { rows.push(row); onRow?.(row); },
     startAndVerifyContainer: () => h.startAgent(), waitForGatewayReady: async () => true,
-    reapplyWhenReady: async () => {}, invalidateAgentReads() {},
+    reapplyWhenReady: async () => {}, patchRev4aProvider: async () => {}, invalidateAgentReads() {},
     dockerRequestJson: async () => extractExists ? { Id: 'extract', State: { Running: false, ExitCode: 0 }, Config: { Labels: extractLabels } } : null,
     runDocker: async (argv, options) => {
       if (argv[0] === 'create') {

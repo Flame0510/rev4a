@@ -14,6 +14,7 @@ import { inspectAgentContainer, startAndVerifyContainer, type AgentContainerInsp
 import { markInterruptedRestores, insertRestore, isRestoreActive, latestRestore, updateRestoreRow, type AgentRestoreRow } from '@/lib/agent-restore-state';
 import { agentBusyReason } from '@/lib/agent-busy';
 import { reapplyWhenReady } from '@/lib/credentials/delivery';
+import { patchRev4aProvider } from '@/app/api/gateway/sync';
 import { COLD_BACKUP_START_GUIDANCE, cancelColdBackup, isColdBackupRunning, releaseColdBackup, removeColdBackupRestart, startColdBackup, waitForColdBackup } from '@/lib/cold-backup';
 import { waitForGatewayReady } from '@/lib/agent-readiness';
 import { inspectBackupArchive, BackupInspectionError, type BackupInspection } from '@/lib/backup-inspection';
@@ -219,6 +220,13 @@ async function runRestore(id: number, agentId: string, file: string): Promise<vo
     if (backupHelperId) releaseColdBackup(agentId, backupHelperId);
     void reapplyWhenReady(plan.name).catch(() => console.warn('[restore] credential re-apply failed after Gateway readiness'));
     updateRestoreRow(id, { status: 'done', phase: 'complete' });
+    // The archive brings the Gateway key and catalogue it was taken with (another agent's key, or
+    // one rotated since), possibly with a copy in an auth profile: write this agent's block and drop
+    // that copy. After `done`, so a Rev4a restart meanwhile cannot mark a finished restore
+    // interrupted. Best effort: the restore itself succeeded, and the next fleet sync writes it too.
+    void patchRev4aProvider(plan.name).catch((e) => import('@/lib/redact-secret')
+      .then(({ configErrorSummary }) => console.warn('[restore] provider patch failed:', configErrorSummary(e)))
+      .catch(() => console.warn('[restore] provider patch failed')));
     // The container (and so the cache key) is the same, but its data is the archive's now.
     invalidateAgentReads(plan.name);
     if (process.env.REV4A_DOMAIN?.trim()) {
