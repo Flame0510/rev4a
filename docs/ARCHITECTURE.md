@@ -257,7 +257,14 @@ The central container, running the Next.js dashboard + orchestration API.
   may contain `-`: every selection of an agent's backups compares the parsed id, never a `agent-<id>-` prefix.
   The write helper first checks it can write to the mounted folder and says so when it cannot (SELinux,
   user-namespace remapping).
-- **Host restore tests** run the shipped `scripts/restore.sh` against temporary data. Each
+- **Host backups** skip the top-level `backups/` entry. `scripts/backup.sh` streams the contents of
+  each top-level directory symlink under its own name. Both scripts check enumeration errors, and
+  their archive listings reject any stored symbolic or hard-link entries. If tar reports a write-time
+  error, `backup.sh` can keep a readable, link-free archive with a warning and exit status 1.
+  `scripts/restore.sh` rejects links in incoming archives and checks for symlinks in the current
+  tree before stopping the service. This also protects top-level directory links from the directory
+  swap. Restore requires a complete, validated safety archive before replacing any current data.
+- **Host backup and restore tests** run the shipped scripts against temporary data. Each host script
   invocation has a 30-second timeout and a separate process group. The test records output
   in a file and kills any remaining processes in that group before checking the result.
 - **Agent updates** are `lib/agent-update.ts`, with their state in the `agent_upgrades`
