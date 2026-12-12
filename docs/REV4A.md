@@ -13,6 +13,8 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
 ## Unreleased
 
+## 1.44.0 — A dashboard that stays responsive: background provider sync, non-blocking crons, delete and channels, cached subscriptions
+
 - The dashboard can accept connections as soon as it is ready after a restart or update, while the provider catalogue syncs in the background. Sync All, key saves, model toggles and scheduled price changes also wait for Docker asynchronously while the dashboard serves other requests. Model toggle requests save in arrival order, and a timed-out Docker listing is reported as unavailable. An agent in a restore or a subscription sign-in is skipped and synced again automatically once that ends (PERF-5).
 - Subscription usage and model lists answer from cache while they refresh (PERF-17). A quota reading is fresh for 3 minutes and can be shown for up to 30 minutes with its age and "· refreshing", or "· update failed, retrying" after a failed refresh. Model lists are fresh for 10 minutes and reused for up to 60. **Refresh** waits for a new reading. A ChatGPT quota reading stays across Connect and Disconnect; Claude readings and model lists are read again.
 - Most background polls pause while the browser tab is hidden and refresh once when you return (PERF-8). The image download banner checks every 60 s when idle. The Telegram pairing list backs off to 15 s (PERF-3c).
