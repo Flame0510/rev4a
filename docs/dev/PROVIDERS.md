@@ -324,6 +324,7 @@ Inside each agent container, the `openclaw.json` file has this structure for the
         "baseUrl": "http://host.docker.internal:3740/api/provider/v1",
         "api": "openai-completions",
         "apiKey": "r4a1.<agentId>.<mac>",
+        "auth": "api-key",
         "headers": { "x-rev4a-agent": "<agentId>" },
         "models": [
           { "id": "deepseek/deepseek-flash", "name": "DeepSeek Flash" },
@@ -370,8 +371,11 @@ shared key. That release also includes stopped containers, so they are rewritten
 on that sync too. Skipped/failed agents need a later successful sync or provider
 patch; a plain container start does not itself patch this block. Until rewritten,
 the previous proxy rejects a derived token. No stored data needs restoring.
-Backups contain the derived credential: restoring under the same id and unchanged
-shared key keeps it valid; after a rotation it needs a fresh sync/patch. The upgrade
+Backups contain the derived credential. A successful restore then writes the target agent's own
+block (key, header, catalogue) once its Gateway is ready, so neither a rotation since the backup
+nor a backup from another agent leaves a stale or foreign credential. `"auth": "api-key"` makes
+OpenClaw use this key before a copy its Doctor keeps in an auth profile (see GATEWAY.md, "The
+Gateway key copied into an auth profile"). The upgrade
 skill's `neutralize-backup.mjs` already removes the provider `apiKey` and identity header.
 
 ---

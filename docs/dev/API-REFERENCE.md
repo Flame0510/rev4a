@@ -366,6 +366,7 @@ errors omit command output in both the list and the summary.
 **Side effects:**
 - Writes `models.providers.rev4a` to each agent container's `openclaw.json`
 - Cleans up stale `models.json` and `auth-profiles.json` on running agents with a supported OpenClaw version
+- Writes `"auth": "api-key"` in the block and, on running agents from 2026.9.9 whose Gateway is ready, removes the copy of the key OpenClaw's Doctor keeps in a `rev4a` auth profile (see GATEWAY.md, "The Gateway key copied into an auth profile")
 - **Does NOT touch `agents.defaults.model` or `agents.list[].model`** — model references are managed per-container from the agent detail panel (`PUT /api/gateway/agent`)
 - Does NOT restart the gateway (config is written live to the file)
 
@@ -1721,6 +1722,7 @@ Authentication: browser cookie or bearer token.
    and up to 6 hours in total. On failure, cancel the identified helper, clean its partial archive
    and restore the previous running state once Docker confirms cleanup.
 4. Extract only the pinned source with a 30-minute extraction limit, start the container and wait for Gateway `/startupz` readiness before `done`.
+5. After `done`, in the background: re-apply credentials and write the agent's own `models.providers.rev4a` block (key, identity header, catalogue), removing a copied key from its auth profiles. Best effort; a failure is logged as `[restore] provider patch failed` and the next fleet sync writes the block too.
 
 Unknown targets, corrupt evidence and incompatibility fail preflight explicitly. A versioned archive
 must not have a newer config version or exceed the target's core schema ceilings. A metadata-free

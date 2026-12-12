@@ -1065,7 +1065,7 @@ The lock is not re-entrant: code inside it must not take it again for the same c
 Different agents have independent queues. Fleet sync awaits each read and write
 while holding that agent's lock. It skips an agent while an update, recreate or edit of it
 runs (each writes the Rev4a provider block itself when it ends) or a cold backup runs. It also
-skips an agent during a restore (which does not write the block) or a subscription sign-in (whose
+skips an agent during a restore (which writes the block only once the restored Gateway is ready) or a subscription sign-in (whose
 CLI rewrites `openclaw.json` outside the config lock), and runs one more fleet sync once that ends:
 a shared timer checks every 15 s and gives up after 2 hours with a log line. Each check is made
 again before reading, cleaning up legacy files, and writing. A power action or a limit change does

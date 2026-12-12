@@ -14,6 +14,7 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 ## Unreleased
 
 - After an update that adds a new OpenClaw version, the dashboard starts right away if a supported version is already downloaded. Get the new version from the banner on the Agents page (PERF-11).
+- An agent could keep sending an older copy of its Gateway key after the key was changed, or after a backup from another agent was restored onto it: OpenClaw copies the key into a saved credential profile (`rev4a:default`) and uses that copy before the key Rev4a writes. Rev4a now tells OpenClaw to use its own key first, removes the copy from running agents (from OpenClaw 2026.9.9), and writes the agent's own key and model list again after a restore. The first sync after the update repairs existing agents, starting the OpenClaw command line once on each agent that has a copy; each removal is logged as `[rev4a] <agent>: removed the copy of the Gateway key …`.
 
 ## 1.45.0 — Lineage filters that fit any number of agents, and a recovery panel instead of a black screen
 
@@ -1240,9 +1241,11 @@ their existing `.last-version` matches.
   - `tools.web.search.provider: "duckduckgo"` when no provider is set
   - `agents.defaults.heartbeat.every: "0m"` when unset, only on images whose OpenClaw
     accepts the setting. Each heartbeat tick calls the model, so the cadence is opt-in.
-  - `agents.defaults.compaction.maxActiveTranscriptBytes: "20mb"` when unset: a run
-    compacts before the model-visible transcript grows past that, so a long-lived session
-    cannot keep inflating memory and cost
+  - `agents.defaults.compaction.maxActiveTranscriptBytes: "20mb"` when unset. Up to OpenClaw
+    2026.12.3 the built-in runtime compacts before the active transcript grows past that, so a
+    long-lived session cannot keep inflating memory and cost. From 2026.12.10 the key only bounds
+    the history seeded into a runtime that starts a fresh thread from OpenClaw history, such as the
+    Codex app-server
   - `agents.defaults.contextPruning` set to `{mode: "cache-ttl", ttl: "1h"}` when `mode` is
     unset: old tool results are trimmed from the in-memory context before each request. The
     patch sets both `mode` and `ttl` (other `contextPruning` keys are kept: `openclaw config

@@ -57,9 +57,11 @@ fi
 #   - tools.web.search.provider is "duckduckgo" when no provider is set
 #   - agents.defaults.heartbeat.every is "0m" when unset, only where the image's
 #     OpenClaw accepts it. Each tick calls the model, so the cadence is opt-in.
-#   - agents.defaults.compaction.maxActiveTranscriptBytes is "20mb" when unset: a run
-#     compacts before the model-visible transcript grows past it, so a long-lived
-#     session cannot keep inflating memory and cost
+#   - agents.defaults.compaction.maxActiveTranscriptBytes is "20mb" when unset. Up to
+#     2026.12.3 the built-in runtime compacts before the active transcript grows past it,
+#     so a long-lived session cannot keep inflating memory and cost; from 2026.12.10 it
+#     only bounds the history seeded into a runtime that starts a fresh thread from
+#     OpenClaw history, such as the Codex app-server
 #   - agents.defaults.contextPruning.mode is "cache-ttl" when unset: old tool results
 #     are trimmed from the in-memory context (1h TTL keeps prompt-cache prefixes stable)
 #

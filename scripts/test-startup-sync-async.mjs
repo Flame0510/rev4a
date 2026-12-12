@@ -138,6 +138,7 @@ function syncFixture({
     '@/lib/model-pricing': {},
     '@/lib/proxy-usage': { AGENT_HEADER: 'X-Rev4a-Agent' },
     '@/lib/agent-proxy-token': { deriveAgentProxyToken: (key, id) => `${key}:${id}` },
+    '@/lib/agent-rev4a-profile': { removeCopiedRev4aProfilesLocked: async () => 'absent' },
     '@/lib/redact-secret': { configErrorSummary },
   }, globals);
 }

@@ -272,8 +272,11 @@ test('only that exact conversion is accepted: another agent, another declaration
   }
 });
 
-test('the skill-collection-review retirement also applies to 9.x straight to the evaluated 2026.12.3, and to nothing else', () => {
+test('the skill-collection-review retirement also applies to 9.x straight to the evaluated 2026.12.3 and 2026.12.10, and to nothing else', () => {
   assert.equal(m.hasKnownCronRetirement({ fromVersion: '2026.9.3', toVersion: '2026.12.3' }), true);
+  assert.equal(m.hasKnownCronRetirement({ fromVersion: '2026.9.3', toVersion: '2026.12.10' }), true);
+  assert.equal(m.hasKnownCronRetirement({ fromVersion: '2026.12.3', toVersion: '2026.12.10' }), false);
+  assert.equal(m.hasKnownCronRetirement({ fromVersion: '2026.9.9', toVersion: '2026.12.11' }), false);
   assert.equal(m.hasKnownCronRetirement({ fromVersion: '2026.9.9', toVersion: '2026.10.10' }), true);
   assert.equal(m.hasKnownCronRetirement({ fromVersion: '2026.9.9', toVersion: '2026.9.9' }), false);
   assert.equal(m.hasKnownCronRetirement({ fromVersion: '2026.10.10', toVersion: '2026.12.3' }), false);

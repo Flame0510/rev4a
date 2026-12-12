@@ -98,10 +98,11 @@ export function readUpdateBaseline(json: string | null): UpdateBaseline | null {
 
 /**
  * OpenClaw 2026.10.10 retired the skill-collection-review cron jobs (OC-10). The exception applies
- * only to target releases actually evaluated for it: 2026.10.10 (OC-10) and 2026.12.3 (OC-11, the
+ * only to target releases actually evaluated for it: 2026.10.10 (OC-10), 2026.12.3 (OC-11) and
+ * 2026.12.10 (OC-12: a 2026.9.3 agent's update failed on the missing job until it was listed; the
  * jobs stay retired). A later target is added here only after its own evaluation.
  */
-const EVALUATED_RETIREMENT_TARGETS = ['2026.10.10', '2026.12.3'];
+const EVALUATED_RETIREMENT_TARGETS = ['2026.10.10', '2026.12.3', '2026.12.10'];
 export function hasKnownCronRetirement(transition: CronTransition): boolean {
   return (transition.fromVersion === '2026.9.3' || transition.fromVersion === '2026.9.9')
     && EVALUATED_RETIREMENT_TARGETS.includes(transition.toVersion);

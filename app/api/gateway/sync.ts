@@ -12,6 +12,7 @@
  * it with `openclaw config patch` itself — so it was removed.
  */
 import { execFile } from 'child_process';
+import { removeCopiedRev4aProfilesLocked } from '@/lib/agent-rev4a-profile';
 import { promisify } from 'util';
 import { withAgentConfigLock } from '@/lib/agent-config-lock';
 import { dockerExec, dockerExecWithInput, mapWithConcurrency } from '@/lib/docker-exec';
@@ -363,6 +364,13 @@ async function writeContainerJson(
 export interface Rev4aProviderConfig {
   baseUrl: string;
   apiKey: string;
+  /**
+   * 'api-key': the key above wins over a stored auth profile. OpenClaw's Doctor copies a plain
+   * provider key into auth profile `rev4a:default` (every supported release), and a stored profile
+   * is otherwise tried first, so a rotated key or a restore onto another agent would keep sending
+   * the copy. Accepted by every supported release (2026.9.3 to 2026.12.3) and by 2026.12.10.
+   */
+  auth: 'api-key';
   api: string;
   /** Compatibility identity header for older Rev4a readers; token identity takes precedence. */
   headers: Record<string, string>;
@@ -380,6 +388,7 @@ export function buildRev4aProviderConfig(version?: string | null, agentId?: stri
   return {
     baseUrl: PROVIDER_GATEWAY_BASE_URL,
     apiKey: agentId == null ? rev4aApiKey : deriveAgentProxyToken(rev4aApiKey, agentId),
+    auth: 'api-key',
     api: 'openai-completions',
     headers: agentId ? { [AGENT_HEADER]: agentId } : {},
     models: activeModels,
@@ -420,6 +429,9 @@ export async function patchRev4aProvider(container: string): Promise<void> {
   loadOfferedModels();
   const unreadable = () => new Error('models.config.json could not be read; models.providers.rev4a left unchanged');
   if (bundledCatalogueStatus() === 'unavailable') throw unreadable();
+  // No Gateway key (a subscription-only install): there is no block to write, and the derived
+  // per-agent key cannot be made. Nothing to do, and nothing worth a warning.
+  if (!readProviderKeys()['rev4a']) return;
   // The agent's own version: an older release rejects `input` values it does not know.
   const version = await containerVersion(container);
   const agentId = await containerAgentId(container);
@@ -437,6 +449,9 @@ export async function patchRev4aProvider(container: string): Promise<void> {
     } catch (e) {
       throw new Error(String((e as Error).message || e).split('\n')[0]);
     }
+    // `auth: 'api-key'` already makes the key just written win; also drop the stale copy
+    // OpenClaw's Doctor may keep in an auth profile (logged, never fatal).
+    await removeCopiedRev4aProfilesLocked(container, version);
   });
 }
 
@@ -474,8 +489,8 @@ const AGENT_BACKUP_RUNNING = 'a cold backup of this agent is running, or Docker 
 
 /**
  * An update, recreate or edit replaces the container or rewrites its config and writes the Rev4a
- * provider block itself when it ends: the sync skips that agent. A restore does not write the
- * block, and a subscription sign-in runs OpenClaw's own CLI, which rewrites openclaw.json outside
+ * provider block itself when it ends: the sync skips that agent. A restore writes the block only
+ * once the restored Gateway is ready, and a subscription sign-in runs OpenClaw's own CLI, which rewrites openclaw.json outside
  * the per-agent config lock: the sync skips those agents too and runs again once they end
  * (`syncWhenFree`). A power action or a limit change does not write openclaw.json and is not skipped.
  */
@@ -746,4 +761,7 @@ async function syncContainer(
   assertAgentAvailable(agentId, await hasColdBackup(agentId));
   await writeContainerJson(container, remotePath, snapshot);
   globalThis.__rev4aInvalidateAgentRead?.('model-config', container.name);
+  // Drop the stale copy of the key OpenClaw's Doctor may keep in an auth profile: `auth: 'api-key'`
+  // above already makes the written key win. Repairs agents that carry one; logged, never fatal.
+  if (container.running) await removeCopiedRev4aProfilesLocked(container.name, version);
 }
