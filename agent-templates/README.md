@@ -41,9 +41,13 @@ or differs from the running version. After doctor succeeds it writes the full
 images and to `.rev4a-doctor-version` for subsequent boots. Doctor and marker-write
 failures are logged and retried on the next boot. The Gateway still starts.
 The entrypoint patches a missing plugin path first, then batches any other missing
-defaults and retries them individually if the batch is refused. It includes the
-heartbeat default only if the image marker is present.
-See [Entrypoint behavior](../docs/REV4A.md#agent-templates).
+defaults. It includes the heartbeat default only if the image marker is present.
+From the next image build, the entrypoint and `rev4a-gateway-auth` share a reader
+that tries strict JSON first, then uses the JSON5 parser bundled with OpenClaw to
+read the values saved in `openclaw.json`. If the batch fails, the entrypoint reads
+the file again and retries only the defaults still missing, in order. It logs which
+defaults are already present and skips patches if the config is unreadable.
+See [Entrypoint behavior in published images](../docs/REV4A.md#agent-templates).
 
 ### Durable apt installs
 
@@ -62,6 +66,10 @@ anyone keeping a list:
   recorded. A recording failure is one `[rev4a-apt]` line on stderr and never changes
   the exit code. The image's own apt files are listed in
   `/usr/local/share/rev4a/apt-baseline`, written at build time, and are not copied.
+  From the next image build, the recorder warns and skips non-regular keys, files
+  larger than 1 MiB, and files named or resolved under `/proc`, `/sys`, `/dev`, or
+  `/run`. It replaces a backup destination symlink and skips files with symlinked
+  parents inside the backup directory.
 - `rev4a-gateway-auth` decides how the entrypoint hands the agent token to the gateway.
   The token goes in `OPENCLAW_GATEWAY_TOKEN` and the gateway starts without `--token`, so
   it is no longer in process listings (`ps`, `docker top`) on the host or in the container;
@@ -87,7 +95,16 @@ anyone keeping a list:
   `hi`) counts as installed. After a
   failed install, a package still counts as restored if dpkg shows the recorded version
   or newer. The entire run is bounded to 15 minutes.
-- The restore writes back only paths under `/etc/apt/` and `/usr/share/keyrings/` plus the key files a saved source names; any other saved path is ignored with a log line. If a previous run was cut off mid-install it first runs `dpkg --configure -a`. A recording lock older than a minute is treated as stale.
+- The restore writes back only paths under `/etc/apt/` and `/usr/share/keyrings/` plus
+  key files a saved source names, including custom locations such as
+  `/usr/local/share/keyrings/`. From the next image build it removes a saved copy of
+  a path under `/proc`, `/sys`, `/dev` or `/run` (older images could save one; it is
+  never an apt key) and logs it; it logs and skips saved files larger than 1 MiB, a
+  destination that is a symlink, and a destination whose directory resolves into those
+  paths or `/root`. Symlinked parents that lead elsewhere are followed, as the recorder
+  followed them (Debian's `/lib`, `/bin` and `/sbin` are links into `/usr`). If a previous
+  run was cut off mid-install it first runs `dpkg --configure -a`. A recording lock
+  older than a minute is treated as stale.
 - The outcome is `/root/.rev4a/packages-status.json`:
   `{"at": <ms>, "state": "running"|"ok"|"partial"|"failed"|"nothing-to-do", "restored": [...],
   "versionChanged": [...], "failed": [{"name", "error"}]}`. `restored` lists packages
