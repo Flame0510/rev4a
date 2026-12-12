@@ -369,9 +369,9 @@ version is created while the branch does not list TO yet; the TO image may alrea
 
    These lines make Rev4a offer TO. They reach `main` only through step 13.
 2. Restart the branch instance so it serves them (Rule 3 again; no update, restore or rollback may be
-   running). The TO image must be local first: a Rev4a whose first listed version is missing pulls it
-   at `rev4a serve`, and builds it when the pull fails, before the dashboard starts
-   (`ensureAgentImage`, `bin/rev4a.js`). The maintainer's `review-up.sh` rebuilds (3-5 min) and
+   running). The TO image must be local first (the build in step 3.1): `rev4a serve` downloads an
+   image only when no supported version is local (`ensureAgentImage`, `bin/rev4a.js`, since PERF-11),
+   so with FROM local a missing TO is never pulled and step 3 shows `newestLocal` = FROM. The maintainer's `review-up.sh` rebuilds (3-5 min) and
    **replaces the data copy**, which holds the update rows: restart it here, before step 5, and never
    again until step 12.
 3. `r4 GET /api/agents/image-status` shows `newestLocal` = TO. Tell the owner (Rule 4).

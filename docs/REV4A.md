@@ -13,6 +13,8 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
 ## Unreleased
 
+- After an update that adds a new OpenClaw version, the dashboard starts right away if a supported version is already downloaded. Get the new version from the banner on the Agents page (PERF-11).
+
 ## 1.45.0 — Lineage filters that fit any number of agents, and a recovery panel instead of a black screen
 
 - **BUG-85** — When a page errors, the dashboard shows the message with **Retry** and **Reload page**. After an update, an open tab that fails to load part of the old build (a page, or a piece loaded later such as the terminal) reloads once on its own; it does not when the browser is offline.
@@ -735,6 +737,15 @@ read from the process environment, not from the `.env` file.
 If the daemon never answers, `serve` starts anyway, skips the network and image
 checks, and says so in the log. The background startup provider sync also logs
 when it cannot reach the agents. Run Sync All Agents once Docker is up.
+
+At start-up, Rev4a downloads the agent image only when no supported OpenClaw
+version is downloaded yet, as on a fresh install. If the pull fails, Rev4a falls
+back to a local build when the Dockerfile builds that version. When a release
+adds a newer version, the Agents page offers the download and existing agents
+keep running on the version they have; new agents use the newest version already
+downloaded. If Docker cannot list the local images at start-up, Rev4a skips the
+download and says so in the log: the Agents page (or the setup wizard on a fresh
+install) offers it.
 
 ### Updating Rev4a itself
 

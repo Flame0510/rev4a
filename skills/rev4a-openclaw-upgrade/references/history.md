@@ -311,9 +311,10 @@ records `go`, `triage.mjs` P3 keeps every 10.x release on the full track)
   stopped ones with `docker cp`; only the `rm` of `models.json` and `auth-profiles.json` skips them
   (`app/api/gateway/sync.ts`). The price-band re-sync (FL2) follows every minute. Stopping the owner's
   agents does not protect them: the branch may serve their host only when it does not change that code.
-- **A Rev4a whose first listed version is missing pulls it at `rev4a serve`**, and builds it locally
-  when the pull fails, before the dashboard starts (`ensureAgentImage`, `bin/rev4a.js`). Build the TO
-  image before starting a branch that lists TO.
+- **A Rev4a whose first listed version is missing pulled it at `rev4a serve`**, and built it locally
+  when the pull failed, before the dashboard started (`ensureAgentImage`, `bin/rev4a.js`). Since PERF-11
+  it does so only when no supported version is local, so a branch that lists TO serves FROM as the
+  newest image until TO exists. Build the TO image before starting a branch that lists TO.
 - **Re-copying the data directory loses the update rows.** The update row, which a rollback needs
   (`runRollbackStart`, `lib/agent-update.ts`), lives in the instance's database; the backups folder is
   not part of that copy. The maintainer's `review-up.sh` takes a fresh copy at every start: never
