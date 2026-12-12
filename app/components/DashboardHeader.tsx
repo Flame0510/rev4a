@@ -10,6 +10,7 @@ import { Skeleton } from './Skeleton';
 
 interface DashboardHeaderProps {
   costs: Costs;
+  costScope?: 'all-agents';
   loading?: boolean;
   hideLogo?: boolean;
   title?: string;
@@ -22,7 +23,7 @@ const CameraIcon = () => (
   </svg>
 );
 
-export default function DashboardHeader({ costs, loading: dataLoading = false, hideLogo = false, title }: DashboardHeaderProps) {
+export default function DashboardHeader({ costs, costScope, loading: dataLoading = false, hideLogo = false, title }: DashboardHeaderProps) {
   const [clock, setClock] = useState('');
   const { loading, takeScreenshot } = useScreenshot();
   const timezone = useRev4aTimezone();
@@ -39,6 +40,19 @@ export default function DashboardHeader({ costs, loading: dataLoading = false, h
     return () => clearInterval(id);
   }, [timezone]);
 
+  const costTotals = (
+    <>
+      <div>
+        <span className="meta-label">TODAY COST</span>
+        <span className="meta-value cost">{dataLoading ? <Skeleton className="skeleton--text" style={{ width: 58 }} /> : formatUsd(costs.today)}</span>
+      </div>
+      <div>
+        <span className="meta-label">ALL TIME</span>
+        <span className="meta-value cost">{dataLoading ? <Skeleton className="skeleton--text" style={{ width: 72 }} /> : formatUsd(costs.allTime)}</span>
+      </div>
+    </>
+  );
+
   return (
     <header className="header">
       <div className="logo">
@@ -49,14 +63,12 @@ export default function DashboardHeader({ costs, loading: dataLoading = false, h
         <div suppressHydrationWarning>
           <span className="meta-value" suppressHydrationWarning>{clock}</span>
         </div>
-        <div>
-          <span className="meta-label">TODAY COST</span>
-          <span className="meta-value cost">{dataLoading ? <Skeleton className="skeleton--text" style={{ width: 58 }} /> : formatUsd(costs.today)}</span>
-        </div>
-        <div>
-          <span className="meta-label">ALL TIME</span>
-          <span className="meta-value cost">{dataLoading ? <Skeleton className="skeleton--text" style={{ width: 72 }} /> : formatUsd(costs.allTime)}</span>
-        </div>
+        {costScope === 'all-agents' ? (
+          <div className="meta-costs" role="group" aria-label="Costs for all agents">
+            {costTotals}
+            <small className="cost-scope">all agents</small>
+          </div>
+        ) : costTotals}
         <button
           type="button"
           className="agent-btn screenshot-btn-desktop"

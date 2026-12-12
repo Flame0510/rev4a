@@ -10,7 +10,11 @@ import type {
   TreeNode,
 } from '../types';
 
+export const PERIODS: Period[] = ['5m', '10m', '15m', '1h', '6h', '1d', '7d', '30d', 'all'];
+
 export const PERIOD_MS: Record<Exclude<Period, 'all'>, number> = {
+  '5m': 300_000,
+  '10m': 600_000,
   '15m': 900_000,
   '1h': 3_600_000,
   '6h': 21_600_000,
@@ -40,7 +44,7 @@ export function resolvePeriod(urlValue: string | null | undefined, storedValue: 
 
 /** The periods shorter than a day: their window moves fast enough that a clock must re-evaluate it. */
 export function isShortPeriod(period: Period): boolean {
-  return period === '15m' || period === '1h' || period === '6h';
+  return period !== 'all' && PERIOD_MS[period] < PERIOD_MS['1d'];
 }
 
 /** How a page uses the dashboard hook: which period it starts on and whether the choice is remembered. */
@@ -197,9 +201,17 @@ export function buildAgentOptions(
   for (const s of sessions) {
     if (!s.container || known.has(s.container)) continue;
     known.add(s.container);
-    out.push({ value: s.container, label: `${s.agent_name || s.container} (removed)`, running: false });
+    out.push({ value: s.container, label: `${s.agent_name || s.container} (removed)`, running: false, removed: true });
   }
   return out;
+}
+
+export function groupAgentOptions(agents: AgentOption[]) {
+  return [
+    { label: 'Running', options: agents.filter((a) => !a.removed && a.running) },
+    { label: 'Stopped', options: agents.filter((a) => !a.removed && !a.running) },
+    { label: 'Removed', options: agents.filter((a) => a.removed) },
+  ];
 }
 
 /**

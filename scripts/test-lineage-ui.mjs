@@ -87,6 +87,15 @@ test('tree: an agent filter keeps one container; a missing parent or a loop hang
   assert.ok(find(t2, 'c1|agent:main:subagent:z') && depthOf(t2, 'c1|agent:main:subagent:z') === 3);
 });
 
+test('tree: an agent node supplies its container as the filter value', () => {
+  const tree = P.buildSessionTree(sessions, agents, 'all');
+  const node = find(tree, '__agent__:c1');
+  assert.equal(node._agentNode, true);
+  assert.equal(node.container, 'c1');
+  assert.equal(P.buildSessionTree(sessions, agents, node.container).children[0].uid, node.uid);
+  assert.equal(tree._virtualRoot, true);
+});
+
 test('tree: without main the sessions hang from the container; a removed container is listed', () => {
   const t = P.buildSessionTree([row('c9', 'dashboard:abcdef123', { kind: 'dashboard', gone_at: NOW })], agents, 'all');
   assert.equal(t.children[0].uid, '__agent__:c9');
@@ -225,10 +234,23 @@ test('old links: ?agent=<display name> maps to the container, unknown falls back
   assert.equal(P.resolveAgentFilter(null, agents), 'all');
 });
 
-test('agent options: a container with sessions but no agent is listed as removed', () => {
-  const o = P.buildAgentOptions([{ container: 'c1', label: 'Atlas', running: true }], [row('c7', 'k')]);
-  assert.deepEqual(o.map((a) => a.value), ['c1', 'c7']);
-  assert.match(o[1].label, /removed/);
+test('agent options: running, stopped and removed containers have separate groups', () => {
+  const remaining = [row('c7', 'k')];
+  const known = [
+    { container: 'c1', label: 'Atlas', running: true },
+    { container: 'c2', label: 'Argus', running: false },
+  ];
+  const o = P.buildAgentOptions(known, remaining);
+  assert.deepEqual(o.map((a) => a.value), ['c1', 'c2', 'c7']);
+  assert.equal(o[2].removed, true);
+  assert.match(o[2].label, /removed/);
+  assert.deepEqual(P.groupAgentOptions(o), [
+    { label: 'Running', options: [o[0]] },
+    { label: 'Stopped', options: [o[1]] },
+    { label: 'Removed', options: [o[2]] },
+  ]);
+  assert.equal(P.resolveAgentFilter('c7', o), 'c7');
+  assert.equal(P.resolveAgentFilter('c7', P.buildAgentOptions(known, [])), 'all');
 });
 
 test('uid: parse and make round-trip; keys with colons survive', () => {
@@ -315,15 +337,17 @@ test('labels: truncation keeps the full text on the node and ends with an ellips
   assert.equal(P.nodeLabel({ ...mk('Atlas'), _agentNode: true, stopped: true }), 'Atlas (stopped)');
 });
 
-test('periods: PERIOD_MS and the cutoff of each', () => {
-  assert.deepEqual(P.PERIOD_MS, { '15m': 15 * MIN, '1h': 60 * MIN, '6h': 360 * MIN, '1d': DAY, '7d': 7 * DAY, '30d': 30 * DAY });
+test('periods: toolbar order, PERIOD_MS and the cutoff of each', () => {
+  assert.deepEqual(P.PERIODS, ['5m', '10m', '15m', '1h', '6h', '1d', '7d', '30d', 'all']);
+  assert.deepEqual(P.PERIOD_MS, { '5m': 300_000, '10m': 600_000, '15m': 15 * MIN, '1h': 60 * MIN, '6h': 360 * MIN, '1d': DAY, '7d': 7 * DAY, '30d': 30 * DAY });
   for (const [p, ms] of Object.entries(P.PERIOD_MS)) assert.equal(P.periodCutoff(p, NOW), NOW - ms);
   assert.equal(P.periodCutoff('all', NOW), 0);
 });
 
-test('periods: a session just inside / just outside 15m, 1h, 6h', () => {
+test('periods: a session just inside / just outside each short period', () => {
   const at = (age) => row('c1', 'agent:main:subagent:p' + age, { kind: 'subagent', started_at: NOW - age, updated_at: NOW - age });
-  for (const [p, ms] of [['15m', 15 * MIN], ['1h', 60 * MIN], ['6h', 360 * MIN]]) {
+  for (const p of ['5m', '10m', '15m', '1h', '6h']) {
+    const ms = P.PERIOD_MS[p];
     assert.equal(P.filterSessions([at(ms - MIN)], cfg({ period: p }), NOW).length, 1, p + ' inside');
     assert.equal(P.filterSessions([at(ms + MIN)], cfg({ period: p }), NOW).length, 0, p + ' outside');
   }
@@ -332,7 +356,7 @@ test('periods: a session just inside / just outside 15m, 1h, 6h', () => {
 });
 
 test('periods: parsing, old links, garbage, default, remembered value', () => {
-  for (const p of ['15m', '1h', '6h', '1d', '7d', '30d', 'all']) assert.equal(P.parsePeriod(p), p);
+  for (const p of P.PERIODS) assert.equal(P.parsePeriod(p), p);
   assert.equal(P.parsePeriod('3d'), '7d');
   assert.equal(P.parsePeriod('15d'), '30d');
   for (const g of ['', null, undefined, 'x', '2h', 'toString', '__proto__']) assert.equal(P.parsePeriod(g), null);
@@ -342,6 +366,9 @@ test('periods: parsing, old links, garbage, default, remembered value', () => {
   assert.equal(P.resolvePeriod(null, '6h'), '6h');
   assert.equal(P.resolvePeriod('15m', '6h'), '15m');
   assert.equal(P.resolvePeriod('3d', '6h'), '7d');
+  assert.equal(P.resolvePeriod('5m', '15d'), '5m');
+  assert.equal(P.resolvePeriod(null, '10m'), '10m');
+  assert.equal(P.resolvePeriod(null, '15d'), '30d');
   assert.equal(P.resolvePeriod('garbage', '1h'), '1h');
 });
 
@@ -368,6 +395,10 @@ test('options: the default period is left out of the URL (1d on Lineage, 7d on h
   assert.equal(P.filterToParams(cfg({ period: '7d' })).toString(), '');
   assert.equal(P.filterToParams(cfg({ period: '1d' })).toString(), 'period=1d');
   assert.equal(P.filterToParams(cfg({ period: '15m', showCron: false }), '1d').toString(), 'period=15m&cron=0');
+  assert.equal(
+    P.filterToParams(cfg({ agent: 'c2', period: '5m', showCron: false, showOnlyActive: true }), '1d').toString(),
+    'agent=c2&period=5m&active=1&cron=0',
+  );
 });
 
 test('clock: a 10-minute-old session is in 15m at T and out at T+6min with the same data', () => {
@@ -375,8 +406,7 @@ test('clock: a 10-minute-old session is in 15m at T and out at T+6min with the s
   const c = cfg({ period: '15m' });
   assert.equal(P.filterSessions(s, c, NOW).length, 1);
   assert.equal(P.filterSessions(s, c, NOW + 6 * MIN).length, 0);
-  assert.ok(P.isShortPeriod('15m') && P.isShortPeriod('1h') && P.isShortPeriod('6h'));
-  assert.ok(!P.isShortPeriod('1d') && !P.isShortPeriod('all'));
+  assert.deepEqual(P.PERIODS.filter(P.isShortPeriod), ['5m', '10m', '15m', '1h', '6h']);
 });
 
 if (failed) { console.log(`\n${failed} failed`); process.exit(1); }
