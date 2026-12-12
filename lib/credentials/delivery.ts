@@ -60,7 +60,7 @@ export interface SyncResult {
   error?: string;
   /** Automatic delivery was skipped or its failed result had no assignment left to update. */
   skipped?: boolean;
-  /** A successful switch can carry a delivery note or a warning about leftover files. */
+  /** A successful switch can carry a delivery note or a warning. */
   warning?: string;
   /** Switch-off only: another credential of the same provider is delivered on the agent, so nothing was removed. */
   keptOther?: boolean;
@@ -76,254 +76,6 @@ async function listAgentContainers(): Promise<string[]> {
   } catch {
     return [];
   }
-}
-
-// ── Exec helpers ───────────────────────────────────────────────────────────
-
-/**
- * Run a shell snippet inside a container.
- *
- * Goes through the injected exec, which spawns docker with an argv array and no
- * host shell in between, so `script` reaches `sh -c` inside the container
- * verbatim. That matters: were the command assembled as one string for a host
- * shell, a `$(...)` or a backtick anywhere in it — including inside a secret
- * interpolated into it — would execute on the host, as the user running the
- * dashboard, before docker was ever invoked.
- *
- * Secrets must still never be interpolated into `script`. Pass them via `env` and
- * reference them as "$KEY": parameter expansion does not re-parse the value for
- * command substitution. Only the name reaches argv, as `docker exec -e KEY`;
- * docker forwards the value from its own environment, so it appears neither in
- * the host process table nor in any rejection built from that argv.
- */
-async function containerExec(
-  exec: NativeExec,
-  script: string,
-  timeoutMs = 30000,
-  env?: Record<string, string>,
-): Promise<void> {
-  await exec.run(['sh', '-c', script], env, { timeoutMs });
-}
-
-/** Printed after the file, so its absence proves the read was cut short. */
-const READ_COMPLETE = '\x04';
-
-/**
- * Read a file from a container.
- *
- * Returns '' when the file is genuinely absent or empty, and null when the read
- * did not complete. Callers that write the file back MUST treat null as "do not
- * write": to the rewrite path an unfinished read is indistinguishable from an
- * empty file, and the branch that finds no block to edit would rewrite the whole file.
- *
- * A try/catch alone does not separate the two, which is the trap this function
- * was already caught in. `docker exec` exits 0 on the SIGTERM a timeout sends,
- * so a read killed halfway *resolves* with whatever it had printed — no
- * rejection to catch. `detect.ts` relies on that same behaviour deliberately for
- * its probe sentinel; here it has to be defended against, and by the same means:
- * a terminator written last. Present, the content is whole; absent, the process
- * died before the end and nothing may be concluded from what arrived.
- *
- * `;` rather than `|| true`: when the file really is missing `cat` fails, the
- * terminator is still printed, and the caller correctly gets '' — an agent from the
- * `custom` template starts without a TOOLS.md until OpenClaw writes one.
- */
-async function containerRead(exec: NativeExec, path: string): Promise<string | null> {
-  try {
-    const raw = await exec.run(['sh', '-c', `cat ${path} 2>/dev/null; printf '\\4'`], undefined, {
-      timeoutMs: 5000,
-      maxBuffer: 512 * 1024,
-    });
-    if (!raw.endsWith(READ_COMPLETE)) return null;
-    return raw.slice(0, -READ_COMPLETE.length);
-  } catch {
-    return null;
-  }
-}
-
-function b64(s: string): string {
-  return Buffer.from(s, 'utf-8').toString('base64');
-}
-
-
-// ── TOOLS.md integration block: removal only ─────────────────────────────
-// Rev4a no longer writes this block; earlier releases did, and a successful switch-on
-// removes the row they left for the provider (cleanLegacy below).
-
-const MARKER_START = '<!-- REV4A:INTEGRATIONS:START -->';
-const MARKER_END = '<!-- REV4A:INTEGRATIONS:END -->';
-const TOOLS_MD_PATH = '/root/.openclaw/workspace/TOOLS.md';
-
-interface IntegrationEntry {
-  tool: string;
-  status: string;
-  note: string;
-}
-
-const PROVIDER_ENTRIES: Record<string, IntegrationEntry> = {
-  'github-pat': {
-    tool: 'gh',
-    status: '✓ ready',
-    note: 'GitHub CLI — `gh api`, `gh repo clone`, `gh pr create`, `gh issue list`',
-  },
-  vercel: {
-    tool: 'vercel',
-    status: '✓ ready',
-    note: 'Vercel CLI — `vercel list`, `vercel deploy`, `vercel env pull`',
-  },
-  supabase: {
-    tool: 'supabase',
-    status: '✓ ready',
-    note: 'Supabase CLI — `supabase login`, `supabase db push/pull`, `supabase functions deploy`, `supabase projects list`',
-  },
-  trello: {
-    tool: 'trello',
-    status: '✓ ready',
-    note: 'Trello REST API — boards, lists, cards. See Authentication below',
-  },
-  notion: {
-    tool: 'notion',
-    status: '✓ ready',
-    note: 'Notion REST API — pages, databases, blocks. See Authentication below',
-  },
-};
-
-/**
- * How to authenticate, for the providers with no CLI to do it for them.
- *
- * These are kept out of the table on purpose. A table cell is one line, and
- * these instructions have several steps — open a file, read named fields,
- * assemble a request. The field-name mismatch is the reason they exist at all:
- * the file Rev4a writes calls it `apiKey`, and Trello's API expects `key`.
- *
- * Only the entries for providers actually synced to a container are emitted, so
- * an agent with only CLI-backed credentials carries none of this.
- */
-const AUTH_NOTES: Record<string, string> = {
-  trello: [
-    '**Trello** — read `~/.config/trello/config.json`: it holds `apiKey` and `token`.',
-    'Pass them as query parameters, where `apiKey` becomes `key`:',
-    '`https://api.trello.com/1/members/me?key=<apiKey>&token=<token>`',
-  ].join('\n'),
-  notion: [
-    '**Notion** — read `~/.config/notion/config.json`: it holds `token`.',
-    'Send `Authorization: Bearer <token>` and `Notion-Version: 2026-03-11` on every request.',
-  ].join('\n'),
-};
-
-function entryRow(entry: IntegrationEntry): string {
-  return `| \`${entry.tool}\` | ${entry.status} | ${entry.note} |`;
-}
-
-function buildBlock(integrations: IntegrationEntry[]): string {
-  const ts = new Date().toISOString().slice(0, 16).replace('T', ' ') + ' UTC';
-
-  const rows = integrations.map((e) => entryRow(e)).join('\n');
-  // Emitted only for the providers present that need it; absent entirely when
-  // every synced credential is CLI-backed.
-  const notes = integrations.map((e) => AUTH_NOTES[e.tool]).filter(Boolean);
-  const auth = notes.length ? `\n\n### Authentication\n\n${notes.join('\n\n')}` : '';
-  return `${MARKER_START}
-## Active Integrations
-
-> Managed by Rev4a — do not edit this section manually. Last synced: ${ts}
-
-| Tool | Status | Notes |
-|---|---|---|
-${rows}${auth}
-
-${MARKER_END}`;
-}
-
-/**
- * Helper: extract rows as pure string lines from the block content (between markers).
- */
-function extractRows(existing: string, si: number, ei: number): string[] {
-  const between = existing.slice(si + MARKER_START.length, ei);
-  const content = between.trim();
-  return content.split('\n').filter((l) => l.trim().startsWith('|'));
-}
-
-/**
- * Helper: convert raw row strings back to IntegrationEntry for buildBlock.
- */
-function rowsToEntries(rows: string[]): IntegrationEntry[] {
-  return rows
-    .map((r) => {
-      const parts = r.split('|').map((s) => s.trim());
-      const toolPart = parts[1] ?? '';
-      const toolName = toolPart.replace(/^`|`$/g, '');
-      return Object.values(PROVIDER_ENTRIES).find((e) => e.tool === toolName);
-    })
-    .filter(Boolean) as IntegrationEntry[];
-}
-
-/**
- * Write through a temporary file, then rename over the target.
- *
- * `> file` truncates before the first byte arrives, so an exec killed mid-write
- * leaves nothing behind — verified: a redirect interrupted after 1s left a 31
- * byte file at 0, while this form left it untouched. TOOLS.md carries the
- * agent's own instructions and is not regenerable, so the window matters here
- * even though it is small. `mv` on the same filesystem is atomic: the target is
- * either the old content or the new one, never a prefix of either.
- *
- * `lib/channelManager.ts` writes `openclaw.json` the same way.
- */
-function writeAtomically(content: string, path: string): string {
-  const tmp = `${path}.rev4a.tmp`;
-  return `echo ${JSON.stringify(b64(content))} | base64 -d > ${tmp} && mv ${tmp} ${path}`;
-}
-
-/**
- * Remove a single provider's row from the TOOLS.md integration block inside an agent
- * container (docker exec only). Throws when TOOLS.md cannot be read, so a removal that did
- * not happen is never reported as done.
- */
-async function removeProviderRow(exec: NativeExec, providerId: string): Promise<void> {
-  const entry = PROVIDER_ENTRIES[providerId];
-  if (!entry) return;
-
-  const existing = await containerRead(exec, TOOLS_MD_PATH);
-  // A failed read must not lead to a write (an unreadable file is not an empty one).
-  if (existing === null) throw new Error('TOOLS.md could not be read');
-  const si = existing.indexOf(MARKER_START);
-  const ei = existing.indexOf(MARKER_END);
-  if (si === -1 || ei === -1 || ei <= si) return; // No block to edit
-
-  const rows = extractRows(existing, si, ei).filter((r) => !r.includes(`\`${entry.tool}\``));
-  const entries = rowsToEntries(rows);
-  const newBlock = entries.length ? buildBlock(entries) : '';
-  const patched = existing.slice(0, si) + newBlock + existing.slice(ei + MARKER_END.length);
-  await containerExec(exec, writeAtomically(patched, TOOLS_MD_PATH));
-}
-
-// ── Old-way artefacts (written by earlier releases) ──────────────────────
-
-/**
- * Remove the files an earlier release wrote for one provider in one container, and its
- * TOOLS.md row. Never throws: returns what failed, as short messages, so the caller can say
- * the removal was only partial instead of reporting success.
- */
-async function cleanLegacy(exec: NativeExec, providerId: string): Promise<string[]> {
-  const warnings: string[] = [];
-
-  const script: Record<string, string> = {
-    'github-pat': 'rm -rf /root/.config/gh /root/.local/share/gh 2>/dev/null; exit 0',
-    // No `vercel` entry: the CLI's own files ARE the native delivery now
-    // (managed.ts). The removal happens in vercelDisable, only on switch-off —
-    // removing them here would delete the files an enable just wrote.
-    supabase: 'rm -f /root/.supabase/access-token 2>/dev/null; exit 0',
-    trello: 'rm -rf /root/.config/trello',
-    notion: 'rm -rf /root/.config/notion',
-  };
-  if (script[providerId]) {
-    try { await containerExec(exec, script[providerId], 10000); }
-    catch { warnings.push('the old CLI files could not be removed'); }
-  }
-  try { await removeProviderRow(exec, providerId); }
-  catch { warnings.push('the TOOLS.md row could not be removed'); }
-  return warnings;
 }
 
 // ── Native delivery: OpenClaw secret store + skill config ──────────────────
@@ -660,9 +412,8 @@ export function detectCloudflareForAgent(name: string, signal?: AbortSignal) {
 
 /**
  * Switch a credential on for one agent: the provider's delivery (the secret store and skill
- * config, the GitHub identity, or the Vercel CLI files). Only once that worked are the files
- * and the TOOLS.md row an earlier release wrote for this provider removed, so an agent whose
- * delivery fails keeps what it had. Never throws.
+ * config, the GitHub identity, or the Vercel CLI files). It never touches the CLI logins the
+ * agent or the user made (`~/.config/gh`, `~/.supabase/access-token`, …). Never throws.
  */
 export async function enableAssignment(
   profileId: string,
@@ -744,8 +495,6 @@ async function deliverEnabledAssignment(
     try { markSynced(profileId, 'error'); } catch { /* keep the delivery result */ }
     return { container: name, status: 'error', error };
   }
-  // Migration: only this provider, only this agent. Idempotent.
-  const warnings = await cleanLegacy(exec, providerId);
   try {
     // Update-only callers never resurrect a deleted row; siblings are superseded before the
     // target is marked healthy, so a failed sibling write leaves the target eligible again.
@@ -756,11 +505,8 @@ async function deliverEnabledAssignment(
   } catch (e) {
     console.warn(`[credentials] delivered to ${name} but could not record it:`, (e as Error).message);
   }
-  const warning = warnings.length
-    ? `${note ? `${note}. Also: ` : 'Switched on, but '}${warnings.join(' and ')}`
-    : note;
-  return warning
-    ? { container: name, status: 'ok', warning }
+  return note
+    ? { container: name, status: 'ok', warning: note }
     : { container: name, status: 'ok' };
 }
 
@@ -837,8 +583,6 @@ export async function disableAssignment(
         errors = [redact((e as Error).message, secretValues(profileId))];
       }
     }
-    const warnings = await cleanLegacy(exec, profile.providerId);
-
     const removalState = removalRecordState(existing, opts.held === true, errors);
     if (removalState) {
       try {
@@ -847,9 +591,7 @@ export async function disableAssignment(
     }
     if (errors.length) return { container: name, status: 'error', error: `Removal failed: ${errors.join('; ')}` };
     try { markDesynced(profileId); } catch { /* keep the result */ }
-    return warnings.length
-      ? { container: name, status: 'ok', warning: `Switched off, but ${warnings.join(' and ')}` }
-      : { container: name, status: 'ok' };
+    return { container: name, status: 'ok' };
   });
 }
 
@@ -859,7 +601,6 @@ async function retryPendingRemoval(name: string, profileId: string, providerId: 
   if (!findDeliveredSibling(name, profileId, providerId)) {
     const exec = execFor(name);
     errors = await applyDisable(exec, providerId, secretValues(profileId));
-    if (!errors.length) await cleanLegacy(exec, providerId);
   }
   recordAssignment(profileId, name, errors.length
     ? { enabled: false, pendingRemoval: true, ok: false, error: `Removal failed: ${errors.join('; ')}` }

@@ -165,7 +165,6 @@ function reset({ lands = true, failReload = false, slow = false } = {}) {
       }
       if (argv[0] === 'cat') return state.config;
       if (argv.includes('reload') && failReload) throw new Error('docker exec timed out');
-      if (argv[0] === 'sh' && argv[2].startsWith('cat ')) return '\x04';
       return '';
     },
   };
@@ -184,10 +183,26 @@ const assignment = (profileId, fields = {}) => ({
 const ambiguousMismatch = '[rev4a] Credentials not re-applied on agent-test: another credential of the same service is switched on; choose in Credentials';
 const refusedMismatch = '[rev4a] Credentials not repaired on agent-test: agent is busy, unavailable, or ownership could not be verified';
 const repairedMismatch = '[rev4a] Credentials repaired after a token mismatch: agent-test';
-const legacySupabaseCleanup = (call) => call.argv[0] === 'sh' && call.argv[2].startsWith('rm -f /root/.supabase/access-token ');
 const supabaseRemoval = (call) => call.argv.includes('rm') && call.argv.includes('SUPABASE_ACCESS_TOKEN');
 const deliveredAssignment = (id) => assignment(id, { syncedAt: 1, lastError: null });
 const replacementWarning = '“New Supabase credential” is recorded as delivered to this agent, so nothing was removed; only Rev4a’s setting was cleared';
+
+function assertAgentFilesUntouched(calls) {
+  const paths = [
+    '/root/.config/gh',
+    '/root/.local/share/gh',
+    '/root/.supabase/access-token',
+    '/root/.config/trello',
+    '/root/.config/notion',
+    '/root/.openclaw/workspace/TOOLS.md',
+  ];
+  assert.ok(calls.length > 0, 'expected native delivery or removal commands');
+  for (const { argv } of calls) {
+    for (const path of paths) {
+      assert.ok(!argv.some((arg) => arg.includes(path)), `unexpected exec touching ${path}`);
+    }
+  }
+}
 
 function switchOffRows(rows) {
   reset();
@@ -815,17 +830,13 @@ try {
     assert.equal(state.calls.length, 0);
     assert.deepEqual(state.assignment, before);
   });
-  await test('a successful lifecycle removal cleans legacy files even when cleanup warns', async () => {
+  await test('a successful lifecycle removal clears the assignment without touching agent login files', async () => {
     reset();
     state.providers = { profile: 'supabase' };
     state.assignment = assignment('profile', { enabled: false, pendingRemoval: true });
-    const ordinary = state.onExec;
-    state.onExec = (call) => {
-      if (legacySupabaseCleanup(call)) throw new Error('fixture cleanup failure');
-      return ordinary(call);
-    };
     await d.reapplyAssignments('agent-test');
-    assert.ok(state.calls.some(legacySupabaseCleanup));
+    assert.ok(state.calls.some(supabaseRemoval));
+    assertAgentFilesUntouched(state.calls);
     assert.equal(state.assignment.pendingRemoval, false);
     assert.equal(state.assignment.lastError, null);
   });
@@ -853,9 +864,8 @@ try {
       assert.equal(rows.get('remove').pendingRemoval, false);
       assert.equal(state.rows.get('taken-over').get('replaced').pendingRemoval, false);
       assert.equal(state.rows.get('stopped').get('stopped').pendingRemoval, true);
-      assert.deepEqual(state.calls.filter(legacySupabaseCleanup).map((c) => c.container), ['agent-test', 'agent-test'],
-        'the removal and switch-on both clean legacy files');
-      assert.ok(!state.calls.some((c) => c.container === 'taken-over'), 'a taken-over removal runs no cleanup or other exec');
+      assertAgentFilesUntouched(state.calls);
+      assert.ok(!state.calls.some((c) => c.container === 'taken-over'), 'a taken-over removal runs no exec');
       assert.ok(state.calls.some((c) => c.container === 'agent-test' && c.argv.includes('set')));
       const writes = state.calls.filter((c) => c.argv.includes('rm') || c.argv.includes('set'));
       assert.deepEqual(writes.map((c) => [c.container, c.argv[6]]), [['agent-test', 'rm'], ['agent-test', 'set']]);
@@ -1092,31 +1102,24 @@ try {
     assert.equal(state.calls.length, 1);
     assert.equal(state.assignment, null);
   });
-  await test('incomplete legacy reads never write; complete blocks preserve unrelated content', async () => {
-    const block = 'prefix\n<!-- REV4A:INTEGRATIONS:START -->\n| \x60gh\x60 | ready | old |\n<!-- REV4A:INTEGRATIONS:END -->\nsuffix';
-    for (const content of ['partial', 'x'.repeat(524288), block + '\x04']) {
+  for (const providerId of ['github-pat', 'supabase']) {
+    await test(`${providerId} switch-on and switch-off leave agent login files and TOOLS.md alone`, async () => {
       reset();
-      const ordinary = state.onExec;
-      state.onExec = (call) => {
-        if (call.argv[0] === 'sh' && call.argv[2].startsWith('cat ')) {
-          assert.equal(call.opts.maxBuffer, 524288);
-          return content;
-        }
-        return ordinary(call);
-      };
-      const result = await d.enableAssignment('profile', 'agent-test');
-      assert.equal(result.status, 'ok');
-      const writes = state.calls.filter((c) => c.argv[0] === 'sh' && c.argv[2].includes('base64 -d'));
-      if (!content.endsWith('\x04')) {
-        assert.equal(writes.length, 0);
-        assert.match(result.warning, /TOOLS.md row/);
-      } else {
-        assert.equal(writes.length, 1);
-        const encoded = JSON.parse(writes[0].argv[2].match(/^echo ("[^"]+")/)[1]);
-        assert.equal(Buffer.from(encoded, 'base64').toString(), 'prefix\n\nsuffix');
+      state.providers = { profile: providerId };
+      if (providerId === 'supabase') {
+        state.secrets = { profile: { accessToken: 'fixture-credential' } }; // secret-ok: fixture
       }
-    }
-  });
+      const success = { container: 'agent-test', status: 'ok' };
+      assert.deepEqual(await d.enableAssignment('profile', 'agent-test'), success);
+      assert.equal(state.assignment.enabled, true);
+      assertAgentFilesUntouched(state.calls);
+
+      state.calls.length = 0;
+      assert.deepEqual(await d.disableAssignment('profile', 'agent-test'), success);
+      assert.equal(state.assignment.enabled, false);
+      assertAgentFilesUntouched(state.calls);
+    });
+  }
 } finally {
   globalThis.performance = realPerformance;
   delete globalThis.__credentialDeliveryTest;

@@ -45,11 +45,7 @@ export interface ProbeDigests {
   /** True when that profile's own hosts.yml exists. A profile id with no hosts.yml cannot authenticate. */
   ghIdentityFound: boolean;
   ghIdentity: { hash: string; login: string };
-  ghLegacy: { hash: string; login: string };
   vercel: string;
-  supabaseLegacy: string;
-  trelloLegacy: string;
-  notionLegacy: string;
   /** Managed mongosh version from its package.json. Empty if no managed version could be read. */
   mongoshVersion: string;
   /** The launcher at /root/.local/bin/mongosh was installed outside Rev4a. */
@@ -62,8 +58,8 @@ export interface ProbeDigests {
 
 const EMPTY_DIGESTS: ProbeDigests = {
   store: [], githubProfileId: '', ghIdentityFound: false,
-  ghIdentity: { hash: '', login: '' }, ghLegacy: { hash: '', login: '' },
-  vercel: '', supabaseLegacy: '', trelloLegacy: '', notionLegacy: '', mongoshVersion: '', mongoshForeign: false,
+  ghIdentity: { hash: '', login: '' },
+  vercel: '', mongoshVersion: '', mongoshForeign: false,
   storeOk: false, digestOk: false,
 };
 
@@ -129,7 +125,7 @@ export interface ContainerProbe {
 /**
  * Runs inside the agent (node is in the image) and prints one tab-separated line per finding,
  * hashes only: `store<TAB>NAME<TAB>kind<TAB>hash`, `gh-profile<TAB>id`, `gh-identity<TAB>hash<TAB>login`,
- * `gh-legacy`, `vercel`, `supabase-legacy`, `trello-legacy`, `notion-legacy`, `mongosh<TAB>version` or `mongosh-foreign<TAB>1`, plus two completion
+ * `vercel`, `mongosh<TAB>version` or `mongosh-foreign<TAB>1`, plus two completion
  * markers: `store-ok` after the secret store was read (including an older database without the
  * table; a locked or corrupt database or a missing node:sqlite prints none) and `digest-ok` as the
  * last line (the script ran to its end). The hash is exactly
@@ -156,11 +152,7 @@ export const DIGEST_SCRIPT = [
   'try{const t=d.prepare("SELECT name FROM sqlite_master WHERE type=? AND name=?").get("table","secret_store_entries");if(t)for(const r of d.prepare("SELECT name,value,kind FROM secret_store_entries WHERE deleted_at_ms IS NULL").all())o("store",r.name,r.kind,h(r.value));o("store-ok")}finally{d.close()}}}catch(e){}',
   'try{const g=js("/root/.openclaw/openclaw.json");const p=g&&g.agents&&g.agents.entries&&g.agents.entries.main&&g.agents.entries.main.tools&&g.agents.entries.main.tools.github&&g.agents.entries.main.tools.github.profileId;const pid=typeof p==="string"&&/^[A-Za-z0-9_-]{1,80}$/.test(p)?p:"";if(pid){o("gh-profile",pid);',
   'const b="/root/.openclaw/credentials/github/agents/";for(const x of fs.readdirSync(b)){const t=rd(b+x+"/"+pid+"/hosts.yml");if(t){const [k,u]=yml(t);o("gh-identity",k,u);break}}}}catch(e){}',
-  'try{const [k,u]=yml(rd("/root/.config/gh/hosts.yml"));if(k)o("gh-legacy",k,u)}catch(e){}',
   'o("vercel",h(js("/root/.local/share/com.vercel.cli/auth.json").token));',
-  'o("supabase-legacy",h(rd("/root/.supabase/access-token").split("\\n")[0]));',
-  'o("trello-legacy",h(js("/root/.config/trello/config.json").token));',
-  'o("notion-legacy",h(js("/root/.config/notion/config.json").token));',
   MONGOSH_PROBE_SCRIPT,
   'const mongosh=probeMongosh(fs);',
   'if(mongosh.kind==="foreign")o("mongosh-foreign",1);',
@@ -183,7 +175,7 @@ export const PROBE_SCRIPT = [
   'k file:vercelConfig;  cat /root/.local/share/com.vercel.cli/config.json 2>/dev/null || true; e',
   'k file:supabaseConfig; cat /data/supabase/config.toml 2>/dev/null || true; e',
   // Every token hash, computed inside the container (see DIGEST_SCRIPT): the secret store, the
-  // managed GitHub identity, the Vercel files and the files earlier releases wrote.
+  // managed GitHub identity and the Vercel files.
   `k digests;           node -e '${DIGEST_SCRIPT}' 2>/dev/null || true; e`,
   'k agent:name;        printenv AGENT_NAME || true; e',
   'k tools:markers;     grep -c "REV4A:INTEGRATIONS:START" /root/.openclaw/workspace/TOOLS.md 2>/dev/null || true; e',
@@ -252,7 +244,7 @@ const hashOrEmpty = (v: string | undefined): string => (v && HASH_RE.test(v) ? v
 /** Parse {@link DIGEST_SCRIPT}'s output. Anything that is not a 12-hex hash counts as no token. */
 export function parseDigests(raw: string): ProbeDigests {
   const d: ProbeDigests = {
-    ...EMPTY_DIGESTS, store: [], ghIdentity: { hash: '', login: '' }, ghLegacy: { hash: '', login: '' },
+    ...EMPTY_DIGESTS, store: [], ghIdentity: { hash: '', login: '' },
   };
   const login = (v: string | undefined) => (v && /^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/.test(v) ? v : '');
   for (const line of raw.replace(/\r/g, '').split('\n')) {
@@ -263,11 +255,7 @@ export function parseDigests(raw: string): ProbeDigests {
       case 'store-ok': d.storeOk = true; break;
       case 'digest-ok': d.digestOk = true; break;
       case 'gh-identity': d.ghIdentityFound = true; d.ghIdentity = { hash: hashOrEmpty(a), login: login(b) }; break;
-      case 'gh-legacy': d.ghLegacy = { hash: hashOrEmpty(a), login: login(b) }; break;
       case 'vercel': d.vercel = hashOrEmpty(a); break;
-      case 'supabase-legacy': d.supabaseLegacy = hashOrEmpty(a); break;
-      case 'trello-legacy': d.trelloLegacy = hashOrEmpty(a); break;
-      case 'notion-legacy': d.notionLegacy = hashOrEmpty(a); break;
       case 'mongosh': d.mongoshVersion = /^\d+\.\d+\.\d+[\w.+-]{0,30}$/.test(a ?? '') ? a : ''; break;
       case 'mongosh-foreign': d.mongoshForeign = a === '1'; break;
     }
@@ -381,8 +369,8 @@ export function supabaseProjectRef(probe: ContainerProbe): string {
 
 // ── What each container really holds, by every delivery method ─────────────
 
-/** How a credential reached the agent. `store` and `github-identity`/`vercel-files` are current; `legacy-files` is an older release's. */
-export type DetectMethod = 'store' | 'github-identity' | 'vercel-files' | 'legacy-files' | 'oauth-mcp';
+/** How a credential reached the agent. */
+export type DetectMethod = 'store' | 'github-identity' | 'vercel-files' | 'oauth-mcp';
 
 /** The secret-store entry whose value identifies each provider's credential (same field as {@link TOKEN_FIELD}). */
 const STORE_ENTRY: Record<string, string> = {
@@ -406,23 +394,17 @@ export function detectHoldings(probe: ContainerProbe): Holding[] {
   const dg = probe.digests;
   const out: Holding[] = [];
 
-  // GitHub: the managed identity first, then the old hosts.yml. A profile id with no hosts.yml of its
-  // own cannot authenticate: it is not a credential, and it hides the old file it replaced.
-  if (dg.githubProfileId) {
-    if (dg.ghIdentityFound) out.push({ providerId: 'github-pat', method: 'github-identity', tokenHash: dg.ghIdentity.hash, ...(dg.ghIdentity.login ? { login: dg.ghIdentity.login } : {}) });
-  } else if (dg.ghLegacy.hash) {
-    out.push({ providerId: 'github-pat', method: 'legacy-files', tokenHash: dg.ghLegacy.hash, ...(dg.ghLegacy.login ? { login: dg.ghLegacy.login } : {}) });
+  // A managed GitHub profile needs its own hosts.yml to authenticate.
+  if (dg.githubProfileId && dg.ghIdentityFound) {
+    out.push({ providerId: 'github-pat', method: 'github-identity', tokenHash: dg.ghIdentity.hash, ...(dg.ghIdentity.login ? { login: dg.ghIdentity.login } : {}) });
   }
 
   // Vercel: the CLI's own files are the current delivery.
   if (dg.vercel) out.push({ providerId: 'vercel', method: 'vercel-files', tokenHash: dg.vercel });
 
-  // Supabase, Trello, Notion: the secret store, else the files an older release wrote.
-  const legacy: Record<string, string> = { supabase: dg.supabaseLegacy, trello: dg.trelloLegacy, notion: dg.notionLegacy };
   for (const providerId of Object.keys(STORE_ENTRY)) {
     const entry = dg.store.find((e) => e.name === STORE_ENTRY[providerId] && e.kind === 'env' && e.hash);
     if (entry) out.push({ providerId, method: 'store', tokenHash: entry.hash });
-    else if (legacy[providerId]) out.push({ providerId, method: 'legacy-files', tokenHash: legacy[providerId] });
   }
   return out;
 }

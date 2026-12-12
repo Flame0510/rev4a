@@ -37,7 +37,7 @@ export async function POST(request: Request,
 /**
  * DELETE /api/credentials/[id]/sync
  * De-sync a credential from a single container (switches its assignment off and removes
- * anything an earlier release wrote; other containers are untouched).
+ * what Rev4a delivered there; other containers are untouched).
  * Body: { container: "prometheus" }
  */
 export async function DELETE(request: Request,

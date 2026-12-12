@@ -3658,8 +3658,7 @@ agent the credential is switched on for is delivered again (same path as `PUT
 .../assignments`): a success sets `last_synced_at` and the profile status again and writes a
 `sync` audit entry; a failure sets the status to `error` and is kept as the assignment's
 `lastError`. Agents where it failed are listed in `redeliveryFailed` (200 either way).
-Agents the credential is not switched on for, and anything an earlier release delivered,
-keep the previous value until switched on.
+Agents the credential is not switched on for keep the previous value until switched on.
 
 For Cloudflare, send `{ label }`. To change granted permissions, reconnect the profile.
 
@@ -3691,7 +3690,7 @@ Delivery and removal errors omit CLI stderr from both the per-agent result and
 `gateway token mismatch`, a timeout the CLI reports itself with `command timed out`, and any
 other output with `command output hidden`.
 
-Stored-token providers need OpenClaw 2026.9.0 or newer to switch on (Trello and MongoDB need 2026.9.9: Trello's image ships the `jq` its skill requires, MongoDB is the only release it was verified on); an older agent returns a per-agent version refusal without creating an enabled assignment or changing a prior assignment. A success updates `last_synced_at` and the profile status and writes a `sync` audit entry. A failed delivery sets the error status without changing `last_synced_at`, which records the last successful delivery. A result may carry `warning` when the switch worked but something an earlier release wrote (old CLI files, the TOOLS.md row) could not be removed.
+Stored-token providers need OpenClaw 2026.9.0 or newer to switch on (Trello and MongoDB need 2026.9.9: Trello's image ships the `jq` its skill requires, MongoDB is the only release it was verified on); an older agent returns a per-agent version refusal without creating an enabled assignment or changing a prior assignment. A success updates `last_synced_at` and the profile status and writes a `sync` audit entry. A failed delivery sets the error status without changing `last_synced_at`, which records the last successful delivery. A successful result can carry a delivery note in `warning`, such as when MongoDB uses a user-installed `mongosh`.
 
 **Slow OpenClaw reloads.** Credential config patches and secrets reloads each request a
 150-second deadline (`OPENCLAW_RELOAD_TIMEOUT_MS`), on enable, disable, MongoDB rollback
@@ -3747,9 +3746,7 @@ failed for a reason other than the token mismatch, or the provider of an enabled
 read, the removal is not retried and Rev4a logs `[rev4a] Credential removal not retried on <agent>:
 another credential of the same service is switched on; finish it in Credentials`. A sibling that
 failed on the same token mismatch does not block it: it is the switch-on this pass handles next.
-Otherwise, a successful removal also attempts to clean legacy files and the old
-TOOLS.md row. Cleanup warnings do not fail the removal. The lifecycle re-apply uses the same
-removal and cleanup steps.
+The lifecycle re-apply uses the same native removal steps.
 
 A mismatched switch-on uses the same delivery and recording steps as the Switch and runs only
 if it uses `env` mode and is the sole enabled assignment of its provider on that agent. Rev4a
@@ -3775,7 +3772,7 @@ Two providers are delivered without a secret-store environment entry, because th
 
 Before removing anything on an ordinary switch-off, Rev4a re-reads assignments under the agent lock. If the row being switched off is not itself switched on and either delivered or seen on the agent (`held`), and another credential of the same provider is enabled with a non-null `syncedAt` on that agent, Rev4a ignores `held` and runs no removal in the container. It records an existing row as switched off, clearing `pendingRemoval` and `lastError` (a failed write is a per-agent error). A missing row stays absent. The result is `ok` with `keptOther: true` and a warning that names the delivered credential and says only Rev4a's setting was cleared; the page then keeps that credential shown on the agent. A row that is itself enabled is removed when it is recorded as delivered or the page sent `held` (a switch-on that timed out after landing), even when a sibling also claims delivery: its token may be the one on the agent. A replaced row is never enabled, so a stale page's `held` cannot remove the credential that replaced it. If the label is unavailable, the warning says “another credential of this service”. This path skips the `desync` audit entry.
 
-When native removal runs, Rev4a tries every supported step (each `rm`, the skill entry, the reload) even when one fails. Any failure leaves a row in `pendingRemoval` with `lastError`, including a failed `held: true` removal with no previous row. The removal is retried when Rev4a re-applies the agent's config, and the credential cannot be deleted meanwhile. A successful removal writes a `desync` audit entry. When the last TOOLS.md integration row is removed, its entire marker block is removed.
+When native removal runs, Rev4a tries every supported step (each `rm`, the skill entry, the reload) even when one fails. Any failure leaves a row in `pendingRemoval` with `lastError`, including a failed `held: true` removal with no previous row. The removal is retried when Rev4a re-applies the agent's config, and the credential cannot be deleted meanwhile. A successful removal writes a `desync` audit entry.
 
 For `cloudflare`, Enable requires a connected profile and has no additional OpenClaw version floor. It refuses another enabled Cloudflare assignment or a foreign server named `cloudflare`. It can replace a Rev4a entry whose profile has no enabled assignment, including one with pending removal. The assignment writes the current Rev4a proxy URL and its own bearer to OpenClaw. A stale delivery returns `skipped: true` if switch-off supersedes it. Cloudflare switch-off bypasses the stopped or busy **409** preflight. It removes the assignment digest and cuts open streams before waiting for the agent config queue. It leaves foreign servers in place with `keptOther: true` and a warning. Failed cleanup is reported in the HTTP **200** per-agent results and stays pending for lifecycle reapply or manual retry. Reapply also removes restored Rev4a entries that have no enabled assignment.
 
@@ -3845,9 +3842,10 @@ Switch the credential off on a single container.
 
 **Response:** `{ ok: true }`, or 502 `{ error }` when the entries could not be removed.
 
-Removes the secret store entries and the skill entry, anything an earlier release wrote
-(CLI auth files, TOOLS.md row), and — for the two special providers — the managed GitHub
-override (`tools.github.configure`, `mode: inherit`) or the Vercel `auth.json`/`config.json`.
+Removes the provider's secret store entries and skill entry where applicable.
+GitHub switch-off drops the managed override (`tools.github.configure`, `mode: inherit`),
+and Vercel switch-off removes the Vercel `auth.json`/`config.json`.
+The agent's own GitHub, Supabase, Trello and Notion login files are preserved.
 `last_synced_at` stays untouched; the audit entry is `desync`.
 
 ### `GET /api/credentials/detect`
@@ -3904,13 +3902,13 @@ effective-config URL probe runs per container. Callers should run detection in t
 
 `credentials` has one entry per provider. Stored-token switches use detection when available, with
 the assignments table as a fallback. `present` is true when the agent
-holds a credential of that provider by any method, `false` when the container was read and holds none,
+holds a credential of that provider through Rev4a's delivery (the secret store, the managed GitHub identity or the Vercel CLI files), `false` when the container was read and holds none of those (a CLI login the agent made itself, such as `gh auth login`, or a file an old Rev4a before 1.17.0 wrote, is not counted),
 and `null` when it could not be read for that provider: the secret store failed to open (Trello, Notion, Supabase, MongoDB
 only: a locked or corrupt database or a read error) or the in-container script did not finish (every provider). An older database without `secret_store_entries` is a successful empty store read.
 A `null` is never "holds nothing": the page then shows Rev4a's own setting with a note. A managed GitHub
 profile id with no `hosts.yml` of its own is `present: false` (the identity cannot authenticate). `method` is `store` (OpenClaw secret store: Trello,
 Notion, Supabase, MongoDB), `github-identity` (the managed GitHub identity, read from its private profile),
-`vercel-files` (the Vercel CLI files) or `legacy-files` (a file an earlier release wrote). `profileId`
+`vercel-files` (the Vercel CLI files) or `oauth-mcp` (Cloudflare). For stored tokens, `profileId`
 is the stored credential whose token hash equals the one the agent holds (`profileIds` lists every match);
 null with `present: true` means the agent holds a token no stored credential accounts for. `login` is
 the GitHub login when known. The response never contains a token or a hash.
@@ -3927,7 +3925,7 @@ script reads the credential files directly and the parsing happens in
 JavaScript. Three CLI calls run last and may feed display fields — `githubUser`,
 `vercelUser`, `vercelTeam`, and the `githubLoggedIn` / `vercelLoggedIn` /
 `supabaseLoggedIn` flags, along with `supabaseLinked` and `supabaseProjectRef`,
-which are read only when `supabaseLoggedIn` is true. `supabaseLoggedIn` follows
+which are read only when `supabaseLoggedIn` is true.
 `githubLoggedIn` and `githubUser` also read the managed GitHub identity when present.
 `supabaseLoggedIn` follows
 the **exit status** of `supabase projects list`, not the text it prints, so a
@@ -3944,19 +3942,21 @@ package through a separate symlink, reports `mongoshForeign: true`. The probe re
 executable regular file. A broken managed link reports an empty version and can
 be repaired at switch-on. Detection never runs `mongosh`. Malformed credential
 payloads and payloads with invalid shapes are logged with a fixed message and
-skipped during hash matching. SQLite errors return HTTP 500. `trelloLoggedIn` and `notionLoggedIn` come from the config files and
+skipped during hash matching. SQLite errors return HTTP 500. `trelloLoggedIn` and `notionLoggedIn` come from the secret store and
 survive a probe cut short. The three calls reach the network from inside the
 container, so a completion sentinel is emitted before them: a probe cut short
 during them still yields valid token matching, with those display fields empty.
 
-Credential files read: `~/.config/gh/hosts.yml`,
-`~/.openclaw/state/openclaw.sqlite` (`secret_store_entries`),
+The probe reads `~/.openclaw/state/openclaw.sqlite` (`secret_store_entries`),
 `~/.openclaw/openclaw.json` (`agents.entries.main.tools.github.profileId`),
 `~/.openclaw/credentials/github/agents/*/<profileId>/hosts.yml` for the managed GitHub identity,
 `~/.local/share/com.vercel.cli/auth.json` and `config.json`,
-`~/.supabase/access-token` and `/data/supabase/config.toml`,
-`~/.config/trello/config.json`, `~/.config/notion/config.json`, `~/.local/bin/mongosh` (launcher metadata), `~/.local/lib/node_modules/mongosh/package.json` (version only), plus TOOLS.md
-markers at `/root/.openclaw/workspace/TOOLS.md`. The managed GitHub identity and secret store contribute to `githubLoggedIn` and `matchedProfiles` when their tokens match stored profiles. `trelloCliInstalled` is a legacy CLI probe; it is false on the 2026.9.9 image, whose bundled Trello skill uses `curl` and `jq`. The detect route allows up to 300 seconds for its container probes.
+`/data/supabase/config.toml`, `~/.local/bin/mongosh` (launcher metadata),
+`~/.local/lib/node_modules/mongosh/package.json` (version only), plus TOOLS.md
+markers at `/root/.openclaw/workspace/TOOLS.md`. A managed GitHub identity contributes to
+`githubLoggedIn` even when its token matches no stored profile. `trelloCliInstalled` reports
+whether the Trello CLI is installed. It is false on the 2026.9.9 image, whose bundled Trello skill
+uses `curl` and `jq`. The detect route allows up to 300 seconds for its container probes.
 
 `matchedProfiles` is determined by SHA256-hashing the token installed in the container
 and comparing it against the hashed token of each stored profile in the vault.

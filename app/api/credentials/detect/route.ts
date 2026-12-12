@@ -58,7 +58,7 @@ interface DetectedStatus {
   installedProviders: string[];
   /**
    * What the container really holds, per provider, by every delivery method (secret store,
-   * managed GitHub identity, Vercel files, an older release's files). The page's switch state.
+   * managed GitHub identity, Vercel files). The page uses this for stored-token switches.
    * Hashes are compared inside this route; no token value is ever returned. `present` is null
    * where the container could not be read for that provider (never guessed as "holds nothing").
    */
@@ -157,8 +157,7 @@ function shape(
     supabaseLinked: !!projectRef,
     supabaseProjectRef: projectRef,
     supabaseCliInstalled: probe.cli.supabase,
-    // Neither ships a status command: a credential in the secret store or in the config file an
-    // earlier release wrote is what "logged in" means here.
+    // Neither ships a status command, so the flags reflect the secret store.
     trelloLoggedIn: !!held('trello')?.present,
     trelloCliInstalled: probe.cli.trello,
     notionLoggedIn: !!held('notion')?.present,
