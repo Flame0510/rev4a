@@ -3,6 +3,7 @@ import { Instrument_Serif, JetBrains_Mono } from 'next/font/google';
 import './globals.css';
 import AppShell from './components/AppShell';
 import UpdatingScreen from './components/UpdatingScreen';
+import StaleBuildReload from './components/StaleBuildReload';
 import { ModelsProvider } from './lib/models-context';
 import { ToastContainer } from './components/ui';
 
@@ -41,6 +42,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
     <html lang="en">
       <body className={`${jetBrainsMono.variable} ${instrumentSerif.variable}`}>
         <ModelsProvider><AppShell>{children}<ToastContainer /></AppShell><UpdatingScreen /></ModelsProvider>
+        <StaleBuildReload />
       </body>
     </html>
   );

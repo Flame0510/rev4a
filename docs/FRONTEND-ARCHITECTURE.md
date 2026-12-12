@@ -1,6 +1,6 @@
 # Rev4a Frontend Architecture
 
-> **Last updated:** 2026-12-11
+> **Last updated:** 2026-12-12
 
 ## Layering
 
@@ -51,6 +51,7 @@ All shared UI primitives live in `app/components/ui/` and are exported from `app
 | `RemoteAccessSummary` | `app/system/RemoteAccessSummary.tsx` | Compact Surface below the System host charts, mode Pill, short status, running recreate count and Manage link to `/remote-access`. Reads the listen and access settings every 10 s while the tab is visible. A successful read clears the error so the LAN notice returns after a transient failure. PlainHttpNotice stays on System. |
 | `AccessStep` | `app/wizard/AccessStep.tsx` | Skippable first-run step after Welcome; shared presetGuard and PresetOption/icons. The tentative local choice is recorded per tab; switching to another choice or skipping clears it, without writing .env. Ready completion applies the local preset and calls authenticated Config restart. Existing completed wizards hydrate straight to Ready. |
 | `Surface` | `Surface.tsx` | Shared panel/card surface, variant prop; compact opts into content height and 12px vertical padding for status rows and callouts. |
+| `ErrorPanel` | `app/components/ErrorPanel.tsx` | Shared boundary fallback built with `Surface` and `Button`. Shows a shortened error message as text, an optional reference, and **Retry** and **Reload page** actions or an automatic reload status. |
 | `Page` / `PageHeader` | `Page.tsx` | Padded page content with a centered maximum width, plus a shared title and action row. |
 | `Icons` | `Icons.tsx` | SVG icons (`EyeIcon`, `EyeOffIcon`), 16/20px shared. |
 | `PasswordInput` | `PasswordInput.tsx` | Password input with inline show/hide toggle (`<button type="button">` with `aria-label`). For secrets only (gateway token, provider keys, `.env` values): it sets `autoComplete="new-password"` and the password-manager ignore attributes, so the browser never fills the saved dashboard password into it (seen live, 2026-11-18). Any other `type="password"` field outside login/setup must do the same; `scripts/test-secret-autofill.mjs` enforces it. |
@@ -151,6 +152,26 @@ source for recovery after navigating away or reloading. No new browser storage o
 
     Separately, `app/agents/PageClient.tsx` has a raw `×` delete-backup button with
     no accessible name that should be `RemoveButton`.
+
+## Error boundaries
+
+`app/error.tsx` catches errors in the route content and renders `ErrorPanel` inside `AppShell`.
+The navigation stays available in flow and surface layouts, and Next clears the error when the
+pathname changes. `app/global-error.tsx` catches failures that reach the root, including errors
+in the layout, `ModelsProvider` or `AppShell`, and renders its own document with the same panel.
+
+Both boundaries log the error and pathname in the browser console with `[rev4a] page error` or
+`[rev4a] app error`. A stale-build chunk error can reload the page once per tab in any 10-minute
+window. The timestamp is recorded in `sessionStorage` before reloading. If storage is unavailable,
+the browser is offline or the cooldown is active, the panel offers manual recovery; if a reload does
+not replace the page within 8 s, the actions come back. **Retry** calls Next 16's `retry()` (refreshes
+the server data, then re-renders), falling back to `reset()`. The message is read defensively
+(`lib/client-errors.ts`): a thrown value whose getters throw still shows the panel.
+
+A chunk that fails outside rendering (an `import()` in an effect or a handler, such as xterm on the
+terminal page) never reaches a boundary: `app/components/StaleBuildReload.tsx`, mounted once in
+`app/layout.tsx`, listens for `unhandledrejection` and `error` and applies the same one-reload rule
+(console tag `[rev4a] stale build`). The update screen continues to handle the normal update flow.
 
 ## GoF pattern mapping
 

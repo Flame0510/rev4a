@@ -1,6 +1,6 @@
 # Rev4a — VPS Dashboard
 
-> **Last updated:** 2026-12-11
+> **Last updated:** 2026-12-12
 
 A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
@@ -13,6 +13,7 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
 ## Unreleased
 
+- **BUG-85** — When a page errors, the dashboard shows the message with **Retry** and **Reload page**. After an update, an open tab that fails to load part of the old build (a page, or a piece loaded later such as the terminal) reloads once on its own; it does not when the browser is offline.
 - **UX-30** — Lineage puts Period first and groups agents in a single selector, with two rows of filters on phones. **Show cron** replaces **no cron**. The period picker adds **5m** and **10m**, clicking an agent node filters to that agent, and cost totals are labelled **all agents** while an agent is selected.
 
 ## 1.44.0 — A dashboard that stays responsive: background provider sync, non-blocking crons, delete and channels, cached subscriptions
