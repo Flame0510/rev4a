@@ -105,17 +105,16 @@ export interface FilterConfig {
   period: Period;
 }
 
-export type Period = '15m' | '1h' | '6h' | '1d' | '7d' | '30d' | 'all';
+export type Period = '5m' | '10m' | '15m' | '1h' | '6h' | '1d' | '7d' | '30d' | 'all';
 
-export const PERIODS: Period[] = ['15m', '1h', '6h', '1d', '7d', '30d', 'all'];
-
-export { PERIOD_MS } from '../patterns/sessionPresentation';
+export { PERIODS, PERIOD_MS } from '../patterns/sessionPresentation';
 
 /** An agent the toolbar can filter on. `value` is the docker container name. */
 export interface AgentOption {
   value: string;
   label: string;
   running: boolean;
+  removed?: boolean;
 }
 
 // Tree node for SessionTopology (D3)

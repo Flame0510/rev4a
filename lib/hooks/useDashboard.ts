@@ -28,13 +28,12 @@ import { apiFetch } from '../apiFetch';
 
 const PERIOD_STORAGE_KEY = 'rev4a.lineage.period';
 
-function filterFromParams(params: URLSearchParams): Partial<FilterConfig> {
+function filterFromParams(params: URLSearchParams, pathname: string): Partial<FilterConfig> {
   const patch: Partial<FilterConfig> = {};
   const agent = params.get('agent');
   if (agent) patch.agent = agent;
-  const period = params.get('period');
-  const parsed = parsePeriod(period);
-  if (parsed) patch.period = parsed;
+  const period = parsePeriod(params.get('period'));
+  if (period && (pathname === '/lineage' || (period !== '5m' && period !== '10m'))) patch.period = period;
   const active = params.get('active');
   if (active !== null) patch.showOnlyActive = active === '1';
   const cron = params.get('cron');
@@ -116,7 +115,7 @@ export function useDashboard({ initialCosts, defaultPeriod: wantedDefault, remem
     showOnlyActive: false,
     showCron: true,
     period: defaultPeriod,
-    ...filterFromParams(searchParams),
+    ...filterFromParams(searchParams, pathname),
   };
 
   const [state, dispatch] = useReducer(reducer, {
@@ -279,7 +278,8 @@ export function useDashboard({ initialCosts, defaultPeriod: wantedDefault, remem
   useEffect(() => {
     if (!shortPeriod) return;
     setNow(Date.now());
-    const t = setInterval(() => setNow(Date.now()), 30_000);
+    const interval = period === '5m' || period === '10m' ? 10_000 : 30_000;
+    const t = setInterval(() => setNow(Date.now()), interval);
     return () => clearInterval(t);
   }, [shortPeriod, period]);
   const clock = shortPeriod ? now : undefined;
@@ -323,10 +323,12 @@ export function useDashboard({ initialCosts, defaultPeriod: wantedDefault, remem
     if (patch.period && rememberPeriod) {
       try { window.localStorage.setItem(PERIOD_STORAGE_KEY, patch.period); } catch {}
     }
-    const next: FilterConfig = { ...filter, ...patch };
+    // Until /api/agents answers, keep the agent as the URL named it: the early fallback to 'all'
+    // (sessions loaded first) must not be written back to the URL by an unrelated filter change.
+    const next: FilterConfig = { ...filter, agent: agentsLoaded ? filter.agent : state.filter.agent, ...patch };
     const qs = filterToParams(next, defaultPeriod).toString();
     router.replace(`${pathname}${qs ? `?${qs}` : ''}`, { scroll: false });
-  }, [filter, router, pathname, rememberPeriod, defaultPeriod]);
+  }, [filter, agentsLoaded, state.filter.agent, router, pathname, rememberPeriod, defaultPeriod]);
 
   const selectSession = useCallback((id: string | null) => {
     dispatch({ type: 'SELECT_SESSION', id });

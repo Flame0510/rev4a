@@ -143,5 +143,5 @@ The hook uses `matchMedia` (passive, zero-CPU) and returns `boolean`.
 | Skills | `lg` (992px) | Sidebar → Detail step |
 | Plugins | none | Single list: header with agent selector and Reload wraps; search and filter wrap; no detail step |
 | Dashboard | `md` (768px) | Mobile header nav |
-| Lineage | `md` (768px) | Mobile tab: graph / feed |
+| Lineage | `md` (768px) | Mobile tabs: graph / feed / costs; period and agent become two selects above the two switches |
 | SessionDrawer | `md` (768px) | Full-width drawer / compact |

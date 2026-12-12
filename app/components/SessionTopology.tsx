@@ -13,6 +13,7 @@ interface SessionTopologyProps {
   agents?: AgentOption[];
   filter: string;
   onNodeClick: (sessionId: string) => void;
+  onAgentClick?: (container: string) => void;
   emptyMessage?: string;
 }
 
@@ -35,6 +36,9 @@ function costText(d: TreeNode): string | null {
   return d.uses_subscription ? 'subscription' : formatCost(d.cost_usd);
 }
 
+/** A press that moves farther than this before release is a pan, not a click on the node. */
+const PAN_SLOP_PX = 5;
+
 function draw(
   svgEl: SVGSVGElement,
   tooltipEl: HTMLDivElement | null,
@@ -43,6 +47,8 @@ function draw(
   treeData: TreeNode,
   isTouch: boolean,
   onNodeClick: (id: string) => void,
+  onAgentClick: SessionTopologyProps['onAgentClick'],
+  lastActivation: { id: string; ts: number },
   registerReset: (reset: () => void) => void,
 ): boolean {
   const svg = d3.select(svgEl);
@@ -50,6 +56,10 @@ function draw(
   // A fit transition scheduled by the previous draw would otherwise drive the old zoom behaviour
   // and leave the new <g> half-way.
   svg.interrupt();
+  // Every draw rebuilds the nodes: keep keyboard focus on the agent node that had it.
+  const focusedUid = svgEl.contains(document.activeElement)
+    ? (d3.select(document.activeElement as Element).datum() as d3.HierarchyPointNode<TreeNode> | undefined)?.data?.uid
+    : undefined;
   svg.selectAll('*').remove();
   svg.attr('viewBox', `0 0 ${width} ${height}`);
 
@@ -85,16 +95,22 @@ function draw(
     .attr('d', linkGen as any)
     .attr('fill', 'none');
 
-  let lastActivation = { id: '', ts: 0 };
   const activateNode = (d: d3.HierarchyPointNode<TreeNode>) => {
-    const id = d.data.uid;
-    if (!id || d.data._virtualRoot || d.data._agentNode) return;
+    const { uid: id, _virtualRoot, _agentNode, container } = d.data;
+    if (!id || _virtualRoot) return;
     const now = Date.now();
     if (lastActivation.id === id && now - lastActivation.ts < 250) return;
-    lastActivation = { id, ts: now };
-    onNodeClick(id);
+    lastActivation.id = id;
+    lastActivation.ts = now;
+    if (_agentNode && onAgentClick && container) {
+      if (tooltipEl) tooltipEl.style.display = 'none';
+      onAgentClick(container);
+    } else if (!_agentNode) {
+      onNodeClick(id);
+    }
   };
 
+  let pressAt: { x: number; y: number } | null = null;
   const node = content
     .selectAll<SVGGElement, d3.HierarchyPointNode<TreeNode>>('.node')
     .data(root.descendants().filter((d) => !d.data._virtualRoot))
@@ -127,8 +143,26 @@ function draw(
     .on('mouseleave', () => {
       if (tooltipEl) tooltipEl.style.display = 'none';
     })
-    .on('pointerup', (_: PointerEvent, d) => activateNode(d))
+    .on('pointerdown', (event: PointerEvent) => { pressAt = { x: event.clientX, y: event.clientY }; })
+    .on('pointerup', (event: PointerEvent, d) => {
+      const press = pressAt;
+      pressAt = null;
+      if (event.button !== 0 || !press) return;
+      if (Math.hypot(event.clientX - press.x, event.clientY - press.y) > PAN_SLOP_PX) return;
+      activateNode(d);
+    })
     .on('click', (_: MouseEvent, d) => activateNode(d));
+
+  node
+    .filter((d) => Boolean(onAgentClick && d.data._agentNode && d.data.container))
+    .attr('role', 'button')
+    .attr('tabindex', 0)
+    .on('keydown', (event: KeyboardEvent, d) => {
+      if (event.key !== 'Enter' && event.key !== ' ') return;
+      event.preventDefault();
+      activateNode(d);
+    })
+    .attr('aria-label', (d) => `Show only ${d.data.name}`);
 
   node
     .filter((d) => d.data.state === 'working')
@@ -184,12 +218,16 @@ function draw(
       .call(zoom.transform, d3.zoomIdentity.translate(tx, ty).scale(scale));
   };
 
+  if (focusedUid) {
+    const again = node.filter((d) => d.data.uid === focusedUid && Boolean(onAgentClick && d.data._agentNode)).node();
+    again?.focus({ preventScroll: true });
+  }
   registerReset(resetView);
   return fitWasRunning;
 }
 
 const SessionTopology = forwardRef<SessionTopologyHandle, SessionTopologyProps>(function SessionTopology(
-  { sessions, agents = [], filter, onNodeClick, emptyMessage = 'No sessions visible' },
+  { sessions, agents = [], filter, onNodeClick, onAgentClick, emptyMessage = 'No sessions visible' },
   ref,
 ) {
   const svgRef = useRef<SVGSVGElement>(null);
@@ -198,6 +236,7 @@ const SessionTopology = forwardRef<SessionTopologyHandle, SessionTopologyProps>(
   const prevFitKeyRef = useRef<string>('');
   const fitFrameRef = useRef<number | null>(null);
   const pendingFitRef = useRef(false);
+  const lastActivationRef = useRef({ id: '', ts: 0 });
   const [isTouch, setIsTouch] = useState(false);
   const [mounted, setMounted] = useState(false);
 
@@ -274,9 +313,10 @@ const SessionTopology = forwardRef<SessionTopologyHandle, SessionTopologyProps>(
     const render = (autoFit: boolean) => {
       const width = svgEl.clientWidth || 900;
       const height = svgEl.clientHeight || 480;
-      const fitWasRunning = draw(svgEl, tooltipEl, width, height, treeData, isTouch, onNodeClick, (reset) => {
-        resetRef.current = reset;
-      });
+      const fitWasRunning = draw(
+        svgEl, tooltipEl, width, height, treeData, isTouch, onNodeClick, onAgentClick, lastActivationRef.current,
+        (reset) => { resetRef.current = reset; },
+      );
 
       // A fit that the redraw interrupted runs again on the new drawing.
       if (autoFit || pendingFitRef.current || fitWasRunning) {
@@ -302,7 +342,7 @@ const SessionTopology = forwardRef<SessionTopologyHandle, SessionTopologyProps>(
         fitFrameRef.current = null;
       }
     };
-  }, [fitKey, hasVisibleNodes, isTouch, treeData, onNodeClick]);
+  }, [fitKey, hasVisibleNodes, isTouch, treeData, onNodeClick, onAgentClick]);
 
   return (
     <>

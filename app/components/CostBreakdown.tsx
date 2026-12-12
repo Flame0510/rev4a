@@ -6,13 +6,17 @@ import { SkeletonLines } from './Skeleton';
 
 interface CostBreakdownProps {
   byModel: ModelCost[];
+  costScope?: 'all-agents';
   loading?: boolean;
 }
 
-export default function CostBreakdown({ byModel, loading = false }: CostBreakdownProps) {
+export default function CostBreakdown({ byModel, costScope, loading = false }: CostBreakdownProps) {
   return (
     <article className="panel cost-panel">
-      <h2>Spent by Model (Today, UTC)</h2>
+      <h2>
+        Spent by Model (Today, UTC)
+        {costScope === 'all-agents' && <> <small className="cost-scope">all agents</small></>}
+      </h2>
       <div>
         {loading ? (
           <div style={{ padding: 12 }}>
