@@ -431,11 +431,21 @@ sqlite3 ~/.config/rev4a/data/events.db ".backup events-$(date +%s).db"
 `backup.sh` archives the Rev4a data directory (`$REV4A_DATA_DIR`, default
 `~/.config/rev4a`) whole, so a new file there is included without changing the script.
 The archive (mode 0600, directory 0700) holds every secret in plain text; keep a copy
-off the machine. `restore.sh` refuses an archive with links in it and a running
-`rev4a serve`, archives the current state into `~/rev4a-backups` first, stops
-`rev4a.service` when it runs, and replaces the data directory as a whole (a leftover
-SQLite `-wal` cannot mix into the restored state), then resets the permissions. Agent volumes are not included —
-the dashboard's cold backups cover them. Those are plain `agent-<id>-*.tar.gz` files in `<data>/backups`
+off the machine. `backup.sh` follows top-level symlinks to existing directories,
+saving their contents under the symlink's name.
+Nested symlinks, symlinks to files, dangling symlinks and hard-link entries cause the
+script to list the offending entries, remove the failed archive and exit 1. If tar
+reports changed or unreadable files and the archive can still be listed and has no
+links, the script keeps it with a warning and exits 1.
+
+`restore.sh` refuses incoming archives with links and checks for symlinks in the current
+tree before stopping `rev4a.service`. To restore a host with a linked directory, set
+`REV4A_DATA_DIR` to a fresh real directory. After checking that `rev4a serve` is stopped,
+the script archives the current state into `~/rev4a-backups` and checks for symbolic and
+hard-link entries before swapping the data directory and resetting permissions. This
+keeps leftover SQLite `-wal` files out of the restored state. If the safety archive fails,
+the current data stays in place. The error says how to restart the service if restore stopped it.
+The dashboard's cold backups cover agent volumes separately. Those are plain `agent-<id>-*.tar.gz` files in `<data>/backups`
 (older releases: the Docker volume `rev4a-backups`, moved at startup); `backup.sh` leaves that folder out of its
 archive and `restore.sh` keeps it across the swap, so copy it separately.
 
