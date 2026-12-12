@@ -466,6 +466,9 @@ single exec and returns profile metadata. OAuth tokens stay inside the agent.
 Claude subscription usage is read with the local `claude -p /usage --output-format json`
 command in one running connected agent per account. It uses zero plan tokens. Rev4a
 keeps only the parsed quota windows and usage advice from the command's result text.
+Each quota line is `Current session|week (<model>): NN% used`, followed by ` · `-separated
+parts; the reset is read from the part that starts with `resets`, wherever it sits, and other
+parts (the progress part Claude Code 2.1.346 added, such as `day 2 of 7`) are ignored.
 Quota readings are fresh for three minutes per account and are served for up to 30 minutes while
 one background read refreshes them; a failure is cached for three minutes. Anthropic terms answers live
 in a separate in-memory register fed by the token-consuming Haiku probe and the connect
