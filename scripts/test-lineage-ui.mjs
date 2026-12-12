@@ -247,9 +247,16 @@ test('agent options: running, stopped and removed containers have separate group
   assert.deepEqual(P.groupAgentOptions(o), [
     { label: 'Running', options: [o[0]] },
     { label: 'Stopped', options: [o[1]] },
-    { label: 'Removed', options: [o[2]] },
+    { label: 'Removed', options: [{ ...o[2], label: o[2].label.replace(/ \(removed\)$/, '') }] },
   ]);
+  assert.doesNotMatch(P.groupAgentOptions(o)[2].options[0].label, /removed/);
   assert.equal(P.resolveAgentFilter('c7', o), 'c7');
+  // Before /api/agents answers (or while it fails) a container seen only in sessions is not "removed".
+  const pending = P.buildAgentOptions([], [row('c1', 'k')], false);
+  assert.equal(pending[0].removed, undefined);
+  assert.doesNotMatch(pending[0].label, /removed/);
+  assert.equal(P.groupAgentOptions(pending)[2].options.length, 0);
+  assert.equal(P.resolveAgentFilter('c1', pending), 'c1');
   assert.equal(P.resolveAgentFilter('c7', P.buildAgentOptions(known, [])), 'all');
 });
 
@@ -407,6 +414,8 @@ test('clock: a 10-minute-old session is in 15m at T and out at T+6min with the s
   assert.equal(P.filterSessions(s, c, NOW).length, 1);
   assert.equal(P.filterSessions(s, c, NOW + 6 * MIN).length, 0);
   assert.deepEqual(P.PERIODS.filter(P.isShortPeriod), ['5m', '10m', '15m', '1h', '6h']);
+  assert.deepEqual(P.PERIODS.filter(P.isFinePeriod), ['5m', '10m']);
+  assert.deepEqual(P.PERIODS.filter(P.isShortPeriod).map(P.windowClockMs), [10_000, 10_000, 30_000, 30_000, 30_000]);
 });
 
 if (failed) { console.log(`\n${failed} failed`); process.exit(1); }

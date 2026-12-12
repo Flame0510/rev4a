@@ -49,6 +49,7 @@ function draw(
   onNodeClick: (id: string) => void,
   onAgentClick: SessionTopologyProps['onAgentClick'],
   lastActivation: { id: string; ts: number },
+  press: { at: { x: number; y: number } | null },
   registerReset: (reset: () => void) => void,
 ): boolean {
   const svg = d3.select(svgEl);
@@ -110,7 +111,6 @@ function draw(
     }
   };
 
-  let pressAt: { x: number; y: number } | null = null;
   const node = content
     .selectAll<SVGGElement, d3.HierarchyPointNode<TreeNode>>('.node')
     .data(root.descendants().filter((d) => !d.data._virtualRoot))
@@ -143,12 +143,13 @@ function draw(
     .on('mouseleave', () => {
       if (tooltipEl) tooltipEl.style.display = 'none';
     })
-    .on('pointerdown', (event: PointerEvent) => { pressAt = { x: event.clientX, y: event.clientY }; })
+    .on('pointerdown', (event: PointerEvent) => { press.at = { x: event.clientX, y: event.clientY }; })
     .on('pointerup', (event: PointerEvent, d) => {
-      const press = pressAt;
-      pressAt = null;
-      if (event.button !== 0 || !press) return;
-      if (Math.hypot(event.clientX - press.x, event.clientY - press.y) > PAN_SLOP_PX) return;
+      // Kept outside draw(): a redraw between press and release must not drop the click.
+      const start = press.at;
+      press.at = null;
+      if (event.button !== 0 || !start) return;
+      if (Math.hypot(event.clientX - start.x, event.clientY - start.y) > PAN_SLOP_PX) return;
       activateNode(d);
     })
     .on('click', (_: MouseEvent, d) => activateNode(d));
@@ -237,6 +238,7 @@ const SessionTopology = forwardRef<SessionTopologyHandle, SessionTopologyProps>(
   const fitFrameRef = useRef<number | null>(null);
   const pendingFitRef = useRef(false);
   const lastActivationRef = useRef({ id: '', ts: 0 });
+  const pressRef = useRef<{ at: { x: number; y: number } | null }>({ at: null });
   const [isTouch, setIsTouch] = useState(false);
   const [mounted, setMounted] = useState(false);
 
@@ -314,7 +316,7 @@ const SessionTopology = forwardRef<SessionTopologyHandle, SessionTopologyProps>(
       const width = svgEl.clientWidth || 900;
       const height = svgEl.clientHeight || 480;
       const fitWasRunning = draw(
-        svgEl, tooltipEl, width, height, treeData, isTouch, onNodeClick, onAgentClick, lastActivationRef.current,
+        svgEl, tooltipEl, width, height, treeData, isTouch, onNodeClick, onAgentClick, lastActivationRef.current, pressRef.current,
         (reset) => { resetRef.current = reset; },
       );
 

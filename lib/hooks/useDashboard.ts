@@ -17,6 +17,8 @@ import {
   resolveAgentFilter,
   PERIOD_MS,
   isShortPeriod,
+  isFinePeriod,
+  windowClockMs,
   parsePeriod,
   resolveDashboardOptions,
   filterToParams,
@@ -33,7 +35,7 @@ function filterFromParams(params: URLSearchParams, pathname: string): Partial<Fi
   const agent = params.get('agent');
   if (agent) patch.agent = agent;
   const period = parsePeriod(params.get('period'));
-  if (period && (pathname === '/lineage' || (period !== '5m' && period !== '10m'))) patch.period = period;
+  if (period && (pathname === '/lineage' || !isFinePeriod(period))) patch.period = period;
   const active = params.get('active');
   if (active !== null) patch.showOnlyActive = active === '1';
   const cron = params.get('cron');
@@ -278,8 +280,7 @@ export function useDashboard({ initialCosts, defaultPeriod: wantedDefault, remem
   useEffect(() => {
     if (!shortPeriod) return;
     setNow(Date.now());
-    const interval = period === '5m' || period === '10m' ? 10_000 : 30_000;
-    const t = setInterval(() => setNow(Date.now()), interval);
+    const t = setInterval(() => setNow(Date.now()), windowClockMs(period));
     return () => clearInterval(t);
   }, [shortPeriod, period]);
   const clock = shortPeriod ? now : undefined;
@@ -292,8 +293,8 @@ export function useDashboard({ initialCosts, defaultPeriod: wantedDefault, remem
   }, [state.sessions, state.history]);
 
   const availableAgents: AgentOption[] = useMemo(
-    () => buildAgentOptions(knownAgents, allSessions),
-    [knownAgents, allSessions],
+    () => buildAgentOptions(knownAgents, allSessions, agentsLoaded),
+    [knownAgents, allSessions, agentsLoaded],
   );
 
   // `?agent=` may hold an old display name: it is mapped to a container once the agents are known.
