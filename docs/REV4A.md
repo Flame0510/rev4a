@@ -13,6 +13,7 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
 ## Unreleased
 
+- Switching a Rev4a credential on or off now preserves the agent's own `gh`, `supabase`, Trello and Notion CLI logins (DEBT-6). Credentials leaves files written by Rev4a before 1.17.0 in place and no longer counts them as installed credentials: an agent that holds only such a file now shows its switch OFF although the old token still works inside the agent, and the stored credential can be deleted. An agent created before 1.17.0 and never toggled since may still have those files. If you confirm they came from the old Rev4a delivery, remove them by hand inside that agent. The paths are `/root/.config/gh`, `/root/.local/share/gh`, `/root/.supabase/access-token`, `/root/.config/trello` and `/root/.config/notion`. You can also remove any obsolete Rev4a integration rows from `/root/.openclaw/workspace/TOOLS.md`.
 - After an update that adds a new OpenClaw version, the dashboard starts right away if a supported version is already downloaded. Get the new version from the banner on the Agents page (PERF-11).
 - An agent could keep sending an older copy of its Gateway key after the key was changed, or after a backup from another agent was restored onto it: OpenClaw copies the key into a saved credential profile (`rev4a:default`) and uses that copy before the key Rev4a writes. Rev4a now tells OpenClaw to use its own key first, removes the copy from running agents (from OpenClaw 2026.9.9), and writes the agent's own key and model list again after a restore. The first sync after the update repairs existing agents, starting the OpenClaw command line once on each agent that has a copy; each removal is logged as `[rev4a] <agent>: removed the copy of the Gateway key …`.
 
@@ -916,9 +917,7 @@ Store third-party service credentials and install them into agent containers.
   Each row shows the switch and, when needed, **Redeliver**, **Remove** or **Retry removal**. A credential enabled in Rev4a but missing from the agent says "Not found in the agent"; an unreadable provider shows an unknown state (`?`) and Rev4a's setting. A stopped or busy agent shows a disabled switch with the reason.
   When the page cannot read the assignments (network or session error) it says so with a
   **Retry** and shows no switches, rather than showing every credential as off.
-  There is no separate "delivered the old way" state: switching on delivers the credential
-  the current way and, on success, removes the files and the TOOLS.md row an earlier
-  release wrote for that provider on that agent. Nothing is moved automatically on update.
+  GitHub, Supabase, Trello and Notion switches leave the agent's own CLI login files in place.
   A `Protected` mode (secret kept out of the agent) is reserved and shown disabled,
   "coming later".
 - **Stored-token requirements.** OpenClaw 2026.9.0 or newer for delivery; an older agent is refused with a message and no new enabled assignment. Trello and MongoDB need **2026.9.9** or newer: Trello's bundled skill runs through `jq`, which entered the image with that release, and 2026.9.9 is the only release MongoDB was verified on, so on an older agent the switch is refused and says to update the agent.
@@ -948,12 +947,11 @@ Store third-party service credentials and install them into agent containers.
   under its config lock. A switch-on is retried only if it is still the sole enabled profile of its
   service and still has the mismatch error. If another enabled profile of the same service was
   delivered, the retry clears the old profile's pending removal and preserves the delivered credential.
-  A successful container removal also attempts to clean the old files and TOOLS.md row.
   Other failures and pending removals retain the lifecycle consistency pass and manual
   **Redeliver** / **Retry removal**. This fix changes no stored format or version
   requirements and is safe to roll back to the preceding release.
 - **Failures and leftovers.** A switch-off tries every supported step; if one fails the row says "Removal failed — the token may still be on this agent" with **Retry removal**, the removal is retried when Rev4a re-applies the agent's config, and the credential cannot be deleted meanwhile. This includes a failed removal of a credential found in the agent with no prior Rev4a assignment. Rows for an agent that is stopped or busy show its display name (the container name as a small label) and a disabled switch with the reason ("Not running — start the agent to change its credentials" / "Busy: <reason> — try again when it finishes"); the server refuses a container write with 409, while an intent-only **Remove** can clear Rev4a's setting without touching a stopped or busy container. Re-apply runs in the background after create, recreate, update, edit, restore, rollback, start and restart once the Gateway is ready. The switch of a running agent is disabled while a job owns it. Rows for a deleted agent (**Forget**) stay listed; deleting an agent drops its rows. A row replaced by another profile of the same provider reads "replaced by <label>".
-- **Release note / rollback.** Writes to one agent's `openclaw.json` (credentials, subscriptions, the Rev4a provider block, the Control UI policy, channels, model changes) are queued per agent, so two of them never run at once: they only wait for each other when several happen together. Before rolling Rev4a back below this version, switch credentials off (or they stay in the agents): the older version knows neither the secret store nor the managed GitHub identity, and a replaced profile is never removed.
+- **Release note / rollback.** Writes to one agent's `openclaw.json` (credentials, subscriptions, the Rev4a provider block, the Control UI policy, channels, model changes) are queued per agent, so two of them never run at once: they only wait for each other when several happen together. Before rolling Rev4a back below 1.17.0, switch credentials off here to remove the secret store entries and managed GitHub identity from the agent volume.
 - **Codex runtime.** An agent on the ChatGPT subscription runtime gets the note "the token
   reaches only commands run through OpenClaw": environment entries do not reach the Codex
   native shell.
@@ -962,9 +960,8 @@ Store third-party service credentials and install them into agent containers.
   on the agent volume, so it survives a recreate and is part of a cold backup), for Trello also
   as plaintext in `openclaw.json`, for Vercel in `~/.local/share/com.vercel.cli/auth.json`, and
   for GitHub inside OpenClaw's private `gh` profile under `~/.openclaw/credentials/github/`.
-- **The container is the source of truth.** The switches show what each agent really holds, read by
-  live detection from every delivery method (the OpenClaw secret store, the managed GitHub identity,
-  the Vercel CLI files and the files an earlier release wrote) and matched to the stored credentials by
+- **The container is the source of truth.** The stored-token switches show what each agent holds
+  in the OpenClaw secret store, the managed GitHub identity or the Vercel CLI files. Live detection matches those tokens to stored credentials by
   SHA-256 hash of the token. Rev4a's own table of switched-on credentials is only its intent, used to
   re-apply after create, recreate, update, edit, restore, rollback, start and restart. Mismatches are shown plainly:
   switched on but "Not found in the agent" (with **Redeliver**), found in the agent though not switched

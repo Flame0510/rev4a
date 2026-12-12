@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /**
  * Tests for the detect probe parser in lib/credentials/detect.ts: what each container really
- * holds, read from every delivery method (secret store, managed GitHub identity, Vercel files,
- * the files an older release wrote). Sentinel tokens prove that values never appear in the
+ * holds, read from the secret store, managed GitHub identity and Vercel files.
+ * Sentinel tokens prove that values never appear in the
  * parsed result, only hashes and flags.
  *
  *   node scripts/test-credentials-detect.mjs
@@ -119,7 +119,7 @@ test('the probe script is fixed text; the digest script holds no raw read of a t
   assert.ok(d.PROBE_SCRIPT.endsWith('exit 0'));
   assert.ok(!d.DIGEST_SCRIPT.includes("'"), 'sits inside a shell single-quoted argument');
   assert.ok(d.PROBE_SCRIPT.includes(d.DIGEST_SCRIPT));
-  assert.ok(!/cat \/root\/\.(config\/gh|supabase|config\/trello|config\/notion)/.test(d.PROBE_SCRIPT), 'no raw token file is cat-ed');
+  assert.doesNotMatch(d.PROBE_SCRIPT, /\/root\/\.(config\/(gh|trello|notion)|local\/share\/gh|supabase\/access-token)/);
   assert.ok(!/auth\.json 2>\/dev\/null/.test(d.PROBE_SCRIPT), 'the vercel auth.json is not cat-ed');
   assert.ok(!/secrets store list/.test(d.PROBE_SCRIPT), 'the CLI masks values: read the database instead');
 });
@@ -147,9 +147,6 @@ test('DIGEST_SCRIPT, run for real against a sandbox, prints hashes only and matc
     w('root/.openclaw/credentials/github/agents/' + 'a'.repeat(64) + '/ghp_old/hosts.yml', 'github.com:\n  user: Old\n  oauth_token: SENTINEL_RETIRED_PROFILE_zzzz\n');
     w('root/.openclaw/credentials/github/agents/' + 'a'.repeat(64) + '/ghp_abc123/hosts.yml', 'github.com:\n  user: Flame0510\n  oauth_token: ' + S.ghId + '\n  users:\n    Flame0510:\n      oauth_token: ' + S.ghId + '\n');
     w('root/.local/share/com.vercel.cli/auth.json', JSON.stringify({ token: S.vercel }));
-    w('root/.config/gh/hosts.yml', 'github.com:\n    user: olduser\n    oauth_token: ' + S.ghOld + '\n');
-    w('root/.supabase/access-token', S.supabase + '\n');
-    w('root/.config/trello/config.json', JSON.stringify({ apiKey: S.trelloKey, token: S.trello }));
     // Same text as the probe, with the container root swapped for the sandbox.
     const src = d.DIGEST_SCRIPT.replaceAll('/root/', box + '/root/');
     const r = spawnSync(process.execPath, ['-e', src], { encoding: 'utf8' });
@@ -166,11 +163,7 @@ test('DIGEST_SCRIPT, run for real against a sandbox, prints hashes only and matc
     assert.equal(dg.storeOk, true);
     assert.equal(dg.digestOk, true);
     assert.deepEqual(dg.ghIdentity, { hash: H(S.ghId), login: 'Flame0510' });
-    assert.deepEqual(dg.ghLegacy, { hash: H(S.ghOld), login: 'olduser' });
     assert.equal(dg.vercel, H(S.vercel));
-    assert.equal(dg.supabaseLegacy, H(S.supabase));
-    assert.equal(dg.trelloLegacy, H(S.trello));
-    assert.equal(dg.notionLegacy, '');
     // Nothing at all in the container: no output, no error.
     const empty = spawnSync(process.execPath, ['-e', d.DIGEST_SCRIPT.replaceAll('/root/', box + '/nowhere/')], { encoding: 'utf8' });
     assert.equal(empty.status, 0, empty.stderr);
@@ -264,16 +257,10 @@ test('DIGEST_SCRIPT: quoted CRLF oauth_token and user are unquoted; a non-string
   const dg = await runDigest((w) => {
     w('root/.openclaw/openclaw.json', JSON.stringify({ agents: { entries: { main: { tools: { github: { profileId: 'ghp_q' } } } } } }));
     w('root/.openclaw/credentials/github/agents/' + 'c'.repeat(64) + '/ghp_q/hosts.yml', 'github.com:\r\n  user: "Flame0510"\r\n  oauth_token: "' + S.ghId + '"\r\n');
-    w('root/.config/gh/hosts.yml', "github.com:\r\n  user: 'olduser'\r\n  oauth_token: '" + S.ghOld + "'\r\n");
     w('root/.local/share/com.vercel.cli/auth.json', JSON.stringify({ token: { nested: S.vercel } }));
-    w('root/.config/trello/config.json', JSON.stringify({ token: 12345678901234 }));
-    w('root/.config/notion/config.json', JSON.stringify({ token: ['SENTINEL_NOTION_IN_ARRAY_xxxx'] }));
   });
   assert.deepEqual(dg.ghIdentity, { hash: H(S.ghId), login: 'Flame0510' });
-  assert.deepEqual(dg.ghLegacy, { hash: H(S.ghOld), login: 'olduser' });
   assert.equal(dg.vercel, '', 'an object is not a token');
-  assert.equal(dg.trelloLegacy, '', 'a number is not a token');
-  assert.equal(dg.notionLegacy, '', 'an array is not a token');
 });
 
 test('parseDigests keeps only well-formed hashes and a safe profile id and login', () => {
@@ -313,24 +300,25 @@ test('holdings: store entries, the managed GitHub identity and Vercel files', ()
   noSecrets(h);
 });
 
-test('holdings: the files an older release wrote still count', () => {
-  const h = holdings([
+test('detection ignores login-file records from an older probe', () => {
+  const p = d.parseProbeOutput(raw({ digests: [
+    'store-ok',
     `gh-legacy\t${H(S.ghOld)}\tolduser`, `supabase-legacy\t${H(S.supabase)}`,
     `trello-legacy\t${H(S.trello)}`, `notion-legacy\t${H(S.notion)}`,
-  ].join('\n'));
-  for (const id of ['github-pat', 'supabase', 'trello', 'notion']) assert.equal(h[id].method, 'legacy-files', id);
-  assert.equal(h['github-pat'].login, 'olduser');
-  assert.equal(h.trello.tokenHash, H(S.trello));
-  assert.equal(h.vercel, undefined);
-  noSecrets(h);
+    'digest-ok',
+  ].join('\n') }));
+  assert.equal(p.ok, true);
+  assert.deepEqual(p.digests, d.parseDigests('store-ok\ndigest-ok'));
+  const h = d.detectHoldings(p);
+  assert.deepEqual(h, []);
+  for (const c of d.resolveCredentials(h, [], p.digests)) {
+    assert.equal(c.present, false, c.providerId);
+    assert.equal(c.method, null, c.providerId);
+  }
 });
 
-test('holdings: the current method wins over an old file, and an identity with no readable token is still present', () => {
-  const h = holdings([
-    `store\tTRELLO_TOKEN\tenv\t${H(S.trello)}`, `trello-legacy\t${H('SENTINEL_STALE_TRELLO_jjjjjj')}`,
-    'gh-profile\tghp_abc', 'gh-identity\t\t', `gh-legacy\t${H(S.ghOld)}\told`,
-  ].join('\n'));
-  assert.equal(h.trello.tokenHash, H(S.trello));
+test('holdings: a managed GitHub identity with no readable token is still present', () => {
+  const h = holdings('gh-profile\tghp_abc\ngh-identity\t\t');
   assert.equal(h['github-pat'].method, 'github-identity');
   assert.equal(h['github-pat'].tokenHash, '');
 });

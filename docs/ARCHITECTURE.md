@@ -601,9 +601,8 @@ the rules for anything you touch, not as a description of the whole tree:
   when the deadline passes, so a command killed halfway *resolves* with whatever
   it had already printed (this is what remains for a `docker` client killed by the safety-net timer). A `try/catch` therefore cannot tell a truncated read
   from a complete one. Where that distinction matters, make the script prove it
-  finished — `detect.ts` emits a `probe:complete` sentinel before its slow calls,
-  `containerRead` prints a terminator after the file — and treat its absence as
-  failure. Anything that writes back what it read must refuse to write when the
+  finished. In `detect.ts`, a `probe:complete` sentinel before the slow calls
+  proves the local reads completed. Anything that writes back what it read must refuse to write when the
   proof is missing. Cron history, toggles, and removals, the Channels config read and the
   provider sync's version and config reads set `rejectOnHostTimeout` to treat that host
   deadline as a failure (the cron calls then try the next Gateway port).
@@ -1046,7 +1045,7 @@ Two providers skip the environment entry, because it cannot work
   command fails. The delivery discovers an accessible team from the Vercel API and writes
   the CLI's own `auth.json` + `config.json {currentTeam}`.
 
-Disabling on OpenClaw 2026.9.0 or newer runs `openclaw secrets store rm --yes NAME`, the same patch with `null`, and reload. Older agents have no secret store or managed GitHub identity; disabling skips those steps and cleans only legacy files (including Vercel CLI files).
+Switching off a secret-store credential runs `openclaw secrets store rm --yes NAME`, the same patch with `null`, and reload. GitHub also drops its managed override, and Vercel switch-off removes the Vercel CLI files. The agent's own GitHub, Supabase, Trello and Notion login files are preserved.
 Every step is attempted even when one fails; any failure keeps the row in `pending_removal`
 with `last_error` (retried at re-apply, blocks deleting the credential), never thrown out of a
 batch. The removal runs only for a row that is enabled or pending: a sibling replaced by
@@ -1058,13 +1057,11 @@ Rev4a retries pending removals for native providers, then eligible mismatched sw
 Each mismatch repair re-checks running state, ownership and the assignment error under the
 agent config lock. Busy agents and agents whose ownership cannot be verified are skipped.
 A pending removal clears without a container write when another enabled credential of the
-same provider has a recorded delivery. Successful container removals also attempt legacy
-cleanup. A mismatched switch-on is retried only if it is the sole enabled assignment of its
+same provider has a recorded delivery. A mismatched switch-on is retried only if it is the sole enabled assignment of its
 provider. A timeout candidate of the same provider keeps its existing priority. Stopped agents
 use their normal start-time re-apply.
-Calls on one container are serialized on the agent's config lock (below): the patch rewrites openclaw.json. After a
-successful native delivery the files and TOOLS.md row an earlier release wrote for that
-provider on that agent are removed. `applyRuntimeConfig` starts, in the background and
+Calls on one container are serialized on the agent's config lock (below) because the patch rewrites openclaw.json.
+`applyRuntimeConfig` starts, in the background and
 without delaying the caller, a re-apply of the agent's assignments (enabled ones delivered
 again, pending removals retried) after create, recreate, update and edit; the restart and lifecycle routes do the same after a restart or start, and restore and rollback do so after a successful start once the Gateway is ready. Credential changes on
 a stopped or busy agent are refused (409) when they write into the container; an intent-only removal changes Rev4a's table without a container write. The store and `openclaw.json` live on
@@ -1072,10 +1069,8 @@ the agent volume. Environment entries reach Gateway-hosted exec but not the Code
 shell. Deleting an agent deletes its assignments. A successful switch updates the profile's
 `last_synced_at`/status and writes `sync`/`desync` audit entries. Failed delivery changes status but leaves `last_synced_at` at the last successful delivery.
 
-**Rollback.** The previous Rev4a still reads the vault and does its old delivery, but it knows
-nothing of the secret store and of the managed GitHub identity: its switch-off removes neither.
-Before rolling Rev4a back below this version, switch credentials off here (the store entries and
-the `gh` profile live on the agent volume, so they survive a recreate otherwise). Protected mode
+**Rollback.** Before rolling Rev4a back below 1.17.0, switch credentials off here to remove
+the secret store entries and managed GitHub identity from the agent volume. Protected mode
 (`kind: secret` plus an egress proxy) is a separate decision.
 
 **One write queue per agent for `openclaw.json`.** Several things write that file:
@@ -1111,12 +1106,12 @@ original bytes; an unchanged or unreadable file is reported and left alone.
 `GET /api/credentials/detect` reports which credentials each container really holds, and the
 Credentials page drives its switches from it: the container is the source of truth, `credential_assignments`
 is only Rev4a's intent (re-applied after create, recreate, update, edit, restore, rollback, start and restart). The one probe
-exec per container (`PROBE_SCRIPT`, fixed text) reads every delivery method with one constant `node -e` script
+exec per container (`PROBE_SCRIPT`, fixed text) reads the stored-token deliveries with one constant `node -e` script
 (`DIGEST_SCRIPT`) that runs inside the agent and prints hashes only: the OpenClaw secret store (table
 `secret_store_entries` of `~/.openclaw/state/openclaw.sqlite`, read-only; not the CLI, which masks some values),
 the managed GitHub identity (`agents.entries.main.tools.github.profileId` of the parsed `openclaw.json`, then that profile's `hosts.yml` under
-`~/.openclaw/credentials/github/agents/*/<profileId>/`), the Vercel `auth.json`, and the files earlier releases
-wrote. The hash is `hashToken` (SHA-256 of the trimmed value, 12 hex characters), so no raw token ever leaves
+`~/.openclaw/credentials/github/agents/*/<profileId>/`), and the Vercel `auth.json`.
+The hash is `hashToken` (SHA-256 of the trimmed value, 12 hex characters), so no raw token ever leaves
 the container nor reaches Rev4a's logs; the parser (`lib/credentials/detect.ts`) matches hashes to the stored
 profiles. The script ends each read with a marker (`store-ok` after the secret store, including an older database without the table; `digest-ok` as the last line): without them the answer for those providers is `present: null` (unknown), never "holds nothing". After a start, restart, create, recreate, update, edit, restore or rollback, `reapplyWhenReady` polls `/startupz` for up to
 10 minutes and then re-applies; a Gateway that never gets ready is recorded as `last_error` on each enabled

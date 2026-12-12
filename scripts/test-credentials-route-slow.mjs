@@ -127,7 +127,8 @@ async function probe(fleet, discoveryMs) {
   assert.equal(body.agents.length, fleet);
   assert.equal(state.assignment.ok, true);
   assert.ok(calls.every((c) => !JSON.stringify([c.argv, c.opts]).includes('ghp_offline_route_test')));
-  const expected = 255000 + 4 * discoveryMs + Math.ceil(fleet / 6) * 13000;
+  // 253 s of fixed command time (the two old-way cleanup commands, 1 s each, are gone since DEBT-6).
+  const expected = 253000 + 4 * discoveryMs + Math.ceil(fleet / 6) * 13000;
   assert.equal(clock, expected);
   console.log(JSON.stringify({ fleet, discoveryMs, elapsedMs: clock, maxDuration: route.maxDuration, httpStatus: response.status, result: body.results[0].status }));
 }
