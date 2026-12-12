@@ -13,6 +13,28 @@ reason after it. `triage.mjs` (P3) allows the minor track on a line only when a 
 entry for that line has the line `**Verdict:** go`; a minor entry never opens the track. Write `go`
 only after the release gate (SKILL.md step 13) is passed.
 
+## 2026.12.3 → 2026.12.10 (OC-12, 2026-12-12)
+
+**Scope:** full evaluation (agent schema 43 → 47, state 41 → 42) for the Claude CLI prompt-cache fixes and GPT-6.3
+Astra, on the amd64 test host (TO image built there) with a ChatGPT test sign-in.
+
+- Updates 12.3 → TO 40-54 s (rehearsal on a neutralized real backup included), 9.3 → TO 41 s; rollbacks 10-50 s;
+  idle ~1.06 GB, peaks 1.49-1.98 GB; a 2048 MB limit held. 13 compaction subtrees retired by Doctor (users' own
+  summarizer settings go; Rev4a writes none).
+- Rev4a needed three inert entries before TO could be tested: resource policy, restore `CEILINGS`, cron retirement
+  target (9.x → TO failed on `skill-collection-review-main` without it). Step 4.1 now lists them.
+- Blocker B1, an existing defect of every supported release: Doctor copies a plain `models.providers.rev4a.apiKey`
+  into auth profile `rev4a:default`, which the resolver tries before the config key, so key rotation and
+  cross-agent restores did not reach the agent. Fixed in Rev4a: `auth: "api-key"` in the block plus removal of the
+  copy (C18b), restore writes the agent's own block. First taken for new in TO because the candidate was created
+  without a key; the checker found it on 12.3.
+- Owner decision D1: upstream #218663 (`/compact` can fail for good on very long sessions; cold checkpoint ignores
+  cache-TTL pruning) hits ChatGPT-subscription agents only; shipped with `/new` documented (option a).
+- Neutralizer: dropping `.openclaw/client/credentials.sqlite` made a 12.3 Gateway exit 78; it is now scrubbed.
+- Not in TO: Claude CLI fix #214571 (mid-turn note). Not exercised live: the Claude CLI cache fixes.
+
+**Verdict:** pending (Rev4a fixes merged, not released; image not published).
+
 ## 2026.10.10 → 2026.12.3 (OC-11, 2026-12-06)
 
 **Scope:** full evaluation for GPT-6.2 on ChatGPT subscriptions (needs Codex >= 0.172: 11.9+), on an arm64 Mac
@@ -136,6 +158,17 @@ Found, local Docker, through Rev4a:
 records `go`, `triage.mjs` P3 keeps every 10.x release on the full track)
 
 ## Traps
+
+- **A test agent created without a provider key hides Doctor's key copy.**
+  Create writes `models.providers.rev4a` after the first boot (`app/api/agents/create/route.ts`), so the first-boot
+  Doctor has nothing to copy; an update or a doctor re-run later does copy it (OC-12 B1). Check
+  `authProfiles.store` for `rev4a:*` profiles after the update, and test a key change on an agent that had its key
+  when Doctor ran (`rm /root/.openclaw/.rev4a-doctor-version` and restart re-runs Doctor).
+
+- **`models.authLogout` differs across releases.**
+  2026.9.3 removes only `oauth` and `token` profiles by id; 9.9 and later any listed id. With
+  `credentialType: "api_key"` it also strips the provider's `apiKey` from openclaw.json
+  (`removeModelAuthCredentials`). `lib/agent-rev4a-profile.ts` relies on both facts.
 
 - **A registry override disables the pin.**
   `pinnedRevision()` in `lib/image-revision.js` returns null when `REV4A_AGENT_IMAGE_REGISTRY` is set,

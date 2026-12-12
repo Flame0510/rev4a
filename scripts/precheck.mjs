@@ -50,10 +50,11 @@ function scanSecrets() {
       line++;
     }
   }
-  // Untracked files are part of the change too.
+  // Untracked files are part of the change too. `-i`: SECRET is case-insensitive (`/i`), and so must
+  // this scan be, or a new file with an upper-case API_KEY assignment passes unseen.
   const u = git(['ls-files', '--others', '--exclude-standard']);
   for (const f of u.stdout.split('\n').filter(Boolean)) {
-    const c = spawnSync('grep', ['-nIE', SECRET.source, f], { cwd: root, encoding: 'utf8' });
+    const c = spawnSync('grep', ['-nIEi', SECRET.source, f], { cwd: root, encoding: 'utf8' });
     for (const m of (c.stdout || '').split('\n').filter(Boolean)) if (!m.includes('secret-ok')) hits.push(`${f}:${m.split(':')[0]}`);
   }
   return { base, hits };

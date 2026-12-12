@@ -30,7 +30,7 @@ import { parseAuthLogout, parseStatusJson, STATUS_SCRIPT_SRC } from '@/lib/subsc
 
 const PROVIDER = 'rev4a';
 /** The first release whose `models.authLogout` removes an `api_key` profile by id. */
-export const REMOVES_API_KEY_PROFILES_FROM = '2026.9.9';
+export const LOGOUT_REMOVES_COPIES_FROM = '2026.9.9';
 const READ_TIMEOUT_MS = 12_000;
 const LOGOUT_TIMEOUT_S = 60;
 /** Profile ids come from the agent's own data: only plain ids, and a bounded number of them. */
@@ -46,7 +46,7 @@ export type CopiedProfileOutcome = 'not-applicable' | 'absent' | 'deferred' | 'r
 
 /** Whether this release's `models.authLogout` can remove the copy; an unknown version is not tried. */
 export function canRemoveCopiedProfile(version: string | null | undefined): boolean {
-  return !!version && compareVersions(version, REMOVES_API_KEY_PROFILES_FROM) >= 0;
+  return !!version && compareVersions(version, LOGOUT_REMOVES_COPIES_FROM) >= 0;
 }
 
 /**
