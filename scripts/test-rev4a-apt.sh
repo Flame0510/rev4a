@@ -263,6 +263,99 @@ REV4A_FS_ROOT="$R3" "$SRC/rev4a-packages-restore" >/dev/null 2>&1
 [ "$(cat "$R3/opt/k/three.gpg")" = "local" ] && ok "restore never overwrites an existing file" || bad "restore never overwrites an existing file"
 [ -f "$R3/etc/apt/sources.list.d/pgdg.list" ] && ok "restore puts the source back" || bad "restore puts the source back"
 
+# --- recorder refuses unsafe keys and protects backup destinations
+reset
+R="$TMP/root-record-safety"
+S="$TMP/state/apt"
+mkdir -p "$R/etc/apt/sources.list.d" "$R/etc/apt/keyrings" "$R/opt/keys/not-file" "$R/opt/linked" \
+  "$S/opt/keys" "$TMP/untouched"
+for dir in proc sys dev run; do
+  mkdir -p "$R/$dir"
+  touch "$R/$dir/key"
+done
+touch "$R/opt/keys/safe" "$R/opt/linked/safe" "$R/opt/keys/after" "$R/opt/keys/target"
+ln -s ../../proc/key "$R/opt/keys/pseudo-link"
+ln -s ../../proc/key "$R/opt/keys/"$'target\n'
+ln -s $'target\n' "$R/opt/keys/newline-link"
+ln -s "$R/dev/key" "$R/etc/apt/keyrings/pseudo-link"
+ln -s "$R/run" "$R/opt/run-link"
+dd if=/dev/zero of="$R/opt/keys/oversized" bs=1048576 count=1 2>/dev/null
+printf x >> "$R/opt/keys/oversized"
+printf 'untouched' > "$TMP/untouched/leaf"
+ln -s "$TMP/untouched/leaf" "$S/opt/keys/safe"
+ln -s "$TMP/untouched" "$S/opt/linked"
+for key in /proc/key /sys/key /dev/key /run/key //./proc/key /opt/keys/pseudo-link /etc/apt/keyrings/pseudo-link /opt/keys/newline-link \
+           /opt/run-link/key /opt/keys/oversized /opt/keys/not-file /opt/keys/safe /opt/linked/safe /opt/keys/after; do
+  printf 'deb [signed-by=%s] https://example.invalid stable main\n' "$key"
+done > "$R/etc/apt/sources.list.d/safety.list"
+REV4A_FS_ROOT="$R" "$BIN/apt-get" install -y jq >/dev/null 2>"$TMP/err"; rc=$?
+check "refusing unsafe recordings preserves the APT exit code" "0" "$rc"
+for key in /proc/key /sys/key /dev/key /run/key /opt/keys/pseudo-link /etc/apt/keyrings/pseudo-link /opt/keys/newline-link \
+           /opt/run-link/key /opt/keys/oversized /opt/keys/not-file; do
+  [ ! -e "$S$key" ] && [ "$(grep -Fxc "[rev4a-apt] refused apt file $key" "$TMP/err")" = 1 ] \
+    && ok "recorder refuses $key and warns once" || bad "recorder refuses $key and warns once"
+done
+[ ! -L "$S/opt/keys/safe" ] && [ -f "$S/opt/keys/safe" ] && printf 'untouched' | cmp -s - "$TMP/untouched/leaf" \
+  && ok "recorder replaces the destination symlink without writing through it" \
+  || bad "recorder replaces the destination symlink without writing through it"
+[ ! -e "$TMP/untouched/safe" ] && grep -Fq 'refused apt backup of /opt/linked/safe (symlinked parent)' "$TMP/err" \
+  && [ -f "$S/opt/keys/after" ] \
+  && ok "recorder skips a symlinked destination parent and keeps going" \
+  || bad "recorder skips a symlinked destination parent and keeps going"
+
+# --- restore refuses unsafe saved files and still accepts a named custom key
+reset
+R="$TMP/root-restore-safety"
+S="$TMP/state/apt"
+mkdir -p "$S/etc/apt/sources.list.d" "$R/opt/keys" "$R/run"
+for p in proc/key sys/key dev/key run/key opt/keys/oversized opt/keys/dangling opt/keys/live opt/run-link/key lib/mykeys/k.gpg; do
+  mkdir -p "$S/$(dirname "$p")"
+  touch "$S/$p"
+  printf 'deb [signed-by=/%s] https://example.invalid stable main\n' "$p"
+done > "$S/etc/apt/sources.list.d/safety.list"
+printf 'deb [signed-by=/usr/local//share/./keyrings/custom.key] https://example.invalid stable main\n' \
+  >> "$S/etc/apt/sources.list.d/safety.list"
+mkdir -p "$S/usr/local/share/keyrings"
+dd if=/dev/zero of="$S/usr/local/share/keyrings/custom.key" bs=1048576 count=1 2>/dev/null
+dd if=/dev/zero of="$S/opt/keys/oversized" bs=1048576 count=1 2>/dev/null
+printf x >> "$S/opt/keys/oversized"
+ln -s "$TMP/untouched/missing" "$R/opt/keys/dangling"
+ln -s "$TMP/untouched/leaf" "$R/opt/keys/live"
+ln -s "$R/run" "$R/opt/run-link"
+# Debian is usrmerged: /lib is a link into /usr. A key saved under /lib still restores.
+mkdir -p "$R/usr/lib"
+ln -s usr/lib "$R/lib"
+REV4A_FS_ROOT="$R" "$SRC/rev4a-packages-restore" >"$TMP/restore.log" 2>&1
+for p in /proc/key /sys/key /dev/key /run/key; do
+  [ ! -e "$R$p" ] && [ ! -e "$S$p" ] \
+    && grep -Fxq "[rev4a-packages] removed saved file $p (pseudo-filesystem path, never an apt key)" "$TMP/restore.log" \
+    && ok "restore refuses $p, removes the saved copy and logs it" \
+    || bad "restore refuses $p, removes the saved copy and logs it"
+done
+[ ! -e "$R/opt/keys/oversized" ] && grep -Fq 'ignored saved file /opt/keys/oversized (larger than 1 MiB)' "$TMP/restore.log" \
+  && ok "restore refuses a saved key larger than 1 MiB" || bad "restore refuses a saved key larger than 1 MiB"
+[ -L "$R/opt/keys/dangling" ] && [ ! -e "$TMP/untouched/missing" ] \
+  && grep -Fq 'ignored saved file /opt/keys/dangling (destination is a symlink)' "$TMP/restore.log" \
+  && ok "restore refuses a dangling destination symlink" || bad "restore refuses a dangling destination symlink"
+[ -L "$R/opt/keys/live" ] && printf 'untouched' | cmp -s - "$TMP/untouched/leaf" \
+  && grep -Fq 'ignored saved file /opt/keys/live (destination is a symlink)' "$TMP/restore.log" \
+  && ok "restore refuses a live destination symlink" || bad "restore refuses a live destination symlink"
+[ ! -e "$R/opt/run-link/key" ] \
+  && grep -Fq 'ignored saved file /opt/run-link/key (its directory resolves outside the allowed paths)' "$TMP/restore.log" \
+  && ok "restore refuses a symlinked parent pointing into a pseudo-filesystem" \
+  || bad "restore refuses a symlinked parent pointing into a pseudo-filesystem"
+[ -f "$R/usr/lib/mykeys/k.gpg" ] && grep -Fq 'restored /lib/mykeys/k.gpg' "$TMP/restore.log" \
+  && ok "restore follows a usrmerged parent (/lib -> usr/lib) as the recorder did" \
+  || bad "restore follows a usrmerged parent (/lib -> usr/lib) as the recorder did"
+# The recorder squeezes repeated slashes before the pseudo-filesystem check: a link to
+# //proc/... resolves to a path that still starts with // under bash.
+sed -n '/^is_pseudo_fs_path()/,/^}/p' "$SRC/rev4a-apt" > "$TMP/pseudo.sh"
+( . "$TMP/pseudo.sh"; is_pseudo_fs_path //proc/1/environ && ! is_pseudo_fs_path /usr//share/keyrings/k.gpg ) \
+  && ok "recorder treats //proc as /proc" || bad "recorder treats //proc as /proc"
+cmp -s "$S/usr/local/share/keyrings/custom.key" "$R/usr/local/share/keyrings/custom.key" \
+  && ok "restore accepts a named key of exactly 1 MiB under /usr/local/share/keyrings" \
+  || bad "restore accepts a named key of exactly 1 MiB under /usr/local/share/keyrings"
+
 # --- trailing + : g++ is a package name, foo+ installs foo
 reset
 printf 'g++|4:12.2.0-3\nfoo|1.0\n' >> "$FAKE_DPKG_DB"

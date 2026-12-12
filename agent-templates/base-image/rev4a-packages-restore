@@ -98,27 +98,72 @@ source_keys() {
 }
 
 # Keys named by the saved apt sources (a function: bash 3.2 cannot parse a case
-# inside $( )).
+# inside $( )). A saved source larger than 1 MiB is not read: it is refused below too.
 saved_source_keys() {
-  local saved rel
+  local saved rel size
   find "$1" -type f 2>/dev/null | while IFS= read -r saved; do
     rel=${saved#"$1"}
     case "$rel" in
-      /etc/apt/*.list|/etc/apt/*.sources|/etc/apt/sources.list) source_keys "$saved" ;;
+      /etc/apt/*.list|/etc/apt/*.sources|/etc/apt/sources.list)
+        size=$(wc -c 2>/dev/null < "$saved") || continue
+        [ "$size" -le 1048576 ] && source_keys "$saved"
+        ;;
     esac
-  done | sort -u
+  done | awk -F / '
+    /^\// && !/\.\./ {
+      p = ""
+      for (i = 2; i <= NF; i++) if ($i != "" && $i != ".") p = p "/" $i
+      if (p != "" && p !~ /^\/root(\/|$)/) print p
+    }' | sort -u
+}
+
+# Squeeze repeated slashes first: `cd -P` keeps a leading `//`, and `//proc` is /proc.
+is_refused_target() {
+  case "$(printf '%s' "$1" | tr -s /)" in
+    /proc|/proc/*|/sys|/sys/*|/dev|/dev/*|/run|/run/*|/root|/root/*) return 0 ;;
+  esac
+  return 1
+}
+
+# Where a file at $2 (relative to the fs root $1) would really land: the physical path of
+# its deepest existing parent directory, relative to the physical fs root $3. Symlinked
+# parents are followed, as the recorder followed them when it saved the key (Debian is
+# usrmerged: /lib, /bin and /sbin are links into /usr); only where they lead is checked.
+physical_parent() {
+  local dir=${2%/*} phys
+  while [ -n "$dir" ] && [ ! -d "$1$dir" ]; do dir=${dir%/*}; done
+  phys=$(cd -P -- "$1$dir/" 2>/dev/null && printf '%s.' "$PWD") || return 1
+  phys=${phys%.}
+  case "$phys" in
+    "$3"|"$3"/*) printf '%s\n' "${phys#"$3"}" ;;
+    *) return 1 ;;
+  esac
 }
 
 # Put back the saved apt sources, keyrings and keys that are missing.
 restore_files() {
-  local dest="$STATE_DIR/apt" saved rel allowed
+  local dest="$STATE_DIR/apt" saved rel allowed size root parent
   [ -d "$dest" ] || return 0
+  root=$(cd -P -- "${FS_ROOT:-/}" 2>/dev/null && printf '%s.' "$PWD") || return 0
+  root=${root%.}
+  root=${root%/}
   # Besides /etc/apt and /usr/share/keyrings, only the keys a saved source names.
   allowed=$(saved_source_keys "$dest")
   find "$dest" -type f 2>/dev/null | while IFS= read -r saved; do
     rel=${saved#"$dest"}
     case "$rel" in
-      *..*|/root|/root/*) log "ignored saved file $rel"; continue ;;
+      *..*|/root|/root/*) log "ignored saved file $rel (disallowed path)"; continue ;;
+      /proc|/proc/*|/sys|/sys/*|/dev|/dev/*|/run|/run/*)
+        # Repair: older images could save these (a source line naming /proc/1/environ
+        # copied the container environment). Never a key: remove the copy from the volume,
+        # so it stops reaching backups.
+        if rm -f "$saved" 2>/dev/null; then
+          log "removed saved file $rel (pseudo-filesystem path, never an apt key)"
+        else
+          log "ignored saved file $rel (pseudo-filesystem path; could not remove the copy)"
+        fi
+        continue
+        ;;
       /etc/apt/*|/usr/share/keyrings/*) ;;
       /*)
         if ! printf '%s\n' "$allowed" | grep -Fxq -- "$rel"; then
@@ -128,7 +173,23 @@ restore_files() {
         ;;
       *) continue ;;
     esac
+    if [ -L "$FS_ROOT$rel" ]; then
+      log "ignored saved file $rel (destination is a symlink)"
+      continue
+    fi
     [ -e "$FS_ROOT$rel" ] && continue
+    if ! parent=$(physical_parent "$FS_ROOT" "$rel" "$root") || is_refused_target "$parent/"; then
+      log "ignored saved file $rel (its directory resolves outside the allowed paths)"
+      continue
+    fi
+    if ! size=$(wc -c 2>/dev/null < "$saved"); then
+      log "ignored saved file $rel (could not measure file)"
+      continue
+    fi
+    if [ "$size" -gt 1048576 ]; then
+      log "ignored saved file $rel (larger than 1 MiB)"
+      continue
+    fi
     if mkdir -p "$(dirname "$FS_ROOT$rel")" && cp -p "$saved" "$FS_ROOT$rel"; then
       log "restored $rel"
     else

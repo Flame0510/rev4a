@@ -65,50 +65,131 @@ source_keys() {
     }' "$1" 2>/dev/null
 }
 
-# Key files named by the given source files (absolute paths, one per line): absolute
-# regular files, not in the image, not under /root (already on the volume).
-key_paths() {
-  local p f k
+# Squeeze repeated slashes first: bash keeps a leading `//` that `cd -P` returns when a
+# link points at `//proc/...`, and `//proc` is still /proc on Linux.
+is_pseudo_fs_path() {
+  case "$(printf '%s' "$1" | tr -s /)" in
+    /proc|/proc/*|/sys|/sys/*|/dev|/dev/*|/run|/run/*) return 0 ;;
+  esac
+  return 1
+}
+
+# Follow a file's links using tools available on both Debian and macOS.
+resolve_config_file() {
+  local file=$1 parent link hops=0
+  while [ "$hops" -lt 40 ]; do
+    # Keep trailing newlines in path components during command substitution.
+    parent=$(cd -P -- "${file%/*}/" 2>/dev/null && printf '%s.' "$PWD") || return 1
+    parent=${parent%.}
+    file="${parent%/}/${file##*/}"
+    if [ ! -L "$file" ]; then
+      printf '%s\n' "$file"
+      return 0
+    fi
+    link=$(readlink -n "$file" 2>/dev/null && printf '.') || return 1
+    link=${link%.}
+    case "$link" in
+      /*) file=$link ;;
+      *) file="${parent%/}/$link" ;;
+    esac
+    hops=$((hops + 1))
+  done
+  return 1
+}
+
+safe_config_file() {
+  local p=$1 root=$2 file size
+  if ! is_pseudo_fs_path "$p" && file=$(resolve_config_file "$root$p" && printf '.'); then
+    file=${file%$'\n.'}
+    if [[ "$file" == "$root/"* ]] &&
+       ! is_pseudo_fs_path "${file#"$root"}" &&
+       [ -f "$file" ] &&
+       size=$(wc -c 2>/dev/null < "$file") &&
+       [ "$size" -le 1048576 ]; then
+      return 0
+    fi
+  fi
+  warn "refused apt file $p"
+  return 1
+}
+
+# Candidates named by new sources. Normalize the spelling before deduplication
+# so repeated slashes and dot components cannot hide a pseudo-filesystem path.
+named_keys() {
+  local p
   while IFS= read -r p; do
     case "$p" in
       *.list|*.sources|*/sources.list) ;;
       *) continue ;;
     esac
-    f="$FS_ROOT$p"
-    source_keys "$f" | while IFS= read -r k; do
-      case "$k" in
-        /root|/root/*) continue ;;
-        /*) ;;
-        *) continue ;;
-      esac
-      case "$k" in *..*) continue ;; esac
-      [ -f "$FS_ROOT$k" ] || continue
-      grep -Fxq -- "$k" "$BASELINE" 2>/dev/null && continue
-      printf '%s\n' "$k"
-    done
+    source_keys "$FS_ROOT$p"
   done <<EOT
 $1
 EOT
 }
 
+key_paths() {
+  local k
+  named_keys "$1" | awk -F / '
+    /^\// && !/\.\./ {
+      p = ""
+      for (i = 2; i <= NF; i++) if ($i != "" && $i != ".") p = p "/" $i
+      if (p != "" && p !~ /^\/root(\/|$)/) print p
+    }' | sort -u | while IFS= read -r k; do
+    grep -Fxq -- "$k" "$BASELINE" 2>/dev/null && continue
+    # Tracked apt files were already checked, even if they were refused.
+    printf '%s\n' "$2" | grep -Fxq -- "$k" && continue
+    safe_config_file "$k" "$3" && printf '%s\n' "$k"
+  done
+}
+
+has_symlink_parent() {
+  local base=$1 parent=${2%/*}
+  while [ -n "$parent" ]; do
+    [ ! -L "$base$parent" ] || return 0
+    parent=${parent%/*}
+  done
+  return 1
+}
+
 # Copy the tracked files that are not in the image, and the keys they name, to the
 # volume keeping their paths; drop saved copies that are no longer wanted.
 sync_config() {
-  local dest="$STATE_DIR/apt" scan p saved rel newfiles="" keys wanted
+  local dest="$STATE_DIR/apt" scan p saved rel newfiles="" keys wanted physical_root
   [ -f "$BASELINE" ] || return 0
+  physical_root=$(cd -P -- "${FS_ROOT:-/}" 2>/dev/null && printf '%s.' "$PWD") || return 1
+  physical_root=${physical_root%.}
+  physical_root=${physical_root%/}
   scan=$(config_files)
+  if [ -L "$dest" ]; then
+    warn "refused apt backup directory $dest (symlink)"
+    return 0
+  fi
   mkdir -p "$dest" 2>/dev/null || return 1
   while IFS= read -r p; do
     [ -n "$p" ] || continue
     grep -Fxq -- "$p" "$BASELINE" && continue
+    safe_config_file "$p" "$physical_root" || continue
     newfiles="$newfiles$p"$'\n'
   done <<EOT
 $scan
 EOT
-  keys=$(key_paths "$newfiles" | sort -u)
+  keys=$(key_paths "$newfiles" "$scan" "$physical_root")
   wanted=$(printf '%s\n%s\n' "$newfiles" "$keys" | awk NF)
   while IFS= read -r p; do
     [ -n "$p" ] || continue
+    if has_symlink_parent "$dest" "$p"; then
+      warn "refused apt backup of $p (symlinked parent)"
+      continue
+    fi
+    if [ -L "$dest$p" ] && ! rm -f "$dest$p" 2>/dev/null; then
+      warn "refused apt backup of $p (could not remove destination symlink)"
+      continue
+    fi
+    if [ -e "$dest$p" ] && [ ! -f "$dest$p" ]; then
+      warn "refused apt backup of $p (destination is not a regular file)"
+      continue
+    fi
     mkdir -p "$dest$(dirname "$p")" 2>/dev/null && cp -p "$FS_ROOT$p" "$dest$p" 2>/dev/null || return 1
   done <<EOT
 $wanted

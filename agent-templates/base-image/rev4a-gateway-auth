@@ -13,16 +13,18 @@
 // A missing file is a clean state (env). Nothing here prints a token.
 const fs = require('fs');
 const file = process.env.REV4A_OPENCLAW_CONFIG || '/root/.openclaw/openclaw.json';
+let readConfig;
 try {
-  if (!fs.existsSync(file)) {
-    console.log('env');
-  } else {
-    const cfg = JSON.parse(fs.readFileSync(file, 'utf8'));
-    const auth = cfg && typeof cfg === 'object' ? cfg.gateway?.auth : undefined;
-    const set = (v) => v !== undefined && v !== null && v !== '';
-    const own = auth && typeof auth === 'object' && (set(auth.token) || set(auth.password) || (set(auth.mode) && auth.mode !== 'token'));
-    console.log(own ? 'token configured' : 'env');
-  }
+  readConfig = require(process.env.REV4A_OPENCLAW_CONFIG_READER || '/usr/local/lib/rev4a/openclaw-config.js').readOpenClawConfig;
+} catch {
+  readConfig = (file) => fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : {};
+}
+try {
+  const cfg = readConfig(file);
+  const auth = cfg && typeof cfg === 'object' ? cfg.gateway?.auth : undefined;
+  const set = (v) => v !== undefined && v !== null && v !== '';
+  const own = auth && typeof auth === 'object' && (set(auth.token) || set(auth.password) || (set(auth.mode) && auth.mode !== 'token'));
+  console.log(own ? 'token configured' : 'env');
 } catch {
   console.log('token unreadable');
 }

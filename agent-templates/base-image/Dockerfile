@@ -146,7 +146,9 @@ ENV PATH="${PATH}:/root/.local/bin"
 
 # Standard entrypoint, and the helper that decides how it hands the token to the gateway
 COPY rev4a-gateway-auth /usr/local/sbin/rev4a-gateway-auth
-RUN chmod 0755 /usr/local/sbin/rev4a-gateway-auth
+COPY rev4a-openclaw-config.js /usr/local/lib/rev4a/openclaw-config.js
+RUN chmod 0755 /usr/local/sbin/rev4a-gateway-auth \
+    && chmod 0644 /usr/local/lib/rev4a/openclaw-config.js
 COPY entrypoint.sh /agent-entrypoint.sh
 RUN chmod +x /agent-entrypoint.sh
 

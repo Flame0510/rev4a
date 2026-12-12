@@ -829,6 +829,31 @@ in a separate patch. Only an accepted patch creates `/opt/rev4a-image/heartbeat-
 The entrypoint checks this image marker outside `/root` before filling a missing heartbeat
 value. OpenClaw versions that moved heartbeat to Automations boot without that default.
 
+From the next image build, the entrypoint and gateway auth check use
+`/usr/local/lib/rev4a/openclaw-config.js` to read the saved configuration. The reader
+tries strict JSON first and loads OpenClaw's own JSON5 parser on a syntax failure.
+The plugin path is patched first so the search provider can pass validation. If the
+combined patch for the other defaults fails, the entrypoint reads the config again
+and retries only the defaults that are still missing. An unreadable config skips
+defaults and keeps the gateway's `--token` fallback.
+
+The same build bounds the APT files that `rev4a-apt` copies into the volume at 1 MiB
+per file, requires regular files, and checks both named and resolved paths against
+`/proc`, `/sys`, `/dev`, and `/run`. It replaces a backup file symlink before copying
+and skips symlinked parent directories inside the backup. `rev4a-packages-restore`
+removes a saved copy under `/proc`, `/sys`, `/dev` or `/run` from the volume (a repair:
+older images could save one, and it would otherwise reach every backup), and logs and
+skips saved files over 1 MiB, a destination that is a symlink, and a destination whose
+directory resolves into those paths or `/root`. Symlinked parents that lead elsewhere
+are followed, matching the recorder (Debian is usrmerged). A key named by a saved source
+can still restore at a custom path such as `/usr/local/share/keyrings/`.
+
+A JSON5 `openclaw.json` does not stay JSON5: `openclaw doctor --fix` (first boot of each
+OpenClaw version) and `openclaw config patch` both write the file back as strict JSON, so
+comments and unquoted keys are lost; OpenClaw keeps the previous text in its
+`openclaw.json.bak` ring. Before this build the entrypoint skipped the defaults for such a
+file; doctor rewrote it anyway.
+
 **Volume mounts (per agent):**
 ```
 ~/.config/rev4a/shared/shared-skills  → /data/.openclaw/shared-skills    (ro)
