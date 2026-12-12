@@ -13,6 +13,8 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
 ## Unreleased
 
+## 1.45.0 — Lineage filters that fit any number of agents, and a recovery panel instead of a black screen
+
 - **BUG-85** — When a page errors, the dashboard shows the message with **Retry** and **Reload page**. After an update, an open tab that fails to load part of the old build (a page, or a piece loaded later such as the terminal) reloads once on its own; it does not when the browser is offline.
 - **UX-30** — Lineage puts Period first and groups agents in a single selector, with two rows of filters on phones. **Show cron** replaces **no cron**. The period picker adds **5m** and **10m**, clicking an agent node filters to that agent, and cost totals are labelled **all agents** while an agent is selected. With a single agent the selector is hidden (the graph shows that agent anyway).
 
