@@ -304,38 +304,66 @@ function ensureAgentImage() {
   // `:latest` is never used: an agent's version decides its data schema.
   const version = AGENT_VERSIONS.supported[0].version;
   const localRef = `${AGENT_VERSIONS.localRepository}:${version}`;
+
+  let localTags;
+  try {
+    const result = execFileSync('docker', ['image', 'ls', AGENT_VERSIONS.localRepository, '--format', '{{.Tag}}'], { stdio: 'pipe', timeout: 10_000 });
+    localTags = new Set(result.toString().split('\n').map((tag) => tag.trim()));
+  } catch {
+    // A failed listing leaves image availability unknown. Skip the download.
+    log('IMAGE', '⚠ Could not list the local agent images: skipping the image download at start-up (the Agents page or the setup wizard offers it)');
+    return;
+  }
+
+  // Only exact supported version tags count. This excludes revision tags,
+  // empty lines and <none>. The supported list is ordered newest first.
+  const newestLocal = AGENT_VERSIONS.supported.find((entry) => localTags.has(entry.version))?.version;
+  if (newestLocal === version) {
+    log('IMAGE', `Agent base image ${localRef} already exists`);
+    return;
+  }
+  if (newestLocal) {
+    // Keep using the older supported image and offer the download in the dashboard.
+    log('IMAGE', `OpenClaw ${version} is available: download it from the Agents page (keeping ${newestLocal} meanwhile)`);
+    return;
+  }
+
+  // This path runs only when the listing found no supported version tag.
+  // There is no existing version tag to preserve with an identity tag.
   const registry = (process.env.REV4A_AGENT_IMAGE_REGISTRY || '').trim() || AGENT_VERSIONS.registryRepository;
-  // This path only runs when `<version>` is absent locally (the check above returns
-  // otherwise), so it never replaces an existing image and needs no identity tag.
   // A pinned image revision is pulled by its immutable tag and recorded locally, like
   // pullAgentImage in lib/agent-images.ts (same rule: lib/image-revision.js).
   const pin = IMAGE_REVISION.pinnedRevision(AGENT_VERSIONS.supported[0]);
   const remoteRef = `${registry}:${IMAGE_REVISION.registryTag(version, pin)}`;
 
-  try {
-    const r = execFileSync('docker', ['image', 'inspect', localRef, '--format', '{{.Id}}'], { stdio: 'pipe', timeout: 10_000 });
-    if (r.toString().trim()) {
-      log('IMAGE', `Agent base image ${localRef} already exists`);
-      return;
-    }
-  } catch {
-    // Not downloaded yet
-  }
-
   log('IMAGE', `Pulling agent base image ${remoteRef}…`);
+  let pulled = false;
   try {
     execFileSync('docker', ['pull', remoteRef], { stdio: 'inherit', timeout: 1_800_000 });
-    if (pin) {
-      execFileSync('docker', ['tag', remoteRef, IMAGE_REVISION.revisionRef(AGENT_VERSIONS.localRepository, version, pin)], { stdio: 'inherit', timeout: 10_000 });
+    pulled = true;
+  } catch {
+    log('IMAGE', '⚠ Pull from registry failed');
+  }
+
+  if (pulled) {
+    // Both tags are printed when the pin applies: without the revision tag the server
+    // reports the build as outdated (lib/image-revision.js).
+    const tagRefs = [...(pin ? [IMAGE_REVISION.revisionRef(AGENT_VERSIONS.localRepository, version, pin)] : []), localRef];
+    try {
+      for (const ref of tagRefs) {
+        execFileSync('docker', ['tag', remoteRef, ref], { stdio: 'inherit', timeout: 10_000 });
+      }
+    } catch {
+      // Keep the downloaded registry reference for manual tagging.
+      log('IMAGE', `⚠ The image was downloaded but could not be tagged as ${localRef}`);
+      log('IMAGE', `  Tag it manually: ${tagRefs.map((ref) => `docker tag ${remoteRef} ${ref}`).join(' && ')}`);
+      return;
     }
-    execFileSync('docker', ['tag', remoteRef, localRef], { stdio: 'inherit', timeout: 10_000 });
     try {
       execFileSync('docker', ['rmi', remoteRef], { stdio: 'pipe', timeout: 30_000 }); // untag; the layers stay
     } catch { /* keeping the registry reference is harmless */ }
     log('IMAGE', `Agent base image pulled and tagged as ${localRef}`);
     return;
-  } catch {
-    log('IMAGE', '⚠ Pull from registry failed');
   }
 
   // A local build is only the same image when this Dockerfile builds that version.
@@ -812,9 +840,8 @@ function checkVersion() {
 function preflight(port) {
   log('PREFLIGHT', 'Running pre-flight checks…');
   ensureEnv({ startupPort: port });
-  // Network and image need the daemon. Without it the image check fails and
-  // would start a pull and then a local build — up to fifteen minutes, before the
-  // dashboard is even up — for an image that is most likely already there.
+  // Network and image checks need the daemon: without it the image listing fails, and
+  // ensureAgentImage would skip the download anyway, but with a misleading warning.
   if (ensureDocker()) {
     ensureNetwork();
     ensureAgentImage();
