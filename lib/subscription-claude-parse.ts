@@ -596,9 +596,14 @@ export function parseClaudeUsageText(stdout: unknown, now = Date.now()): { windo
   for (const line of result.split(/\r?\n|\u2028|\u2029/)) {
     // Over-long lines are ignored before any pattern runs (the parse is on the server's event loop).
     if (line.length > 2000) continue;
-    // The reset clause is optional: a full window may be printed without it.
-    const quota = /^Current (session|week \(([^)]+)\)): (-?\d+)% used(?: · resets (.+))?$/.exec(line);
-    if (quota) {
+    // After `NN% used` come ` · `-separated parts. Claude Code 2.1.346 added a progress part
+    // (`4h 56m of 5h`, `day 2 of 7`) before `resets …`; older releases print only `resets …`. The reset
+    // part is optional (a full window may be printed without it) and is found wherever it sits;
+    // other parts are ignored. Split, not a repeated group: no backtracking on agent output.
+    const quota = /^Current (session|week \(([^)]+)\)): (-?\d+)% used((?: · .*)?)$/.exec(line);
+    const parts = quota ? quota[4].split(' · ').slice(1) : [];
+    const resetPart = parts.find((part) => part.startsWith('resets '));
+    if (quota && parts.every((part) => part.length > 0)) {
       const providerModel = quota[2]?.trim() ?? '';
       const model = usageText(providerModel, 40);
       const session = quota[1] === 'session';
@@ -609,7 +614,7 @@ export function parseClaudeUsageText(stdout: unknown, now = Date.now()): { windo
         const window = {
           label,
           usedPercent: Math.max(0, Math.min(100, usedPercent)),
-          resetAt: quota[4] === undefined ? null : claudeResetAt(quota[4], now, maxAheadMs),
+          resetAt: resetPart === undefined ? null : claudeResetAt(resetPart.slice('resets '.length), now, maxAheadMs),
         };
         if (!Number.isFinite(usedPercent)) Object.defineProperty(window, 'unverifiedPercent', { value: true });
         if (model !== providerModel) Object.defineProperty(window, 'providerLabel', { value: `Week · ${providerModel}` });
