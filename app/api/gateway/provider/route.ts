@@ -287,7 +287,7 @@ async function saveModelToggle(request: NextRequest) {
   if (!model) return { response: NextResponse.json({ status: 'error', error: `Model not found: ${modelId}` }, { status: 404 }) };
 
   // Refuse up front when the sync cannot happen at all. Saving anyway would leave
-  // the checkbox on /gateway saying one thing and every agent holding another.
+  // the switch on /gateway saying one thing and every agent holding another.
   // Individual container failures are reported in `sync` after the save. Provider
   // key saves can run before Docker is up, including in the first-run wizard.
   const unreachable = await dockerUnreachableReason();
@@ -300,8 +300,13 @@ async function saveModelToggle(request: NextRequest) {
     };
   }
 
-  toggleModelOverride(modelId, enabled);
-  return { modelId, enabled, provider: model.provider };
+  const result = toggleModelOverride(modelId, enabled);
+  if (result === false) {
+    return {
+      response: NextResponse.json({ status: 'error', error: 'Not changed: the model is no longer in the catalogue' }, { status: 409 }),
+    };
+  }
+  return { modelId, enabled, provider: model.provider, warning: result?.warning };
 }
 
 export async function PUT(request: NextRequest) {
@@ -316,7 +321,9 @@ export async function PUT(request: NextRequest) {
     // `status` is the toggle, committed at this point. `sync` is whether the fleet
     // got it — reported alongside, not folded into `status`.
     const sync = await runSync();
-    return NextResponse.json({ status: 'ok', modelId: change.modelId, enabled: change.enabled, provider: change.provider, sync });
+    return NextResponse.json({
+      status: 'ok', modelId: change.modelId, enabled: change.enabled, provider: change.provider, warning: change.warning, sync,
+    });
   } catch (e: unknown) {
     return NextResponse.json({ status: 'error', error: e instanceof Error ? e.message : String(e) }, { status: 500 });
   }

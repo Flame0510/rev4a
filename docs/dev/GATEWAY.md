@@ -451,10 +451,13 @@ Only writes `models.providers.rev4a` — does NOT touch model references.
 
 **Body:** `{ "modelId": "deepseek/deepseek-flash", "enabled": true }` — both
 required. Missing either returns `400`; an unknown `modelId` returns `404`.
+If the model disappears from the catalogue before the save, the route returns `409` and skips sync.
 If Docker cannot be reached the toggle is refused with `503` and nothing is saved.
 
 **Response:** `status` reports the toggle, saved before the sync runs; `sync`
-reports whether every agent received it.
+reports whether every agent received it. An optional `warning` names the damaged
+overrides file that was set aside. The page shows the warning on the model row
+and refreshes the provider list so every switch reflects the saved settings.
 ```json
 {
   "status": "ok",
@@ -467,10 +470,10 @@ reports whether every agent received it.
 }
 ```
 
-Two failures, handled differently on purpose:
+The sync can have different outcomes.
 
 - **Docker unreachable** — refused before anything is written: `503`, nothing saved,
-  the checkbox does not move, so the checkboxes never disagree with every agent.
+  the switch keeps its previous setting.
 - **An agent under a cold backup** is skipped: writing its config while tar reads the
   volume would put a half-changed file in the archive. It is listed in `sync.failed`
   with the reason; the next sync catches it up.
@@ -860,9 +863,27 @@ DeepSeek direct and OpenRouter carry the DeepSeek models; this deployment uses
 the direct provider, so the OpenRouter copies ship disabled.
 
 User toggles live separately in `<data dir>/model-overrides.json` and win over
-`enabled`. When a default changes to match an existing override,
-`toggleModelOverride` drops the now-redundant key on the next interaction, so the
-overrides file stays limited to genuine divergence.
+`enabled`. Saving a toggle at its bundled default removes that override.
+Saves write and sync a private (0600) temporary file in the same directory, then rename
+it atomically over the overrides file: the data directory must be writable, and a
+symlink at the path is replaced by a regular file. A save killed before the rename can
+leave a small `model-overrides.json.<pid>.<hex>.tmp` file; nothing reads it, and it can
+be deleted.
+
+Each catalogue read checks the file afresh. A missing, empty or whitespace-only
+file means there are no overrides. For invalid or unreadable files, each process
+logs once when it enters that state and uses its last good copy, or the bundled
+defaults if it has no copy. Catalogue reads leave the file alone.
+
+A toggle sets aside invalid JSON and non-object JSON as
+`model-overrides.json.corrupt-<time>`, then applies the toggle against the last good
+copy this process read (the choices the Gateway page shows), or against the bundled
+defaults when it has none; the warning says which. JSON objects retain their boolean model overrides. The backup is a copy of the
+damaged file, which stays at its path until the new file is
+renamed over it, so a crash at any point leaves it in place and the next start still
+reports it. If the file changes between the read and the set-aside, nothing is saved.
+If reading, setting aside or writing the file fails, the save returns an error, skips
+fleet sync and removes the backup copy it made.
 
 ### After editing
 

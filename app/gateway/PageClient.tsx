@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
-import { Button, ConfirmModal, Input, LoadingSpinner, Metric, ModalityIcons, Page, PageHeader, Pill, Surface } from '../components/ui';
+import { Button, ConfirmModal, Input, LoadingSpinner, Metric, ModalityIcons, Page, PageHeader, Pill, Surface, Switch } from '../components/ui';
 import ModelDetailsModal from './ModelDetailsModal';
 import { formatParams, formatPrice } from '../lib/model-format';
 import PasswordInput from '../components/PasswordInput';
@@ -83,7 +83,7 @@ export default function GatewayPageClient() {
   const [error, setError] = useState<string | null>(null);
 
   // Overlay loader
-  const [overlay, setOverlay] = useState<{ active: boolean; message: string }>({ active: false, message: '' });
+  const [overlay, setOverlay] = useState<{ active: boolean; message: string; modelId?: string }>({ active: false, message: '' });
 
   // Show skeleton inline instead of blocking whole page
   const skeletonRows = loading;
@@ -112,7 +112,8 @@ export default function GatewayPageClient() {
   const [retryAt, setRetryAt] = useState<number | null>(null);
 
   /* ---- Data loading ---- */
-  const loadAll = useCallback(async (silent = false) => {
+  /** Resolves true when the providers were loaded; false on a failure or when a newer load replaced it. */
+  const loadAll = useCallback(async (silent = false): Promise<boolean> => {
     loadAbortRef.current?.abort();
     const controller = new AbortController();
     loadAbortRef.current = controller;
@@ -120,10 +121,11 @@ export default function GatewayPageClient() {
     try {
       const provRes = await fetch('/api/gateway/provider', { signal: controller.signal });
       if (!provRes.ok) throw new Error(`Could not load providers (HTTP ${provRes.status})`);
-      setError(null);
-      setRetryAt(null);
       {
         const provJson: ProviderApiResponse = await provRes.json();
+        if (controller.signal.aborted) return false;
+        setError(null);
+        setRetryAt(null);
         setProviders(provJson.providers);
         setBandChangeAt(provJson.nextPriceChangeMs ?? null);
 
@@ -174,11 +176,13 @@ export default function GatewayPageClient() {
           }
         }
       }
+      return true;
     } catch (e: unknown) {
       if ((e as Error)?.name !== 'AbortError') {
         setError(e instanceof Error ? e.message : String(e));
         if (silent) setRetryAt(Date.now() + 60_000);
       }
+      return false;
     } finally {
       if (loadAbortRef.current === controller) {
         loadAbortRef.current = null;
@@ -228,8 +232,8 @@ export default function GatewayPageClient() {
   }
 
   /* ---- Overlay helper ---- */
-  async function withOverlay<T>(message: string, fn: () => Promise<T>): Promise<T> {
-    setOverlay({ active: true, message });
+  async function withOverlay<T>(message: string, fn: () => Promise<T>, modelId?: string): Promise<T> {
+    setOverlay({ active: true, message, modelId });
     try {
       return await fn();
     } finally {
@@ -349,7 +353,7 @@ export default function GatewayPageClient() {
 
   /* ---- Toggle model ---- */
   async function handleToggleModel(modelId: string, enabled: boolean) {
-    await withOverlay(`${enabled ? 'Enable' : 'Disable'} model…`, async () => {
+    await withOverlay(`${enabled ? 'Enabling' : 'Disabling'} model…`, async () => {
       setMessages((prev) => ({ ...prev, [`model-${modelId}`]: null }));
       try {
         const res = await fetch('/api/gateway/provider', {
@@ -359,7 +363,10 @@ export default function GatewayPageClient() {
         });
         const json = await res.json();
         if (json.status === 'ok') {
-          // Update local state only — no full reload
+          // A provider read still in flight started before this save and would put the old
+          // state back: cancel it, and read again below so prices and switches stay current.
+          const staleRead = loadAbortRef.current !== null;
+          loadAbortRef.current?.abort();
           setProviders((prev) =>
             prev.map((p) => ({
               ...p,
@@ -369,8 +376,16 @@ export default function GatewayPageClient() {
             })),
           );
           refreshOfferedModels();
-          if (json.sync && !json.sync.ok) {
-            setMessages((prev) => ({ ...prev, [`model-${modelId}`]: savedMessage(`${enabled ? 'Enabled' : 'Disabled'}.`, json.sync) }));
+          // The other switches changed on the server when a damaged file was set aside: reload
+          // them, and say so when that fails rather than leave stale switches in place.
+          const reloaded = json.warning ? await loadAll(true) : true;
+          if (staleRead && !json.warning) void loadAll(true);
+          if (json.warning || (json.sync && !json.sync.ok)) {
+            const base = json.warning
+              ? `${json.warning}${reloaded ? '' : ' The other switches could not be reloaded: reload the page before changing them.'}`
+              : `${enabled ? 'Enabled' : 'Disabled'}.`;
+            const message = savedMessage(base, json.sync?.ok ? undefined : json.sync);
+            setMessages((prev) => ({ ...prev, [`model-${modelId}`]: { type: 'warning', text: message.text } }));
           }
         } else {
           setMessages((prev) => ({ ...prev, [`model-${modelId}`]: { type: 'error', text: json.error || 'Error' } }));
@@ -378,7 +393,7 @@ export default function GatewayPageClient() {
       } catch (e: unknown) {
         setMessages((prev) => ({ ...prev, [`model-${modelId}`]: { type: 'error', text: e instanceof Error ? e.message : 'Network error' } }));
       }
-    });
+    }, modelId);
   }
 
   /* ---- Helpers ---- */
@@ -446,6 +461,7 @@ export default function GatewayPageClient() {
         <Button
           variant="primary"
           size="sm"
+          disabled={overlay.modelId !== undefined}
           onClick={async () => {
             setOverlay({ active: true, message: 'Syncing all agents…' });
             try {
@@ -637,7 +653,7 @@ export default function GatewayPageClient() {
                     </div>
                   )}
 
-                  {/* Models with checkboxes */}
+                  {/* Model switches */}
                   {p.models.length > 0 && (() => {
                     const query = modelSearch[p.provider] || '';
                     const visibleModels = filterModels(p.models, query);
@@ -688,28 +704,21 @@ export default function GatewayPageClient() {
                           // whose price and capabilities both vary per call.
                           const isDynamic = pricing?.input === -1 && pricing?.output === -1;
                           return (
-                            // Only the name/id are inside the <label>: clicking
-                            // anywhere in a label toggles its checkbox, and the
-                            // badges below carry tooltips people will click to
-                            // read — which would silently flip the model and
-                            // restart every agent container.
                             <div key={m.id} style={{
                               display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 10, padding: '5px 8px',
                               background: m.enabled ? 'rgba(var(--green-rgb,34,197,94),0.06)' : 'transparent',
                               fontSize: 12,
                             }}>
-                              <input type="checkbox" checked={m.enabled} disabled={overlay.active}
-                                id={`model-${m.id}`}
-                                onChange={(e) => handleToggleModel(m.id, e.target.checked)}
-                                style={{ accentColor: 'var(--green)', cursor: 'pointer' }} />
                               <div style={{ flex: 1, minWidth: 0 }}>
                                 <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                                  <label
-                                    htmlFor={`model-${m.id}`}
-                                    style={{ fontWeight: m.enabled ? 500 : 400, cursor: overlay.active ? 'wait' : 'pointer' }}
-                                  >
-                                    {m.name}
-                                  </label>
+                                  <Switch
+                                    checked={m.enabled}
+                                    onChange={(next) => handleToggleModel(m.id, next)}
+                                    disabled={overlay.active}
+                                    loading={overlay.modelId === m.id}
+                                    size="sm"
+                                    label={m.name}
+                                  />
                                   <ModalityIcons modality={m.modality} dynamic={isDynamic} />
                                 </div>
                                 <div style={{ fontSize: 11, color: 'var(--text-dim)', fontFamily: 'monospace' }}>
@@ -748,6 +757,7 @@ export default function GatewayPageClient() {
                                 size="sm"
                                 aria-label={`Details for ${m.name}`}
                                 title="Details"
+                                disabled={overlay.active}
                                 onClick={() => setDetailsId(m.id)}
                               >
                                 ⋯
@@ -755,10 +765,9 @@ export default function GatewayPageClient() {
                               {modelMsg && (
                                 // Its own full-width line under the name, not a third column. As an
                                 // unconstrained flex item a long sync summary took its natural width
-                                // and crushed the name/id column to a few pixels. Indented past the
-                                // checkbox so it reads as belonging to this model.
+                                // and crushed the name/id column to a few pixels.
                                 <div style={{
-                                  flexBasis: '100%', paddingLeft: 23, fontSize: 11, lineHeight: 1.45,
+                                  flexBasis: '100%', paddingLeft: 0, fontSize: 11, lineHeight: 1.45,
                                   overflowWrap: 'anywhere',
                                   color: modelMsg.type === 'success' ? 'var(--green)' : modelMsg.type === 'warning' ? 'var(--yellow)' : 'var(--red)',
                                 }}>
