@@ -177,25 +177,29 @@ export function isAgentPoweredOn(container: AgentContainerInspect | null | undef
   return container?.State?.Running === true || container?.State?.Restarting === true;
 }
 
+interface RebuildOptions {
+  env?: Record<string, string>; portArgs?: string[]; memoryLimitMb?: number | null; cpuLimitCores?: number | null;
+  gracefulStop?: boolean; onWarning?: (message: string) => void; backupHelperId?: string; keepPowerState?: boolean;
+  plan?: RebuildPlan;
+}
+
+/** What the new container carries over from the old one. Only read, nothing is changed. */
+export interface RebuildPlan {
+  network: string;
+  env: Record<string, string>;
+  labelArgs: string[];
+  resourceArgs: string[];
+}
+
 /**
- * Remove the container and run a new one on `image` with the same parameters. The new
- * container is named after the agent id, as the create route names it. `opts.env`
- * overrides single environment values (the edit route renames the agent this way),
- * `opts.portArgs` replaces the port bindings carried over from the inspect.
- * `opts.memoryLimitMb` overrides the memory limit: undefined carries the container's own
- * (HostConfig.Memory and MemorySwap — without this a limit would be lost at every
- * update, rollback, recreate and edit; a restore keeps the container), a number sets that limit with the swap equal to
- * it, null rebuilds without any limit (the only way to remove one: `docker update`
- * cannot). `opts.cpuLimitCores` carries, removes or replaces the CPU cap with the same
- * override semantics. `opts.keepPowerState` creates the new container without starting it when the
- * agent is off; without it the agent is always started. Returns whether it was started.
+ * REV4A_AGENT_PORTS_LISTEN, when set, wins over each binding's old HostIp; unset keeps them (SEC-22 LC-01).
+ * Not part of the plan: a setting changed to loopback while the data is replaced must apply.
  */
-export async function recreateAgentContainer(
-  agentId: string,
-  container: AgentContainerInspect,
-  image: string,
-  opts: { env?: Record<string, string>; portArgs?: string[]; memoryLimitMb?: number | null; cpuLimitCores?: number | null; gracefulStop?: boolean; onWarning?: (message: string) => void; backupHelperId?: string; keepPowerState?: boolean } = {},
-): Promise<{ started: boolean }> {
+function rebuildPortArgs(container: AgentContainerInspect, opts: RebuildOptions): string[] {
+  return opts.portArgs ?? portArgsFromBindings(container.HostConfig?.PortBindings, agentPortsHostIp());
+}
+
+async function planRebuild(agentId: string, container: AgentContainerInspect, opts: RebuildOptions): Promise<RebuildPlan> {
   // A running container carries its attached networks; a container whose network
   // endpoint was lost (or one inspected while detached) reports none, so the mode it
   // was created with is the fallback. 'default' is docker's alias for the default bridge.
@@ -215,11 +219,8 @@ export async function recreateAgentContainer(
     .filter(([k]) => KEEP_LABEL_PREFIXES.some((p) => k === p || k.startsWith(p)))
     .flatMap(([k, v]) => ['-l', `${k}=${v}`]);
 
-  // REV4A_AGENT_PORTS_LISTEN, when set, wins over each binding's old HostIp; unset keeps them (SEC-22 LC-01).
-  const portArgs = opts.portArgs ?? portArgsFromBindings(container.HostConfig?.PortBindings, agentPortsHostIp());
-
-  // An address the host no longer has would fail `docker run` after the old container is gone.
-  assertPortArgsHostIps(portArgs);
+  // Before anything slower: this answer needs no Docker. checkRebuildPorts asks again.
+  assertPortArgsHostIps(rebuildPortArgs(container, opts));
 
   const hostConfig = container.HostConfig;
   const carriesBandwidth = opts.cpuLimitCores === undefined && ((hostConfig?.NanoCpus ?? 0) > 0 || (hostConfig?.CpuQuota ?? 0) > 0);
@@ -228,7 +229,8 @@ export async function recreateAgentContainer(
     // Docker Desktop's engine may have fewer CPUs than the machine running Rev4a. Asked through the CLI,
     // the same engine the `docker run` below goes to (the API socket can point at another one).
     let ncpuOut = '';
-    await runDocker(['info', '--format', '{{.NCPU}}'], { timeoutMs: 10_000, onStdout: (line) => { ncpuOut += line; } });
+    await runDocker(['info', '--format', '{{.NCPU}}'], { timeoutMs: 10_000, onStdout: (line) => { ncpuOut += line; } })
+      .catch((e: Error) => { throw new Error(`Cannot verify CPU settings for the rebuild: ${shortDockerError(e)}`); });
     const NCPU = Number(ncpuOut.trim());
     if (typeof NCPU !== 'number' || !Number.isSafeInteger(NCPU) || NCPU < 1) {
       throw new Error('Cannot verify CPU settings for the rebuild: Docker did not report its core count');
@@ -240,6 +242,81 @@ export async function recreateAgentContainer(
     cpuHostCores,
     onWarning: opts.onWarning ?? ((message) => console.warn(`[agent:recreate] ${agentId}: ${message}`)),
   });
+  return { network, env, labelArgs, resourceArgs };
+}
+
+/**
+ * Refuse what would fail `docker run` after the old container is gone: a lost address or a taken port.
+ * `early` is the check before the agent's data is replaced, `late` the one after it: the agent can
+ * then only be rolled back again, and the texts say so.
+ */
+async function checkRebuildPorts(container: AgentContainerInspect, portArgs: string[], stage?: 'early' | 'late'): Promise<void> {
+  try {
+    assertPortArgsHostIps(portArgs);
+  } catch (e) {
+    throw stage === 'late' ? new Error((e as Error).message.replace('Nothing was changed.', 'The agent stays stopped.')) : e;
+  }
+
+  // Refuse on a port clash before anything is removed: the old container is the
+  // fallback the caller restarts, so a recreate refused here leaves the agent up. A
+  // clash cannot be recovered from by retrying, so it must not reach `docker run`.
+  const wanted = hostPortsFromArgs(portArgs);
+  if (wanted.length) {
+    const held = await getHostPortHolders({ excludeContainerId: container.Id, portArgs, ...(stage === 'early' ? { strict: true } : {}) });
+    const conflicts = wanted.filter((p) => held.has(p));
+    if (conflicts.length) {
+      const holders = [...new Set(conflicts.map((p) => describeHolder(held.get(p)!)))];
+      const many = conflicts.length > 1;
+      throw new Error(
+        `${many ? 'Ports' : 'Port'} ${conflicts.join(', ')} ${many ? 'are' : 'is'} already published by ${holders.join(', ')}. `
+        + (stage === 'late'
+          ? 'The agent stays stopped. Free the port, then use Roll back again.'
+          : 'Change this agent\'s port range in the Edit panel, then retry: nothing was changed.'),
+      );
+    }
+  }
+}
+
+/**
+ * Everything that can refuse a rebuild, for a caller that replaces the agent's data before it:
+ * run this first and hand the plan to recreateAgentContainer. A slow Docker or a taken port then
+ * stops the job while the agent is still untouched.
+ */
+export async function prepareAgentRebuild(agentId: string, container: AgentContainerInspect): Promise<RebuildPlan> {
+  await globalThis.__rev4aWaitForBackgroundPower?.(agentId);
+  const plan = await planRebuild(agentId, container, {});
+  // A network removed in Docker would fail `docker run`. `container:<name>` is not a network to look up.
+  if (!plan.network.startsWith('container:')) {
+    await runDocker(['network', 'inspect', '--format', '{{.Name}}', plan.network], { timeoutMs: 10_000 })
+      .catch((e: Error) => { throw new Error(`Cannot verify the agent's Docker network ${plan.network}: ${shortDockerError(e)}`); });
+  }
+  await checkRebuildPorts(container, rebuildPortArgs(container, {}), 'early');
+  return plan;
+}
+
+/**
+ * Remove the container and run a new one on `image` with the same parameters. The new
+ * container is named after the agent id, as the create route names it. `opts.env`
+ * overrides single environment values (the edit route renames the agent this way),
+ * `opts.portArgs` replaces the port bindings carried over from the inspect.
+ * `opts.memoryLimitMb` overrides the memory limit: undefined carries the container's own
+ * (HostConfig.Memory and MemorySwap — without this a limit would be lost at every
+ * update, rollback, recreate and edit; a restore keeps the container), a number sets that limit with the swap equal to
+ * it, null rebuilds without any limit (the only way to remove one: `docker update`
+ * cannot). `opts.cpuLimitCores` carries, removes or replaces the CPU cap with the same
+ * override semantics. `opts.keepPowerState` creates the new container without starting it when the
+ * agent is off; without it the agent is always started. `opts.plan` is the answer of
+ * prepareAgentRebuild, used instead of reading the settings again. Returns whether it was started.
+ */
+export async function recreateAgentContainer(
+  agentId: string,
+  container: AgentContainerInspect,
+  image: string,
+  opts: RebuildOptions = {},
+): Promise<{ started: boolean }> {
+  const { network, labelArgs, resourceArgs, env: carriedEnv } = opts.plan ?? await planRebuild(agentId, container, opts);
+  const env = { ...carriedEnv };
+  const portArgs = rebuildPortArgs(container, opts);
 
   const oldName = (container.Name ?? '').replace(/^\//, '') || agentId;
   // Read the outgoing agent's own token while Docker still has its container. This is
@@ -269,22 +346,8 @@ export async function recreateAgentContainer(
   // Wait before removing the old container or starting a replacement, including a retry.
   await globalThis.__rev4aWaitForBackgroundPower?.(agentId);
 
-  // Refuse on a port clash before anything is removed: the old container is the
-  // fallback the caller restarts, so a recreate refused here leaves the agent up. A
-  // clash cannot be recovered from by retrying, so it must not reach `docker run`.
-  const wanted = hostPortsFromArgs(portArgs);
-  if (wanted.length) {
-    const held = await getHostPortHolders({ excludeContainerId: container.Id, portArgs });
-    const conflicts = wanted.filter((p) => held.has(p));
-    if (conflicts.length) {
-      const holders = [...new Set(conflicts.map((p) => describeHolder(held.get(p)!)))];
-      const many = conflicts.length > 1;
-      throw new Error(
-        `${many ? 'Ports' : 'Port'} ${conflicts.join(', ')} ${many ? 'are' : 'is'} already published by ${holders.join(', ')}. `
-        + 'Change this agent\'s port range in the Edit panel, then retry: nothing was changed.',
-      );
-    }
-  }
+  // Asked again with a plan too: a port can be taken while the caller replaces the data.
+  await checkRebuildPorts(container, portArgs, opts.plan && 'late');
 
   // Update and Rollback retain their previous removal policy. Only the claimed
   // Edit (including memory-limit removal) and Recreate jobs opt into this stop.

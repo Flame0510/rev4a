@@ -36,7 +36,7 @@ import { stopAgentContainer } from '@/lib/agent-power';
 import { isArchiveName } from '@/lib/backups';
 import { backupMountSource, KEEP_LIFECYCLE_BACKUPS, locateBackup, pruneBackups } from '@/lib/backups-volume';
 import { COLD_BACKUP_START_GUIDANCE, cancelColdBackup, coldBackupStatus, isColdBackupRunning, releaseColdBackup, startColdBackup, waitForColdBackup } from '@/lib/cold-backup';
-import { inspectAgentContainer, recreateAgentContainer, startAndVerifyContainer as restartPreviousContainer, startAndVerifyContainerAfterBackup as startAndVerifyContainer, type AgentContainerInspect } from '@/lib/agent-recreate';
+import { inspectAgentContainer, prepareAgentRebuild, recreateAgentContainer, startAndVerifyContainer as restartPreviousContainer, startAndVerifyContainerAfterBackup as startAndVerifyContainer, type AgentContainerInspect } from '@/lib/agent-recreate';
 import { applyRuntimeConfig } from '@/lib/agent-setup';
 import { probeGateway, waitForGatewayReady } from '@/lib/agent-readiness';
 import { patchRev4aProvider } from '@/app/api/gateway/sync';
@@ -730,11 +730,9 @@ async function runRollback(
       await pullAgentImage(fromVersion);
     }
 
-    const name = (container.Name ?? '').replace(/^\//, '');
-    if (container.State?.Running || container.State?.Restarting) {
-      if (!container.Id) throw new Error('Docker did not return the container ID for Rollback');
-      await stopAgentContainer(agentId, container.Id);
-    }
+    // Every check that can refuse the rollback runs before the stop, so a slow Docker or a taken port
+    // leaves the agent as it is. After the extraction the old version's data sits under the new container.
+    const plan = await prepareAgentRebuild(agentId, container);
 
     // Where the archive is now: the backups folder, or the legacy volume until it is migrated.
     const backupSource = await backupMountSource(file);
@@ -744,6 +742,12 @@ async function runRollback(
       const writers = await listLegacyRollbackWriters(agentId).catch(() => null);
       if (!writers) throw new Error('Could not confirm the previous rollback helper is gone. Retry Roll back when Docker is available');
       if (writers.length) throw new Error(`Docker still lists a previous rollback helper (${writers.join(', ')}). Retry Roll back after it exits and is removed`);
+    }
+
+    const name = (container.Name ?? '').replace(/^\//, '');
+    if (container.State?.Running || container.State?.Restarting) {
+      if (!container.Id) throw new Error('Docker did not return the container ID for Rollback');
+      await stopAgentContainer(agentId, container.Id);
     }
 
     updateRow(row.id, { rollback_phase: 'extracting', rollback_helper: helper });
@@ -783,7 +787,7 @@ async function runRollback(
     if (state?.Running !== false || state.ExitCode !== 0) throw new Error('The rollback extraction helper did not confirm a successful exit');
     updateRow(row.id, { rollback_phase: 'extracted', rollback_helper: null });
 
-    await recreateAgentContainer(agentId, container, localImageRef(fromVersion));
+    await recreateAgentContainer(agentId, container, localImageRef(fromVersion), { plan });
     if (!(await waitForGatewayReady(agentId, ROLLBACK_READY_TIMEOUT_MS))) {
       throw new Error(`OpenClaw ${fromVersion} did not finish starting within ${ROLLBACK_READY_TIMEOUT_MS / 60_000} minutes`);
     }

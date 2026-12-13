@@ -381,7 +381,7 @@ function rollback(latestUpdate, helperState, extra = {}) {
   return load('lib/agent-update.ts', {
     latestUpdate, INTERRUPTED_ROLLBACK: interruptedRollback,
     backupFileExists: async () => true,
-    localVersionExists: async () => true, backupMountSource: async () => '/backups',
+    localVersionExists: async () => true, backupMountSource: async () => '/backups', prepareAgentRebuild: async () => ({}),
     shortError: error => error.message, RESTORE_TIMEOUT_MS: minute,
     runDocker: async (args, opts) => {
       if (args[0] === 'ps') {
@@ -787,7 +787,7 @@ if (!base) {
       localVersionExists: async () => true, backupMountSource: async () => '/backups',
       removeRollbackHelpers: async () => {}, updateRow: (_id, row) => rows.push(row),
       runDocker: async (args, opts) => { if (args[0] === 'inspect') opts.onStdout('{"Running":false,"ExitCode":0}'); },
-      localImageRef: version => version, recreateAgentContainer: async () => {}, waitForGatewayReady: async () => true,
+      localImageRef: version => version, prepareAgentRebuild: async () => ({}), recreateAgentContainer: async () => {}, waitForGatewayReady: async () => true,
       dockerExecNoFail: async () => 'old', parseOpenClawVersion: text => text, reapplyWhenReady: async () => {},
       ROLLBACK_READY_TIMEOUT_MS: minute, RESTORE_TIMEOUT_MS: minute, shortError: error => error.message,
       pruneBackups: (...args) => calls.push(args),
@@ -930,7 +930,7 @@ for (const outcome of ['absent', 'unknown', 'present', 'retry run']) await test(
       checkedAt = h.now();
     },
   };
-  const api = load('lib/agent-recreate.ts', deps, ['recreateAgentContainer']);
+  const api = load('lib/agent-recreate.ts', deps, ['rebuildPortArgs', 'planRebuild', 'checkRebuildPorts', 'recreateAgentContainer']);
   const result = h.drive(api.recreateAgentContainer(agentId, h.inspectAgent(), 'image', { backupHelperId: original }));
   if (outcome === 'present') {
     await assert.rejects(result, /confirm the backup helper is gone/i);

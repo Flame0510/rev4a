@@ -39,6 +39,8 @@ interface ContainerInspect {
 }
 
 interface HostPortLookupOptions {
+  /** Throw when Docker cannot be read, or does not answer within 10 seconds. */
+  strict?: boolean;
   excludeContainerId?: string;
   portArgs?: readonly string[];
 }
@@ -78,17 +80,27 @@ async function readCaddyReservations(file: string): Promise<string | null> {
  * Host ports held by containers, running or stopped, and by managed Caddy routes.
  * A rebuild excludes its own container and can reuse routed ports with the same TCP mapping.
  *
- * Docker is read on a best-effort basis. Caddy reservations must be readable in Domain mode.
+ * Docker is read on a best-effort basis, unless `strict`: then a failed read throws instead of
+ * counting as a free port. Caddy reservations must be readable in Domain mode.
  */
 export async function getHostPortHolders(opts: HostPortLookupOptions = {}): Promise<Map<number, HostPortHolder>> {
   const holders = new Map<number, HostPortHolder>();
-  const list = await dockerFetch<{ Id?: string }[]>('GET', '/containers/json?all=true').catch(() => []);
+  const signal = opts.strict ? AbortSignal.timeout(10_000) : undefined;
+  const list = await dockerFetch<{ Id?: string }[]>('GET', '/containers/json?all=true', undefined, signal).catch((e) => { if (opts.strict) throw e; return []; });
+  if (opts.strict && !Array.isArray(list)) throw new Error('Docker returned an unreadable container list');
   const config = reservationConfig();
   const ids = (Array.isArray(list) ? list : [])
     .map((c) => c.Id)
     .filter((id): id is string => typeof id === 'string' && (config !== null || id !== opts.excludeContainerId));
   const infos = await Promise.all(
-    ids.map((id) => dockerFetch<ContainerInspect>('GET', `/containers/${id}/json`).catch(() => null)),
+    ids.map((id) => dockerFetch<ContainerInspect>('GET', `/containers/${id}/json`, undefined, signal).then((info) => {
+      if (opts.strict && !info?.HostConfig) throw new Error('Docker returned an unreadable container');
+      return info;
+    }).catch((e) => {
+      // A container removed since the list holds nothing.
+      if (opts.strict && !/^Docker error 404\b/.test((e as Error)?.message ?? '')) throw e;
+      return null;
+    })),
   );
   let excluded: ContainerInspect | null = null;
   for (const [index, info] of infos.entries()) {

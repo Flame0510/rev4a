@@ -204,6 +204,7 @@ async function rollbackProbe(h, running = false) {
     '@/lib/agent-power': { stopAgentContainer: async (_agentId, name) => h.stopContainer(name) },
     '@/lib/agent-recreate': {
       inspectAgentContainer: async () => inspection('victim', legacyId, running),
+      prepareAgentRebuild: async () => ({}),
       recreateAgentContainer: async () => assert.fail('No container replacement expected'),
     },
     '@/lib/agent-setup': {}, '@/lib/agent-readiness': {}, '@/app/api/gateway/sync': {},
