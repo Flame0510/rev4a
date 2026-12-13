@@ -39,8 +39,11 @@ interface ContainerInspect {
 }
 
 interface HostPortLookupOptions {
-  /** Throw when Docker cannot be read, or does not answer within 10 seconds. */
-  strict?: boolean;
+  /**
+   * Throw when Docker cannot be read, or does not answer within 10 seconds. `'list'` (Create): the same, but a
+   * single container that cannot be inspected is skipped, so one broken container never blocks every create.
+   */
+  strict?: boolean | 'list';
   excludeContainerId?: string;
   portArgs?: readonly string[];
 }
@@ -94,11 +97,11 @@ export async function getHostPortHolders(opts: HostPortLookupOptions = {}): Prom
     .filter((id): id is string => typeof id === 'string' && (config !== null || id !== opts.excludeContainerId));
   const infos = await Promise.all(
     ids.map((id) => dockerFetch<ContainerInspect>('GET', `/containers/${id}/json`, undefined, signal).then((info) => {
-      if (opts.strict && !info?.HostConfig) throw new Error('Docker returned an unreadable container');
+      if (opts.strict === true && !info?.HostConfig) throw new Error('Docker returned an unreadable container');
       return info;
     }).catch((e) => {
       // A container removed since the list holds nothing.
-      if (opts.strict && !/^Docker error 404\b/.test((e as Error)?.message ?? '')) throw e;
+      if (signal?.aborted || (opts.strict === true && !/^Docker error 404\b/.test((e as Error)?.message ?? ''))) throw e;
       return null;
     })),
   );

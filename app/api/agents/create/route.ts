@@ -14,12 +14,14 @@ import { getMountFlags, applyRuntimeConfig, withControlUiPolicy } from '@/lib/ag
 import { listLocalAgentImages, runDocker, newestLocalSupportedVersion } from '@/lib/agent-images';
 import { localImageRef } from '@/lib/agent-versions';
 import { isModelOffered } from '@/lib/model-catalogue';
-import { findAvailablePortBlock, portMappingArgs, validatePortInput, DEFAULT_BLOCK_SIZE } from '@/lib/agent-ports';
-import { agentPortsHostIp, getUsedHostPorts } from '@/lib/agent-ports-server';
+import { findAvailablePortBlock, portMappingArgs, validatePortInput, DEFAULT_BLOCK_SIZE, type PortInputResult } from '@/lib/agent-ports';
+import { agentPortsHostIp, getUsedHostPorts, PortAllocationPausedError } from '@/lib/agent-ports-server';
 import { requireAuthJWT } from '@/lib/rev4a-auth';
 import { waitForCreatedGateway } from '@/lib/agent-readiness';
 import { configErrorSummary, redactSecret, redactedMessage } from '@/lib/redact-secret';
 import { acquireTokenLock } from '@/lib/agent-token-lock';
+import { holdAgentCreate } from '@/lib/agent-busy';
+import { restartArgv, writeTokenToContainer } from '@/lib/agent-token';
 import { buildCreateRunArgs } from '@/lib/agent-create-args';
 import { parseLimitMb, mbToBytes } from '@/lib/agent-memory-limit';
 import { agentVolumeName, isEmulated, NATIVE_READY_TIMEOUT_MS } from '@/lib/agent-volumes';
@@ -98,6 +100,9 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
   // container (lib/agent-token-lock.ts). Released on every exit.
   let releaseTokenLock: () => void = () => {};
   let releaseResources: () => void = () => {};
+  // Held from just before `docker run` to the end, rollback included: the container is visible to every
+  // page meanwhile, and a delete or a recreate would pull it from under this request (lib/agent-busy.ts).
+  let releaseAgent: () => void = () => {};
   // The token read under the lock (can differ from createToken if it was saved meanwhile).
   let laterToken = '';
   // Set once `docker run` is attempted. From then on any failure removes the container and, when this
@@ -194,27 +199,12 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       );
     }
 
-    // Resolve port range. One lookup, shared by both paths below.
-    const usedPorts = await getUsedHostPorts();
-    let isBlock = false;
-    let portStart: number = 0;
-    let portEnd: number = 0;
-
+    // Refuse a bad or taken range before anything else runs. The ports are settled later, under the lock.
     if (portInput) {
-      const v = validatePortInput(portInput, usedPorts);
-      if (!v.valid) {
-        return NextResponse.json(
-          { success: false, error: v.error },
-          { status: 400 },
-        );
+      const early = resolvePorts(portInput, await readUsedPorts());
+      if (!early.valid) {
+        return NextResponse.json({ success: false, error: early.error }, { status: 400 });
       }
-      isBlock = v.isBlock;
-      portStart = v.start;
-      portEnd = v.end;
-    } else {
-      portStart = findAvailablePortBlock(usedPorts);
-      portEnd = portStart + DEFAULT_BLOCK_SIZE - 1;
-      isBlock = true;
     }
 
     // Ensure shared volumes exist (created by rev4a serve preflight, defensive guard here)
@@ -254,6 +244,14 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     // `rev4a serve` creates this network at start-up, but skips it when Docker was
     // not ready yet; without it `docker run --network` fails. Idempotent.
     await ensureNetworkExists(network);
+
+    // Chosen while the token lock is held: it is released only after `docker run`, so a create that
+    // waited for it sees the ports of the one before it.
+    const ports = resolvePorts(portInput, await readUsedPorts());
+    if (!ports.valid) {
+      return NextResponse.json({ success: false, error: ports.error }, { status: 400 });
+    }
+    const { isBlock, start: portStart, end: portEnd } = ports;
 
     // Every agent gets a host port range for direct access. The Control UI link
     // is built per click by /api/agents/[id]/open-control-ui, from the host the
@@ -299,6 +297,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       image,
     });
     const volumeName = agentVolumeName(containerName);
+    releaseAgent = holdAgentCreate(containerName);
     rollbackTarget = { container: containerName, volume: volumeName, volumeExisted: await volumeExists(volumeName) };
     let runOutput = '';
     await runDocker(runArgs, {
@@ -487,6 +486,27 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       console.error('[agent:create] Rev4a provider patch failed:', configErrorSummary(e));
     }
 
+    // A token saved during this create skipped the agent, which was busy: give it the new one. The claim
+    // ends before the lock does, so a save that is waiting for the lock finds the agent free.
+    const releaseSave = await acquireTokenLock();
+    try {
+      const savedToken = readAgentsToken();
+      // It was there when this create started: empty now means unreadable, and the agent may hold an old one.
+      if (!savedToken) throw new Error('agents-token.json could not be read');
+      if (savedToken !== agentsToken) {
+        laterToken = savedToken;
+        await writeTokenToContainer(containerName, savedToken);
+        await runDocker(restartArgv(containerName), { timeoutMs: 60000 });
+        console.log(`[agent:create] ${containerName}: restarted with the gateway token saved during the create`);
+      }
+    } catch (e: unknown) {
+      warnings.push({ step: 'token', message: CREATE_WARNING_MESSAGES.token });
+      console.error('[agent:create] gateway token update failed:', configErrorSummary(e));
+    } finally {
+      releaseAgent();
+      releaseSave();
+    }
+
     finished = true;
     if (process.env.REV4A_DOMAIN?.trim()) {
       void import('@/lib/domain-sync').then(({ syncDomainRoutes }) => syncDomainRoutes())
@@ -518,6 +538,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     }
     return NextResponse.json({ success: false, error }, { status: 500 });
   } finally {
+    releaseAgent();
     releaseTokenLock();
     releaseResources();
   }
@@ -601,6 +622,23 @@ function getAvailableTemplates(): string[] {
 function isValidModel(modelId: string): boolean {
   const { provider, model } = extractProviderAndModel({ model: modelId });
   return isModelOffered(provider, model);
+}
+
+/** The range the request asked for, or the first free block. */
+function resolvePorts(portInput: string | undefined, usedPorts: ReadonlySet<number>): PortInputResult {
+  if (portInput) return validatePortInput(portInput, usedPorts);
+  const start = findAvailablePortBlock(usedPorts);
+  return { valid: true, isBlock: true, start, end: start + DEFAULT_BLOCK_SIZE - 1 };
+}
+
+/** Bounded, because the token lock can be held; and an unread Docker never counts as free ports. */
+async function readUsedPorts(): Promise<Set<number>> {
+  try {
+    return await getUsedHostPorts({ strict: 'list' });
+  } catch (e) {
+    if (e instanceof PortAllocationPausedError) throw e;
+    throw new Error('Docker did not say which ports are in use. Nothing was created; try again.');
+  }
 }
 
 /** Run `docker <args>` and return its non-empty stdout lines, trimmed. Rejects when docker fails. */

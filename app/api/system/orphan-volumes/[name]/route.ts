@@ -16,7 +16,7 @@ export async function DELETE(
     const result = await deleteOrphanVolume(name);
     if (result === 'invalid') return NextResponse.json({ error: 'Not an agent volume name' }, { status: 400 });
     if (result === 'in_use') return NextResponse.json({ error: 'A container still uses this volume' }, { status: 409 });
-    if (result === 'busy') return NextResponse.json({ error: 'This agent is being recreated, updated or edited right now; try again when it finishes' }, { status: 409 });
+    if (result === 'busy') return NextResponse.json({ error: 'This agent is being created, recreated, updated or edited right now; try again when it finishes' }, { status: 409 });
     if (result === 'kept') return NextResponse.json({ error: UNFINISHED_KEPT_REASON }, { status: 409 });
     if (result === 'not_found') return NextResponse.json({ error: 'Volume not found' }, { status: 404 });
     console.log(`[orphan-volumes] removed ${name}`);
