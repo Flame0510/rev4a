@@ -14,6 +14,7 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 ## Unreleased
 
 - **BACKUP-3** — Older pre-update archives are now deleted after that agent's next successful OpenClaw update. Rev4a keeps the newest two across all source versions and protects the latest update's rollback archive. Copy any pre-update archive you want to keep for good to a location outside Rev4a's backups folder. Recreate also cleans up older pre-recreate archives after a failure when the backup succeeded and cleanup was confirmed. **Maintenance → Backup** shows the archive count, total size, and what each archive was made for.
+- **BUG-33** — Sync All, which also runs at every Rev4a start, no longer deletes an `auth-profiles.json` that OpenClaw has not imported, for example after restoring an old backup. It can hold a login and it can stop the agent from replying or starting, so Rev4a now renames it in the same folder and writes a line in the log. OpenClaw's `models.json` is no longer deleted either.
 
 ## 1.46.0 — Safer rollbacks and host backups, a context limit for long Claude chats, a sturdier agent image
 

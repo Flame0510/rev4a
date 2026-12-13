@@ -372,7 +372,7 @@ errors omit command output in both the list and the summary.
 
 **Side effects:**
 - Writes `models.providers.rev4a` to each agent container's `openclaw.json`
-- Cleans up stale `models.json` and `auth-profiles.json` on running agents with a supported OpenClaw version
+- On running agents with a supported OpenClaw version that have finished starting, renames an `auth-profiles.json` OpenClaw has not imported to `auth-profiles.json.rev4a-<ms>` (never deleted)
 - Writes `"auth": "api-key"` in the block and, on running agents from 2026.9.9 whose Gateway is ready, removes the copy of the key OpenClaw's Doctor keeps in a `rev4a` auth profile (see GATEWAY.md, "The Gateway key copied into an auth profile")
 - **Does NOT touch `agents.defaults.model` or `agents.list[].model`** — model references are managed per-container from the agent detail panel (`PUT /api/gateway/agent`)
 - Does NOT restart the gateway (config is written live to the file)

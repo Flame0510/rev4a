@@ -83,6 +83,7 @@ function loadSync(catalogue, writes, dockerCalls = [], { keys = providerKeys, pr
     '@/lib/model-pricing': { priceAt: () => null },
     '@/lib/proxy-usage': { AGENT_HEADER: 'X-Rev4a-Agent' },
     '@/lib/agent-proxy-token': { deriveAgentProxyToken: () => 'fixture-agent-token' },
+    '@/lib/agent-legacy-auth': { setAsideLegacyAuthFile: async () => 'absent' },
     '@/lib/agent-rev4a-profile': {
       removeCopiedRev4aProfilesLocked: async (name, version) => { profileChecks.push({ name, version, afterWrites: writes.length }); return 'absent'; },
     },

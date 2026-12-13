@@ -13,6 +13,7 @@
  */
 import { execFile } from 'child_process';
 import { removeCopiedRev4aProfilesLocked } from '@/lib/agent-rev4a-profile';
+import { setAsideLegacyAuthFile } from '@/lib/agent-legacy-auth';
 import { promisify } from 'util';
 import { withAgentConfigLock } from '@/lib/agent-config-lock';
 import { dockerExec, dockerExecWithInput, mapWithConcurrency } from '@/lib/docker-exec';
@@ -104,7 +105,7 @@ const LAST_VERSION_PATH = '/root/.openclaw/.last-version';
  * the image tag when it names a version, else the `.last-version` file the
  * entrypoint writes (through `docker exec` when running, `docker cp` when stopped).
  * Null when no supported version can be resolved. The caller uses the model inputs
- * common to all supported versions and skips legacy-file cleanup.
+ * common to all supported versions.
  */
 async function containerVersion(name: string): Promise<string | null> {
   try {
@@ -737,19 +738,6 @@ async function syncContainer(
   const snapshot = await readContainerJson(container, remotePath);
   const { config } = snapshot;
 
-  // Supported versions keep credentials in SQLite. Clean up legacy files only on
-  // those versions, on the first sync after a stopped container starts.
-  if (container.running && version !== null) {
-    assertAgentAvailable(agentId, await hasColdBackup(agentId));
-    try {
-      await runDockerCli(['exec', container.name, 'rm', '-f',
-        '/root/.openclaw/agents/main/agent/models.json',
-        '/root/.openclaw/agents/main/agent/auth-profiles.json'], { timeout: 5000 });
-    } catch {
-      // non-fatal
-    }
-  }
-
   // Write/overwrite models.providers.rev4a — do NOT touch agents.*
   const models = (config.models as Record<string, unknown>) || {};
   if (!models.providers) models.providers = {};
@@ -764,4 +752,6 @@ async function syncContainer(
   // Drop the stale copy of the key OpenClaw's Doctor may keep in an auth profile: `auth: 'api-key'`
   // above already makes the written key win. Repairs agents that carry one; logged, never fatal.
   if (container.running) await removeCopiedRev4aProfilesLocked(container.name, version);
+  // Only supported versions keep logins in SQLite: on any other the file may be the live store.
+  if (container.running && version !== null) await setAsideLegacyAuthFile(container.name);
 }

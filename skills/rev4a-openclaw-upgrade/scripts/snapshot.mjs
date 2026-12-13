@@ -257,7 +257,7 @@ await main(USAGE, SPEC, async (args) => {
   await sh('file.volume-size', 'cd /root/.openclaw && for d in state agents . ; do if [ -e "$d" ]; then du -sk "$d"; fi; done', { json: false });
   // Doctor leaves `*.pre-startup-migration-*.bak` copies behind; they grow with the databases.
   await sh('file.bak-files', 'find /root/.openclaw -type f -name "*.bak*" -exec stat -c "%s %n" {} + 2>/dev/null; true', { json: false });
-  // Sync All deletes models.json and auth-profiles.json here (inventory P8); depth 3 cannot see it.
+  // Shows whether OpenClaw writes models.json or auth-profiles.json here (inventory P8); depth 3 cannot see it.
   await sh('file.agent-dir', 'for d in /root/.openclaw/agents/*/agent; do [ -d "$d" ] && ls -la "$d"; done; true', { json: false });
   // Plugins installed on the volume (not in the image): the codex plugin lives here and an image
   // update does not replace it; doctor may.
