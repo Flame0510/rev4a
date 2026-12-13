@@ -483,7 +483,7 @@ export default function UpdateSection({
         message={
           'The agent goes offline, its volume is backed up while stopped, and it starts again on the new version, ' +
           'which migrates its data. The migration cannot be undone in place: going back restores this backup, ' +
-          'and anything the agent does after the update is lost.' +
+          'and anything the agent does after the update is lost. After a successful update, Rev4a removes older pre-update archives beyond the newest two.' +
           (needsInferenceAccountAdoptionNotice(candidate?.fromVersion, candidate?.toVersion)
             ? '\n\nWith exactly one connected ChatGPT/Codex account, Rev4a associates affected cron jobs with it and preserves model inheritance. ' +
               'With zero or several accounts, or if adoption fails, legacy LLM automations can require explicit account adoption. ' +

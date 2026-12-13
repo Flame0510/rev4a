@@ -34,7 +34,7 @@ import {
 } from '@/lib/agent-images';
 import { stopAgentContainer } from '@/lib/agent-power';
 import { isArchiveName } from '@/lib/backups';
-import { backupMountSource, locateBackup } from '@/lib/backups-volume';
+import { backupMountSource, KEEP_LIFECYCLE_BACKUPS, locateBackup, pruneBackups } from '@/lib/backups-volume';
 import { COLD_BACKUP_START_GUIDANCE, cancelColdBackup, coldBackupStatus, isColdBackupRunning, releaseColdBackup, startColdBackup, waitForColdBackup } from '@/lib/cold-backup';
 import { inspectAgentContainer, recreateAgentContainer, startAndVerifyContainer as restartPreviousContainer, startAndVerifyContainerAfterBackup as startAndVerifyContainer, type AgentContainerInspect } from '@/lib/agent-recreate';
 import { applyRuntimeConfig } from '@/lib/agent-setup';
@@ -322,11 +322,6 @@ async function runUpdate(id: number, agentId: string, name: string, fromVersion:
     catch { cronAccount = { associated: 0, noBindingNeeded: 0, alreadyAssociated: 0, skipped: 0, failed: 1,
       note: 'Cron inference account adoption could not be completed. Select the intended account for affected jobs in OpenClaw.' }; }
     updateRow(id, { status: 'done', error: null, cron_account_json: cronAccount ? JSON.stringify(cronAccount) : null });
-
-    // Retention: images nothing needs any more (lib/agent-images.ts). Best-effort.
-    pruneAgentImages()
-      .then((removed) => { if (removed.length) console.log(`[agent:update] removed unused agent images: ${removed.join(', ')}`); })
-      .catch((err: unknown) => console.warn('[agent:update] image cleanup failed:', (err as Error).message));
   } catch (e) {
     if (backupPending) {
       try { await cancelColdBackup(agentId, helperId); } catch (cancelError) {
@@ -355,8 +350,21 @@ async function runUpdate(id: number, agentId: string, name: string, fromVersion:
     }
     if (helperId) releaseColdBackup(agentId, helperId);
     updateRow(id, { status: 'failed', error: shortError(e) });
+    return;
   } finally {
     if (helperId) releaseColdBackup(agentId, helperId, true);
+  }
+
+  pruneAgentImages()
+    .then((removed) => { if (removed.length) console.log(`[agent:update] removed unused agent images: ${removed.join(', ')}`); })
+    .catch((err: unknown) => console.warn('[agent:update] image cleanup failed:', (err as Error).message));
+  try {
+    const removed = await pruneBackups(agentId, 'preupdate', KEEP_LIFECYCLE_BACKUPS);
+    if (removed.length) console.log(`[agent:update] removed old preupdate backups: ${removed.join(', ')}`);
+  } catch (e) {
+    console.warn('[agent:update] backup cleanup failed:', shortError(e));
+  } finally {
+    forgetBackupAvailability(agentId);
   }
 }
 

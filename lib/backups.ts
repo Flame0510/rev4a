@@ -131,8 +131,11 @@ export function mergeBackupListings(dirList: BackupEntry[], volumeList: BackupEn
 /** The names to prune: older than the newest `keep` of an agent's archives whose name carries `kindMarker`. */
 export function staleByKind(entries: BackupEntry[], agentId: string, kindMarker: string, keep: number): string[] {
   return entries
-    .filter((b) => { const p = parseBackupName(b.name); return p?.agentId === agentId && p.kind === kindMarker; })
-    .sort((a, b) => b.epoch - a.epoch || b.name.localeCompare(a.name))
+    .flatMap((b) => {
+      const parsed = parseBackupName(b.name);
+      return parsed?.agentId === agentId && parsed.kind === kindMarker ? [{ ...b, timestamp: parsed.timestamp }] : [];
+    })
+    .sort((a, b) => b.epoch - a.epoch || b.timestamp.localeCompare(a.timestamp) || b.name.localeCompare(a.name))
     .slice(keep)
     .map((b) => b.name);
 }

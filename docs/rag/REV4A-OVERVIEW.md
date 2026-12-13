@@ -125,6 +125,13 @@ still listed. An incomplete extraction stays held even if the backup is deleted.
 is gone, restore another compatible backup once the helper has finished writing, or delete the
 agent. A successful Restore resolves the hold.
 
+**Maintenance → Backup** shows the archive count, total size, and the reason each archive was made.
+Rev4a keeps the newest two pre-update archives per agent across source versions after a successful update,
+and the newest two pre-recreate archives after a successful recreate or a failed recreate with a verified
+backup and confirmed cleanup. The latest update's rollback archive is protected. Manual, legacy dated,
+and Restore recovery archives stay until you delete them. Copy pre-update archives you want to keep
+permanently to a location outside Rev4a's backups folder.
+
 **Restore** under **Maintenance → Backup** puts back the selected archive's data on the agent's current
 OpenClaw version. Compatible data from older OpenClaw versions migrates on start, and Rev4a refuses archives
 written by newer versions.

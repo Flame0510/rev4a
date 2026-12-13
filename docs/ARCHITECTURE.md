@@ -302,7 +302,10 @@ The central container, running the Next.js dashboard + orchestration API.
   Both run inside the Rev4a process; `markInterruptedUpdates()` at startup turns an
   unfinished one into `interrupted`. `lib/agent-busy.ts` gives the routes one 409 reason
   for "edit, update, recreate, restore or backup running". After a successful update, `pruneAgentImages()`
-  keeps only images in use plus the newest and previous versions.
+  keeps only images in use plus the newest and previous versions. After the row is `done`,
+  `pruneBackups()` keeps the newest two `preupdate` archives for the agent across all source versions,
+  then Rev4a invalidates the rollback archive availability cache. Failed and interrupted updates and
+  Rollback do not trigger pruning.
   `lib/agent-update-cron.ts` holds the narrow, tested transition policy: only the upstream-owned
   `skill-collection-review:` retirement on 2026.9.3/2026.9.9 to 2026.10.10 is exempt. User jobs,
   changed owners, unrelated declared jobs and unreadable/partial inventories remain failures.
@@ -341,8 +344,13 @@ The central container, running the Next.js dashboard + orchestration API.
   runs, then `/startupz`, then the runtime config. It answers `202` and runs in the
   background, so a page reload or a Rev4a restart does not lose it; at startup a job
   still active becomes `interrupted` and the agent is started again — after its backup
-  helper has finished, never while the archive is written. On success the older
-  `prerecreate` archives are pruned to the newest two. The same `recreateAgentContainer()`
+  helper has finished, never while the archive is written. After `done`, or after `failed` once failure
+  handling finishes with a verified archive and confirmed backup cleanup, Rev4a prunes `prerecreate`
+  archives to the newest two and protects a failed job's own archive. For either pruning hook, the latest
+  update row's `backup_file` and retained Restore recovery references are protected regardless of age.
+  Pruning skips while backups are being migrated or the reference lookups fail. This cleanup is
+  best-effort, logs the removed names, and runs only from these job completion paths.
+  The same `recreateAgentContainer()`
   serves the edit route (`PATCH` → 202, no backup), Update and Rollback.
   Before removing the old container, it reads that agent's `/root/.agent-token` with a
   5 s `docker cp` timeout and a 6 s deadline for the read. A valid token from the file aligns `OPENCLAW_GATEWAY_TOKEN` with

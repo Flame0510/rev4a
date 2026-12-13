@@ -3,25 +3,11 @@ import { isValidAgentId } from '@/lib/container';
 import { requireAuthJWT } from '@/lib/rev4a-auth';
 import { BackupsMigratingError, deleteBackupFile, listAgentBackups } from '@/lib/backups-volume';
 import { isValidBackupFile } from '@/lib/backups';
+import { backupArchiveDetails, formatBackupSize } from '@/lib/backups-names';
+import { retainedRestoreRecoveryFiles } from '@/lib/agent-restore-state';
 import { forgetBackupAvailability } from '@/lib/agent-update';
 
 export const dynamic = 'force-dynamic';
-
-/** Convert bytes to human-readable size. */
-function fmtSize(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
-}
-
-interface BackupFile {
-  name: string;
-  size: string;
-  sizeBytes: number;
-  date: string;
-  epoch: number;
-}
 
 /**
  * GET /api/agents/[id]/backup
@@ -45,15 +31,21 @@ export async function GET(request: Request,
       return NextResponse.json({ error: `Could not list backups: ${(e as Error).message}` }, { status: 502 });
     }
 
+    const recoveryFiles = new Set<string>();
+    try {
+      for (const file of retainedRestoreRecoveryFiles(id)) recoveryFiles.add(file);
+    } catch { /* The list remains usable when restore history is unavailable. */ }
+
     const pad = (n: number) => String(n).padStart(2, '0');
-    const backups: BackupFile[] = entries.map((b) => {
+    const backups = entries.map((b) => {
       const d = new Date(b.epoch * 1000);
       return {
         name: b.name,
         sizeBytes: b.sizeBytes,
-        size: fmtSize(b.sizeBytes),
+        size: formatBackupSize(b.sizeBytes),
         date: `${pad(d.getDate())}/${pad(d.getMonth() + 1)}/${d.getFullYear()} ${pad(d.getHours())}:${pad(d.getMinutes())}`,
         epoch: b.epoch,
+        ...backupArchiveDetails(b.name, recoveryFiles.has(b.name)),
       };
     });
 

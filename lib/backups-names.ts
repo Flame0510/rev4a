@@ -16,6 +16,10 @@
 
 export type BackupKind = 'cold' | 'prerecreate' | 'preupdate' | 'dated';
 
+export type BackupArchiveDetails =
+  | { kind: 'manual' | 'before-recreate' | 'before-restore' | 'other'; version?: never }
+  | { kind: 'before-update'; version: string | null };
+
 export interface ParsedBackupName {
   agentId: string;
   kind: BackupKind;
@@ -41,6 +45,25 @@ export function parseBackupName(name: string): ParsedBackupName | null {
   }
   const d = DATED_RE.exec(name);
   return d ? { agentId: d[1], kind: 'dated', label: null, timestamp: d[2] } : null;
+}
+
+/** Public archive kinds. A restore recovery copy uses the same name format as a manual backup. */
+export function backupArchiveDetails(name: string, restoreRecovery = false): BackupArchiveDetails {
+  const parsed = parseBackupName(name);
+  switch (parsed?.kind) {
+    case 'cold': return { kind: restoreRecovery ? 'before-restore' : 'manual' };
+    case 'prerecreate': return { kind: 'before-recreate' };
+    case 'preupdate': return { kind: 'before-update', version: parsed.label === 'unknown' ? null : parsed.label };
+    default: return { kind: 'other' };
+  }
+}
+
+/** Format an archive size or the total backup size for display. */
+export function formatBackupSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 ** 2) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 ** 3) return `${(bytes / 1024 ** 2).toFixed(1)} MB`;
+  return `${(bytes / 1024 ** 3).toFixed(2)} GB`;
 }
 
 /** Whether the archive name belongs to exactly this agent (never to an agent whose id extends it). */

@@ -15,7 +15,7 @@ import { hostPortsFromArgs, portArgsFromBindings } from '@/lib/agent-ports';
 import { getHostPortHolders, describeHolder, agentPortsHostIp, assertPortArgsHostIps } from '@/lib/agent-ports-server';
 import { getMountFlags, applyRuntimeConfig } from '@/lib/agent-setup';
 import { isValidAgentId } from '@/lib/container';
-import { pruneBackups } from '@/lib/backups-volume';
+import { KEEP_LIFECYCLE_BACKUPS, pruneBackups } from '@/lib/backups-volume';
 import { COLD_BACKUP_START_GUIDANCE, cancelColdBackup, coldBackupStatus, isColdBackupRunning, recoverColdBackup, releaseColdBackup, settleColdBackupStart, startColdBackup, waitForColdBackup, withColdBackupRestart } from '@/lib/cold-backup';
 import { waitForGatewayReady } from '@/lib/agent-readiness';
 import { patchRev4aProvider } from '@/app/api/gateway/sync';
@@ -437,6 +437,8 @@ export async function startAgentRecreate(agentId: string): Promise<number> {
 async function runRecreate(id: number, agentId: string, image: string, wasRunning: boolean, originalContainerId?: string): Promise<void> {
   let stoppedByBackup = false;
   let backupPending = false;
+  let completedBackupFile: string | undefined;
+  let failed = false;
   let helperId: string | undefined;
   let warning: string | null = null;
   // Best effort: a failed write of the warning must not change what Recreate does next.
@@ -464,9 +466,10 @@ async function runRecreate(id: number, agentId: string, image: string, wasRunnin
     if (backup.status !== 'succeeded') throw new Error(`The pre-recreate backup failed: ${backup.error ?? 'unknown error'}`);
 
     updateRecreateRow(id, { status: 'recreating' });
+    if (await isColdBackupRunning(agentId, helperId, 'retry')) throw new Error('Could not confirm the backup helper is gone before recreating the agent');
+    completedBackupFile = file;
     const container = await inspectAgentContainer(agentId, AbortSignal.timeout(10_000));
     if (!container) throw new Error('The agent container disappeared during the recreate');
-    if (await isColdBackupRunning(agentId, helperId, 'retry')) throw new Error('Could not confirm the backup helper is gone before recreating the agent');
     await recreateAgentContainer(agentId, container, image, { gracefulStop: true, onWarning, backupHelperId: helperId });
     if (helperId) releaseColdBackup(agentId, helperId);
     stoppedByBackup = false;
@@ -484,11 +487,6 @@ async function runRecreate(id: number, agentId: string, image: string, wasRunnin
     }
 
     updateRecreateRow(id, { status: 'done', error: warning });
-
-    // Retention: keep the newest two prerecreate archives (lib/cold-backup.ts). Best-effort.
-    prunePrerecreateBackups(agentId)
-      .then((removed) => { if (removed.length) console.log(`[agent:recreate] removed old prerecreate backups: ${removed.join(', ')}`); })
-      .catch((err: unknown) => console.warn('[agent:recreate] backup cleanup failed:', (err as Error).message));
   } catch (e) {
     if (backupPending) {
       try { await cancelColdBackup(agentId, helperId); } catch (cancelError) {
@@ -512,8 +510,20 @@ async function runRecreate(id: number, agentId: string, image: string, wasRunnin
       }
     }
     updateRecreateRow(id, { status: 'failed', error: [shortError(e), warning].filter(Boolean).join('; ') });
+    failed = true;
   } finally {
     if (helperId) releaseColdBackup(agentId, helperId, true);
+  }
+
+  if (completedBackupFile) {
+    try {
+      // A failed rebuild may have stopped on this very doubt: ask again before deleting anything.
+      if (failed && await isColdBackupRunning(agentId, helperId)) return;
+      const removed = await prunePrerecreateBackups(agentId, failed ? completedBackupFile : undefined);
+      if (removed.length) console.log(`[agent:recreate] removed old prerecreate backups: ${removed.join(', ')}`);
+    } catch (e) {
+      console.warn('[agent:recreate] backup cleanup failed:', shortError(e));
+    }
   }
 }
 
@@ -592,14 +602,7 @@ async function finishInterruptedRecreate(agentId: string, job: ReturnType<typeof
 
 // ── Prerecreate retention ────────────────────────────────────────────────────
 
-/** How many prerecreate archives to keep per agent once a recreate has committed. */
-const KEEP_PRERECREATE = 2;
-
-/**
- * Delete the agent's older prerecreate archives, keeping the newest
- * `KEEP_PRERECREATE`. Preupdate backups are not touched: they are the Update
- * rollback point. Returns the file names removed.
- */
-export async function prunePrerecreateBackups(agentId: string): Promise<string[]> {
-  return pruneBackups(agentId, 'prerecreate', KEEP_PRERECREATE);
+/** Keep the newest prerecreate archives and, after a failed job, the archive it made. */
+export async function prunePrerecreateBackups(agentId: string, keepFile?: string): Promise<string[]> {
+  return pruneBackups(agentId, 'prerecreate', KEEP_LIFECYCLE_BACKUPS, undefined, keepFile);
 }
