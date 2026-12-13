@@ -19,10 +19,12 @@ const portsRules = load('lib/agent-ports.ts');
 const recreateSource = fs.readFileSync('lib/agent-recreate.ts', 'utf8');
 const recreateErrors = load('lib/agent-recreate.ts', {}, recreateSource.slice(recreateSource.indexOf('export class RecreateRefusedError'), recreateSource.indexOf('const running =')));
 const json = (body, options) => ({ body: JSON.parse(JSON.stringify(body)), status: options?.status ?? 200 });
-let setting, ip, state, calls, recreates, busy, denied, cooling, marks, reads, recreateError;
+const holdMessage = "A rollback that did not finish may have left this agent's data half restored, so it stays stopped. Use Roll back in its OpenClaw Version section to restore the pre-update backup.";
+let setting, ip, state, calls, recreates, busy, denied, cooling, marks, reads, recreateError, held;
 function reset() {
   setting = { mode: 'local', hostIp: '127.0.0.1' }; ip = '0.0.0.0'; state = 'exited';
   calls = []; recreates = []; busy = null; denied = null; cooling = false; marks = 0; reads = 0; recreateError = null;
+  held = false;
 }
 reset();
 const starter = async id => { recreates.push(id); if (recreateError) throw recreateError; return 73; };
@@ -33,6 +35,7 @@ const dependencies = {
     isLifecycleCoolingDown: () => cooling, markLifecycleCooldown: () => { marks++; cooling = true; } },
   '@/lib/rev4a-auth': { requireAuthJWT: async () => denied },
   '@/lib/agent-busy': { agentBusyReason: async () => busy },
+  '@/lib/agent-update': { rollbackHoldReason: async () => held ? holdMessage : null },
   '@/lib/agent-operation': { AgentOperationBusyError: class extends Error {}, runAgentOperation: async (_id, mutate) => mutate() },
   '@/lib/credentials/delivery': { reapplyWhenReady: async () => {} },
   '@/lib/agent-ports-server': { currentAgentPortsListen: () => { reads++; return setting; } },
@@ -50,6 +53,7 @@ const dependencies = {
 const { POST } = load('app/api/agents/[id]/lifecycle/route.ts', dependencies);
 const { POST: restart } = load('app/api/agents/[id]/restart/route.ts', dependencies);
 const post = body => POST({ json: async () => body }, { params: Promise.resolve({ id: 'agent_fixture' }) });
+const restartPost = body => restart({ text: async () => JSON.stringify(body) }, { params: Promise.resolve({ id: 'agent_fixture' }) });
 let cases = 0;
 for (const hostIp of [null, '', '127.0.0.1', '10.0.0.5']) {
   for (const binding of ['0.0.0.0', '127.0.0.1', '10.0.0.5']) {
@@ -106,6 +110,21 @@ for (const [error, status] of [[new recreateErrors.RecreateRefusedError('Backup 
   reset(); recreateError = error; assert.equal((await post({ action: 'start', ports: 'move' })).status, status); assert.equal(recreates.length, 1); assert.equal(calls.length, 0);
 }
 console.log('ok   409 shape, immediate choice, validation, auth, busy and recreate errors');
+
+for (const [label, request] of [
+  ['lifecycle Start', () => post({ action: 'start' })],
+  ['lifecycle Restart with existing ports', () => post({ action: 'restart', ports: 'as_is' })],
+  ['direct Restart', () => restartPost({})],
+  ['direct Restart with existing ports', () => restartPost({ ports: 'as_is' })],
+]) {
+  reset(); held = true;
+  const result = await request();
+  assert.deepEqual(result, { status: 409, body: { error: holdMessage, code: 'rollback_hold' } });
+  assert.deepEqual(calls, []);
+  assert.deepEqual(recreates, []);
+  assert.equal(marks, 0);
+  console.log(`ROLLBACK_HOLD ${label} status=${result.status} code=${result.body.code} commands=${JSON.stringify(calls)}`);
+}
 
 let listReads = 0;
 let publicReads = 0;

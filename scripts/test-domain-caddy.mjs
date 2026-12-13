@@ -1878,13 +1878,16 @@ test('the running process waits for restart after same-domain setup moves the da
 test('lifecycle start, stop and both restart routes request a sync after the Docker operation', async () => {
   const effects = [];
   const statuses = { start: 'exited', stop: 'running', restart: 'running' };
+  const holdMessage = "A rollback that did not finish may have left this agent's data half restored, so it stays stopped. Use Roll back in its OpenClaw Version section to restore the pre-update backup.";
   let action;
+  let held = false;
   const modules = {
     'next/server': { NextResponse: { json: (body, options) => ({ body, status: options?.status ?? 200 }) } },
     'child_process': { execSync: command => { effects.push(command); return 'running\n'; } },
     '@/lib/container': { resolveAgentedContainer: () => 'fixture', isValidAgentId: () => true, isLifecycleCoolingDown: () => false, markLifecycleCooldown: () => {} },
     '@/lib/rev4a-auth': { requireAuthJWT: async () => null },
     '@/lib/agent-busy': { agentBusyReason: async () => null },
+    '@/lib/agent-update': { rollbackHoldReason: async () => held ? holdMessage : null },
     '@/lib/credentials/delivery': { reapplyWhenReady: async () => {} },
     '@/lib/agent-ports-server': { currentAgentPortsListen: () => ({ hostIp: '127.0.0.1' }) },
     '@/lib/agent-ports': { agentPortContainerState: state => state.Status === 'exited' ? 'stopped' : 'running', publishesDifferently: () => false },
@@ -1912,6 +1915,18 @@ test('lifecycle start, stop and both restart routes request a sync after the Doc
     assert.match(effects[0], new RegExp(`^docker ${operation} `));
     assert.equal(effects.at(-1), 'sync');
   }
+  effects.length = 0;
+  action = 'start';
+  held = true;
+  const route = loadRoute('app/api/agents/[id]/lifecycle/route.ts', { console, process: { env }, AbortSignal }, modules);
+  const result = await route.POST(new Request('http://localhost/', { method: 'POST', body: JSON.stringify({ action }) }), {
+    params: Promise.resolve({ id: 'fixture' }),
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(result.status, 409);
+  assert.deepEqual({ ...result.body }, { error: holdMessage, code: 'rollback_hold' });
+  assert.deepEqual(effects, []);
+  console.log(`ROLLBACK_HOLD Caddy status=${result.status} code=${result.body.code} effects=${JSON.stringify(effects)}`);
 });
 
 test('non-root and non-Linux are refused and dry-run checks Caddy without writes', async t => {

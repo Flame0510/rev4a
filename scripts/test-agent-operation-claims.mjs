@@ -26,6 +26,13 @@ const factory = load('lib/agent-job-state.ts', { '@/lib/db': { openDb: () => new
 const spec = (table, initialStatus) => ({ table, initialStatus, activeStatuses: [initialStatus], finalStatuses: ['done', 'failed'], insertColumns: [], writableColumns: [] });
 const upgradeSpec = { ...spec('agent_upgrades', 'pending'), activeStatuses: ['pending', 'rolling_back'], insertColumns: ['to_version'] };
 const upgrade = factory.createJobState(upgradeSpec);
+const realUpdate = load('lib/agent-update-state.ts', {
+  '@/lib/db': { openDb: () => new Database(file) },
+  '@/lib/agent-job-state': factory,
+  '@/lib/cron-account-adoption-state': {},
+  '@/lib/agent-update-resolution': {},
+  '@/lib/agent-update-cron': {},
+});
 const restore = factory.createJobState(spec('agent_restores', 'restoring'));
 const edit = factory.createJobState(spec('agent_edits', 'editing'));
 const recreate = factory.createJobState(spec('agent_recreates', 'backing_up'));
@@ -34,7 +41,7 @@ function rollbackStarter(row, backup, onRun = () => {}) {
   const file = 'lib/agent-update.ts';
   const text = fs.readFileSync(new URL('../' + file, import.meta.url), 'utf8');
   const parsed = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true);
-  const names = ['startAgentRollback', 'runRollbackStart'];
+  const names = ['startAgentRollback', 'runRollbackStart', 'listRollbackHelpers', 'cleanInactiveRollbackHelpers'];
   const declarations = names.map(name => parsed.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === name));
   assert.ok(declarations.every(Boolean));
   const code = ts.transpileModule(declarations.map(node => node.getText(parsed)).join('\n') + '\nmodule.exports = { startAgentRollback };', {
@@ -43,10 +50,11 @@ function rollbackStarter(row, backup, onRun = () => {}) {
   const module = { exports: {} }; const running = new Set();
   class UpdateRefusedError extends Error {}
   vm.runInNewContext(code, { module, exports: module.exports, process: { env: {} }, AbortSignal, running, UpdateRefusedError, isValidAgentId: () => true,
+    randomUUID: () => 'fixture-uuid', runDocker: async args => { assert.equal(args[0], 'ps'); },
     agentBusyReason: async () => null, latestUpdate: () => row,
     ROLLBACK_FROM: ['done', 'failed', 'interrupted', 'rollback_failed'], isSupportedVersion: () => true,
     backupFileExists: backup, forgetBackupAvailability() {}, inspectAgentContainer: async () => ({}),
-    claimRollbackUpdate: current => upgrade.reactivate(current.id, current.status, { status: 'rolling_back', error: null }),
+    claimRollbackUpdate: realUpdate.claimRollbackUpdate,
     runRollback: async () => { onRun(); },
   });
   return { ...module.exports, UpdateRefusedError, running };
@@ -136,10 +144,24 @@ try {
     restore.update(claim, { status: 'done' });
   });
   await test('the actual rollback starter persists its claim before scheduling its worker', async () => {
-    const row = completedUpdate('agent_rollback_solo'); let observed;
-    const starter = rollbackStarter(row, async () => true, () => { observed = upgrade.latest(row.agent_id).status; });
-    assert.equal(await starter.startAgentRollback(row.agent_id), row.id); assert.equal(observed, 'rolling_back');
-    upgrade.update(row.id, { status: 'done' });
+    for (const [status, phase, expected] of [
+      ['done', null, 'pending'],
+      ['rollback_failed', null, null],
+      ['rollback_failed', 'pending', 'pending'],
+      ['rollback_failed', 'extracting', 'extracting'],
+      ['rollback_failed', 'extracted', 'extracted'],
+    ]) {
+      const { id, agent_id: agentId } = completedUpdate('agent_rollback_solo');
+      realUpdate.updateRow(id, { status, rollback_phase: phase, rollback_helper: null });
+      const row = { ...upgrade.latest(agentId), from_version: '2026.9.9', backup_file: 'fixture.tar.gz' };
+      let observed;
+      const starter = rollbackStarter(row, async () => true, () => { observed = upgrade.latest(agentId); });
+      assert.equal(await starter.startAgentRollback(agentId), id);
+      assert.equal(observed.status, 'rolling_back');
+      assert.equal(observed.rollback_phase, expected);
+      assert.equal(observed.rollback_helper, `rev4a-rollback-${agentId}-${id}-fixture-uuid`);
+      upgrade.update(id, { status: 'done' });
+    }
   });
   await test('unresolved restore persists helper identity, blocks competing claims and survives repeated bootstrap', () => {
     const real = load('lib/agent-restore-state.ts', { '@/lib/agent-job-state': factory, '@/lib/db': { openDb: () => new Database(file) } });

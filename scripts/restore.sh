@@ -17,10 +17,13 @@
 # must be started again afterwards); a `rev4a serve` started any other way makes the
 # script refuse until it is stopped.
 set -euo pipefail
+unset CDPATH
 
 DATA_DIR="${REV4A_DATA_DIR:-${HOME}/.config/rev4a}"
 PRE_DIR="${HOME}/rev4a-backups"
 ARCHIVE="${1:-}"
+[[ "$DATA_DIR" = /* ]] || DATA_DIR="./$DATA_DIR"
+[[ "$PRE_DIR" = /* ]] || PRE_DIR="./$PRE_DIR"
 
 if [[ -z "$ARCHIVE" ]]; then
   echo "Usage: bash scripts/restore.sh <rev4a-backup-….tar.gz>"
@@ -29,6 +32,7 @@ if [[ -z "$ARCHIVE" ]]; then
   ls -lh "${HOME}/rev4a-backups/"rev4a-backup-*.tar.gz 2>/dev/null || echo "  (none)"
   exit 1
 fi
+[[ "$ARCHIVE" = /* ]] || ARCHIVE="./$ARCHIVE"
 if [[ ! -f "$ARCHIVE" ]]; then
   echo "Error: archive not found: $ARCHIVE" >&2
   exit 1
@@ -41,7 +45,8 @@ if [[ ! -d "$DATA_DIR" ]]; then
   exit 1
 fi
 # The real directory: when the path is a symlink, the swap below replaces its target.
-DATA_DIR="$(cd "$DATA_DIR" && pwd -P)"
+DATA_DIR="$(cd -P -- "$DATA_DIR" && printf '%s/' "$PWD")"
+DATA_DIR="${DATA_DIR%/}"
 
 # Refuse an archive that is not a backup.sh archive of a Rev4a data directory. The listing
 # is read whole: `grep -q` would stop reading early and, with pipefail, turn the SIGPIPE of the
@@ -52,12 +57,26 @@ if ! printf '%s\n' "$LISTING" | grep -E '[[:space:]]\./(\.env$|data/)' >/dev/nul
   echo "Error: $ARCHIVE does not look like a Rev4a data backup (no .env or data/ inside)." >&2
   exit 1
 fi
-# backup.sh never stores links; a link in the archive could point outside the data directory.
+# Refuse links in incoming archives, including ones written by older scripts.
 if printf '%s\n' "$LISTING" | grep -E '^[lh]' >/dev/null; then
   echo "Error: $ARCHIVE contains symbolic or hard links — refusing to restore it." >&2
   exit 1
 fi
 
+# The swap would replace even a top-level directory link with a real directory.
+# Check all symlinks before stopping the service. Tar still checks for hard links.
+if ! CURRENT_LINKS="$(cd -- "$DATA_DIR" && find . -path ./backups -prune -o -type l -print)"; then
+  echo "Error: could not inspect the current data directory: $DATA_DIR" >&2
+  exit 1
+fi
+if [[ -n "$CURRENT_LINKS" ]]; then
+  printf 'Error: %s contains links that restore.sh refuses:\n%s\n' "$DATA_DIR" "$CURRENT_LINKS" >&2
+  echo "Restore into a fresh real directory by setting REV4A_DATA_DIR." >&2
+  echo "To re-create a directory link afterwards, put the restored files on its target filesystem first." >&2
+  exit 1
+fi
+
+STOPPED=""
 if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet rev4a.service 2>/dev/null; then
   echo "Stopping rev4a.service..."
   systemctl stop rev4a.service
@@ -68,15 +87,88 @@ if pgrep -f 'rev4a(\.js)? serve' >/dev/null 2>&1; then
   exit 1
 fi
 
+# Keep this function in sync with scripts/backup.sh.
+create_archive() {
+  local archive="$1" mode="$2" destination source entry target links
+  local statuses=(0 0 0)
+  destination="$(cd -P -- "${archive%/*}/" && printf '%s/' "${PWD%/}")" || return 1
+  source="$(cd -P -- "$DATA_DIR" && printf '%s/' "${PWD%/}")" || return 1
+  case "$destination" in
+    "$source"*) echo "Error: the destination is inside the data directory." >&2; return 1 ;;
+  esac
+
+  # Reserve the name before installing cleanup, so a failed second backup in
+  # the same second cannot overwrite or remove the first.
+  set -o noclobber
+  exec 3> "$archive" || return 1
+  set +o noclobber
+  ARCHIVE_IN_PROGRESS="$archive"
+  trap 'rm -f -- "$ARCHIVE_IN_PROGRESS"' EXIT
+  trap '${ARCHIVE_ABORT_HOOK:-:}; exit 143' TERM
+
+  # A failed enumeration can produce a readable but incomplete archive.
+  # Check the status of each stage separately.
+  if (cd -- "$source" && find . -mindepth 1 -maxdepth 1 ! -name backups -print0) | (
+    cd -- "$source" || exit 1
+    while IFS= read -r -d '' entry; do
+      # For restore, the listing also catches links added after the preflight.
+      if [[ "$mode" == backup && -L "$entry" && -d "$entry" ]]; then
+        target="$(cd -P -- "$entry" && printf '%s/' "${PWD%/}")" || exit 1
+        case "$destination" in
+          "$target"*) echo "Error: the destination is inside the archived directory $entry." >&2; exit 1 ;;
+        esac
+        # The final component is a directory. bsdtar strips a bare trailing
+        # slash, but /. makes the symlink an intermediate path component.
+        entry="$entry/."
+      fi
+      printf '%s\0' "$entry" || exit 1
+    done
+  ) | tar -C "$source" --null -T - -czf - >&3; then
+    :
+  else
+    statuses=("${PIPESTATUS[@]}")
+  fi
+  exec 3>&-
+  if [[ "${statuses[0]}" -ne 0 ]]; then
+    echo "Error: could not enumerate the entries to archive from $DATA_DIR." >&2
+    return 1
+  fi
+  [[ "${statuses[1]}" -eq 0 ]] || return 1
+
+  # Read the full listing and propagate tar errors, even when grep finds nothing.
+  links="$(tar -tvzf "$archive" | { grep -E '^[lh]' || [[ $? -eq 1 ]]; })" || return 1
+  if [[ -n "$links" ]]; then
+    printf 'Error: %s contains links that restore.sh refuses:\n%s\n' "$archive" "$links" >&2
+    return 1
+  fi
+  if [[ "${statuses[2]}" -ne 0 && "$mode" == restore ]]; then
+    return 1
+  fi
+  chmod 600 "$archive" || return 1
+  trap - EXIT TERM
+  if [[ "${statuses[2]}" -ne 0 ]]; then
+    printf 'Warning: some files changed or could not be read while archiving. The archive was kept and may be incomplete: %s\n' "$archive" >&2
+    return 1
+  fi
+}
+
+pre_restore_aborted() {
+  echo "Restore aborted before replacing the current data." >&2
+  if [[ -n "$STOPPED" ]]; then
+    echo "rev4a.service was stopped. Start it again: systemctl start rev4a.service" >&2
+  fi
+}
+
 umask 077
-mkdir -p "$PRE_DIR"
 PRE="${PRE_DIR}/rev4a-pre-restore-$(date -u +%Y%m%d-%H%M%S).tar.gz"
 echo "Archiving the current state first: $PRE"
-set -o noclobber
-# Top-level entries except backups, NUL-separated: --exclude would also drop nested backups/ on bsdtar.
-(cd "$DATA_DIR" && find . -mindepth 1 -maxdepth 1 ! -name backups -print0) | tar -C "$DATA_DIR" --null -T - -czf - > "$PRE"
-set +o noclobber
-chmod 600 "$PRE"
+# A SIGTERM while the safety archive is written still says how to start Rev4a again.
+ARCHIVE_ABORT_HOOK=pre_restore_aborted
+if ! mkdir -p "$PRE_DIR" || ! create_archive "$PRE" restore; then
+  pre_restore_aborted
+  exit 1
+fi
+ARCHIVE_ABORT_HOOK=
 
 # Extract next to the data directory, then swap: a failed extraction leaves the current
 # data untouched, and nothing from the current state survives into the restored one.

@@ -622,18 +622,219 @@ await test('runner: a leftover remove-stale has its own stop reason, not "busy"'
   assert.doesNotMatch(s.reason, /busy/);
 });
 
-// ── restore.sh keeps the agent backups ───────────────────────────────────────
+// ── Host backup and restore ──────────────────────────────────────────────────
 
+const backupSh = path.join(root, 'scripts', 'backup.sh');
 const restoreSh = path.join(root, 'scripts', 'restore.sh');
-function restoreCase({ archiveBackups = false, failMv = false, failStage = false, symlinkBackups = false, asideTaken = false }) {
+const read = (p) => fs.readFileSync(p, 'utf8');
+
+function serviceShim(home, serviceActive = false) {
+  const shim = path.join(home, 'shim');
+  fs.mkdirSync(shim);
+  // The script refuses to run while a real Rev4a is up on the machine: the test must not depend on that.
+  fs.writeFileSync(path.join(shim, 'pgrep'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  const systemctl = serviceActive ? '#!/bin/sh\nprintf "%s\\n" "$*" >> "$HOME/systemctl.log"\nexit 0\n' : '#!/bin/sh\nexit 1\n';
+  fs.writeFileSync(path.join(shim, 'systemctl'), systemctl, { mode: 0o755 });
+  return shim;
+}
+
+function runHostScript(script, args, home, data, shim, { cwd, env } = {}) {
+  const logPath = path.join(home, path.basename(script, '.sh') + '.log');
+  const log = fs.openSync(logPath, 'w');
+  let r;
+  try {
+    // A descendant can keep a capture pipe open after bash exits. A file lets
+    // spawnSync return independently of descendants so we can clean up the group.
+    r = spawnSync('bash', [script, ...args], {
+      cwd,
+      env: { ...process.env, HOME: home, REV4A_DATA_DIR: data, PATH: shim ? shim + ':' + process.env.PATH : process.env.PATH, ...env },
+      stdio: ['ignore', log, log],
+      detached: true,
+      timeout: 30_000,
+      killSignal: 'SIGKILL',
+    });
+  } finally {
+    fs.closeSync(log);
+    if (r?.pid) {
+      try { process.kill(-r.pid, 'SIGKILL'); }
+      catch (error) { if (error.code !== 'ESRCH') throw error; }
+    }
+  }
+  const output = read(logPath);
+  assert.ok(!r.error, `${r.error}\n${output}`);
+  assert.equal(r.signal, null, output);
+  return { status: r.status, output };
+}
+
+function backupFixture() {
+  const home = fs.realpathSync(tmp());
+  // Physical path checks must preserve whitespace in directory names.
+  const src = path.join(home, 'src\n');
+  const moved = path.join(home, 'moved data\n');
+  const destination = path.join(home, 'rev4a-backups');
+  fs.mkdirSync(src);
+  fs.mkdirSync(moved);
+  fs.symlinkSync(moved, path.join(src, 'data'));
+  fs.writeFileSync(path.join(moved, 'events.db'), 'events database');
+  return { home, src, moved, destination };
+}
+
+await test('backup.sh and restore.sh: a symlinked data folder round-trips into a fresh directory', () => {
+  const { home, src, moved, destination } = backupFixture();
+  fs.writeFileSync(path.join(moved, 'metrics.db'), 'metrics database');
+  fs.mkdirSync(path.join(moved, 'backups'));
+  fs.writeFileSync(path.join(moved, 'backups', 'nested.db'), 'nested backup');
+  fs.writeFileSync(path.join(src, '.settings'), 'hidden file');
+  const shared = path.join(home, 'shared');
+  fs.mkdirSync(shared);
+  fs.writeFileSync(path.join(shared, 'rules'), 'shared rules');
+  fs.symlinkSync(shared, path.join(src, 'shared'));
+  fs.symlinkSync('missing-backups', path.join(src, 'backups'));
+
+  const backup = runHostScript(backupSh, [], home, src);
+  assert.equal(backup.status, 0, backup.output);
+  assert.match(backup.output, /Backup complete: 5 files/);
+  const [name] = fs.readdirSync(destination);
+  const archive = path.join(destination, name);
+  const listing = execFileSync('tar', ['-tvzf', archive], { encoding: 'utf8' });
+  assert.match(listing, / \.\/data\/(?:\.\/)?events\.db$/m);
+  assert.match(listing, / \.\/data\/(?:\.\/)?metrics\.db$/m);
+  assert.doesNotMatch(listing, /^[lh]| \.\/backups/m);
+
+  const fresh = path.join(home, 'fresh');
+  fs.mkdirSync(fresh);
+  const restore = runHostScript(restoreSh, [archive], home, fresh, serviceShim(home));
+  assert.equal(restore.status, 0, restore.output);
+  assert.ok(fs.lstatSync(path.join(fresh, 'data')).isDirectory());
+  assert.equal(read(path.join(fresh, 'data', 'events.db')), 'events database');
+  assert.equal(read(path.join(fresh, 'data', 'metrics.db')), 'metrics database');
+  assert.equal(read(path.join(fresh, 'data', 'backups', 'nested.db')), 'nested backup');
+  assert.equal(read(path.join(fresh, 'shared', 'rules')), 'shared rules');
+  assert.equal(read(path.join(fresh, '.settings')), 'hidden file');
+});
+
+for (const [label, addLink, entry] of [
+  ['a nested directory symlink', ({ home, moved }) => fs.symlinkSync(home, path.join(moved, 'outside')), /\.\/data\/(?:\.\/)?outside/],
+  ['a top-level file symlink', ({ src, moved }) => fs.symlinkSync(path.join(moved, 'events.db'), path.join(src, 'db link')), /\.\/db link/],
+  ['a dangling top-level symlink', ({ src }) => {
+    fs.unlinkSync(path.join(src, 'data'));
+    fs.symlinkSync('missing-data', path.join(src, 'data'));
+  }, /\.\/data ->/],
+  ['a hard-linked pair', ({ moved }) => fs.linkSync(path.join(moved, 'events.db'), path.join(moved, 'events-copy.db')), /\.\/data\/(?:\.\/)?events(?:-copy)?\.db link to/],
+]) {
+  await test(`backup.sh: ${label} is reported and leaves no archive`, () => {
+    const fixture = backupFixture();
+    addLink(fixture);
+    const { home, src, destination } = fixture;
+    const { status, output } = runHostScript(backupSh, [], home, src);
+    assert.equal(status, 1, output);
+    assert.match(output, /Error: .* contains links that restore\.sh refuses:/);
+    assert.match(output, entry);
+    assert.doesNotMatch(output, /Backup complete/);
+    assert.deepEqual(fs.readdirSync(destination), []);
+  });
+}
+
+await test('backup.sh: a destination under a linked directory leaves no archive', () => {
+  const { home, src, moved } = backupFixture();
+  const destination = path.join(moved, 'destination');
+  const { status, output } = runHostScript(backupSh, [destination], home, src);
+  assert.equal(status, 1, output);
+  assert.match(output, /destination is inside the archived directory \.\/data/);
+  assert.deepEqual(fs.readdirSync(destination), []);
+});
+
+await test('backup.sh: CDPATH cannot redirect a relative source or destination', () => {
+  const { home, src, moved } = backupFixture();
+  const decoy = path.join(home, 'decoy');
+  fs.mkdirSync(path.join(decoy, path.basename(src), 'data'), { recursive: true });
+  fs.symlinkSync('events.db', path.join(moved, 'nested-link'));
+  const invocation = { cwd: home, env: { CDPATH: decoy } };
+  const backup = runHostScript(backupSh, ['destination'], home, path.basename(src), undefined, invocation);
+  assert.equal(backup.status, 1, backup.output);
+  assert.match(backup.output, /contains links that restore\.sh refuses:[\s\S]*nested-link/);
+  assert.deepEqual(fs.readdirSync(path.join(home, 'destination')), []);
+
+  fs.mkdirSync(path.join(decoy, 'moved data\n', 'destination'), { recursive: true });
+  const inside = path.relative(home, path.join(moved, 'destination'));
+  const recursion = runHostScript(backupSh, [inside], home, path.basename(src), undefined, invocation);
+  assert.equal(recursion.status, 1, recursion.output);
+  assert.match(recursion.output, /destination is inside the archived directory \.\/data/);
+  assert.deepEqual(fs.readdirSync(path.join(home, inside)), []);
+});
+
+await test('backup.sh: an unlistable source leaves no archive', () => {
+  const { home, src, destination } = backupFixture();
+  const shim = serviceShim(home);
+  // Root can enumerate directories without the read bit. Inject the same find failure there.
+  if (process.getuid() === 0) {
+    fs.writeFileSync(path.join(shim, 'find'), '#!/bin/sh\necho "find: Permission denied" >&2\nexit 1\n', { mode: 0o755 });
+  }
+  fs.chmodSync(src, 0o300);
+  try {
+    const { status, output } = runHostScript(backupSh, [], home, src, shim);
+    assert.equal(status, 1, output);
+    assert.match(output, /could not enumerate the entries to archive/);
+    assert.doesNotMatch(output, /Backup complete/);
+    assert.deepEqual(fs.readdirSync(destination), []);
+  } finally {
+    fs.chmodSync(src, 0o700);
+  }
+});
+
+function tarWriteFailure(shim, writeArchive = true) {
+  const realTar = execFileSync('which', ['tar'], { encoding: 'utf8' }).trim();
+  const write = writeArchive ? '"$REAL_TAR" "$@" || exit $?' : '"$REAL_TAR" "$@" | head -c 10';
+  fs.writeFileSync(path.join(shim, 'tar'), `#!/bin/bash
+if [[ " $* " == *" -czf - " ]]; then
+  ${write}
+  echo "tar: fixture read error" >&2
+  exit 1
+fi
+exec "$REAL_TAR" "$@"
+`, { mode: 0o755 });
+  return { REAL_TAR: realTar };
+}
+
+for (const [label, writeArchive, link, kept] of [
+  ['a readable link-free archive', true, false, true],
+  ['an unreadable archive', false, false, false],
+  ['a readable archive with a link', true, true, false],
+]) {
+  await test(`backup.sh: a tar write error ${kept ? 'keeps' : 'removes'} ${label}`, () => {
+    const { home, src, moved, destination } = backupFixture();
+    if (link) fs.symlinkSync('events.db', path.join(moved, 'nested-link'));
+    const shim = serviceShim(home);
+    const env = tarWriteFailure(shim, writeArchive);
+    const { status, output } = runHostScript(backupSh, [], home, src, shim, { env });
+    assert.equal(status, 1, output);
+    assert.match(output, /tar: fixture read error/);
+    assert.doesNotMatch(output, /Backup complete/);
+    const archives = fs.readdirSync(destination);
+    if (kept) {
+      assert.match(output, /Warning: some files changed or could not be read while archiving/);
+      assert.equal(archives.length, 1);
+      assert.match(execFileSync('tar', ['-tzf', path.join(destination, archives[0])], { encoding: 'utf8' }), /events\.db/);
+    } else {
+      if (link) assert.match(output, /contains links that restore\.sh refuses:[\s\S]*nested-link/);
+      assert.deepEqual(archives, []);
+    }
+  });
+}
+
+function restoreCase({ archiveBackups = false, failMv = false, failStage = false, symlinkBackups = false, asideTaken = false, movedData = false, nestedLink = false, hardLink = false, serviceActive = false, setup } = {}) {
   const home = fs.realpathSync(tmp());
   const data = path.join(home, 'data-dir');
   const src = path.join(home, 'src');
-  for (const d of [data, path.join(src, 'data')]) fs.mkdirSync(d, { recursive: true });
+  const current = movedData ? path.join(home, 'moved-data') : path.join(data, 'data');
+  for (const d of [data, current, path.join(src, 'data')]) fs.mkdirSync(d, { recursive: true });
+  if (movedData) fs.symlinkSync(current, path.join(data, 'data'));
   fs.writeFileSync(path.join(src, '.env'), 'A=1\n');
   fs.writeFileSync(path.join(src, 'data', 'x.db'), 'new');
   fs.writeFileSync(path.join(data, '.env'), 'A=0\n');
-  fs.mkdirSync(path.join(data, 'data'));
+  fs.writeFileSync(path.join(current, 'x.db'), 'previous');
+  if (nestedLink) fs.symlinkSync('x.db', path.join(current, 'nested-link'));
+  if (hardLink) fs.linkSync(path.join(current, 'x.db'), path.join(current, 'copy.db'));
   const realBackups = symlinkBackups ? path.join(home, 'elsewhere') : path.join(data, 'backups');
   fs.mkdirSync(realBackups);
   if (symlinkBackups) fs.symlinkSync(realBackups, path.join(data, 'backups'));
@@ -647,42 +848,83 @@ function restoreCase({ archiveBackups = false, failMv = false, failStage = false
   }
   const archive = path.join(home, 'r.tar.gz');
   execFileSync('tar', ['-C', src, '-czf', archive, '.']);
-  const shim = path.join(home, 'shim');
-  fs.mkdirSync(shim);
+  const shim = serviceShim(home, serviceActive);
   const realMv = execFileSync('which', ['mv'], { encoding: 'utf8' }).trim();
-  fs.writeFileSync(path.join(shim, 'mv'), `#!/bin/sh\nfor a in "$@"; do case "$a" in *.rev4a-replaced.*) exit 1;; esac; done\nexec ${realMv} "$@"\n`, { mode: 0o755 });
-  // The script refuses to run while a real Rev4a is up on the machine: the test must not depend on that.
-  fs.writeFileSync(path.join(shim, 'pgrep'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
-  fs.writeFileSync(path.join(shim, 'systemctl'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  if (failMv) fs.writeFileSync(path.join(shim, 'mv'), `#!/bin/sh\nfor a in "$@"; do case "$a" in *.rev4a-replaced.*) exit 1;; esac; done\nexec ${realMv} "$@"\n`, { mode: 0o755 });
   if (failStage) fs.writeFileSync(path.join(shim, 'mv'), `#!/bin/sh\nfor a in "$@"; do case "$a" in *.rev4a-restore.*) exit 1;; esac; done\nexec ${realMv} "$@"\n`, { mode: 0o755 });
-  else if (!failMv) fs.unlinkSync(path.join(shim, 'mv'));
-  const logPath = path.join(home, 'restore.log');
-  const log = fs.openSync(logPath, 'w');
-  let r;
-  try {
-    // A descendant can keep a capture pipe open after bash exits. A file lets
-    // spawnSync return independently of descendants so we can clean up the group.
-    r = spawnSync('bash', [restoreSh, archive], {
-      env: { ...process.env, HOME: home, REV4A_DATA_DIR: data, PATH: shim + ':' + process.env.PATH },
-      stdio: ['ignore', log, log],
-      detached: true,
-      timeout: 30_000,
-      killSignal: 'SIGKILL',
-    });
-  } finally {
-    fs.closeSync(log);
-    if (r?.pid) {
-      try { process.kill(-r.pid, 'SIGKILL'); }
-      catch (error) { if (error.code !== 'ESRCH') throw error; }
-    }
-  }
-  const output = fs.readFileSync(logPath, 'utf8');
-  assert.ok(!r.error, `${r.error}\n${output}`);
-  assert.equal(r.signal, null, output);
-  return { status: r.status, output, home, data, realBackups };
+  const invocation = setup?.({ home, data, shim }) ?? {};
+  return { ...runHostScript(restoreSh, [invocation.archive ?? archive], home, invocation.data ?? data, shim, invocation), home, data, current, realBackups };
 }
-const read = (p) => fs.readFileSync(p, 'utf8');
 const anywhere = (home, content) => execFileSync('grep', ['-rl', content, home, '--include=agent-*'], { encoding: 'utf8' });
+
+await test('restore.sh: a symlinked data folder is refused before stopping the service', () => {
+  const { status, output, home, data, current } = restoreCase({ movedData: true, serviceActive: true });
+  assert.equal(status, 1, output);
+  assert.match(output, /contains links that restore\.sh refuses:\n\.\/data\n/);
+  assert.match(output, /Restore into a fresh real directory by setting REV4A_DATA_DIR/);
+  assert.equal(fs.readlinkSync(path.join(data, 'data')), current);
+  assert.equal(read(path.join(current, 'x.db')), 'previous');
+  assert.equal(read(path.join(data, '.env')), 'A=0\n');
+  assert.ok(!fs.existsSync(path.join(home, 'systemctl.log')));
+  assert.ok(!fs.existsSync(path.join(home, 'rev4a-backups')));
+});
+
+await test('restore.sh: a nested symlink is refused before stopping the service', () => {
+  const { status, output, home, data, realBackups } = restoreCase({ nestedLink: true, serviceActive: true });
+  assert.equal(status, 1, output);
+  assert.match(output, /Error: .* contains links that restore\.sh refuses:/);
+  assert.match(output, /\.\/data\/nested-link/);
+  assert.ok(!fs.existsSync(path.join(home, 'systemctl.log')));
+  assert.equal(read(path.join(data, '.env')), 'A=0\n');
+  assert.equal(read(path.join(data, 'data', 'x.db')), 'previous');
+  assert.equal(fs.readlinkSync(path.join(data, 'data', 'nested-link')), 'x.db');
+  assert.equal(read(path.join(realBackups, 'agent-a1-cold-2026-10-24_000000001.tar.gz')), 'CURRENT');
+  assert.ok(!fs.existsSync(path.join(home, 'rev4a-backups')));
+});
+
+await test('restore.sh: CDPATH cannot redirect a relative restore root', () => {
+  const { status, output, home, data } = restoreCase({
+    setup: ({ home, data }) => {
+      const decoy = path.join(home, 'decoy');
+      fs.mkdirSync(path.join(decoy, path.basename(data)), { recursive: true });
+      return { cwd: home, data: path.basename(data), archive: 'r.tar.gz', env: { CDPATH: decoy } };
+    },
+  });
+  assert.equal(status, 0, output);
+  assert.equal(read(path.join(data, 'data', 'x.db')), 'new');
+  assert.deepEqual(fs.readdirSync(path.join(home, 'decoy', path.basename(data))), []);
+});
+
+for (const [label, fixture, diagnostic] of [
+  ['a hard link', { hardLink: true }, /contains links that restore\.sh refuses:[\s\S]* link to /],
+  ['a directory symlink added after preflight', {
+    setup: ({ shim }) => {
+      fs.writeFileSync(path.join(shim, 'systemctl'), `#!/bin/sh
+printf '%s\\n' "$*" >> "$HOME/systemctl.log"
+if [ "$1" = stop ]; then ln -s "$HOME/src/data" "$HOME/data-dir/shared"; fi
+`, { mode: 0o755 });
+    },
+  }, /contains links that restore\.sh refuses:[\s\S]*\.\/shared -> /],
+  ['a tar write error', { setup: ({ shim }) => ({ env: tarWriteFailure(shim) }) }, /tar: fixture read error/],
+  ['an enumeration failure', {
+    setup: ({ shim }) => {
+      const realFind = execFileSync('which', ['find'], { encoding: 'utf8' }).trim();
+      fs.writeFileSync(path.join(shim, 'find'), '#!/bin/sh\nif [ -f "$HOME/systemctl.log" ]; then\n  echo "find: Permission denied" >&2\n  exit 1\nfi\nexec "$REAL_FIND" "$@"\n', { mode: 0o755 });
+      return { env: { REAL_FIND: realFind } };
+    },
+  }, /could not enumerate the entries to archive/],
+]) {
+  await test(`restore.sh: ${label} in the safety archive aborts the swap and reports the stopped service`, () => {
+    const { status, output, home, data } = restoreCase({ ...fixture, serviceActive: true });
+    assert.equal(status, 1, output);
+    assert.match(output, diagnostic);
+    assert.match(output, /rev4a\.service was stopped\. Start it again/);
+    assert.equal(read(path.join(home, 'systemctl.log')), 'is-active --quiet rev4a.service\nstop rev4a.service\n');
+    assert.equal(read(path.join(data, '.env')), 'A=0\n');
+    assert.equal(read(path.join(data, 'data', 'x.db')), 'previous');
+    assert.deepEqual(fs.readdirSync(path.join(home, 'rev4a-backups')), []);
+  });
+}
 
 await test('restore.sh: a normal restore keeps the current backups', () => {
   const { status, output, data } = restoreCase({});

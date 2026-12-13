@@ -94,9 +94,13 @@ Replace an agent's persistent volume with a previously created backup. The conta
 ## Rollback (Agent)
 Undo an agent's latest OpenClaw update: the backup taken just before the update is put back and the agent starts again on its previous version. Anything the agent did after that backup is lost, including a recreate or restore done after a failed update; the confirmation names the backup date. Offered under **Maintenance → OpenClaw Version** in the agent panel while that backup exists, also after a rollback that failed. If Docker cannot start the agent on its previous version, Rev4a retries that same version once and otherwise reports an error: it never starts another version instead.
 
-If Rev4a restarts during a rollback, it starts a stopped container only when it can confirm
-the previous OpenClaw version. For a stopped container with a different or unreadable
-version, the panel shows the update as interrupted with **Roll back to …** (the previous version) while the pre-update backup is still listed: press it again.
+An interrupted or failed rollback can leave the agent stopped. Startup recovery, Start,
+Restart, Move and start, Recreate and Edit check for rollback writers and require either an
+intact volume or a confirmed extraction on the previous OpenClaw version.
+Use **Roll back to …** in **Maintenance → OpenClaw Version** to finish the restore
+while the backup is still listed. An incomplete extraction stays held even if the backup is
+deleted. If the backup is gone, restore another compatible backup once the helper has finished
+writing, or delete the agent. A successful Restore resolves the hold.
 
 Restore keeps the current OpenClaw version and uses the selected archive, while Rollback returns to the previous version and uses the pre-update backup.
 

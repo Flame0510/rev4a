@@ -307,7 +307,7 @@ try {
     let helper = null; let helperArgs = null;
     class AgentJobBusyError extends Error { code = 'REV4A_AGENT_JOB_BUSY'; }
     let inspectCount = 0; let starts = 0; let extracts = 0; let backupsStarted = 0; let reapplied = 0;
-    let current = { Id: 'container-id', Name: '/fixture-container', Image: 'image-id', State: { Running: true } };
+    let current = { Id: 'container-id', Name: '/fixture-container', Image: 'image-id', State: { Running: !options.initiallyStopped } };
     let releaseReady;
     let releaseInspection;
     const inspectionGate = options.deferInspection ? new Promise(resolve => { releaseInspection = resolve; }) : Promise.resolve();
@@ -331,7 +331,15 @@ try {
         if (spec === '@/lib/rev4a-paths') return { BACKUPS_DIR: backups };
         if (spec === '@/lib/backups-volume') return { locateBackup: async () => options.location ?? 'dir' };
         if (spec === '@/lib/agent-busy') return { agentBusyReason: async () => null };
+        if (spec === '@/lib/agent-update') return {
+          rollbackWriterReason: async () => (options.writerAfterBackup && backupsStarted) || (options.writerAfterCreate && helper)
+            ? 'A rollback of this agent is still writing to its data. Wait for it to finish, then try again.' : null,
+          rollbackHoldReason: async () => options.held ? 'Rollback hold' : null,
+        };
         if (spec === '@/lib/agent-restore-state') return state;
+        if (spec === '@/lib/agent-update-state') return {
+          completeRestoreAndResolveRollback: id => state.updateRestoreRow(id, { status: 'done', phase: 'complete' }),
+        };
         if (spec === '@/lib/backup-inspection') return { async inspectBackupArchive(...args) { await inspectionGate; return inspectBackupArchive(...args); }, BackupInspectionError };
         if (spec === '@/lib/backup-compatibility') return { checkBackupCompatibility };
         if (spec === '@/lib/agent-read-cache') return { invalidateAgentReads: () => {} };
@@ -401,6 +409,35 @@ try {
     assert.match(m.rows[0].error, /newer/);
     assert.equal(m.backupsStarted, 0); assert.equal(m.extracts, 0); assert.equal(m.starts, 0); assert.deepEqual(m.calls, []);
     assert.equal(m.rows[0].phase, 'preflight_failed');
+  });
+  await test('a rollback writer found after the recovery backup prevents extraction and restart', async () => {
+    const m = restoreHarness({ writerAfterBackup: true });
+    await m.api.startAgentRestore('agent_fixture', m.name);
+    await waitUntil(() => m.rows[0].status !== 'restoring');
+    assert.match(m.rows[0].error, /rollback of this agent is still writing/);
+    assert.equal(m.rows[0].phase, 'backup_failed');
+    assert.equal(m.backupsStarted, 1); assert.equal(m.extracts, 0); assert.equal(m.starts, 0);
+    assert.deepEqual(m.calls, []);
+    console.log(JSON.stringify({ restore: 'writer before extraction', status: m.rows[0].status, extracts: m.extracts, starts: m.starts }));
+  });
+  await test('a writer found after Docker creates the Restore helper prevents attach and agent startup', async () => {
+    const m = restoreHarness({ writerAfterCreate: true });
+    await m.api.startAgentRestore('agent_fixture', m.name);
+    await waitUntil(() => m.rows[0].status !== 'restoring');
+    assert.match(m.rows[0].error, /rollback of this agent is still writing/);
+    assert.equal(m.rows[0].status, 'failed');
+    assert.equal(m.extracts, 0); assert.equal(m.starts, 0);
+    const commands = m.calls.map(args => args[0]);
+    assert.deepEqual(commands, ['create', 'stop', 'rm', 'stop']);
+    console.log(JSON.stringify({ restore: 'writer before attach', status: m.rows[0].status, extracts: m.extracts, starts: m.starts, commands }));
+  });
+  await test('Restore can replace held data after the rollback writer is gone', async () => {
+    const m = restoreHarness({ held: true, initiallyStopped: true });
+    await m.api.startAgentRestore('agent_fixture', m.name);
+    await waitUntil(() => m.rows[0].status !== 'restoring');
+    assert.equal(m.rows[0].status, 'done');
+    assert.equal(m.extracts, 1); assert.equal(m.starts, 1);
+    console.log(JSON.stringify({ restore: 'held with no writer', status: m.rows[0].status, extracts: m.extracts, starts: m.starts }));
   });
   await test('atomic lifecycle claim conflict becomes a safe refusal without a restore row', async () => {
     const m = restoreHarness({ insertConflict: true });
