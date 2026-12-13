@@ -140,6 +140,7 @@ function syncFixture({
     '@/lib/proxy-usage': { AGENT_HEADER: 'X-Rev4a-Agent' },
     '@/lib/agent-proxy-token': { deriveAgentProxyToken: (key, id) => `${key}:${id}` },
     '@/lib/agent-rev4a-profile': { removeCopiedRev4aProfilesLocked: async () => 'absent' },
+    '@/lib/agent-legacy-auth': { setAsideLegacyAuthFile: async () => 'absent' },
     '@/lib/redact-secret': { configErrorSummary },
   }, globals);
 }
@@ -471,8 +472,7 @@ test('sync yields to timers, limits concurrency, and reports results in fleet or
         return 'fixture:2026.11.2';
       }
       if (args[0] === 'exec') {
-        assert.equal(args[2], 'rm');
-        record(args[1], 'cleanup');
+        record(args[1], `exec ${args.slice(2).join(' ')}`);
         return '';
       }
       assert.equal(args[0], 'cp');
@@ -528,7 +528,7 @@ test('sync yields to timers, limits concurrency, and reports results in fleet or
   assert.deepEqual(Array.from(outcome.failed, ({ container, error }) => [container, error]),
     [['a', 'Error (timed out)'], ['e', 'Error (timed out)']]);
   assert.deepEqual(events.get('a'), ['lock', 'read', 'unlock']);
-  assert.deepEqual(events.get('c'), ['lock', 'read', 'cleanup', 'write', 'unlock']);
+  assert.deepEqual(events.get('c'), ['lock', 'read', 'write', 'unlock']);
   assert.deepEqual(events.get('b'), ['lock', 'copy out', 'copy in', 'copy out', 'unlock']);
   assert.equal(staged.size, 0);
 });

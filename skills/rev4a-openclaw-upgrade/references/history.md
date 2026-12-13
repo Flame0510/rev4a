@@ -341,8 +341,9 @@ records `go`, `triage.mjs` P3 keeps every 10.x release on the full track)
   versions. An older version then has to be downloaded again for a rollback or a create.
 - **The branch's Rev4a writes to every agent at startup, stopped ones included.** `instrumentation.ts`
   runs Sync All (inventory FL1): it lists agents with `docker ps -a` and writes `openclaw.json` into
-  stopped ones with `docker cp`; only the `rm` of `models.json` and `auth-profiles.json` skips them
-  (`app/api/gateway/sync.ts`). The price-band re-sync (FL2) follows every minute. Stopping the owner's
+  stopped ones with `docker cp`; up to 1.46.0 it also deleted
+  `models.json` and `auth-profiles.json` in running ones; since BUG-33 it only renames a leftover
+  `auth-profiles.json` (`lib/agent-legacy-auth.ts`). The price-band re-sync (FL2) follows every minute. Stopping the owner's
   agents does not protect them: the branch may serve their host only when it does not change that code.
 - **A Rev4a whose first listed version is missing pulled it at `rev4a serve`**, and built it locally
   when the pull failed, before the dashboard started (`ensureAgentImage`, `bin/rev4a.js`). Since PERF-11

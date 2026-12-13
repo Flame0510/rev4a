@@ -910,7 +910,7 @@ export function compareTriage(f) {
   if (mb.restarts > (ma.restarts ?? 0) || mb.oomKilled) T('blocker-candidate', `Restarts ${ma.restarts} → ${mb.restarts}${mb.oomKilled ? ', OOMKilled' : ''}`);
   if (ma.usedMb && mb.usedMb && mb.usedMb > ma.usedMb * 1.15) T('read-first', `Memory ${ma.usedMb} → ${mb.usedMb} MB (+${Math.round((100 * mb.usedMb) / ma.usedMb) - 100}%)`);
   if (typeof mb.pct === 'number' && mb.pct >= 90) T('blocker-candidate', `Memory in B at ${mb.pct}% of the ${mb.limitMb ?? '?'} MB limit`);
-  if (arr(f.agentDir?.staleInB).length) T('read-first', `${f.agentDir.staleInB.join(', ')} present in agents/*/agent on B: Sync All deletes them (inventory P8)`);
+  if (arr(f.agentDir?.staleInB).length) T('read-first', `${f.agentDir.staleInB.join(', ')} present in agents/*/agent on B: check whether OpenClaw reads provider settings from models.json and whether doctor imported the login in auth-profiles.json (inventory P8)`);
   if (arr(f.listeners?.outsideBlockB).length) T('blocker-candidate', `Listening outside ${PORT_BLOCK.join('-')}: ${f.listeners.outsideBlockB.join(', ')} (unpublished)`);
   if (arr(f.costsChanged).length) T('blocker-candidate', `Cost of days before the update changed: ${f.costsChanged.map((c) => `${c.date} ${c.a} → ${c.b}`).join(', ')}`);
   // A Rev4a answer that differs and, in B, reports an error or an unreachable/unresolvable model

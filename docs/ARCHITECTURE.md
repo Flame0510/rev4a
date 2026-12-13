@@ -1124,7 +1124,7 @@ runs (each writes the Rev4a provider block itself when it ends) or a cold backup
 skips an agent during a restore (which writes the block only once the restored Gateway is ready) or a subscription sign-in (whose
 CLI rewrites `openclaw.json` outside the config lock), and runs one more fleet sync once that ends:
 a shared timer checks every 15 s and gives up after 2 hours with a log line. Each check is made
-again before reading, cleaning up legacy files, and writing. A power action or a limit change does
+again before reading and before writing. A power action or a limit change does
 not write `openclaw.json` and does not skip the agent. The config
 lock coordinates config writers. A backup can still be admitted after the final
 check while Docker is completing the write. Test: `npm run test:agent-config-lock`.

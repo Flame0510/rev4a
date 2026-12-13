@@ -107,9 +107,7 @@ the Gateway:
    `docker exec` when running, through `docker cp` otherwise (stopped, paused, created), since `exec`
    cannot reach them. An unreadable file, invalid JSON, or empty object stops
    the sync for that container. It is reported in `sync.failed` and its file is left intact
-5. **Cleans up** stale `models.json` and `auth-profiles.json` on running containers
-   with a supported OpenClaw version, which stores credentials in SQLite
-6. **Writes** the file back with only `models.providers.rev4a` replaced. For a
+5. **Writes** the file back with only `models.providers.rev4a` replaced. For a
    running container, `docker exec` streams the config to a unique
    `.openclaw.json.XXXXXX` file beside the target. Rev4a checks the UTF-8 byte
    count, applies the target's mode, and renames the complete file over it for
@@ -121,15 +119,21 @@ the Gateway:
    unchanged, or a file that cannot be read back, is reported without a second
    copy: a non-atomic restore could tear a file that was intact. These containers apply a
    verified update when started or resumed
-7. **Removes a copied key** on running containers: see [The Gateway key copied into an auth profile](#the-gateway-key-copied-into-an-auth-profile)
+6. **Removes a copied key** on running containers: see [The Gateway key copied into an auth profile](#the-gateway-key-copied-into-an-auth-profile)
+7. **Sets aside a leftover `auth-profiles.json`** on running agents with a supported version, once the entrypoint and
+   OpenClaw's doctor have ended: doctor did not import it, and while it is there OpenClaw can refuse every reply or
+   stop during startup, over and over. It is renamed to `auth-profiles.json.rev4a-<ms>` in the same folder, never
+   deleted (`lib/agent-legacy-auth.ts`). An agent that restarts in a loop recovers at its next restart; one that runs
+   but does not reply needs a restart. An agent still starting is left for the next sync, with a log line. OpenClaw's
+   `models.json` is left alone: no supported version reads provider settings from it
 8. **Does NOT restart** the gateway
 
 Steps 4–7 run in order inside each agent's `openclaw.json` write queue
 (`lib/agent-config-lock.ts`), as does `patchRev4aProvider`: a credential, subscription, Telegram or
 model write to the same agent waits its turn instead of racing the sync and losing an update.
 The sync takes an initial snapshot of active jobs and backups. It also checks
-current lifecycle claims and cold backup state inside the queue before reading,
-cleaning up legacy files, and writing. An agent skipped by these checks appears
+current lifecycle claims and cold backup state inside the queue before reading
+and before writing. An agent skipped by these checks appears
 in `sync.failed`. The outcome lists follow Docker's discovery order.
 
 ### The Gateway key copied into an auth profile

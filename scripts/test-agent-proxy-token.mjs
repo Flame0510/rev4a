@@ -340,6 +340,7 @@ const sync = load('app/api/gateway/sync.ts', {
   '@/lib/agent-names': { getAgentDisplayNames: async () => new Map() },
   '@/lib/model-pricing': {}, '@/lib/proxy-usage': usage, '@/lib/agent-proxy-token': tokens,
   '@/lib/agent-rev4a-profile': { removeCopiedRev4aProfilesLocked: async () => 'absent' },
+  '@/lib/agent-legacy-auth': { setAsideLegacyAuthFile: async () => 'absent' },
 }, {
   __rev4aInvalidateAgentRead: (kind, container) => invalidatedModels.push([kind, container]),
 });
