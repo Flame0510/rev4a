@@ -47,7 +47,7 @@ function freshCatalogue(readable) {
   });
 }
 
-function loadSync(catalogue, writes, dockerCalls = []) {
+function loadSync(catalogue, writes, dockerCalls = [], { keys = providerKeys, profileChecks = [], patchFails = false } = {}) {
   return load('app/api/gateway/sync.ts', {
     fs: {}, os: {}, path,
     util: { promisify: (fn) => (...args) => Object.assign(
@@ -57,11 +57,14 @@ function loadSync(catalogue, writes, dockerCalls = []) {
     child_process: {
       execFile: async (_command, args) => { dockerCalls.push(args[0]); throw new Error('no docker in this test'); },
     },
-    './provider/keys': providerKeys,
+    './provider/keys': keys,
     '@/lib/agent-config-lock': { withAgentConfigLock: async (_name, fn) => fn() },
     '@/lib/docker-exec': {
       dockerExec: async () => { dockerCalls.push('exec'); throw new Error('no docker in this test'); },
-      dockerExecWithInput: async (container, argv, input) => { writes.push({ container, argv, input }); return ''; },
+      dockerExecWithInput: async (container, argv, input) => {
+        if (patchFails) throw new Error('config patch failed');
+        writes.push({ container, argv, input }); return '';
+      },
     },
     '@/lib/gateway-cli': { gatewayCliArgv: (args) => ['sh', '-c', 'openclaw', 'sh', ...args] },
     '@/lib/model-catalogue': catalogue,
@@ -80,6 +83,9 @@ function loadSync(catalogue, writes, dockerCalls = []) {
     '@/lib/model-pricing': { priceAt: () => null },
     '@/lib/proxy-usage': { AGENT_HEADER: 'X-Rev4a-Agent' },
     '@/lib/agent-proxy-token': { deriveAgentProxyToken: () => 'fixture-agent-token' },
+    '@/lib/agent-rev4a-profile': {
+      removeCopiedRev4aProfilesLocked: async (name, version) => { profileChecks.push({ name, version, afterWrites: writes.length }); return 'absent'; },
+    },
   });
 }
 
@@ -103,5 +109,34 @@ test('a readable catalogue is patched in with its models', async () => {
   assert.equal(writes.length, 1);
   const rev4a = JSON.parse(writes[0].input).models.providers.rev4a;
   assert.deepEqual(rev4a.models.map((m) => m.id), ['deepseek/fixture']);
+  // OC-12: the config key wins over a copy OpenClaw's Doctor keeps in an auth profile.
+  assert.equal(rev4a.auth, 'api-key');
   assert.deepEqual(writes[0].argv.slice(-3), ['config', 'patch', '--stdin']);
+});
+
+// OC-12: the stale copy of the key in an auth profile is removed after the patch, inside the same
+// lock hold, and only when the patch was written.
+test('the copied-key removal runs after a successful patch, not after a failed one', async () => {
+  const writes = [];
+  const profileChecks = [];
+  const { patchRev4aProvider } = loadSync(freshCatalogue(true), writes, [], { profileChecks });
+  await patchRev4aProvider('openclaw-fixture');
+  assert.deepEqual(profileChecks, [{ name: 'openclaw-fixture', version: null, afterWrites: 1 }]);
+
+  const failedChecks = [];
+  const failing = loadSync(freshCatalogue(true), [], [], { profileChecks: failedChecks, patchFails: true });
+  await assert.rejects(failing.patchRev4aProvider('openclaw-fixture'), /config patch failed/);
+  assert.deepEqual(failedChecks, []);
+});
+
+test('without a Gateway key the patch does nothing and does not throw', async () => {
+  const writes = [];
+  const dockerCalls = [];
+  const profileChecks = [];
+  const keys = { readProviderKeys: () => ({ deepseek: 'fixture-deepseek' }) };
+  const { patchRev4aProvider } = loadSync(freshCatalogue(true), writes, dockerCalls, { keys, profileChecks });
+  await patchRev4aProvider('openclaw-fixture');
+  assert.deepEqual(writes, []);
+  assert.deepEqual(dockerCalls, []);
+  assert.deepEqual(profileChecks, []);
 });

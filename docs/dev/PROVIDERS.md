@@ -324,6 +324,7 @@ Inside each agent container, the `openclaw.json` file has this structure for the
         "baseUrl": "http://host.docker.internal:3740/api/provider/v1",
         "api": "openai-completions",
         "apiKey": "r4a1.<agentId>.<mac>",
+        "auth": "api-key",
         "headers": { "x-rev4a-agent": "<agentId>" },
         "models": [
           { "id": "deepseek/deepseek-flash", "name": "DeepSeek Flash" },
@@ -370,8 +371,11 @@ shared key. That release also includes stopped containers, so they are rewritten
 on that sync too. Skipped/failed agents need a later successful sync or provider
 patch; a plain container start does not itself patch this block. Until rewritten,
 the previous proxy rejects a derived token. No stored data needs restoring.
-Backups contain the derived credential: restoring under the same id and unchanged
-shared key keeps it valid; after a rotation it needs a fresh sync/patch. The upgrade
+Backups contain the derived credential. A successful restore then writes the target agent's own
+block (key, header, catalogue) once its Gateway is ready, so neither a rotation since the backup
+nor a backup from another agent leaves a stale or foreign credential. `"auth": "api-key"` makes
+OpenClaw use this key before a copy its Doctor keeps in an auth profile (see GATEWAY.md, "The
+Gateway key copied into an auth profile"). The upgrade
 skill's `neutralize-backup.mjs` already removes the provider `apiKey` and identity header.
 
 ---
@@ -462,6 +466,9 @@ single exec and returns profile metadata. OAuth tokens stay inside the agent.
 Claude subscription usage is read with the local `claude -p /usage --output-format json`
 command in one running connected agent per account. It uses zero plan tokens. Rev4a
 keeps only the parsed quota windows and usage advice from the command's result text.
+Each quota line is `Current session|week (<model>): NN% used`, followed by ` · `-separated
+parts; the reset is read from the part that starts with `resets`, wherever it sits, and other
+parts (the progress part Claude Code 2.1.346 added, such as `day 2 of 7`) are ignored.
 Quota readings are fresh for three minutes per account and are served for up to 30 minutes while
 one background read refreshes them; a failure is cached for three minutes. Anthropic terms answers live
 in a separate in-memory register fed by the token-consuming Haiku probe and the connect
@@ -470,6 +477,38 @@ check. Rev4a uses Haiku on the first read after server start, every 30 minutes a
 wait three minutes after a failed probe. Haiku also supplies quotas when `/usage` fails.
 **Check again** uses `terms=1` to join an in-flight probe or retry as often as every 10 s
 per account.
+
+### Claude Code context limit
+
+On connect and once per dashboard start for running agents with the Claude route on, Rev4a
+sets `models.providers.anthropic.models[].contextTokens` to 300,000 where a target model
+has no cap. OpenClaw forwards the budget as `CLAUDE_CODE_AUTO_COMPACT_WINDOW`. A running
+Claude Code process picks it up when OpenClaw respawns it. The startup pass skips agents busy
+with another operation. Use **Model → Context limit** in the
+agent panel to change the value per agent. Disconnect leaves the rows in place because they
+apply only to Anthropic runs.
+
+`lib/claude-context-adapters.json` holds entries for OpenClaw 2026.10.10, 2026.12.3 and
+2026.12.10. Older versions, versions without an exact adapter, and hand-managed
+`models.mode: "replace"` inventories are skipped. The adapter points to the version's
+static Anthropic plugin manifest. Automatic updates target static models whose native
+window exceeds 300,000 tokens and add named overrides that retain catalogue metadata. A remote-only
+model's config row replaces that metadata. The adapter therefore supplies the complete
+Claude Fable 5.2 row, including reasoning, input modalities and pricing. For existing full rows,
+Rev4a fills missing metadata keys and preserves operator values. Rev4a reads
+only the static manifest and uses the metadata in the adapter for remote-only models.
+
+The dashboard locks the config from read through verification and patches the full merged
+array because OpenClaw replaces arrays. It preserves row order and model metadata, as well
+as provider settings such as the base URL. A `$include` anywhere in the config skips the
+write and reports `include`. A model row with headers or fields outside the metadata
+whitelist reports `custom-fields` so those fields stay private and intact. The dashboard logs
+one warning per startup pass when it skips agents for this reason. Set these agents' limits by hand.
+Automatic updates preserve existing limits. Explicit saves and the status read cover
+static models with a native window above 200,000 tokens and every adapter full row.
+Saving **1M (no limit)** sets every target to 1,000,000 tokens, lifting earlier caps on
+models with a native 1M window. After a patch, Rev4a rechecks eligibility, the version and
+the merged rows before reporting success.
 
 ## Subscription usage pace
 

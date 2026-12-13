@@ -311,11 +311,18 @@ Enable or disable a single model in the catalogue, then sync every agent.
 
 **Body:** `{ "modelId": "deepseek/deepseek-flash", "enabled": true }` — both
 required. Missing either returns `400`; an unknown `modelId` returns `404`.
+If the model disappears from the catalogue before the save, the route returns `409`
+with `error: "Not changed: the model is no longer in the catalogue"` and skips sync.
 If Docker cannot be reached the toggle is refused with `503` and nothing is saved,
-so a whole-fleet outage never leaves the checkboxes out of step with the agents.
+so a whole-fleet outage never leaves the switches out of step with the agents.
 
 **Response:** `status` is the toggle, which is saved before the sync runs. `sync`
-reports separately whether the agents received it.
+reports separately whether the agents received it. When a damaged overrides file
+was set aside, the success response also includes a `warning` string with its backup
+filename and says whether the other models keep the choices Rev4a last read or are back
+to their bundled defaults. A save refused because the file changed while it was being
+saved returns `500` with nothing changed.
+A filesystem error during the save returns `500` and skips sync.
 ```json
 {
   "status": "ok",
@@ -366,6 +373,7 @@ errors omit command output in both the list and the summary.
 **Side effects:**
 - Writes `models.providers.rev4a` to each agent container's `openclaw.json`
 - Cleans up stale `models.json` and `auth-profiles.json` on running agents with a supported OpenClaw version
+- Writes `"auth": "api-key"` in the block and, on running agents from 2026.9.9 whose Gateway is ready, removes the copy of the key OpenClaw's Doctor keeps in a `rev4a` auth profile (see GATEWAY.md, "The Gateway key copied into an auth profile")
 - **Does NOT touch `agents.defaults.model` or `agents.list[].model`** — model references are managed per-container from the agent detail panel (`PUT /api/gateway/agent`)
 - Does NOT restart the gateway (config is written live to the file)
 
@@ -1551,7 +1559,8 @@ same guard protects Update and Rollback, whose rows record the same text.
 `PATCH` itself does not change the memory limit; removing one is `PUT /api/agents/[id]/memory-limit` with `null`, which starts the same edit job (the container is rebuilt without the memory flags, `memoryLimitRemoved: true` in the edit view).
 
 **Errors:** `400` invalid body, invalid port range or empty display name; `409` an edit,
-recreate, restore, update or backup of this agent is already running.
+recreate, restore, update or backup of this agent is already running, or the agent is stopped
+under an unresolved rollback hold (`{ "error": "<message>" }`, no `code`).
 
 ---
 
@@ -1586,6 +1595,8 @@ body as lifecycle Start below. `as_is` restarts its existing container; `move` s
 shared Recreate job and returns **202** `{ "started": true, "id": <job id> }`.
 Invalid `ports` returns **400**. A busy agent returns **409** before any port choice;
 ownership is rechecked after inspect and immediately before the Docker command.
+An unresolved rollback hold on a stopped agent returns **409** with
+`{ "error": "<message>", "code": "rollback_hold" }` before any restart or port move.
 Running restart does not read the port setting and keeps its existing success response.
 
 **Response:**
@@ -1713,14 +1724,20 @@ Start a persisted background restore (`lib/agent-restore.ts`). Returns `202` wit
 `{ "started": true, "id": <job id> }` after claiming the job; inspect GET for its outcome.
 Authentication: browser cookie or bearer token.
 
-1. Validate the name/local regular source and agent busy state. Heavy preflight then runs in the background.
+1. Validate the name/local regular source and agent busy state. Refuse with `409` if a labelled or
+   legacy rollback helper is running, restarting or paused, or Docker cannot confirm whether there
+   is a writer. Rev4a attempts to remove inactive labelled helpers; one it cannot remove also refuses. Heavy preflight then runs in the background.
 2. Pin the source privately on the backups filesystem and validate archive, config, core SQLite/WAL integrity
    and compatibility with the agent's actual image. Failure leaves the running agent and volume untouched.
 3. Take a cold recovery backup using the existing manual cold-backup filename format. Record it before clearing.
    The safety backup allows 30 minutes to measure the volume, 10 minutes between checkpoints thereafter,
    and up to 6 hours in total. On failure, cancel the identified helper, clean its partial archive
-   and restore the previous running state once Docker confirms cleanup.
-4. Extract only the pinned source with a 30-minute extraction limit, start the container and wait for Gateway `/startupz` readiness before `done`.
+   and restore the previous running state once Docker confirms cleanup and the rollback checks allow it.
+   A rollback writer or hold that prevents a restart also clears the saved cold-backup restart intent.
+4. Recheck for rollback writers before extraction. Extract only the pinned source with a 30-minute
+   limit, start the container and wait for Gateway `/startupz` readiness before `done`. A successful
+   Restore also records a resolution on the latest update if its unfinished rollback is still held.
+5. After `done`, in the background: re-apply credentials and write the agent's own `models.providers.rev4a` block (key, identity header, catalogue), removing a copied key from its auth profiles. Best effort; a failure is logged as `[restore] provider patch failed` and the next fleet sync writes the block too.
 
 Unknown targets, corrupt evidence and incompatibility fail preflight explicitly. A versioned archive
 must not have a newer config version or exceed the target's core schema ceilings. A metadata-free
@@ -1835,6 +1852,8 @@ by an earlier release uses the 6-hour ceiling because its verification is silent
 
 **Errors:** `404` when no image can be resolved; `409` when there is no container, an
 update, a recreate, a restore, an edit or a backup of this agent is running.
+A stopped agent under an unresolved rollback hold returns **409** with
+`{ "error": "<message>", "code": "rollback_hold" }` before starting a Recreate job.
 
 ---
 
@@ -1893,10 +1912,15 @@ The agent's OpenClaw version, the update it could take, and its latest update
 - `update.status`: `pending` → `backing_up` → `migrating` → `verifying` → `done` |
   `failed`; `interrupted` after a Rev4a restart cut it off; `rolling_back` →
   `rolled_back` | `rollback_failed` for a rollback. When startup interrupts `rolling_back`,
-  it starts a stopped container only if its OpenClaw version matches `fromVersion`.
-  A stopped container with a different or unreadable version (lookup bounded to 10 s) stays
-  stopped; `update.error` keeps the standard `Rev4a restarted while this step was running:
-  rolling_back`, so the panel offers **Roll back to …** (the previous version) again while the pre-update backup exists (`backupAvailable`) and the row has its previous version (`fromVersion`), and the server log gives the reason.
+  it applies the same hold as manual Start. Docker must confirm no rollback helper remains.
+  An intact volume (`pending`) can start on its installed version. A completed extraction
+  (`extracted`) must match `fromVersion` (lookup bounded to 10 s). A missing archive permits
+  the version-only fallback for legacy rows with NULL phase. An incomplete extraction
+  (`extracting`) stays stopped. `update.error` keeps the standard
+  `Rev4a restarted while this step was running: rolling_back`, so the panel offers
+  **Roll back to …** (the previous version) again while the pre-update backup exists
+  (`backupAvailable`) and the row has its previous version (`fromVersion`). The server log
+  gives the reason and names any rollback helper Docker found.
 - `update.laterJob`: for a `failed` or `interrupted` update, the agent's latest recreate or latest restore when it
   finished `done` strictly after the update ended (`finished_at`, else `updated_at`), the more recent of the
   two: `{ "kind": "recreate" | "restore", "atMs": … }`; `null` otherwise. A rollback restores the
@@ -1968,11 +1992,16 @@ resolved (`resolvedAtMs` set) is still accepted: the panel offers it as "Roll ba
 name to be typed; the route itself does not ask. Starting a rollback clears `resolved_at` and `resolution`, so an
 interrupted rollback is red again with Roll back.
 
-1. The previous version's image is made local (pulled only when its version tag is
+1. Rev4a attempts to remove inactive labelled rollback helpers before checking archive availability.
+   The previous version's image is made local (pulled only when its version tag is
    confirmed missing and the version is supported). An inconclusive lookup fails the
    job with `Could not check the local image for <version>; try again.` before any
    pull, retag, stop or volume restore.
-2. The agent is stopped and its volume replaced by the pre-update backup.
+2. The agent is stopped. Rev4a removes any leftover labelled rollback helpers, then records
+   `extracting` with the reserved name before creating the network-isolated helper that extracts
+   the pre-update backup. Rev4a removes confirmed exited helpers and records successful extraction
+   after confirming a zero exit code and helper removal. If the archive vanished before the wipe,
+   it restores the phase that applied before extraction.
 3. The container is recreated on `openclaw-agent-base:<from>` and must report that version.
 
 The restored `openclaw.json` stays in place; credential assignments are re-applied in the background after the previous version starts and its Gateway is ready. Everything the agent did after the backup is lost. `409` when there is nothing
@@ -1990,6 +2019,10 @@ Start, stop or restart an agent container.
 Redundant actions are no-ops: starting a running container, or stopping a stopped
 one, succeeds without touching it.
 After an actual start or restart, credential assignments are re-applied in the background once the Gateway is ready.
+
+Start and Restart on a stopped agent under an unresolved rollback hold return **409**
+with `{ "error": "<message>", "code": "rollback_hold" }`, including an explicit
+`ports: "move"`. The error points the operator to **Roll back** in **OpenClaw Version**.
 
 **Port choice (1.29.0):** when starting a stopped container (including Restart),
 its inspected bindings are compared with the current Remote access agent-port setting.
@@ -3656,8 +3689,7 @@ agent the credential is switched on for is delivered again (same path as `PUT
 .../assignments`): a success sets `last_synced_at` and the profile status again and writes a
 `sync` audit entry; a failure sets the status to `error` and is kept as the assignment's
 `lastError`. Agents where it failed are listed in `redeliveryFailed` (200 either way).
-Agents the credential is not switched on for, and anything an earlier release delivered,
-keep the previous value until switched on.
+Agents the credential is not switched on for keep the previous value until switched on.
 
 For Cloudflare, send `{ label }`. To change granted permissions, reconnect the profile.
 
@@ -3689,7 +3721,7 @@ Delivery and removal errors omit CLI stderr from both the per-agent result and
 `gateway token mismatch`, a timeout the CLI reports itself with `command timed out`, and any
 other output with `command output hidden`.
 
-Stored-token providers need OpenClaw 2026.9.0 or newer to switch on (Trello and MongoDB need 2026.9.9: Trello's image ships the `jq` its skill requires, MongoDB is the only release it was verified on); an older agent returns a per-agent version refusal without creating an enabled assignment or changing a prior assignment. A success updates `last_synced_at` and the profile status and writes a `sync` audit entry. A failed delivery sets the error status without changing `last_synced_at`, which records the last successful delivery. A result may carry `warning` when the switch worked but something an earlier release wrote (old CLI files, the TOOLS.md row) could not be removed.
+Stored-token providers need OpenClaw 2026.9.0 or newer to switch on (Trello and MongoDB need 2026.9.9: Trello's image ships the `jq` its skill requires, MongoDB is the only release it was verified on); an older agent returns a per-agent version refusal without creating an enabled assignment or changing a prior assignment. A success updates `last_synced_at` and the profile status and writes a `sync` audit entry. A failed delivery sets the error status without changing `last_synced_at`, which records the last successful delivery. A successful result can carry a delivery note in `warning`, such as when MongoDB uses a user-installed `mongosh`.
 
 **Slow OpenClaw reloads.** Credential config patches and secrets reloads each request a
 150-second deadline (`OPENCLAW_RELOAD_TIMEOUT_MS`), on enable, disable, MongoDB rollback
@@ -3745,9 +3777,7 @@ failed for a reason other than the token mismatch, or the provider of an enabled
 read, the removal is not retried and Rev4a logs `[rev4a] Credential removal not retried on <agent>:
 another credential of the same service is switched on; finish it in Credentials`. A sibling that
 failed on the same token mismatch does not block it: it is the switch-on this pass handles next.
-Otherwise, a successful removal also attempts to clean legacy files and the old
-TOOLS.md row. Cleanup warnings do not fail the removal. The lifecycle re-apply uses the same
-removal and cleanup steps.
+The lifecycle re-apply uses the same native removal steps.
 
 A mismatched switch-on uses the same delivery and recording steps as the Switch and runs only
 if it uses `env` mode and is the sole enabled assignment of its provider on that agent. Rev4a
@@ -3773,7 +3803,7 @@ Two providers are delivered without a secret-store environment entry, because th
 
 Before removing anything on an ordinary switch-off, Rev4a re-reads assignments under the agent lock. If the row being switched off is not itself switched on and either delivered or seen on the agent (`held`), and another credential of the same provider is enabled with a non-null `syncedAt` on that agent, Rev4a ignores `held` and runs no removal in the container. It records an existing row as switched off, clearing `pendingRemoval` and `lastError` (a failed write is a per-agent error). A missing row stays absent. The result is `ok` with `keptOther: true` and a warning that names the delivered credential and says only Rev4a's setting was cleared; the page then keeps that credential shown on the agent. A row that is itself enabled is removed when it is recorded as delivered or the page sent `held` (a switch-on that timed out after landing), even when a sibling also claims delivery: its token may be the one on the agent. A replaced row is never enabled, so a stale page's `held` cannot remove the credential that replaced it. If the label is unavailable, the warning says “another credential of this service”. This path skips the `desync` audit entry.
 
-When native removal runs, Rev4a tries every supported step (each `rm`, the skill entry, the reload) even when one fails. Any failure leaves a row in `pendingRemoval` with `lastError`, including a failed `held: true` removal with no previous row. The removal is retried when Rev4a re-applies the agent's config, and the credential cannot be deleted meanwhile. A successful removal writes a `desync` audit entry. When the last TOOLS.md integration row is removed, its entire marker block is removed.
+When native removal runs, Rev4a tries every supported step (each `rm`, the skill entry, the reload) even when one fails. Any failure leaves a row in `pendingRemoval` with `lastError`, including a failed `held: true` removal with no previous row. The removal is retried when Rev4a re-applies the agent's config, and the credential cannot be deleted meanwhile. A successful removal writes a `desync` audit entry.
 
 For `cloudflare`, Enable requires a connected profile and has no additional OpenClaw version floor. It refuses another enabled Cloudflare assignment or a foreign server named `cloudflare`. It can replace a Rev4a entry whose profile has no enabled assignment, including one with pending removal. The assignment writes the current Rev4a proxy URL and its own bearer to OpenClaw. A stale delivery returns `skipped: true` if switch-off supersedes it. Cloudflare switch-off bypasses the stopped or busy **409** preflight. It removes the assignment digest and cuts open streams before waiting for the agent config queue. It leaves foreign servers in place with `keptOther: true` and a warning. Failed cleanup is reported in the HTTP **200** per-agent results and stays pending for lifecycle reapply or manual retry. Reapply also removes restored Rev4a entries that have no enabled assignment.
 
@@ -3843,9 +3873,10 @@ Switch the credential off on a single container.
 
 **Response:** `{ ok: true }`, or 502 `{ error }` when the entries could not be removed.
 
-Removes the secret store entries and the skill entry, anything an earlier release wrote
-(CLI auth files, TOOLS.md row), and — for the two special providers — the managed GitHub
-override (`tools.github.configure`, `mode: inherit`) or the Vercel `auth.json`/`config.json`.
+Removes the provider's secret store entries and skill entry where applicable.
+GitHub switch-off drops the managed override (`tools.github.configure`, `mode: inherit`),
+and Vercel switch-off removes the Vercel `auth.json`/`config.json`.
+The agent's own GitHub, Supabase, Trello and Notion login files are preserved.
 `last_synced_at` stays untouched; the audit entry is `desync`.
 
 ### `GET /api/credentials/detect`
@@ -3902,13 +3933,13 @@ effective-config URL probe runs per container. Callers should run detection in t
 
 `credentials` has one entry per provider. Stored-token switches use detection when available, with
 the assignments table as a fallback. `present` is true when the agent
-holds a credential of that provider by any method, `false` when the container was read and holds none,
+holds a credential of that provider through Rev4a's delivery (the secret store, the managed GitHub identity or the Vercel CLI files), `false` when the container was read and holds none of those (a CLI login the agent made itself, such as `gh auth login`, or a file an old Rev4a before 1.17.0 wrote, is not counted),
 and `null` when it could not be read for that provider: the secret store failed to open (Trello, Notion, Supabase, MongoDB
 only: a locked or corrupt database or a read error) or the in-container script did not finish (every provider). An older database without `secret_store_entries` is a successful empty store read.
 A `null` is never "holds nothing": the page then shows Rev4a's own setting with a note. A managed GitHub
 profile id with no `hosts.yml` of its own is `present: false` (the identity cannot authenticate). `method` is `store` (OpenClaw secret store: Trello,
 Notion, Supabase, MongoDB), `github-identity` (the managed GitHub identity, read from its private profile),
-`vercel-files` (the Vercel CLI files) or `legacy-files` (a file an earlier release wrote). `profileId`
+`vercel-files` (the Vercel CLI files) or `oauth-mcp` (Cloudflare). For stored tokens, `profileId`
 is the stored credential whose token hash equals the one the agent holds (`profileIds` lists every match);
 null with `present: true` means the agent holds a token no stored credential accounts for. `login` is
 the GitHub login when known. The response never contains a token or a hash.
@@ -3925,7 +3956,7 @@ script reads the credential files directly and the parsing happens in
 JavaScript. Three CLI calls run last and may feed display fields — `githubUser`,
 `vercelUser`, `vercelTeam`, and the `githubLoggedIn` / `vercelLoggedIn` /
 `supabaseLoggedIn` flags, along with `supabaseLinked` and `supabaseProjectRef`,
-which are read only when `supabaseLoggedIn` is true. `supabaseLoggedIn` follows
+which are read only when `supabaseLoggedIn` is true.
 `githubLoggedIn` and `githubUser` also read the managed GitHub identity when present.
 `supabaseLoggedIn` follows
 the **exit status** of `supabase projects list`, not the text it prints, so a
@@ -3942,19 +3973,21 @@ package through a separate symlink, reports `mongoshForeign: true`. The probe re
 executable regular file. A broken managed link reports an empty version and can
 be repaired at switch-on. Detection never runs `mongosh`. Malformed credential
 payloads and payloads with invalid shapes are logged with a fixed message and
-skipped during hash matching. SQLite errors return HTTP 500. `trelloLoggedIn` and `notionLoggedIn` come from the config files and
+skipped during hash matching. SQLite errors return HTTP 500. `trelloLoggedIn` and `notionLoggedIn` come from the secret store and
 survive a probe cut short. The three calls reach the network from inside the
 container, so a completion sentinel is emitted before them: a probe cut short
 during them still yields valid token matching, with those display fields empty.
 
-Credential files read: `~/.config/gh/hosts.yml`,
-`~/.openclaw/state/openclaw.sqlite` (`secret_store_entries`),
+The probe reads `~/.openclaw/state/openclaw.sqlite` (`secret_store_entries`),
 `~/.openclaw/openclaw.json` (`agents.entries.main.tools.github.profileId`),
 `~/.openclaw/credentials/github/agents/*/<profileId>/hosts.yml` for the managed GitHub identity,
 `~/.local/share/com.vercel.cli/auth.json` and `config.json`,
-`~/.supabase/access-token` and `/data/supabase/config.toml`,
-`~/.config/trello/config.json`, `~/.config/notion/config.json`, `~/.local/bin/mongosh` (launcher metadata), `~/.local/lib/node_modules/mongosh/package.json` (version only), plus TOOLS.md
-markers at `/root/.openclaw/workspace/TOOLS.md`. The managed GitHub identity and secret store contribute to `githubLoggedIn` and `matchedProfiles` when their tokens match stored profiles. `trelloCliInstalled` is a legacy CLI probe; it is false on the 2026.9.9 image, whose bundled Trello skill uses `curl` and `jq`. The detect route allows up to 300 seconds for its container probes.
+`/data/supabase/config.toml`, `~/.local/bin/mongosh` (launcher metadata),
+`~/.local/lib/node_modules/mongosh/package.json` (version only), plus TOOLS.md
+markers at `/root/.openclaw/workspace/TOOLS.md`. A managed GitHub identity contributes to
+`githubLoggedIn` even when its token matches no stored profile. `trelloCliInstalled` reports
+whether the Trello CLI is installed. It is false on the 2026.9.9 image, whose bundled Trello skill
+uses `curl` and `jq`. The detect route allows up to 300 seconds for its container probes.
 
 `matchedProfiles` is determined by SHA256-hashing the token installed in the container
 and comparing it against the hashed token of each stored profile in the vault.
@@ -4243,7 +4276,34 @@ the agent is waiting for a code or one has already been submitted. On exit 0 the
 `openclaw config patch --stdin`, reads it back and reports `connected` (with the account email and plan);
 otherwise it reports `failed` with a clear message. A wrong code exits 1 and the job reports
 Anthropic's own sentence ("That code wasn't accepted. …"). `timeout` (124) or the job deadline reports
-`expired`.
+`expired`. After enabling the route and applying lean tools, the job attempts the default context cap.
+A context cap failure is logged and the connection still completes.
+
+### `GET /api/subscriptions/anthropic/context?agent=<id>`
+
+Requires authentication and a running agent. Returns
+`{ supported, reason?, version, value, defaultCap, models: [{ id, contextTokens, contextWindow }] }`.
+`version` is the OpenClaw package version or `null`. The models are the adapter full rows and
+static models with a native window above 200000. `contextWindow` is the native window and
+`contextTokens` is the stored cap or `null`. `value` is the common cap, `"mixed"` when
+these settings differ (including unset rows), or `null` when no cap is set. `defaultCap`
+is 300000. Unsupported responses include an empty model list and one of `not-claude`,
+`unsupported-version`, `unknown-version`, `replace-mode`, `include`, `invalid-shape`,
+`custom-fields` or `catalogue-missing`.
+
+### `PUT /api/subscriptions/anthropic/context`
+
+Send `{ "agent": "atlas", "value": 300000 }` with one of 200000, 300000, 400000, 500000 or
+1000000. The save serializes with subscription changes and applies the selected value to every
+model in the GET inventory. Saving 1000000 lifts an earlier cap on a model with a native 1M
+window. The response is the same status shape as GET and reflects the confirmed settings.
+
+Both endpoints use `Cache-Control: no-store` and return errors as `{ error }`. Invalid input
+returns 400 and a missing agent returns 404. A stopped agent or a save that conflicts with
+the configuration or another operation returns 409. When read-back finds that eligibility,
+the OpenClaw version or the expected rows changed, Save returns 409 with `{ error, reason }`.
+The reason is an availability code above, `version-changed` or `rows-changed`. A read or save
+that cannot be verified because the config read fails returns 502, and unreachable Docker returns 503.
 
 ### `POST /api/subscriptions/anthropic/logout`
 **Body:** `{ "agentId": "atlas" }`. Starts the disconnect as a background job and answers **202**

@@ -310,7 +310,7 @@ version is created while the branch does not list TO yet; the TO image may alrea
    first). `r4 GET /api/agents/image-status` shows `newestLocal` = FROM.
 2. For each agent pick: a block of 10 free ports (neither `docker ps --format '{{.Ports}}'` nor
    `lsof -nP -iTCP -sTCP:LISTEN` shows them); the cheapest `rev4a/*` model the create wizard offers,
-   never a subscription model; a memory limit of at least the target release policy (4096 MB for 2026.10.10 and 2026.12.3; smaller caps produced false findings).
+   never a subscription model; a memory limit of at least the target release policy (4096 MB for 2026.10.10, 2026.12.3 and 2026.12.10; smaller caps produced false findings).
 3. Create them one at a time, apply the memory formula before each, and stop each one after seeding
    (`r4 POST /api/agents/<id>/lifecycle '{"action":"stop"}'`):
    ```bash
@@ -352,7 +352,8 @@ version is created while the branch does not list TO yet; the TO image may alrea
    it is removed). Three or more model turns on the cheap model. Exit 1 on any FAIL. It cannot seed a pending
    pairing request (needs a real bot), subscription usage (the owner's Connect), a credential or a
    shared skill. On `$CAND`, before the update, do two of those by hand: switch on one test credential
-   (a fake key, Credentials page), and open its Control UI in a browser that is not approved, so the
+   (a fake key for a service whose tool does not check it online: Notion or Trello; a fake GitHub token
+   fails the switch-on because `gh` validates it, Credentials page), and open its Control UI in a browser that is not approved, so the
    devices list holds a pending entry.
 5. **FROM's startup** (for T15): on `$CAND`'s first start, the time from the first `docker logs -t`
    line with `[entrypoint] Starting gateway` to the first successful `/startupz`. Write it in the run
@@ -367,11 +368,17 @@ version is created while the branch does not list TO yet; the TO image may alrea
    - `ARG OPENCLAW_VERSION=$TO` in `agent-templates/base-image/Dockerfile`;
    - TO at the top of `lib/agent-versions.json`, without `imageRevision`, with step 2.5's `modelInput`.
 
-   These lines make Rev4a offer TO. They reach `main` only through step 13.
+   These lines make Rev4a offer TO. They reach `main` only through step 13. Rev4a also refuses TO until
+   these entries exist (inert while TO is not listed, so they can ship first as Rev4a fixes):
+   - `lib/agent-resource-policy.js`: a policy for TO, else Create and Update answer `unknown-version`;
+   - `lib/backup-compatibility.ts` `CEILINGS[TO]` (state and agent schema versions, read from the TO
+     dist or measured after the first update), else every Restore on a TO agent is refused;
+   - `lib/agent-update-cron.ts` `EVALUATED_RETIREMENT_TARGETS`: add TO once step 8 shows OLDEST's
+     retired jobs (an update from 9.x fails on the missing job until it is listed).
 2. Restart the branch instance so it serves them (Rule 3 again; no update, restore or rollback may be
-   running). The TO image must be local first: a Rev4a whose first listed version is missing pulls it
-   at `rev4a serve`, and builds it when the pull fails, before the dashboard starts
-   (`ensureAgentImage`, `bin/rev4a.js`). The maintainer's `review-up.sh` rebuilds (3-5 min) and
+   running). The TO image must be local first (the build in step 3.1): `rev4a serve` downloads an
+   image only when no supported version is local (`ensureAgentImage`, `bin/rev4a.js`, since PERF-11),
+   so with FROM local a missing TO is never pulled and step 3 shows `newestLocal` = FROM. The maintainer's `review-up.sh` rebuilds (3-5 min) and
    **replaces the data copy**, which holds the update rows: restart it here, before step 5, and never
    again until step 12.
 3. `r4 GET /api/agents/image-status` shows `newestLocal` = TO. Tell the owner (Rule 4).
@@ -446,7 +453,7 @@ node $S/snapshot.mjs --container $CAND --label before --work "$WORK"           #
 r4 POST /api/agents/$CAND/update "{\"version\":\"$TO\"}"                     # or the Agents page button
 while :; do r4 GET /api/agents/$CAND/update | head -20; sleep 15; done        # Ctrl-C at a final status
 node $S/snapshot.mjs --container $CAND --label after --work "$WORK"            # → $WORK/snap-after
-node $S/compare.mjs "$WORK/snap-before" "$WORK/snap-after" --work "$WORK"      # → compare.md, compare.json
+node $S/compare.mjs "$WORK/snap-before" "$WORK/snap-after" --work "$WORK"      # → compare.md, compare.json (needs a git checkout: git grep)
 node $S/rev4a-deps.mjs --from-image openclaw-agent-base:$FROM --to-image openclaw-agent-base:$TO \
   --work "$WORK"                                       # now also checks the fields against both snapshots
 node $S/schema-diff.mjs --from-image openclaw-agent-base:$FROM --to-image openclaw-agent-base:$TO \

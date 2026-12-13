@@ -61,6 +61,7 @@ const syncDefaults = {
   '@/lib/model-pricing': {},
   '@/lib/proxy-usage': { AGENT_HEADER: 'X-Rev4a-Agent' },
   '@/lib/agent-proxy-token': { deriveAgentProxyToken: () => 'fixture-agent-token' },
+  '@/lib/agent-rev4a-profile': { removeCopiedRev4aProfilesLocked: async () => 'absent' },
 };
 const cases = [
   ['supported image tag', supportedImage, '', true],
@@ -106,8 +107,12 @@ for (const [name, image, lastVersion, shouldClean] of cases) {
   test(`sync ${shouldClean ? 'removes' : 'preserves'} legacy files for ${name}`, async () => {
     const removals = [];
     const writes = [];
+    const profileChecks = [];
     const { syncAllAgents } = load('app/api/gateway/sync.ts', {
       ...syncDefaults,
+      '@/lib/agent-rev4a-profile': {
+        async removeCopiedRev4aProfilesLocked(name) { profileChecks.push(name); return 'absent'; },
+      },
       child_process: {
         async execFile(command, args) {
           assert.equal(command, 'docker');
@@ -154,6 +159,10 @@ for (const [name, image, lastVersion, shouldClean] of cases) {
       '/root/.openclaw/agents/main/agent/models.json',
       '/root/.openclaw/agents/main/agent/auth-profiles.json',
     ]] : []);
+    // OC-12: a running agent, whatever its version, is checked for a copied Gateway key after the write,
+    // and the block written makes the config key win over a stored profile.
+    assert.deepEqual(profileChecks, [container]);
+    assert.equal(writes[0].models.providers.rev4a.auth, 'api-key');
   });
 }
 
@@ -193,8 +202,10 @@ for (const { scenario, shortCopy, copyFailed, readBackFailed, restoreFailed, inv
     const writes = [];
     const staged = new Map();
     const target = `${container}:${configPath}`;
+    const stoppedProfileChecks = [];
     const { syncAllAgents } = load('app/api/gateway/sync.ts', {
       ...syncDefaults,
+      '@/lib/agent-rev4a-profile': { removeCopiedRev4aProfilesLocked: async (name) => { stoppedProfileChecks.push(name); return 'absent'; } },
       fs: {
         mkdtempSync: () => '/virtual/sync',
         writeFileSync: (file, bytes, options) => staged.set(file, { bytes, mode: options.mode }),
@@ -261,6 +272,8 @@ for (const { scenario, shortCopy, copyFailed, readBackFailed, restoreFailed, inv
     } else {
       assert.equal(outcome.ok, true, outcome.summary);
       assert.deepEqual(Array.from(outcome.stopped), [container]);
+      // OC-12: docker exec cannot reach a stopped agent; it gets `auth` through the copied file only.
+      assert.deepEqual(stoppedProfileChecks, []);
       assert.equal(writes.length, 1);
       assert.deepEqual(remote, writes[0]);
       assert.equal(JSON.parse(remote).models.providers.rev4a.apiKey, 'fixture-agent-token');

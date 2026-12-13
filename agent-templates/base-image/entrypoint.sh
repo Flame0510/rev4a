@@ -57,9 +57,11 @@ fi
 #   - tools.web.search.provider is "duckduckgo" when no provider is set
 #   - agents.defaults.heartbeat.every is "0m" when unset, only where the image's
 #     OpenClaw accepts it. Each tick calls the model, so the cadence is opt-in.
-#   - agents.defaults.compaction.maxActiveTranscriptBytes is "20mb" when unset: a run
-#     compacts before the model-visible transcript grows past it, so a long-lived
-#     session cannot keep inflating memory and cost
+#   - agents.defaults.compaction.maxActiveTranscriptBytes is "20mb" when unset. Up to
+#     2026.12.3 the built-in runtime compacts before the active transcript grows past it,
+#     so a long-lived session cannot keep inflating memory and cost; from 2026.12.10 it
+#     only bounds the history seeded into a runtime that starts a fresh thread from
+#     OpenClaw history, such as the Codex app-server
 #   - agents.defaults.contextPruning.mode is "cache-ttl" when unset: old tool results
 #     are trimmed from the in-memory context (1h TTL keeps prompt-cache prefixes stable)
 #
@@ -72,13 +74,20 @@ HEARTBEAT_CONFIG=0
 if [ -f /opt/rev4a-image/heartbeat-config ]; then
   HEARTBEAT_CONFIG=1
 fi
-DEFAULTS=$(DDG_PLUGIN_DIR="$DDG_PLUGIN_DIR" HEARTBEAT_CONFIG="$HEARTBEAT_CONFIG" node -e '
+detect_image_defaults() {
+  DDG_PLUGIN_DIR="$DDG_PLUGIN_DIR" HEARTBEAT_CONFIG="$HEARTBEAT_CONFIG" node -e '
   const fs = require("fs");
   const dir = process.env.DDG_PLUGIN_DIR;
-  let cfg = {};
+  let readConfig;
+  try {
+    readConfig = require(process.env.REV4A_OPENCLAW_CONFIG_READER || "/usr/local/lib/rev4a/openclaw-config.js").readOpenClawConfig;
+  } catch {
+    readConfig = (file) => fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : {};
+  }
+  let cfg;
   try {
     const file = "/root/.openclaw/openclaw.json";
-    if (fs.existsSync(file)) cfg = JSON.parse(fs.readFileSync(file, "utf8"));
+    cfg = readConfig(file);
   } catch {
     console.log("unreadable");
     process.exit(0);
@@ -94,7 +103,8 @@ DEFAULTS=$(DDG_PLUGIN_DIR="$DDG_PLUGIN_DIR" HEARTBEAT_CONFIG="$HEARTBEAT_CONFIG"
   if (cfg.agents?.defaults?.compaction?.maxActiveTranscriptBytes === undefined) out.compaction = { agents: { defaults: { compaction: { maxActiveTranscriptBytes: "20mb" } } } };
   if (cfg.agents?.defaults?.contextPruning?.mode === undefined) out.contextPruning = { agents: { defaults: { contextPruning: { mode: "cache-ttl", ttl: "1h" } } } };
   for (const [name, patch] of Object.entries(out)) console.log(name + " " + JSON.stringify(patch));
-' 2>/dev/null || echo "unreadable")
+' 2>/dev/null
+}
 
 apply_image_default() {
   if printf '%s' "$2" | openclaw config patch --stdin >/dev/null 2>&1; then
@@ -104,8 +114,9 @@ apply_image_default() {
   fi
 }
 
+DEFAULTS=$(detect_image_defaults) || DEFAULTS=unreadable
 if [ "$DEFAULTS" = "unreadable" ]; then
-  echo "[entrypoint] openclaw.json could not be read as JSON; image defaults not applied"
+  echo "[entrypoint] openclaw.json could not be read (JSON or JSON5); image defaults not applied"
 elif [ -n "$DEFAULTS" ]; then
   remaining=
   count=0
@@ -120,7 +131,9 @@ elif [ -n "$DEFAULTS" ]; then
   done <<< "$DEFAULTS"
 
   batch_applied=false
-  if [ "$count" -gt 1 ] && combined_patch=$(node -e '
+  fresh_defaults=$remaining
+  if [ "$count" -gt 1 ]; then
+    if combined_patch=$(node -e '
     function merge(target, patch) {
       for (const [key, value] of Object.entries(patch)) {
         target[key] = value && typeof value === "object" && !Array.isArray(value)
@@ -134,15 +147,23 @@ elif [ -n "$DEFAULTS" ]; then
       merge(combined, JSON.parse(line.slice(line.indexOf(" ") + 1)));
     }
     process.stdout.write(JSON.stringify(combined));
-  ' "$remaining") && printf '%s' "$combined_patch" | openclaw config patch --stdin >/dev/null 2>&1; then
-    batch_applied=true
+    ' "$remaining" 2>/dev/null) && printf '%s' "$combined_patch" | openclaw config patch --stdin >/dev/null 2>&1; then
+      batch_applied=true
+    else
+      fresh_defaults=$(detect_image_defaults) || fresh_defaults=unreadable
+    fi
   fi
 
   while read -r name patch && [ -n "$name" ]; do
     if [ "$batch_applied" = true ]; then
       echo "[entrypoint] image default applied: $name"
+    elif [ "$fresh_defaults" = "unreadable" ]; then
+      echo "[entrypoint] image default not applied: $name (config unreadable after the combined patch)"
     else
-      apply_image_default "$name" "$patch"
+      case $'\n'"$fresh_defaults" in
+        *$'\n'"$name "*) apply_image_default "$name" "$patch" ;;
+        *) echo "[entrypoint] image default already present after the combined patch: $name" ;;
+      esac
     fi
   done <<< "$remaining"
 fi

@@ -79,7 +79,7 @@ export async function inspectAgentContainer(agentId: string, signal?: AbortSigna
  * leaves behind — which would otherwise pass as a successful start.
  */
 export async function startAndVerifyContainer(
-  agentId: string, name: string, afterBackup = false, expectedId?: string,
+  agentId: string, name: string, afterBackup = false, expectedId?: string, checkRollbackHold = false,
 ): Promise<{ ok: true } | { ok: false; error: string }> {
   const { EARLIER_POWER_COMMAND_ERROR, POWER_HOLD_MAX_MS, powerCommandsSettled, runPowerCommand } = await import('@/lib/agent-power');
   if (!(await powerCommandsSettled(agentId, { maxWaitMs: POWER_HOLD_MAX_MS }))) {
@@ -95,6 +95,11 @@ export async function startAndVerifyContainer(
   // A caller that read the container already (backup recovery) starts that container and no other.
   if (!container?.Id || container.Name?.replace(/^\//, '') !== name || (expectedId !== undefined && container.Id !== expectedId)) {
     return { ok: false, error: 'the original container disappeared before it could be started' };
+  }
+  if (checkRollbackHold) {
+    const { rollbackHoldReason } = await import('@/lib/agent-update');
+    const reason = await rollbackHoldReason(agentId, container);
+    if (reason) return { ok: false, error: reason };
   }
   try {
     await runPowerCommand(agentId, ['start', container.Id], { softTimeoutMs: 60_000 });
@@ -120,7 +125,7 @@ export async function startAndVerifyContainerAfterBackup(
     const current = await inspectAgentContainer(agentId, AbortSignal.timeout(10_000));
     if (!current?.Id || current.Name?.replace(/^\//, '') !== name) return { ok: false, error: 'the original container disappeared during backup recovery' };
     if (current.State?.Running) return { ok: true };
-    return await withColdBackupRestart(agentId, current.Id, () => startAndVerifyContainer(agentId, name, true, current.Id), () => {
+    return await withColdBackupRestart(agentId, current.Id, () => startAndVerifyContainer(agentId, name, true, current.Id, true), () => {
       const busy = currentBusyReason(agentId, { ownsBackupRecovery: true, includePreparing: true });
       if (busy) throw new Error(busy);
     });
@@ -353,12 +358,21 @@ export async function recreateAgentContainer(
 
 // ── The recreate action ──────────────────────────────────────────────────────
 
-export class RecreateRefusedError extends Error {}
+export class RecreateRefusedError extends Error {
+  constructor(message: string, readonly code?: 'rollback_hold') {
+    super(message);
+  }
+}
 
 /** Shared by explicit Recreate and the lifecycle Move and start choice. */
 export function recreateErrorStatus(error: unknown): number {
   return error instanceof RecreateRefusedError ? 409
     : /No container|not available locally|Cannot tell which image/.test((error as Error).message) ? 404 : 500;
+}
+
+export function recreateErrorBody(error: unknown): { error: string; code?: 'rollback_hold' } {
+  const message = (error as Error).message;
+  return error instanceof RecreateRefusedError && error.code ? { error: message, code: error.code } : { error: message };
 }
 
 /** Recreate jobs running in this process, so a second start for the same agent is refused. */
@@ -383,12 +397,21 @@ export async function startAgentRecreate(agentId: string): Promise<number> {
 
     const container = await inspectAgentContainer(agentId, AbortSignal.timeout(10_000));
     if (!container) throw new RecreateRefusedError(`No container found with AGENT_ID '${agentId}'`);
-    // Refuse before any state is written when the image cannot be resolved.
-    const image = await resolveRecreateImage(container);
 
     // The job's own claim must be excluded here too, or every Recreate refuses itself.
     const busyAfterReads = await agentBusyReason(agentId, { lifecycleClaim: running });
     if (busyAfterReads) throw new RecreateRefusedError(busyAfterReads);
+    {
+      // rollbackHoldReason decides what counts as running (a crash-looping container does not).
+      const { rollbackHoldReason } = await import('@/lib/agent-update');
+      const reason = await rollbackHoldReason(agentId, container);
+      if (reason) throw new RecreateRefusedError(reason, 'rollback_hold');
+    }
+
+    // Refuse before any state is written when the image cannot be resolved.
+    const image = await resolveRecreateImage(container);
+    const busyAfterImage = await agentBusyReason(agentId, { lifecycleClaim: running });
+    if (busyAfterImage) throw new RecreateRefusedError(busyAfterImage);
 
     const wasRunning = container.State?.Running === true;
     // Persisted in the same INSERT as the active row: a Rev4a restart mid-job must know whether

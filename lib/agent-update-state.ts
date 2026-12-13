@@ -8,7 +8,7 @@
 import { createJobState } from '@/lib/agent-job-state';
 import { openDb } from '@/lib/db';
 import { supersedeCronModelUpdates } from '@/lib/cron-account-adoption-state';
-import { clearStaleSlowStartNote, markResolvedSql } from '@/lib/agent-update-resolution';
+import { clearStaleSlowStartNote, INTERRUPTED_ROLLBACK, markResolvedSql } from '@/lib/agent-update-resolution';
 import { recordCronRepairAuditSql, type CronRepairAudit } from '@/lib/agent-update-cron';
 
 export type UpdateStatus =
@@ -39,12 +39,14 @@ export interface AgentUpdateRow {
   started_at: number;
   updated_at: number;
   finished_at: number | null;
-  /** Set when a failed or interrupted update was later proved fine (lib/agent-update-resolution.ts). */
+  /** Set after update verification succeeds later, or a Restore supersedes an unfinished rollback. */
   resolved_at?: number | null;
   resolution?: string | null;
   /** Separate retirement audit; the original verification and failure remain unchanged. */
   cron_repair_json?: string | null;
   cron_account_json?: string | null;
+  rollback_phase: 'pending' | 'extracting' | 'extracted' | null;
+  rollback_helper: string | null;
 }
 
 const FINAL: readonly UpdateStatus[] = ['done', 'failed', 'interrupted', 'rolled_back', 'rollback_failed'];
@@ -55,11 +57,11 @@ const spec = {
   activeStatuses: ACTIVE_STATUSES,
   finalStatuses: FINAL,
   insertColumns: ['from_version', 'to_version'],
-  writableColumns: ['backup_file', 'baseline_json', 'verify_json', 'resolved_at', 'resolution', 'cron_account_json'],
+  writableColumns: ['backup_file', 'baseline_json', 'verify_json', 'resolved_at', 'resolution', 'cron_account_json', 'rollback_phase', 'rollback_helper'],
 };
 const state = createJobState(spec);
 
-type Writable = Partial<Pick<AgentUpdateRow, 'status' | 'backup_file' | 'baseline_json' | 'verify_json' | 'error' | 'resolved_at' | 'resolution' | 'cron_account_json'>>;
+type Writable = Partial<Pick<AgentUpdateRow, 'status' | 'backup_file' | 'baseline_json' | 'verify_json' | 'error' | 'resolved_at' | 'resolution' | 'cron_account_json' | 'rollback_phase' | 'rollback_helper'>>;
 
 export function insertUpdate(agentId: string, fromVersion: string | null, toVersion: string, container: string): number {
   return createJobState({ ...spec,
@@ -72,12 +74,37 @@ export function updateRow(id: number, fields: Writable): void {
 }
 
 /** Reclaim this exact completed update after asynchronous rollback checks. */
-export function claimRollbackUpdate(row: AgentUpdateRow): void {
-  state.reactivate(row.id, row.status, { status: 'rolling_back', error: null, resolved_at: null, resolution: null });
+export function claimRollbackUpdate(row: AgentUpdateRow, helper: string): AgentUpdateRow['rollback_phase'] {
+  const unfinishedRollback = row.status === 'rollback_failed' || (row.status === 'interrupted' && row.error === INTERRUPTED_ROLLBACK);
+  // Until a retry actually extracts, the previous volume still has the same safety evidence.
+  const phase = unfinishedRollback || row.rollback_phase === 'extracting' ? row.rollback_phase : 'pending';
+  state.reactivate(row.id, row.status, {
+    status: 'rolling_back', error: null, resolved_at: null, resolution: null,
+    rollback_phase: phase, rollback_helper: helper,
+  });
+  return phase;
 }
 
 export function latestUpdate(agentId: string): AgentUpdateRow | null {
   return state.latest<AgentUpdateRow>(agentId);
+}
+
+/** Publish Gateway-verified Restore completion and its rollback resolution atomically. */
+export function completeRestoreAndResolveRollback(restoreId: number, agentId: string): void {
+  const db = openDb(false);
+  try {
+    db.transaction(() => {
+      const now = Date.now();
+      const completed = db.prepare(`UPDATE agent_restores SET status = 'done', phase = 'complete', updated_at = ?, finished_at = ?
+        WHERE id = ? AND agent_id = ? AND status = 'restoring'`).run(now, now, restoreId, agentId);
+      if (!completed.changes) throw new Error('The active Restore could not be completed');
+      db.prepare(`UPDATE agent_upgrades SET resolved_at = ?, resolution = ?
+        WHERE id = (SELECT id FROM agent_upgrades WHERE agent_id = ? ORDER BY id DESC LIMIT 1)
+          AND resolved_at IS NULL
+          AND (status = 'rollback_failed' OR (status = 'interrupted' AND error = ?))`)
+        .run(now, 'The agent was restored from a backup after an unfinished rollback', agentId, INTERRUPTED_ROLLBACK);
+    }).immediate();
+  } finally { db.close(); }
 }
 
 export function isUpdateActive(agentId: string): boolean {
@@ -90,7 +117,7 @@ export function activeUpdateAgentIds(): Set<string> {
   return state.activeAgentIds();
 }
 
-type ActiveUpdateRow = { id: number; agentId: string; status: UpdateStatus; fromVersion: string | null };
+type ActiveUpdateRow = { id: number; agentId: string; status: UpdateStatus };
 
 /** Recovery can boot a stopped rollback container only on the version in the archive. */
 export async function rollbackVersionMatches(fromVersion: string | null, lookup: Promise<string | null>): Promise<boolean> {
@@ -107,7 +134,7 @@ export function activeUpdateRows(): ActiveUpdateRow[] {
   const db = openDb(true);
   try {
     return db.prepare(
-      `SELECT id, agent_id AS agentId, status, from_version AS fromVersion
+      `SELECT id, agent_id AS agentId, status
          FROM agent_upgrades
         WHERE id IN (SELECT MAX(id) FROM agent_upgrades
                       WHERE status IN (${ACTIVE_STATUSES.map(() => '?').join(', ')}) GROUP BY agent_id)`,

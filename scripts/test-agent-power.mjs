@@ -339,7 +339,7 @@ test('a late CLI refusal is logged once even when nobody reads completion', asyn
 });
 
 function routeFixture(endpoint, action, options) {
-  let running = action !== 'start';
+  let running = action !== 'start' && !options.stopped;
   let startedAt = running ? 'old process' : 'never started';
   let reapplies = 0;
   let syncs = 0;
@@ -384,7 +384,10 @@ function routeFixture(endpoint, action, options) {
         signal.addEventListener('abort', () => reject(signal.reason), { once: true });
       });
     }
-    return { State: { Running: running, Status: running ? 'running' : 'exited', StartedAt: startedAt, Restarting: running && !!options.crashLoop } };
+    return {
+      State: { Running: running, Status: running ? 'running' : 'exited', StartedAt: startedAt, Restarting: running && !!options.crashLoop },
+      HostConfig: { PortBindings: options.portsDiffer ? { '3000/tcp': [{ HostIp: '0.0.0.0', HostPort: '3000' }] } : {} },
+    };
   };
   const h = fixture({ spawn, dockerFetch });
   class AgentOperationBusyError extends Error {}
@@ -404,13 +407,24 @@ function routeFixture(endpoint, action, options) {
     '@/lib/container': { isValidAgentId: () => true, isLifecycleCoolingDown: () => false, markLifecycleCooldown() {} },
     '@/lib/rev4a-auth': { requireAuthJWT: async () => null },
     '@/lib/agent-ports': h.load('lib/agent-ports.ts'),
-    '@/lib/agent-ports-server': { currentAgentPortsListen: () => ({ hostIp: null }) },
+    '@/lib/agent-ports-server': { currentAgentPortsListen: () => ({ hostIp: options.portsDiffer ? '127.0.0.1' : null }) },
     '@/lib/agent-read-cache': { invalidateAgentReads() {} },
     '@/lib/credentials/delivery': { reapplyWhenReady: async () => { reapplies++; } },
     '@/lib/domain-sync': { syncDomainRoutes: async () => { syncs++; } },
-    '@/lib/agent-recreate': {},
+    '@/lib/agent-update': {
+      rollbackHoldReason: async (_id, inspect) => {
+        if (!options.rollbackHold) return null;
+        const info = typeof inspect === 'function' ? await inspect() : inspect;
+        return info.State.Running ? null : options.rollbackHold;
+      },
+    },
+    '@/lib/agent-recreate': {
+      startAgentRecreate: () => { throw new Error(options.rollbackHold); },
+      recreateErrorBody: error => ({ error: error.message, code: 'rollback_hold' }),
+      recreateErrorStatus: () => 409,
+    },
   }, { REV4A_DOMAIN: 'fixture.invalid' });
-  const body = { action };
+  const body = { action, ports: options.ports };
   const post = () => POST({ json: async () => body, text: async () => JSON.stringify(body) }, {
     params: Promise.resolve({ id: agentId }),
   });
@@ -426,6 +440,20 @@ const restartCases = [
   { label: 'CLI succeeds with a new start time', at: 40_000, replyAt: { restart: 40_000 }, status: 200 },
   { label: 'initial inspect stalls', at: 5_000, status: 404, stalledInspect: true },
 ];
+
+for (const [endpoint, action] of [['lifecycle', 'start'], ['lifecycle', 'restart'], ['restart', 'restart']]) {
+  for (const ports of [undefined, 'as_is', 'move']) {
+    test(`${endpoint} ${action}: rollback hold refuses ${ports ?? 'the port prompt'} without a power command`, async () => {
+      const rollbackHold = 'Use Roll back to restore the pre-update backup';
+      const h = routeFixture(endpoint, action, { rollbackHold, ports, portsDiffer: true, stopped: true });
+      const { status, body } = await h.post();
+      assert.equal(status, 409);
+      assert.deepEqual({ ...body }, { error: rollbackHold, code: 'rollback_hold' });
+      assert.deepEqual(h.commands, []);
+      assert.deepEqual(h.effects(), { reapplies: 0, syncs: 0 });
+    });
+  }
+}
 
 const routeCases = [
   ...restartCases.flatMap(options => ['lifecycle', 'restart'].map(endpoint => [endpoint, 'restart', options])),
@@ -563,6 +591,7 @@ function coldBackupFixture({ stopReplyAt = 300_000, killReplyAt = 45_200, startR
       },
     },
     '@/lib/agent-power': h.power, '@/lib/agent-busy': h.busy,
+    '@/lib/agent-update': { rollbackHoldReason: async () => null },
     '@/lib/rev4a-paths': { BACKUPS_DIR: '/backups', ensureBackupsDir() {} },
     '@/lib/backups': { dirHasBackup: () => false, removeDirFile: () => 'removed' },
     '@/lib/backups-volume': { helperOwnerEnv: () => [], isDockerNotFound: error => /^Docker error 404/.test(error.message) },
@@ -715,6 +744,7 @@ for (const killReply of ['success', 'timed out']) {
       '@/lib/agent-stop': {},
     });
     const version = 'fixture-version';
+    let helper = null;
     const update = h.load('lib/agent-update.ts', {
       '@/lib/docker-exec': { dockerExecNoFail: async () => version },
       '@/lib/container': { isValidAgentId: () => true },
@@ -722,14 +752,26 @@ for (const killReply of ['success', 'timed out']) {
       '@/lib/agent-versions': { isSupportedVersion: () => true, localImageRef: () => 'fixture-image', parseOpenClawVersion: text => text },
       '@/lib/agent-images': {
         localVersionExists: async () => true,
-        runDocker: async args => {
-          assert.deepEqual(Array.from(args.slice(0, 2)), ['run', '--rm']);
-          assert.equal(running, false);
-          events.push({ cmd: 'restore volume', at: h.clock.now() });
+        runDocker: async (args, opts) => {
+          if (args[0] === 'ps') {
+            if (helper) opts.onStdout(`${'a'.repeat(64)} ${helper} exited`);
+          } else if (args[0] === 'create') {
+            helper = args[2];
+          } else if (args[0] === 'start') {
+            assert.deepEqual(Array.from(args), ['start', '--attach', helper]);
+            assert.equal(running, false);
+            events.push({ cmd: 'restore volume', at: h.clock.now() });
+          } else if (args[0] === 'inspect') {
+            opts.onStdout('{"Running":false,"ExitCode":0}');
+          } else if (args[0] === 'rm') {
+            assert.deepEqual(Array.from(args), ['rm', '-f', 'a'.repeat(64)]);
+            helper = null;
+          } else assert.fail(`Unexpected Docker command: ${args[0]}`);
         },
       },
       '@/lib/agent-power': { stopAgentContainer: (id, target) => h.power.stopAgentContainer(id, target, stopDeps) },
       '@/lib/backups-volume': { locateBackup: async () => 'dir', backupMountSource: async () => '/backups' },
+      '@/lib/backups': {},
       '@/lib/cold-backup': {},
       '@/lib/agent-recreate': { ...worker, inspectAgentContainer: async () => original },
       '@/lib/agent-setup': {},
@@ -738,7 +780,7 @@ for (const killReply of ['success', 'timed out']) {
       '@/lib/agent-update-state': {
         latestUpdate: () => ({ id: 1, agent_id: agentId, status: 'done', from_version: version, backup_file: 'fixture.tar.gz' }),
         claimRollbackUpdate: () => rows.push('rolling_back'),
-        updateRow: (_id, row) => rows.push(row.status),
+        updateRow: (_id, row) => { if (row.status) rows.push(row.status); },
       },
       '@/lib/agent-update-cron': {},
       '@/lib/agent-busy': h.busy,
@@ -752,6 +794,8 @@ for (const killReply of ['success', 'timed out']) {
       '@/lib/redact-secret': {},
       '@/lib/rev4a-paths': {},
       'node:fs': {},
+      'node:path': {},
+      'node:crypto': { randomUUID: () => 'fixture-uuid' },
       '@/lib/agent-resource-preflight': {},
     });
     assert.equal(await update.startAgentRollback(agentId), 1);

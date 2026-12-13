@@ -76,7 +76,8 @@ export async function startAgentEdit(agentId: string, opts: EditOptions): Promis
 
     const container = await inspectAgentContainer(agentId);
     if (!container) throw new EditRefusedError(`No container found with AGENT_ID '${agentId}'`);
-    if (!container.State?.Running && (opts.removeMemoryLimit || opts.cpuLimitCores !== undefined)) {
+    {
+      // rollbackHoldReason decides what counts as running (a crash-looping container does not).
       const { editRecoveryBlockReason } = await import('@/lib/agent-update');
       const reason = await editRecoveryBlockReason(agentId, container);
       if (reason) throw new EditRefusedError(reason);
@@ -183,13 +184,12 @@ export async function recoverInterruptedEdits(): Promise<number> {
     const name = container?.Name?.replace(/^\//, '');
     if (!container || !name || container.State?.Running) continue;
     const { editRecoveryBlockReason } = await import('@/lib/agent-update');
-    const reason = await editRecoveryBlockReason(agentId, container);
-    if (reason) {
-      console.warn(`[agent:edit] ${agentId}: ${reason}`);
-      continue;
-    }
     const { AgentOperationBusyError, runAgentOperation } = await import('@/lib/agent-operation');
-    const started = await runAgentOperation(agentId, () => startAndVerifyContainer(agentId, name)).catch((error: unknown) => {
+    const started = await runAgentOperation(agentId, async () => {
+      const reason = await editRecoveryBlockReason(agentId, container);
+      if (reason) return { ok: false as const, error: reason };
+      return startAndVerifyContainer(agentId, name, false, container.Id);
+    }).catch((error: unknown) => {
       if (!(error instanceof AgentOperationBusyError)) throw error;
       return { ok: false as const, error: error.message };
     });

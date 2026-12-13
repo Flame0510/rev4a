@@ -98,6 +98,8 @@ function connectHarness(runProbe) {
     beginClaudeTermsCall: () => { order.push('seq'); return 7; }, claudeTermsAnswer: () => null,
     recordClaudeTerms: (email, required, seq) => { order.push(`mark:${required}`); assert.equal(email, EMAIL); assert.equal(seq, 7); },
     dockerExecNoFail: () => { throw new Error('cancelling a probe must not drive the login'); },
+  }, {
+    '@/lib/claude-context-cap': { ensureClaudeContextCap: async (container, mode) => { order.push('cap'); assert.equal(container, job.container); assert.equal(mode.mode, 'auto'); return 'written'; } },
   });
   return { mod, job, order, logs };
 }
@@ -107,7 +109,7 @@ await test('connect: after lean tools, terms flag + container-only log; unrelate
     await h.mod.verifyAndConnect(h.job);
     assert.equal(h.job.state, 'connected'); assert.equal(h.job.termsRequired, 'termsRequired' in result);
     const mark = 'failed' in result ? [] : [`mark:${'termsRequired' in result}`];
-    assert.deepEqual(h.order, ['route', 'sandbox', 'lean', 'seq', 'probe', ...mark, 'invalidate']);
+    assert.deepEqual(h.order, ['route', 'sandbox', 'lean', 'cap', 'seq', 'probe', ...mark, 'invalidate']);
     assert.deepEqual(h.logs, 'termsRequired' in result ? ['[claude] container-fixture: Anthropic asks this account to accept its updated terms'] : []);
     assert.equal(h.logs.join('').includes(EMAIL), false);
     assert.equal(h.mod.view({ ...h.job, termsRequired: undefined }).termsRequired, false);
@@ -117,7 +119,7 @@ await test('connect: a cancel during the terms read is refused; the job still en
   let resolve;
   const h = connectHarness(() => new Promise((r) => { resolve = r; }));
   const done = h.mod.verifyAndConnect(h.job);
-  await flush(); assert.deepEqual(h.order, ['route', 'sandbox', 'lean', 'seq', 'probe']);
+  await flush(); assert.deepEqual(h.order, ['route', 'sandbox', 'lean', 'cap', 'seq', 'probe']);
   assert.equal((await h.mod.cancelClaudeLogin('fixture')).state, 'connecting');
   assert.equal(h.job.cancelled, false);
   resolve({ termsRequired: true }); await done;

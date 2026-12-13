@@ -5,14 +5,16 @@
  */
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 
 const image = new URL('../agent-templates/base-image/', import.meta.url);
 const dockerfile = readFileSync(new URL('Dockerfile', image), 'utf8');
 const entrypoint = readFileSync(new URL('entrypoint.sh', image), 'utf8');
+const reader = fileURLToPath(new URL('rev4a-openclaw-config.js', image));
 const version = 'OpenClaw 2026.10.10 (7dc3350)';
 const olderVersion = 'OpenClaw 2026.9.9 (abcdef0)';
 const newerVersion = 'OpenClaw 2026.12.3';
@@ -94,8 +96,20 @@ const boot = entrypoint
   .replace('/opt/rev4a-image/heartbeat-config', '"$TEST_HEARTBEAT_MARKER"')
   .replace(`DDG_PLUGIN_DIR=${pluginDir}`, 'DDG_PLUGIN_DIR="$TEST_PLUGIN_DIR"');
 
+// Simulate a config edit between detection and a failed merge, before any CLI patch.
+const failMerge = `
+node() {
+  case "$2" in
+    *"function merge(target, patch)"*)
+      printf '%s' "$TEST_COMBINED_WRITE" > "$TEST_STATE_DIR/openclaw.json"
+      return 1 ;;
+  esac
+  command node "$@"
+}
+`;
+
 function prepareVolume(context, {
-  config = {}, previous = version, previousDoctor = version, blockedMarker, heartbeatSupported = true,
+  config = {}, configText, previous = version, previousDoctor = version, blockedMarker, heartbeatSupported = true,
 } = {}) {
   const tmp = mkdtempSync(path.join(tmpdir(), 'rev4a-first-boot-'));
   context.after(() => rmSync(tmp, { recursive: true, force: true }));
@@ -103,20 +117,31 @@ function prepareVolume(context, {
   const lastVersion = path.join(stateDir, '.last-version');
   const doctorVersion = path.join(stateDir, '.rev4a-doctor-version');
   const plugin = path.join(tmp, 'duckduckgo-plugin');
+  const pkg = path.join(tmp, 'openclaw-package');
+  const json5 = path.join(pkg, 'node_modules', 'json5');
   const heartbeatMarker = path.join(tmp, 'heartbeat-config');
   const trace = path.join(tmp, 'calls.jsonl');
   mkdirSync(stateDir);
   mkdirSync(plugin);
   const volumeConfig = typeof config === 'function' ? config(plugin) : config;
-  writeFileSync(path.join(stateDir, 'openclaw.json'), JSON.stringify(volumeConfig));
+  writeFileSync(path.join(stateDir, 'openclaw.json'), configText ?? JSON.stringify(volumeConfig));
   if (previous !== null) writeFileSync(lastVersion, previous);
   if (previousDoctor !== null) writeFileSync(doctorVersion, previousDoctor);
   if (blockedMarker) mkdirSync(path.join(stateDir, blockedMarker));
   if (heartbeatSupported) writeFileSync(heartbeatMarker, '');
   writeFileSync(path.join(plugin, 'openclaw.plugin.json'), '{}');
   writeFileSync(path.join(tmp, 'rev4a-gateway-auth'), '#!/bin/sh\nprintf "env\\n"\n', { mode: 0o755 });
-  writeFileSync(path.join(tmp, 'openclaw'), `#!/usr/bin/env node
+  mkdirSync(json5, { recursive: true });
+  writeFileSync(path.join(pkg, 'package.json'), '{}');
+  // Only the JSON5 syntax used by the fixtures is needed here.
+  writeFileSync(path.join(json5, 'index.js'), String.raw`
+exports.parse = (text) => JSON.parse(text.replace(/^\s*\/\/.*$/gm, '')
+  .replace(/([{,]\s*)(\w+)\s*:/g, '$1"$2":').replace(/,\s*([}\]])/g, '$1'));
+`);
+  symlinkSync(path.join(pkg, 'openclaw.cjs'), path.join(tmp, 'openclaw'));
+  writeFileSync(path.join(pkg, 'openclaw.cjs'), `#!/usr/bin/env node
 const fs = require('node:fs');
+const path = require('node:path');
 const args = process.argv.slice(2);
 const patch = args.join(' ') === 'config patch --stdin'
   ? JSON.parse(fs.readFileSync(0, 'utf8')) : undefined;
@@ -127,7 +152,12 @@ if (args[0] === '--version') {
 }
 else if (args.join(' ') === 'doctor --fix --non-interactive') process.exitCode = Number(process.env.TEST_DOCTOR_FAILS);
 else if (patch) {
-  if (patch.tools && patch.agents && process.env.TEST_REFUSE_COMBINED === '1') process.exitCode = 1;
+  if (patch.tools && patch.agents && process.env.TEST_REFUSE_COMBINED === '1') {
+    if (process.env.TEST_COMBINED_WRITE !== undefined) {
+      fs.writeFileSync(path.join(process.env.TEST_STATE_DIR, 'openclaw.json'), process.env.TEST_COMBINED_WRITE);
+    }
+    process.exitCode = 1;
+  }
   if (patch.tools && !patch.agents && process.env.TEST_REFUSE_PROVIDER === '1') process.exitCode = 1;
 } else if (args[0] !== 'gateway') process.exitCode = 2;
 `, { mode: 0o755 });
@@ -135,13 +165,17 @@ else if (patch) {
   const readMarker = (file) => statSync(file, { throwIfNoEntry: false })?.isFile()
     ? readFileSync(file, 'utf8') : null;
 
-  return ({ current = version, refuseCombined = false, refuseProvider = false, doctorFails = false } = {}) => {
+  return ({
+    current = version, refuseCombined = false, refuseProvider = false, doctorFails = false,
+    combinedWrite, mergeFails = false, configReader = reader,
+  } = {}) => {
     writeFileSync(trace, '');
-    const result = spawnSync('bash', ['-c', boot], {
+    const result = spawnSync('bash', ['-c', mergeFails ? failMerge + boot : boot], {
       encoding: 'utf8',
       env: {
         PATH: [tmp, path.dirname(process.execPath), process.env.PATH].join(path.delimiter),
         OPENCLAW_GATEWAY_TOKEN: 'test-token',
+        REV4A_OPENCLAW_CONFIG_READER: configReader,
         TEST_ROOT: tmp,
         TEST_STATE_DIR: stateDir,
         TEST_PLUGIN_DIR: plugin,
@@ -150,6 +184,7 @@ else if (patch) {
         TEST_VERSION: current,
         TEST_REFUSE_COMBINED: Number(refuseCombined).toString(),
         TEST_REFUSE_PROVIDER: Number(refuseProvider).toString(),
+        ...(combinedWrite === undefined ? {} : { TEST_COMBINED_WRITE: combinedWrite }),
         TEST_DOCTOR_FAILS: Number(doctorFails).toString(),
       },
     });
@@ -169,6 +204,8 @@ const gatewayCall = { args: ['gateway', '--bind', 'lan', '--port', '3000', '--au
 const gatewayLog = '[entrypoint] Starting gateway with auth token (from the environment)\n';
 const patchCall = (patch) => ({ args: ['config', 'patch', '--stdin'], patch });
 const applied = (name) => `[entrypoint] image default applied: ${name}\n`;
+const alreadyPresent = (name) => `[entrypoint] image default already present after the combined patch: ${name}\n`;
+const unreadable = '[entrypoint] openclaw.json could not be read (JSON or JSON5); image defaults not applied\n';
 
 test('with the heartbeat marker, all missing defaults make two patch calls, with the plugin path first', (context) => {
   const bootVolume = prepareVolume(context, { config: pluginPaths('/custom/plugin') });
@@ -209,6 +246,71 @@ test('a refused batch falls back to one patch per default and keeps individual o
   assert.equal(output, applied('paths')
     + '[entrypoint] image default not applied: provider (config patch refused it)\n'
     + ['heartbeat', 'compaction', 'contextPruning'].map(applied).join('') + gatewayLog);
+});
+
+test('a JSON5 config gets the missing defaults and keeps explicit choices', (context) => {
+  const bootVolume = prepareVolume(context, {
+    configText: '// Keep the selected provider\n{tools: {web: {search: {provider: "brave",},},},}',
+  });
+  const { calls, output, plugin } = bootVolume();
+  assert.deepEqual(calls, [
+    versionCall, patchCall(pluginPaths(plugin)), patchCall(agentDefaults({ heartbeat, compaction, contextPruning })), gatewayCall,
+  ]);
+  assert.equal(output, ['paths', 'heartbeat', 'compaction', 'contextPruning'].map(applied).join('') + gatewayLog);
+});
+
+test('a config that neither parser can read skips all defaults', (context) => {
+  const { calls, output } = prepareVolume(context, { configText: '{ invalid' })();
+  assert.deepEqual(calls, [versionCall, gatewayCall]);
+  assert.equal(output, unreadable + gatewayLog);
+});
+
+test('a missing reader keeps the strict JSON defaults check', (context) => {
+  const bootVolume = prepareVolume(context, { configText: '{tools: {},}' });
+  const { calls, output } = bootVolume({ configReader: './missing-openclaw-config.js' });
+  assert.deepEqual(calls, [versionCall, gatewayCall]);
+  assert.equal(output, unreadable + gatewayLog);
+});
+
+test('a failed batch that wrote some defaults retries only those still missing, in order', (context) => {
+  const bootVolume = prepareVolume(context);
+  const { calls, output, plugin } = bootVolume({
+    refuseCombined: true, combinedWrite: JSON.stringify({ ...provider, ...agentDefaults({ compaction }) }),
+  });
+  assert.deepEqual(calls, [
+    versionCall, patchCall(pluginPaths(plugin)), patchCall(merged), patchCall(agentDefaults({ heartbeat })),
+    patchCall(agentDefaults({ contextPruning })), gatewayCall,
+  ]);
+  assert.equal(output, applied('paths') + alreadyPresent('provider') + applied('heartbeat')
+    + alreadyPresent('compaction') + applied('contextPruning') + gatewayLog);
+});
+
+test('a failed batch that wrote all defaults makes no individual patch calls', (context) => {
+  const bootVolume = prepareVolume(context);
+  const { calls, output, plugin } = bootVolume({ refuseCombined: true, combinedWrite: JSON.stringify(merged) });
+  assert.deepEqual(calls, [versionCall, patchCall(pluginPaths(plugin)), patchCall(merged), gatewayCall]);
+  assert.equal(output, applied('paths') + ['provider', 'heartbeat', 'compaction', 'contextPruning']
+    .map(alreadyPresent).join('') + gatewayLog);
+});
+
+test('a failed batch that left unreadable config makes no individual patch calls', (context) => {
+  const bootVolume = prepareVolume(context);
+  const { calls, output, plugin } = bootVolume({ refuseCombined: true, combinedWrite: '{ invalid' });
+  assert.deepEqual(calls, [versionCall, patchCall(pluginPaths(plugin)), patchCall(merged), gatewayCall]);
+  assert.equal(output, applied('paths') + ['provider', 'heartbeat', 'compaction', 'contextPruning']
+    .map((name) => `[entrypoint] image default not applied: ${name} (config unreadable after the combined patch)\n`)
+    .join('') + gatewayLog);
+});
+
+test('a failed merge re-reads the config before patching individual defaults', (context) => {
+  const bootVolume = prepareVolume(context, { config: (plugin) => pluginPaths(plugin) });
+  const { calls, output } = bootVolume({ mergeFails: true, combinedWrite: JSON.stringify(provider) });
+  assert.deepEqual(calls, [
+    versionCall, patchCall(agentDefaults({ heartbeat })), patchCall(agentDefaults({ compaction })),
+    patchCall(agentDefaults({ contextPruning })), gatewayCall,
+  ]);
+  assert.equal(output, alreadyPresent('provider') + ['heartbeat', 'compaction', 'contextPruning']
+    .map(applied).join('') + gatewayLog);
 });
 
 test('a seeded volume with both markers current skips doctor and config patches', (context) => {

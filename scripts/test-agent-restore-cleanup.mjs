@@ -16,6 +16,7 @@ function fixture(opts={}){
   const row={id:7,agent_id:'agent_fixture',status:'restoring',phase:'preflight',error:null}; const events=[]; let alive=false;let agentRunning=true;let sourceDeleted=false;let stopAttempted=false;
   const container={Id:'agent-container',Image:'agent-image',Name:'/fixture',State:{Running:true}};
   const context={module:{exports:{}},console,path,randomUUID,AbortSignal,EXTRACT_TIMEOUT_MS:1,READY_TIMEOUT_MS:1,BACKUPS_DIR:'/fixture-backups',
+    require: name => { assert.equal(name, '@/lib/agent-update'); return { rollbackWriterReason: async () => null }; },
     RestoreRefusedError:Error,BackupInspectionError:class extends Error{},safeFailure:()=>'',
     prepareRestore:async()=>({directory:'/fixture-backups/.rev4a-restore-source-fixture',container:structuredClone(container),name:'fixture',targetVersion:'2026.10.10',inspection:{sha256:'hash'}}),
     inspectAgentContainer:async()=>opts.inspectUnknown&&stopAttempted?null:{...container,State:{Running:agentRunning}},
@@ -88,6 +89,7 @@ await test('two failing status writes release restore and live resource claims',
     exports: api, running, path, BACKUPS_DIR: '/fixture-backups', RestoreRefusedError: Error,
     isValidAgentId: () => true, isValidBackupFile: () => true,
     isRestoreActive: () => persistedActive, agentBusyReason: busy.agentBusyReason,
+    assertNoRollbackWriter: async () => {},
     fsp: { lstat: async () => ({ isFile: () => sourceExists }) },
     insertRestore: () => { persistedActive = true; return 7; },
     safeFailure: () => 'Restore preflight failed',

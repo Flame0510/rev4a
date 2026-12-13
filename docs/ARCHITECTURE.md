@@ -257,7 +257,14 @@ The central container, running the Next.js dashboard + orchestration API.
   may contain `-`: every selection of an agent's backups compares the parsed id, never a `agent-<id>-` prefix.
   The write helper first checks it can write to the mounted folder and says so when it cannot (SELinux,
   user-namespace remapping).
-- **Host restore tests** run the shipped `scripts/restore.sh` against temporary data. Each
+- **Host backups** skip the top-level `backups/` entry. `scripts/backup.sh` streams the contents of
+  each top-level directory symlink under its own name. Both scripts check enumeration errors, and
+  their archive listings reject any stored symbolic or hard-link entries. If tar reports a write-time
+  error, `backup.sh` can keep a readable, link-free archive with a warning and exit status 1.
+  `scripts/restore.sh` rejects links in incoming archives and checks for symlinks in the current
+  tree before stopping the service. This also protects top-level directory links from the directory
+  swap. Restore requires a complete, validated safety archive before replacing any current data.
+- **Host backup and restore tests** run the shipped scripts against temporary data. Each host script
   invocation has a 30-second timeout and a separate process group. The test records output
   in a file and kills any remaining processes in that group before checking the result.
 - **Agent updates** are `lib/agent-update.ts`, with their state in the `agent_upgrades`
@@ -271,6 +278,27 @@ The central container, running the Next.js dashboard + orchestration API.
   (`resolved_at`, `resolution`; `status` untouched) only for an update that never produced a verification result (a slow start, or an interruption during `migrating` or `verifying` — never an interrupted rollback), and only with evidence checked now: running, ready,
   on `to_version`, baseline verification passing; at startup (not awaited) and on panel reads (at most
   every 5 minutes per agent). A rollback restores the pre-update backup on the previous version.
+  Rollback reserves a unique name at claim and records `extracting` before creating the
+  network-isolated Docker helper. It removes confirmed exited helpers and records `extracted`
+  only after a successful exit and confirmed removal. If the archive vanished before the wipe,
+  it restores the phase that applied before extraction. A retry removes leftover labelled helpers
+  and checks potentially legacy attempts for an anonymous helper before extraction.
+  A shared hold protects stopped agents during startup recovery, Start, Restart, Move and start,
+  Recreate and Edit. Interrupted Update and Recreate recovery check it again under their final
+  backup restart reservation, using a fresh container inspection and the latest update row.
+  Once Docker confirms there are no rollback writers, `pending` allows the
+  existing image to start, and `extracted` requires a match with the pre-update version.
+  `extracting` stays held even after backup deletion. Only a legacy row with NULL phase and a
+  missing backup falls back to the version check. Docker helpers in running, restarting or paused
+  state block recovery. Startup, the hold check, Roll back and Restore attempt to remove inactive
+  labelled helpers by ID, even if the archive has disappeared; a helper Docker still lists after that
+  attempt (in any state) keeps blocking, since a created one could still be started. A container that
+  reports Running and Restarting together (a crash loop) counts as stopped for the hold, and a backup
+  Cancel rechecks the hold before restoring the previous power state. Manual Restore checks for labelled
+  and legacy writers at admission and again before replacing data. Restore retires the cold-backup
+  restart intent if a rollback writer or hold blocks recovery. The backup watcher also checks the
+  hold before honoring a saved intent. A Restore that verifies Gateway readiness records a
+  resolution on the latest held rollback row.
   Both run inside the Rev4a process; `markInterruptedUpdates()` at startup turns an
   unfinished one into `interrupted`. `lib/agent-busy.ts` gives the routes one 409 reason
   for "edit, update, recreate, restore or backup running". After a successful update, `pruneAgentImages()`
@@ -601,9 +629,8 @@ the rules for anything you touch, not as a description of the whole tree:
   when the deadline passes, so a command killed halfway *resolves* with whatever
   it had already printed (this is what remains for a `docker` client killed by the safety-net timer). A `try/catch` therefore cannot tell a truncated read
   from a complete one. Where that distinction matters, make the script prove it
-  finished — `detect.ts` emits a `probe:complete` sentinel before its slow calls,
-  `containerRead` prints a terminator after the file — and treat its absence as
-  failure. Anything that writes back what it read must refuse to write when the
+  finished. In `detect.ts`, a `probe:complete` sentinel before the slow calls
+  proves the local reads completed. Anything that writes back what it read must refuse to write when the
   proof is missing. Cron history, toggles, and removals, the Channels config read and the
   provider sync's version and config reads set `rejectOnHostTimeout` to treat that host
   deadline as a failure (the cron calls then try the next Gateway port).
@@ -829,6 +856,31 @@ in a separate patch. Only an accepted patch creates `/opt/rev4a-image/heartbeat-
 The entrypoint checks this image marker outside `/root` before filling a missing heartbeat
 value. OpenClaw versions that moved heartbeat to Automations boot without that default.
 
+From the next image build, the entrypoint and gateway auth check use
+`/usr/local/lib/rev4a/openclaw-config.js` to read the saved configuration. The reader
+tries strict JSON first and loads OpenClaw's own JSON5 parser on a syntax failure.
+The plugin path is patched first so the search provider can pass validation. If the
+combined patch for the other defaults fails, the entrypoint reads the config again
+and retries only the defaults that are still missing. An unreadable config skips
+defaults and keeps the gateway's `--token` fallback.
+
+The same build bounds the APT files that `rev4a-apt` copies into the volume at 1 MiB
+per file, requires regular files, and checks both named and resolved paths against
+`/proc`, `/sys`, `/dev`, and `/run`. It replaces a backup file symlink before copying
+and skips symlinked parent directories inside the backup. `rev4a-packages-restore`
+removes a saved copy under `/proc`, `/sys`, `/dev` or `/run` from the volume (a repair:
+older images could save one, and it would otherwise reach every backup), and logs and
+skips saved files over 1 MiB, a destination that is a symlink, and a destination whose
+directory resolves into those paths or `/root`. Symlinked parents that lead elsewhere
+are followed, matching the recorder (Debian is usrmerged). A key named by a saved source
+can still restore at a custom path such as `/usr/local/share/keyrings/`.
+
+A JSON5 `openclaw.json` does not stay JSON5: `openclaw doctor --fix` (first boot of each
+OpenClaw version) and `openclaw config patch` both write the file back as strict JSON, so
+comments and unquoted keys are lost; OpenClaw keeps the previous text in its
+`openclaw.json.bak` ring. Before this build the entrypoint skipped the defaults for such a
+file; doctor rewrote it anyway.
+
 **Volume mounts (per agent):**
 ```
 ~/.config/rev4a/shared/shared-skills  → /data/.openclaw/shared-skills    (ro)
@@ -1021,7 +1073,7 @@ Two providers skip the environment entry, because it cannot work
   command fails. The delivery discovers an accessible team from the Vercel API and writes
   the CLI's own `auth.json` + `config.json {currentTeam}`.
 
-Disabling on OpenClaw 2026.9.0 or newer runs `openclaw secrets store rm --yes NAME`, the same patch with `null`, and reload. Older agents have no secret store or managed GitHub identity; disabling skips those steps and cleans only legacy files (including Vercel CLI files).
+Switching off a secret-store credential runs `openclaw secrets store rm --yes NAME`, the same patch with `null`, and reload. GitHub also drops its managed override, and Vercel switch-off removes the Vercel CLI files. The agent's own GitHub, Supabase, Trello and Notion login files are preserved.
 Every step is attempted even when one fails; any failure keeps the row in `pending_removal`
 with `last_error` (retried at re-apply, blocks deleting the credential), never thrown out of a
 batch. The removal runs only for a row that is enabled or pending: a sibling replaced by
@@ -1033,13 +1085,11 @@ Rev4a retries pending removals for native providers, then eligible mismatched sw
 Each mismatch repair re-checks running state, ownership and the assignment error under the
 agent config lock. Busy agents and agents whose ownership cannot be verified are skipped.
 A pending removal clears without a container write when another enabled credential of the
-same provider has a recorded delivery. Successful container removals also attempt legacy
-cleanup. A mismatched switch-on is retried only if it is the sole enabled assignment of its
+same provider has a recorded delivery. A mismatched switch-on is retried only if it is the sole enabled assignment of its
 provider. A timeout candidate of the same provider keeps its existing priority. Stopped agents
 use their normal start-time re-apply.
-Calls on one container are serialized on the agent's config lock (below): the patch rewrites openclaw.json. After a
-successful native delivery the files and TOOLS.md row an earlier release wrote for that
-provider on that agent are removed. `applyRuntimeConfig` starts, in the background and
+Calls on one container are serialized on the agent's config lock (below) because the patch rewrites openclaw.json.
+`applyRuntimeConfig` starts, in the background and
 without delaying the caller, a re-apply of the agent's assignments (enabled ones delivered
 again, pending removals retried) after create, recreate, update and edit; the restart and lifecycle routes do the same after a restart or start, and restore and rollback do so after a successful start once the Gateway is ready. Credential changes on
 a stopped or busy agent are refused (409) when they write into the container; an intent-only removal changes Rev4a's table without a container write. The store and `openclaw.json` live on
@@ -1047,10 +1097,8 @@ the agent volume. Environment entries reach Gateway-hosted exec but not the Code
 shell. Deleting an agent deletes its assignments. A successful switch updates the profile's
 `last_synced_at`/status and writes `sync`/`desync` audit entries. Failed delivery changes status but leaves `last_synced_at` at the last successful delivery.
 
-**Rollback.** The previous Rev4a still reads the vault and does its old delivery, but it knows
-nothing of the secret store and of the managed GitHub identity: its switch-off removes neither.
-Before rolling Rev4a back below this version, switch credentials off here (the store entries and
-the `gh` profile live on the agent volume, so they survive a recreate otherwise). Protected mode
+**Rollback.** Before rolling Rev4a back below 1.17.0, switch credentials off here to remove
+the secret store entries and managed GitHub identity from the agent volume. Protected mode
 (`kind: secret` plus an egress proxy) is a separate decision.
 
 **One write queue per agent for `openclaw.json`.** Several things write that file:
@@ -1065,7 +1113,7 @@ The lock is not re-entrant: code inside it must not take it again for the same c
 Different agents have independent queues. Fleet sync awaits each read and write
 while holding that agent's lock. It skips an agent while an update, recreate or edit of it
 runs (each writes the Rev4a provider block itself when it ends) or a cold backup runs. It also
-skips an agent during a restore (which does not write the block) or a subscription sign-in (whose
+skips an agent during a restore (which writes the block only once the restored Gateway is ready) or a subscription sign-in (whose
 CLI rewrites `openclaw.json` outside the config lock), and runs one more fleet sync once that ends:
 a shared timer checks every 15 s and gives up after 2 hours with a log line. Each check is made
 again before reading, cleaning up legacy files, and writing. A power action or a limit change does
@@ -1086,12 +1134,12 @@ original bytes; an unchanged or unreadable file is reported and left alone.
 `GET /api/credentials/detect` reports which credentials each container really holds, and the
 Credentials page drives its switches from it: the container is the source of truth, `credential_assignments`
 is only Rev4a's intent (re-applied after create, recreate, update, edit, restore, rollback, start and restart). The one probe
-exec per container (`PROBE_SCRIPT`, fixed text) reads every delivery method with one constant `node -e` script
+exec per container (`PROBE_SCRIPT`, fixed text) reads the stored-token deliveries with one constant `node -e` script
 (`DIGEST_SCRIPT`) that runs inside the agent and prints hashes only: the OpenClaw secret store (table
 `secret_store_entries` of `~/.openclaw/state/openclaw.sqlite`, read-only; not the CLI, which masks some values),
 the managed GitHub identity (`agents.entries.main.tools.github.profileId` of the parsed `openclaw.json`, then that profile's `hosts.yml` under
-`~/.openclaw/credentials/github/agents/*/<profileId>/`), the Vercel `auth.json`, and the files earlier releases
-wrote. The hash is `hashToken` (SHA-256 of the trimmed value, 12 hex characters), so no raw token ever leaves
+`~/.openclaw/credentials/github/agents/*/<profileId>/`), and the Vercel `auth.json`.
+The hash is `hashToken` (SHA-256 of the trimmed value, 12 hex characters), so no raw token ever leaves
 the container nor reaches Rev4a's logs; the parser (`lib/credentials/detect.ts`) matches hashes to the stored
 profiles. The script ends each read with a marker (`store-ok` after the secret store, including an older database without the table; `digest-ok` as the last line): without them the answer for those providers is `present: null` (unknown), never "holds nothing". After a start, restart, create, recreate, update, edit, restore or rollback, `reapplyWhenReady` polls `/startupz` for up to
 10 minutes and then re-applies; a Gateway that never gets ready is recorded as `last_error` on each enabled
@@ -1613,7 +1661,7 @@ evaluates nothing). Same event shape; the detector keeps its streaks and cooldow
 | `container_memory` | `mem_mb` ≥ 90 % of Docker's memory (`memTotalMb`) on 5 consecutive samples | at most once per 60 min per container; no rule without a known total |
 | `container_oom` | Docker's `oom` event for a container carrying `AGENT_ID` (a process was killed for lack of memory, with or without a memory limit) | at most once per container per 10 minutes, counting the kills in between; written by the OOM stream in `daemon.js`, not by the detector |
 
-At dashboard startup `instrumentation.ts` also runs, not awaited, `repairLeanClaudeToolsAtStartup` (`lib/claude-lean-tools.ts`, FEAT-27.1): for each running agent connected to Claude, one at a time, it writes the default `tools.byProvider.anthropic.deny` list only when the key is absent (in the Next.js server because the config lock lives there; the daemon is not involved). Agents stopped during that pass get it at a later dashboard start while running, or at Claude connect; an agent start alone does not run this repair.
+At dashboard startup `instrumentation.ts` also runs, not awaited, `repairLeanClaudeToolsAtStartup` (`lib/claude-lean-tools.ts`, FEAT-27.1): for each running agent connected to Claude, one at a time, it writes the default `tools.byProvider.anthropic.deny` list only when the key is absent (in the Next.js server because the config lock lives there; the daemon is not involved). Agents stopped during that pass get it at a later dashboard start while running, or at Claude connect; an agent start alone does not run this repair. Right after it, also not awaited, `repairClaudeContextCapAtStartup` (`lib/claude-context-cap.ts`, FEAT-30) writes the default Claude context cap (300k) on the same running, connected agents where no cap exists, skipping busy agents.
 
 The daemon also repairs Claude-connected agents (BUG-22): `repairSandboxEnv` in `daemon.js` (45 s after start, then every 10 min, independent of `costs.db`) runs `lib/claude-sandbox-env.js`'s fixed `node -e` script (shared literal ES2019 source, safe under production function renaming) once per container per process in each running agent whose `openclaw.json` routes `anthropic/*` through Claude Code, merging `env.IS_SANDBOX=1` into `/root/.claude/settings.json` so manual compaction works; Connect does the same step on new connections (see GATEWAY.md, Subscription runtimes).
 

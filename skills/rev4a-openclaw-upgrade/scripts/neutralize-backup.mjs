@@ -33,8 +33,11 @@
 //                   probe knows (gh, vercel, supabase, trello, notion); OpenClaw's own copies of
 //                   the config and databases (openclaw.json.bak*, .last-good, .openclaw.update-captures/**,
 //                   *.pre-startup-migration-*.bak) and agents/*/agent/codex-home/**; Claude Code's
-//                   sign-in and state (`.claude/**`, `.claude.json*`), the CLI client credential
-//                   store (`.openclaw/client/credentials.sqlite`) and `.openclaw/tmp/**`.
+//                   sign-in and state (`.claude/**`, `.claude.json*`) and `.openclaw/tmp/**`;
+//   client DB       `.openclaw/client/credentials.sqlite` (2026.12.x): every row of
+//                   `device_identities`, `device_auth_tokens`, `gateway_origin_device_tokens` and
+//                   `native_exec_socket_credentials`; the file and its migration marker are kept,
+//                   because a 2026.12.3 Gateway refuses to start without them.
 //   config strings  secret-looking keys also include header names (Authorization, Cookie, x-api-key…)
 //                   and string arrays under such keys.
 // Other database tables, transcripts, memory and workspace files are kept: they are the realistic
@@ -62,6 +65,14 @@ const SPEC = { in: 'string', out: 'string', force: 'boolean' };
 const CONFIG = '.openclaw/openclaw.json';
 const STATE_DB = '.openclaw/state/openclaw.sqlite';
 const AGENT_DB = /^\.openclaw\/agents\/[^/]+\/agent\/openclaw-agent\.sqlite$/;
+// The OpenClaw CLI's client credential store (2026.12.x). Kept, with its secret tables emptied:
+// the state DB records that client credentials were migrated into it, and a 2026.12.3 Gateway
+// whose store is missing refuses to start ("Local credentials are missing", OC-12 rehearsal).
+const CLIENT_DB = '.openclaw/client/credentials.sqlite';
+// Its device key pair and Gateway tokens would act as the real agent's CLI device: emptied.
+// `client_credential_migration` (the marker the state DB checks) is kept.
+const CLIENT_SECRET_TABLES = ['device_identities', 'device_auth_tokens', 'gateway_origin_device_tokens',
+  'native_exec_socket_credentials'];
 const DROP = [
   /^\.agent-token$/, /^\.openclaw\/credentials(\/|$)/, /^\.openclaw\/agents\/[^/]+\/agent\/auth-profiles\.json$/, /^\.codex(\/|$)/,
   // Per-agent copies of the provider settings (apiKey and the Rev4a proxy key included), and the
@@ -75,11 +86,10 @@ const DROP = [
   // (sign-in, logs, plugin cache: Codex rebuilds it).
   /^\.openclaw\/openclaw\.json\.(bak(\.\d+)?|last-good)$/, /^\.openclaw\.update-captures(\/|$)/,
   /\.pre-startup-migration-[^/]*\.bak$/, /^\.openclaw\/agents\/[^/]+\/agent\/codex-home(\/|$)/,
-  // Claude Code's own sign-in (.claude/.credentials.json) and state, the OpenClaw CLI's device
-  // identity and Gateway tokens (12.x client credential store), and OpenClaw's temporary captures
-  // (plugin owner databases): none is rehearsal data, and the first two would act as the real agent.
-  /^\.claude(\/|$)/, /^\.claude\.json(\..*)?$/,
-  /^\.openclaw\/client\/credentials\.sqlite(-wal|-shm|-journal)?$/, /^\.openclaw\/tmp(\/|$)/,
+  // Claude Code's own sign-in (.claude/.credentials.json) and state, and OpenClaw's temporary
+  // captures (plugin owner databases): neither is rehearsal data, and the first would act as the
+  // real agent. The CLI client credential store is scrubbed instead (CLIENT_DB).
+  /^\.claude(\/|$)/, /^\.claude\.json(\..*)?$/, /^\.openclaw\/tmp(\/|$)/,
 ];
 // State DB tables holding tokens or keys usable outside this agent (seen on 2026.12.3). Local
 // integrity keys (config_revision_keys, audit_identity_keys) are kept: they authorize nothing
@@ -95,7 +105,7 @@ const norm = (n) => n.replace(/^\.\//, '').replace(/\/$/, '');
 
 function databaseEntry(name) {
   const db = name.replace(/-(wal|shm|journal)$/, '');
-  return db === STATE_DB || AGENT_DB.test(db) ? db : null;
+  return db === STATE_DB || db === CLIENT_DB || AGENT_DB.test(db) ? db : null;
 }
 
 // ── A minimal tar reader/writer (ustar and GNU; long names through `L`/`K` entries) ──
@@ -226,7 +236,8 @@ async function neutralizeDatabases(databases, log) {
   }
   for (const [name, file] of databases) {
     const state = name === STATE_DB;
-    const label = state ? 'state DB' : `agent DB ${name}`;
+    const client = name === CLIENT_DB;
+    const label = state ? 'state DB' : client ? 'client credential DB' : `agent DB ${name}`;
     let db;
     try {
       db = new DatabaseSync(file);
@@ -256,6 +267,8 @@ async function neutralizeDatabases(databases, log) {
             log(`${label}: deleted ${changes} ${key} row(s)`);
           }
         } else log(`${label}: no config_machine_state table`);
+      } else if (client) {
+        for (const table of CLIENT_SECRET_TABLES) clear(table);
       } else {
         clear('auth_profile_store');
         clear('auth_profile_state');

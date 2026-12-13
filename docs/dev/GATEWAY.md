@@ -121,15 +121,58 @@ the Gateway:
    unchanged, or a file that cannot be read back, is reported without a second
    copy: a non-atomic restore could tear a file that was intact. These containers apply a
    verified update when started or resumed
-7. **Does NOT restart** the gateway
+7. **Removes a copied key** on running containers: see [The Gateway key copied into an auth profile](#the-gateway-key-copied-into-an-auth-profile)
+8. **Does NOT restart** the gateway
 
-Steps 4–6 run in order inside each agent's `openclaw.json` write queue
+Steps 4–7 run in order inside each agent's `openclaw.json` write queue
 (`lib/agent-config-lock.ts`), as does `patchRev4aProvider`: a credential, subscription, Telegram or
 model write to the same agent waits its turn instead of racing the sync and losing an update.
 The sync takes an initial snapshot of active jobs and backups. It also checks
 current lifecycle claims and cold backup state inside the queue before reading,
 cleaning up legacy files, and writing. An agent skipped by these checks appears
 in `sync.failed`. The outcome lists follow Docker's discovery order.
+
+### The Gateway key copied into an auth profile
+
+OpenClaw's Doctor copies a plain `models.providers.rev4a.apiKey` into an auth profile in the
+state database: `rev4a:default` (type `api_key`), then `rev4a:models-json` when it runs again
+with another key. The step is in every supported release (2026.9.3 to 2026.12.3) and in 2026.12.10.
+The entrypoint runs Doctor whenever the image's OpenClaw version differs from the one it last
+recorded: after an update, a restore of an archive from an older version, or a missing or failed
+marker write. A user can also run it by hand. A stored profile is tried before the config key, so
+an agent with a copy kept sending it. A rotated Gateway key reached openclaw.json but not the key
+the agent sent, and a backup restored onto another agent kept sending the source agent's key.
+
+Two parts fix it:
+
+- **`auth: "api-key"`** in the `rev4a` block (`buildRev4aProviderConfig`). OpenClaw then uses
+  the config key before any stored profile (`shouldPreferExplicitConfigApiKeyAuth`). Every
+  supported release accepts the field, and so does 2026.12.10. It travels with the block, so every write applies it:
+  create, update, edit, recreate, restore, and the fleet sync, including stopped agents through
+  `docker cp`. Installs already hit are repaired by the startup sync after the update. A session
+  pinned to the profile by hand (`model@rev4a:default`) would still use it, and the next point
+  removes that profile.
+- **Removing the copy** (`lib/agent-rev4a-profile.ts`), so the secret does not stay in a second
+  place. Rev4a owns the `rev4a` provider and never makes an auth profile for it, so every
+  `rev4a` profile is removed with OpenClaw's own `gateway call models.authLogout`, by profile
+  id. Never with `credentialType: "api_key"`, which would also strip the key from openclaw.json.
+  The call rewrites openclaw.json (it drops the profile's `auth.profiles` entry), so it runs
+  inside the agent's config lock. It runs at the end of `patchRev4aProvider` (so after every
+  create, update, edit and recreate), after a successful restore, and in every fleet sync for
+  each running agent after its file is written. The check is one short `node` read of the
+  profile store; the OpenClaw CLI starts only when a copy is there and the Gateway answers
+  ready (a Gateway still starting is left for the next sync). Only plain profile ids are sent
+  (at most 20). Best effort: `[rev4a] <agent>: removed the copy of the Gateway key …` is logged
+  when it works, a warning when it does not, and the next sync tries again. Skipped on 2026.9.3,
+  whose `models.authLogout` removes only `oauth` and `token` profiles by id (`auth: "api-key"`
+  alone applies there), and on an agent whose version Rev4a cannot read. A copy in a secondary
+  OpenClaw agent's own store (a container with several agents) is not seen; the config key
+  still wins there. The first sync after updating Rev4a starts the CLI once on each running
+  agent that carries a copy (a few seconds each, three agents at a time).
+
+A restore now also calls `patchRev4aProvider` once the restored Gateway is ready and the restore
+is marked done: the archive brings the Gateway key and the catalogue it was taken with.
+`patchRev4aProvider` does nothing when the install has no Gateway key (subscription-only).
 
 ### Agent proxy identity (proxy metering)
 
@@ -219,6 +262,7 @@ Inside `models.providers.rev4a.models`, model IDs are stored **without** the
         "baseUrl": "http://host.docker.internal:3740/api/provider/v1",
         "api": "openai-completions",
         "apiKey": "***",
+        "auth": "api-key",
         "models": [
           { "id": "deepseek/deepseek-flash", "name": "DeepSeek Flash" },
           { "id": "deepseek/deepseek-v4-pro", "name": "DeepSeek V4 Pro" }
@@ -407,10 +451,13 @@ Only writes `models.providers.rev4a` — does NOT touch model references.
 
 **Body:** `{ "modelId": "deepseek/deepseek-flash", "enabled": true }` — both
 required. Missing either returns `400`; an unknown `modelId` returns `404`.
+If the model disappears from the catalogue before the save, the route returns `409` and skips sync.
 If Docker cannot be reached the toggle is refused with `503` and nothing is saved.
 
 **Response:** `status` reports the toggle, saved before the sync runs; `sync`
-reports whether every agent received it.
+reports whether every agent received it. An optional `warning` names the damaged
+overrides file that was set aside. The page shows the warning on the model row
+and refreshes the provider list so every switch reflects the saved settings.
 ```json
 {
   "status": "ok",
@@ -423,10 +470,10 @@ reports whether every agent received it.
 }
 ```
 
-Two failures, handled differently on purpose:
+The sync can have different outcomes.
 
 - **Docker unreachable** — refused before anything is written: `503`, nothing saved,
-  the checkbox does not move, so the checkboxes never disagree with every agent.
+  the switch keeps its previous setting.
 - **An agent under a cold backup** is skipped: writing its config while tar reads the
   volume would put a half-changed file in the archive. It is listed in `sync.failed`
   with the reason; the next sync catches it up.
@@ -617,6 +664,13 @@ The wizard uses this authenticated endpoint at Finish; Setup restart retains its
    `gateway.controlUi` is hot-applied (`openclaw gateway restart` does nothing inside a
    container, so the route no longer runs it). The Gateway sync (`PUT /api/gateway/provider`)
    never touches model references — only `models.providers` is synced.
+
+   From the next image build, the entrypoint's default check and
+   `rev4a-gateway-auth` share a reader for the saved `openclaw.json`. It tries
+   strict JSON first and uses OpenClaw's own JSON5 parser if that fails. Gateway
+   auth still uses `--token` when the saved config sets its own auth or is
+   unreadable. A readable JSON5 config without its own auth can use
+   `OPENCLAW_GATEWAY_TOKEN`.
 
    Subscription setup reads the catalogue of the account connected to the target
    agent (`GET /api/subscriptions/models?provider=<id>&agentId=<id>`). Scoped and
@@ -809,9 +863,27 @@ DeepSeek direct and OpenRouter carry the DeepSeek models; this deployment uses
 the direct provider, so the OpenRouter copies ship disabled.
 
 User toggles live separately in `<data dir>/model-overrides.json` and win over
-`enabled`. When a default changes to match an existing override,
-`toggleModelOverride` drops the now-redundant key on the next interaction, so the
-overrides file stays limited to genuine divergence.
+`enabled`. Saving a toggle at its bundled default removes that override.
+Saves write and sync a private (0600) temporary file in the same directory, then rename
+it atomically over the overrides file: the data directory must be writable, and a
+symlink at the path is replaced by a regular file. A save killed before the rename can
+leave a small `model-overrides.json.<pid>.<hex>.tmp` file; nothing reads it, and it can
+be deleted.
+
+Each catalogue read checks the file afresh. A missing, empty or whitespace-only
+file means there are no overrides. For invalid or unreadable files, each process
+logs once when it enters that state and uses its last good copy, or the bundled
+defaults if it has no copy. Catalogue reads leave the file alone.
+
+A toggle sets aside invalid JSON and non-object JSON as
+`model-overrides.json.corrupt-<time>`, then applies the toggle against the last good
+copy this process read (the choices the Gateway page shows), or against the bundled
+defaults when it has none; the warning says which. JSON objects retain their boolean model overrides. The backup is a copy of the
+damaged file, which stays at its path until the new file is
+renamed over it, so a crash at any point leaves it in place and the next start still
+reports it. If the file changes between the read and the set-aside, nothing is saved.
+If reading, setting aside or writing the file fails, the save returns an error, skips
+fleet sync and removes the backup copy it made.
 
 ### After editing
 

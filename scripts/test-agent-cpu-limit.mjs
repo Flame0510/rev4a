@@ -292,33 +292,41 @@ test('the CPU inspect deadline aborts an in-flight Docker inspect request', asyn
   assert.equal(inspectSignal.aborted, true);
 });
 
-test('memory and CPU rebuilds respect the interrupted rollback image check', async () => {
+test('memory and CPU rebuilds respect the shared rollback hold', async () => {
   const updateState = load('lib/agent-update-state.ts', {
     '@/lib/agent-job-state': { createJobState: () => ({}) }, '@/lib/db': {},
     '@/lib/cron-account-adoption-state': {}, '@/lib/agent-update-resolution': {}, '@/lib/agent-update-cron': {},
   });
   const resolution = load('lib/agent-update-resolution.ts', {});
-  const source = ts.createSourceFile('agent-update.ts', fs.readFileSync(new URL('../lib/agent-update.ts', import.meta.url), 'utf8'), ts.ScriptTarget.Latest, true);
-  const gate = source.statements.find((node) => ts.isFunctionDeclaration(node) && node.name?.text === 'editRecoveryBlockReason');
-  assert.ok(gate);
-  const { outputText } = ts.transpileModule(gate.getText(source), {
-    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
-  });
+  const message = "A rollback that did not finish may have left this agent's data half restored, so it stays stopped. Use Roll back in its OpenClaw Version section to restore the pre-update backup.";
   let version = '2026.10.10';
-  let restore = null;
-  let update = { status: 'interrupted', error: resolution.INTERRUPTED_ROLLBACK, from_version: '2026.9.9' };
-  const recovery = {};
-  vm.runInNewContext(outputText, {
-    exports: recovery, ...updateState, ...resolution,
-    latestUpdate: () => update, latestRestore: () => restore,
-    listLocalAgentImages: async () => [],
-    containerOpenClawVersion: async (container) => {
-      assert.equal(container.running, false);
-      return version;
+  let update = {
+    status: 'interrupted', error: resolution.INTERRUPTED_ROLLBACK, from_version: '2026.9.9',
+    backup_file: 'pre-update.tar.gz', rollback_phase: 'extracted',
+  };
+  const recovery = load('lib/agent-update.ts', {
+    'node:crypto': {}, 'node:fs': {}, 'node:path': {},
+    '@/lib/docker-exec': {}, '@/lib/container': {}, '@/lib/gateway-cli': {}, '@/lib/agent-versions': {},
+    '@/lib/agent-images': {
+      runDocker: async args => { assert.equal(args[0], 'ps'); },
+      listLocalAgentImages: async () => [],
+      containerOpenClawVersion: async (container) => {
+        assert.equal(container.running, false);
+        return version;
+      },
     },
+    '@/lib/agent-power': {}, '@/lib/backups': { isArchiveName: () => false },
+    '@/lib/backups-volume': { locateBackup: async () => 'dir' }, '@/lib/cold-backup': {},
+    '@/lib/agent-recreate': {}, '@/lib/agent-setup': {}, '@/lib/agent-readiness': {}, '@/app/api/gateway/sync': {},
+    '@/lib/agent-update-state': { ...updateState, latestUpdate: () => update },
+    '@/lib/agent-update-resolution': resolution, '@/lib/agent-update-cron': {}, '@/lib/agent-busy': {},
+    '@/lib/agent-recreate-state': {}, '@/lib/agent-restore-state': { latestRestore: () => null }, '@/lib/agent-update-later-job': {},
+    '@/lib/credentials/delivery': {}, '@/lib/agent-update-cron-account': {}, '@/lib/backup-cron-evidence': {},
+    '@/lib/redact-secret': {}, '@/lib/rev4a-paths': {}, '@/lib/agent-resource-preflight': {},
   });
   const rebuilds = [];
   const completed = [];
+  const recovered = [];
   const edit = load('lib/agent-edit.ts', {
     '@/lib/container': { isValidAgentId: () => true },
     '@/lib/agent-ports': {}, '@/lib/agent-ports-server': {},
@@ -326,33 +334,37 @@ test('memory and CPU rebuilds respect the interrupted rollback image check', asy
     '@/lib/agent-recreate': {
       inspectAgentContainer: async () => ({ Id: 'container', Name: '/agent', State: { Running: false } }),
       recreateAgentContainer: async (_id, container, target, opts) => { rebuilds.push([container.Id, target, opts]); },
+      startAndVerifyContainer: async (...args) => { recovered.push(args); return { ok: true }; },
     },
     '@/lib/agent-busy': { agentBusyReason: async () => null },
     '@/lib/agent-readiness': { waitForGatewayReady: async () => true },
     '@/lib/agent-setup': { applyRuntimeConfig: async () => {} },
     '@/app/api/gateway/sync': { patchRev4aProvider: async () => {} },
     '@/lib/agent-update': recovery,
+    '@/lib/agent-operation': { AgentOperationBusyError: class extends Error {}, runAgentOperation: async (_id, run) => run() },
     '@/lib/agent-edit-state': {
       isEditActive: () => false,
+      activeEditAgentIds: () => new Set(['agent']), markInterruptedEdits: () => 1,
       insertEdit: () => rebuilds.length + 1,
       updateEditRow: (_id, row) => completed.push(row.status),
     },
   });
-  const changes = [{ cpuLimitCores: null }, { cpuLimitCores: 1.5 }, { removeMemoryLimit: true }];
-  for (const change of changes) await assert.rejects(edit.startAgentEdit('agent', change), /rollback that did not finish left this agent stopped/);
+  const changes = [{ displayName: 'Renamed' }, { portRange: '3700' }, { cpuLimitCores: null }, { cpuLimitCores: 1.5 }, { removeMemoryLimit: true }];
+  for (const change of changes) await assert.rejects(edit.startAgentEdit('agent', change), { message });
   version = null;
-  await assert.rejects(edit.startAgentEdit('agent', { cpuLimitCores: null }), /rollback that did not finish left this agent stopped/);
+  await assert.rejects(edit.startAgentEdit('agent', { cpuLimitCores: null }), { message });
   assert.deepEqual(rebuilds, []);
-  // A rollback that failed after restoring the older archive holds the agent the same way.
-  update = { status: 'rollback_failed', error: 'boom', from_version: '2026.9.9' };
-  version = '2026.10.10';
-  await assert.rejects(edit.startAgentEdit('agent', { cpuLimitCores: null }), /rollback that did not finish left this agent stopped/);
-  assert.deepEqual(rebuilds, []);
-  update = { status: 'interrupted', error: resolution.INTERRUPTED_ROLLBACK, from_version: '2026.9.9' };
-  // An interrupted or resolved restore never blocks an edit (the restore has its own review).
-  restore = { status: 'interrupted', phase: 'manually_resolved' };
-  restore = null;
+  update = { ...update, status: 'rollback_failed', error: 'boom', rollback_phase: null };
   version = update.from_version;
+  await assert.rejects(edit.startAgentEdit('agent', { cpuLimitCores: null }), { message });
+  assert.deepEqual(rebuilds, []);
+  console.log(`EDIT_ROLLBACK_HOLD ${message} rebuilds=${rebuilds.length}`);
+  assert.equal(await edit.recoverInterruptedEdits(), 1);
+  assert.deepEqual(recovered, []);
+  update = { ...update, status: 'interrupted', error: resolution.INTERRUPTED_ROLLBACK, rollback_phase: 'extracted' };
+  assert.equal(await edit.recoverInterruptedEdits(), 1);
+  assert.deepEqual(recovered, [['agent', 'agent', false, 'container']]);
+  console.log(`EDIT_RECOVERY ${JSON.stringify(recovered)}`);
   assert.equal(await edit.startAgentEdit('agent', { cpuLimitCores: null }), 1);
   await new Promise(setImmediate);
   update = null;

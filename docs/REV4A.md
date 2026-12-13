@@ -13,6 +13,15 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
 ## Unreleased
 
+- **FEAT-30** — On supported OpenClaw versions, long Claude Code chats compact at 300k tokens by default. Connected agents get the cap at dashboard startup while running. Existing caps take precedence. Change the per-agent setting under **Model → Context limit**. Running chats pick it up when they restart. Going back to 1.45.0 keeps the caps already written (OpenClaw still applies them) but has no control to change them: edit `models.providers.anthropic.models[].contextTokens` in the agent's `openclaw.json` by hand.
+- **BUG-52** — Start, Restart, Move and start, Recreate, edits that rebuild a stopped agent and automatic recovery all keep it stopped when an unfinished OpenClaw rollback may have left its data half restored. Use **Roll back** under **Maintenance → OpenClaw Version** to restore the pre-update backup and start the previous version. Once the rollback helper has finished writing, restoring another compatible backup also clears the hold. Rev4a cleans up inactive rollback helpers even if the pre-update backup is gone. A rollback that failed or was cut under 1.45.0 or earlier left no record of how far it got, so if that agent's pre-update backup still exists the agent is held as well once it is stopped, even on the previous version; a Backup of such an agent while it runs leaves it stopped. Roll back or restore a backup to clear it. Going back to 1.45.0 is safe: it ignores the two new update-history columns.
+- **BUG-34** — Host backups now include the real files when `data/` or another top-level folder is a symlink. Previously the archive held only the link for that folder, so a linked `data/` left it without databases and restore refused it. A backup that would contain any other link now exits with status 1, lists the offending entries and removes the failed archive. To restore from a host with a linked folder, set `REV4A_DATA_DIR` to a fresh real directory. An in-place restore over the link is refused before the service stops.
+- **BUG-86** — With Claude Code 2.1.346 or later in the agent, Subscriptions and the dashboard showed only the per-model weekly limit (for example Fable) of a Claude subscription. The 5-hour and all-models weekly limits are back; they appear again at the next usage read after the update.
+- Switching a Rev4a credential on or off now preserves the agent's own `gh`, `supabase`, Trello and Notion CLI logins (DEBT-6). Credentials leaves files written by Rev4a before 1.17.0 in place and no longer counts them as installed credentials: an agent that holds only such a file now shows its switch OFF although the old token still works inside the agent, and the stored credential can be deleted. An agent created before 1.17.0 and never toggled since may still have those files. If you confirm they came from the old Rev4a delivery, remove them by hand inside that agent. The paths are `/root/.config/gh`, `/root/.local/share/gh`, `/root/.supabase/access-token`, `/root/.config/trello` and `/root/.config/notion`. You can also remove any obsolete Rev4a integration rows from `/root/.openclaw/workspace/TOOLS.md`.
+- **BUG-81** — Gateway model toggles now save atomically. If the saved overrides file is damaged, the next toggle keeps it as `model-overrides.json.corrupt-<time>`. Gateway names the backup on the model row and reloads the other switches: they keep the choices Rev4a last read while it was running, or go back to their bundled defaults when it had none (the warning says which). The overrides file is now written with owner-only permissions (0600), a symlink at its path is replaced by a regular file, and the data directory must be writable. Overrides already lost before this release cannot be recovered.
+- After an update that adds a new OpenClaw version, the dashboard starts right away if a supported version is already downloaded. Get the new version from the banner on the Agents page (PERF-11).
+- An agent could keep sending an older copy of its Gateway key after the key was changed, or after a backup from another agent was restored onto it: OpenClaw copies the key into a saved credential profile (`rev4a:default`) and uses that copy before the key Rev4a writes. Rev4a now tells OpenClaw to use its own key first, removes the copy from running agents (from OpenClaw 2026.9.9), and writes the agent's own key and model list again after a restore. The first sync after the update repairs existing agents, starting the OpenClaw command line once on each agent that has a copy; each removal is logged as `[rev4a] <agent>: removed the copy of the Gateway key …`. Going back to 1.45.0 drops the new `auth` field on the next sync; a copy OpenClaw makes afterwards would again take precedence.
+
 ## 1.45.0 — Lineage filters that fit any number of agents, and a recovery panel instead of a black screen
 
 - **BUG-85** — When a page errors, the dashboard shows the message with **Retry** and **Reload page**. After an update, an open tab that fails to load part of the old build (a page, or a piece loaded later such as the terminal) reloads once on its own; it does not when the browser is offline.
@@ -736,6 +745,15 @@ If the daemon never answers, `serve` starts anyway, skips the network and image
 checks, and says so in the log. The background startup provider sync also logs
 when it cannot reach the agents. Run Sync All Agents once Docker is up.
 
+At start-up, Rev4a downloads the agent image only when no supported OpenClaw
+version is downloaded yet, as on a fresh install. If the pull fails, Rev4a falls
+back to a local build when the Dockerfile builds that version. When a release
+adds a newer version, the Agents page offers the download and existing agents
+keep running on the version they have; new agents use the newest version already
+downloaded. If Docker cannot list the local images at start-up, Rev4a skips the
+download and says so in the log: the Agents page (or the setup wizard on a fresh
+install) offers it.
+
 ### Updating Rev4a itself
 
 **Update now** (or `rev4a update` from a shell) covers every open tab with a full-screen
@@ -904,9 +922,7 @@ Store third-party service credentials and install them into agent containers.
   Each row shows the switch and, when needed, **Redeliver**, **Remove** or **Retry removal**. A credential enabled in Rev4a but missing from the agent says "Not found in the agent"; an unreadable provider shows an unknown state (`?`) and Rev4a's setting. A stopped or busy agent shows a disabled switch with the reason.
   When the page cannot read the assignments (network or session error) it says so with a
   **Retry** and shows no switches, rather than showing every credential as off.
-  There is no separate "delivered the old way" state: switching on delivers the credential
-  the current way and, on success, removes the files and the TOOLS.md row an earlier
-  release wrote for that provider on that agent. Nothing is moved automatically on update.
+  GitHub, Supabase, Trello and Notion switches leave the agent's own CLI login files in place.
   A `Protected` mode (secret kept out of the agent) is reserved and shown disabled,
   "coming later".
 - **Stored-token requirements.** OpenClaw 2026.9.0 or newer for delivery; an older agent is refused with a message and no new enabled assignment. Trello and MongoDB need **2026.9.9** or newer: Trello's bundled skill runs through `jq`, which entered the image with that release, and 2026.9.9 is the only release MongoDB was verified on, so on an older agent the switch is refused and says to update the agent.
@@ -936,12 +952,11 @@ Store third-party service credentials and install them into agent containers.
   under its config lock. A switch-on is retried only if it is still the sole enabled profile of its
   service and still has the mismatch error. If another enabled profile of the same service was
   delivered, the retry clears the old profile's pending removal and preserves the delivered credential.
-  A successful container removal also attempts to clean the old files and TOOLS.md row.
   Other failures and pending removals retain the lifecycle consistency pass and manual
   **Redeliver** / **Retry removal**. This fix changes no stored format or version
   requirements and is safe to roll back to the preceding release.
 - **Failures and leftovers.** A switch-off tries every supported step; if one fails the row says "Removal failed — the token may still be on this agent" with **Retry removal**, the removal is retried when Rev4a re-applies the agent's config, and the credential cannot be deleted meanwhile. This includes a failed removal of a credential found in the agent with no prior Rev4a assignment. Rows for an agent that is stopped or busy show its display name (the container name as a small label) and a disabled switch with the reason ("Not running — start the agent to change its credentials" / "Busy: <reason> — try again when it finishes"); the server refuses a container write with 409, while an intent-only **Remove** can clear Rev4a's setting without touching a stopped or busy container. Re-apply runs in the background after create, recreate, update, edit, restore, rollback, start and restart once the Gateway is ready. The switch of a running agent is disabled while a job owns it. Rows for a deleted agent (**Forget**) stay listed; deleting an agent drops its rows. A row replaced by another profile of the same provider reads "replaced by <label>".
-- **Release note / rollback.** Writes to one agent's `openclaw.json` (credentials, subscriptions, the Rev4a provider block, the Control UI policy, channels, model changes) are queued per agent, so two of them never run at once: they only wait for each other when several happen together. Before rolling Rev4a back below this version, switch credentials off (or they stay in the agents): the older version knows neither the secret store nor the managed GitHub identity, and a replaced profile is never removed.
+- **Release note / rollback.** Writes to one agent's `openclaw.json` (credentials, subscriptions, the Rev4a provider block, the Control UI policy, channels, model changes) are queued per agent, so two of them never run at once: they only wait for each other when several happen together. Before rolling Rev4a back below 1.17.0, switch credentials off here to remove the secret store entries and managed GitHub identity from the agent volume.
 - **Codex runtime.** An agent on the ChatGPT subscription runtime gets the note "the token
   reaches only commands run through OpenClaw": environment entries do not reach the Codex
   native shell.
@@ -950,9 +965,8 @@ Store third-party service credentials and install them into agent containers.
   on the agent volume, so it survives a recreate and is part of a cold backup), for Trello also
   as plaintext in `openclaw.json`, for Vercel in `~/.local/share/com.vercel.cli/auth.json`, and
   for GitHub inside OpenClaw's private `gh` profile under `~/.openclaw/credentials/github/`.
-- **The container is the source of truth.** The switches show what each agent really holds, read by
-  live detection from every delivery method (the OpenClaw secret store, the managed GitHub identity,
-  the Vercel CLI files and the files an earlier release wrote) and matched to the stored credentials by
+- **The container is the source of truth.** The stored-token switches show what each agent holds
+  in the OpenClaw secret store, the managed GitHub identity or the Vercel CLI files. Live detection matches those tokens to stored credentials by
   SHA-256 hash of the token. Rev4a's own table of switched-on credentials is only its intent, used to
   re-apply after create, recreate, update, edit, restore, rollback, start and restart. Mismatches are shown plainly:
   switched on but "Not found in the agent" (with **Redeliver**), found in the agent though not switched
@@ -972,6 +986,7 @@ Use a ChatGPT Plus or Pro (Codex) subscription, or a Claude Pro/Max plan (throug
 - The Claude rows read their state from `claude.state`: Connected until a date (with email and plan), "Not connected" (Claude Code missing or signed out) with **Connect**, "Signed in, not in use" with **Reconnect** and **Disconnect**, or "Needs a new sign-in" with **Reconnect** and **Disconnect**. An agent whose Claude Code is signed in with an API (Console) account shows Error with the reason and **Disconnect**, which signs that account out so a Claude plan can be connected. Each async action shows its own loading state ("Connecting…", "Disconnecting…").
 - The page is asynchronous: the agent rows (with their display names) appear at once and each loads its own status, the models load apart, and every row can act while the others load. **Disconnect** runs in the background (the row shows "Disconnecting…" while the rest of the page stays usable).
 - **Choose a model** in Create when the catalogue offers one, use **Set up the model** for an agent without a primary, or set one manually in the agent panel's **Model** section. Setup picks `gpt-6.1-sol` for ChatGPT or the first Sonnet for Claude when available, then falls back to the first model from that provider. In the **Model** section, the primary picker and each fallback picker offer the groups "Rev4a proxy", "ChatGPT subscription" and, when the agent's Claude plan is connected, "Claude subscription" ("Loading subscription models…" shows until they arrive). Any combination is allowed. Picking a subscription model as primary while no fallback is set pre-fills the previous primary as the first fallback ("Used when the ChatGPT subscription reaches its usage limit", or the Claude wording for an `anthropic/` model), which you can remove, so the agent falls back to the Rev4a proxy by itself. **Disconnect** first reverts or clears the subscription model, signs the account out, then (ChatGPT only) stops the agent's Codex runtime (the app-server OpenClaw runs the ChatGPT models through, which would otherwise keep running after the sign-out). No restart: the agent stays up, and connecting again starts a new runtime on the first subscription turn. A Claude disconnect also removes the Claude Code runtime rule and signs out with Claude Code's own `auth logout`; the binary stays installed for the next connect. Connecting a Claude agent also sets `IS_SANDBOX=1` in the agent's Claude Code settings (`/root/.claude/settings.json`, merged, never overwritten) so manual compaction ("Compact") works as root; the daemon applies the same step to agents connected earlier, and Disconnect leaves the key in place. Connecting also switches off, on Claude runs only, the tools no agent uses there (`tools.byProvider.anthropic.deny`, written only when absent, and once at dashboard startup for agents connected earlier); this saves about 16k prompt tokens per turn, other models are unaffected, and the agent can switch a tool back on itself.
+- A connected Claude agent on a supported OpenClaw version gets a **Context limit** under the Claude line in **Model**. Claude Code compacts long conversations at 300k tokens by default. Automatic updates preserve existing caps. Choose **1M (no limit)** to restore the native window on managed 1M models. Changes apply when the Claude Code chat restarts. The panel explains when the version lacks an adapter or the configuration requires a manual change.
 - Choosing a Rev4a model as primary in the agent panel is an explicit choice and **replaces** a subscription primary; the agent stays connected and the subscription model can be chosen again in the agent panel.
 - The usage limit is the account's: it is shared with the owner's own use of Codex. Subscription calls are not counted as spend anywhere (Home, the Costs page totals, the agent panel, the system-health high-spend check): the Costs page shows them in their own *ChatGPT subscription* (and *Claude subscription*) section with their API value, the saving the plan gives. Rev4a never gives an agent an OpenAI API key, so every `openai` call is treated as a subscription call; an operator who adds their own OpenAI key by hand would see those calls there too.
 - **Claude usage limits.** The local `claude -p /usage` command uses zero plan tokens. Terms answers live in a separate in-memory register. Rev4a uses Haiku on the first read after server start, every 30 minutes after a "not required" answer and at most once per 60 s while a notice is pending. Ordinary reads with usable quotas answer while a terms check runs. Ordinary callers wait three minutes before retrying a failed probe. Haiku also supplies quotas when the local command fails. A manual quota refresh uses only probes started after the request. **Check again** sends `terms=1`, which joins any in-flight probe and can start a new one every 10 s per account. On the Subscriptions page, open **What is using your plan** under the account to see Claude Code advice when available. The estimates cover sessions on the source agent and their shares overlap.
@@ -1116,9 +1131,14 @@ a re-created agent keeps the workspace the user edited.
 | **Delete** | **destructive**: removes container **+ volume + all backups**. Cannot be undone |
 
 If Rev4a restarts during **Rollback**, **Maintenance → OpenClaw Version** shows the job as
-interrupted. Startup resumes a stopped container only if it already runs the previous
-OpenClaw version. A stopped container on a different or unreadable version stays stopped
-to protect the restored backup from migration. The panel shows the update as interrupted ("Rev4a restarted while this step was running: rolling_back") with **Roll back to …** (the previous version) while the pre-update backup is still listed: press it again.
+interrupted. Startup and manual starts first verify that no rollback helper is still writing. They
+can start an intact volume if Rollback stopped before modifying it, or a confirmed extraction
+on the previous OpenClaw version. An incomplete extraction stays held even if the backup
+is deleted. Old rollback rows without extraction evidence stay held while their backup
+exists. Once that backup is gone, an old row can clear on the previous version. Use
+**Roll back to …** again while the pre-update backup is still listed. With the backup gone,
+restore another backup after the helper has finished writing or delete the agent. A successful
+Restore records a resolution on the unfinished rollback.
 
 If Docker fails to start the rebuilt container, Rev4a retries once on the build that was
 requested (its image id when Docker reported it, otherwise the same reference), only from
@@ -1229,9 +1249,11 @@ their existing `.last-version` matches.
   - `tools.web.search.provider: "duckduckgo"` when no provider is set
   - `agents.defaults.heartbeat.every: "0m"` when unset, only on images whose OpenClaw
     accepts the setting. Each heartbeat tick calls the model, so the cadence is opt-in.
-  - `agents.defaults.compaction.maxActiveTranscriptBytes: "20mb"` when unset: a run
-    compacts before the model-visible transcript grows past that, so a long-lived session
-    cannot keep inflating memory and cost
+  - `agents.defaults.compaction.maxActiveTranscriptBytes: "20mb"` when unset. Up to OpenClaw
+    2026.12.3 the built-in runtime compacts before the active transcript grows past that, so a
+    long-lived session cannot keep inflating memory and cost. From 2026.12.10 the key only bounds
+    the history seeded into a runtime that starts a fresh thread from OpenClaw history, such as the
+    Codex app-server
   - `agents.defaults.contextPruning` set to `{mode: "cache-ttl", ttl: "1h"}` when `mode` is
     unset: old tool results are trimmed from the in-memory context before each request. The
     patch sets both `mode` and `ttl` (other `contextPruning` keys are kept: `openclaw config
@@ -1369,7 +1391,21 @@ Docker with user-namespace remapping, or SELinux, may be unable to write `<data>
 ### Old backups still in the Docker volume after an update
 The migration of backups from the `rev4a-backups` volume to `<data>/backups` moves one verified file at a time. A file whose copy does not read back stays in the volume, is named on the System page and in the logs, and the migration goes on with the next file (the volume is then kept, with those files in it). If it stopped because Docker did not answer (Docker Desktop started after Rev4a), it tries again every 5 minutes on its own; other stop reasons resume at the next start.
 
-### "Restore" (scripts/restore.sh) and agent backups
+### Host backup and restore
+
+`scripts/backup.sh` includes the contents of a top-level symlink to an existing directory under that
+symlink's name. Nested symlinks, symlinks to files, dangling symlinks and hard-link entries cause it to
+list the offending entries, remove the archive and exit 1. If tar reports changed or unreadable files
+and the archive can still be listed and has no links, the script keeps it with an incomplete-backup
+warning and exits 1.
+
+`scripts/restore.sh` refuses incoming archives with links and checks the current tree for symlinks
+before stopping the service. This keeps linked directories in place. Restore into a fresh real
+directory by setting `REV4A_DATA_DIR`. To re-create a directory link afterwards, put the restored
+files on its target filesystem first. The safety backup checks the archive for links, including
+hard-link entries. Any failure leaves the current data in place and tells you to restart
+`rev4a.service` if the script stopped it. Both scripts exclude the top-level `backups/` entry.
+
 `restore.sh` never deletes `<data>/backups`: it sets the folder aside before the swap and puts it back file by file (a `backups` that is a symbolic link is left where it is and recreated after the swap), and if anything fails it prints where the kept folder is (`.rev4a-keep-backups.<pid>` next to the data folder). A file of the same name inside the restored archive does not replace a current one (it is kept as `*.from-restore-archive`).
 
 ### Workspace shows old files

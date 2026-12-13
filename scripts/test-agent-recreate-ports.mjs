@@ -126,6 +126,7 @@ async function editPorts(hostIp, controlBindings, range = '3710-3719', extraBind
     '@/lib/agent-images': { resolveRecreateImage: async () => 'image', resolveEditImage: async () => 'image' },
     '@/lib/agent-recreate': { inspectAgentContainer: async () => inspected, recreateAgentContainer: h.recreateAgentContainer },
     '@/lib/agent-busy': { agentBusyReason: async () => null },
+    '@/lib/agent-update': { editRecoveryBlockReason: async () => null },
     '@/lib/agent-readiness': { waitForGatewayReady: async () => true },
     '@/lib/agent-setup': { applyRuntimeConfig: async () => {} },
     '@/app/api/gateway/sync': { patchRev4aProvider: async () => {} },

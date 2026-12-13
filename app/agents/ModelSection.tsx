@@ -115,6 +115,7 @@ export default function ModelSection({
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
   const [saving, setSaving] = useState(false);
+  const [savingContext, setSavingContext] = useState(false);
   const [msg, setMsg] = useState<{ text: string; ok: boolean } | null>(null);
   const [sub, setSub] = useState<SubscriptionStatus | null>(null);
   const [subLoading, setSubLoading] = useState(true);
@@ -534,6 +535,7 @@ export default function ModelSection({
             options={options}
             groups={primaryGroups}
             value={primary}
+            disabled={savingContext}
             onChange={(e) => choosePrimary(e.target.value)}
           />
 
@@ -563,6 +565,7 @@ export default function ModelSection({
                 <RemoveButton
                   label={`fallback ${shown(f)}`}
                   title="Remove from the list — applied when you save"
+                  disabled={savingContext}
                   onClick={() => setFallbacks(fallbacks.filter((_, j) => j !== i))}
                 />
               </div>
@@ -571,6 +574,7 @@ export default function ModelSection({
               options={[{ value: '', label: '— add a fallback —' }]}
               groups={fallbackGroups}
               value=""
+              disabled={savingContext}
               onChange={(e) => { if (e.target.value) setFallbacks([...fallbacks, e.target.value]); }}
             />
             {autoFallback && fallbacks.includes(autoFallback) && (
@@ -581,19 +585,29 @@ export default function ModelSection({
           </div>
 
           <Activity mode={active ? 'visible' : 'hidden'}>
-            <SubscriptionLine status={sub} claudeStatus={claudeSub} loading={subLoading} modelsLoading={subConnected && subModels === null} claudeModelsLoading={claudeConnected && claudeModels === null} />
+            <SubscriptionLine
+              agentId={agentId}
+              status={sub}
+              claudeStatus={claudeSub}
+              loading={subLoading}
+              modelsLoading={subConnected && subModels === null}
+              claudeModelsLoading={claudeConnected && claudeModels === null}
+              contextDisabled={saving || !!agentBusy}
+              contextSaving={savingContext}
+              onContextSavingChange={setSavingContext}
+            />
           </Activity>
           {subModelsError && <div style={{ fontSize: 11, color: 'var(--text-dim)' }}>{subModelsError}</div>}
           {claudeModelsError && <div style={{ fontSize: 11, color: 'var(--text-dim)' }}>{claudeModelsError}</div>}
 
           <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-            <Button variant="primary" size="sm" loading={saving} disabled={!dirty || !primary || primaryUnavailable || !!agentBusy} onClick={save}>
+            <Button variant="primary" size="sm" loading={saving} disabled={!dirty || !primary || primaryUnavailable || !!agentBusy || savingContext} onClick={save}>
               {saving ? 'Saving…' : 'Save model'}
             </Button>
             {dirty && !saving && (
               <>
                 <span style={{ fontSize: 11, color: '#eab308' }}>Unsaved changes</span>
-                <Button variant="secondary" size="sm" onClick={reset}>Discard</Button>
+                <Button variant="secondary" size="sm" disabled={savingContext} onClick={reset}>Discard</Button>
               </>
             )}
             {msg && (

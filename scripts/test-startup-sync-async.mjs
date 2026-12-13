@@ -58,6 +58,7 @@ for (const outcome of [true, false, 'throw']) {
       'node:util': { promisify },
       'node:child_process': { execFile: () => assert.fail('Unexpected Docker invocation') },
       './lib/claude-lean-tools': { repairLeanClaudeToolsAtStartup: async () => {} },
+      './lib/claude-context-cap': { repairClaudeContextCapAtStartup: async () => {} },
       './lib/agent-jobs-maintenance': { pruneLifecycleRows: () => { events.push('prune'); return []; } },
     }, {
       process: { env: { NEXT_RUNTIME: 'nodejs' } },
@@ -138,6 +139,7 @@ function syncFixture({
     '@/lib/model-pricing': {},
     '@/lib/proxy-usage': { AGENT_HEADER: 'X-Rev4a-Agent' },
     '@/lib/agent-proxy-token': { deriveAgentProxyToken: (key, id) => `${key}:${id}` },
+    '@/lib/agent-rev4a-profile': { removeCopiedRev4aProfilesLocked: async () => 'absent' },
     '@/lib/redact-secret': { configErrorSummary },
   }, globals);
 }
@@ -333,6 +335,23 @@ test('power actions and limit changes are synced; a sign-in or restore is synced
   assert.ok(intervals.every((timer) => timer.cleared), 'no timer left running');
 });
 
+function loadModelToggleRoute(modelId, toggleModelOverride, sync) {
+  return load('app/api/gateway/provider/route.ts', {
+    'next/server': { NextResponse: { json: (body, options) => ({ body, status: options?.status ?? 200 }) } },
+    child_process: {}, './keys': {},
+    '../sync': sync,
+    '@/lib/docker-utils': { detectProviderGatewayUrl: () => 'http://fixture.test/api/provider/v1' },
+    '@/lib/model-pricing': {}, '@/lib/model-details': {},
+    '@/lib/provider-labels': { PROVIDER_LABELS: {} },
+    '@/lib/model-catalogue': {
+      loadModelsConfig: () => [{ id: modelId, provider: 'deepseek' }],
+      toggleModelOverride,
+    },
+    '@/lib/openrouter-pricing': {},
+    '@/lib/rev4a-auth': { requireAuthJWT: async () => null },
+  }, { Error });
+}
+
 test('model toggle PUT saves in arrival order when the later preflight is ready first', async () => {
   const modelId = 'deepseek/example';
   const firstEntered = Promise.withResolvers();
@@ -342,30 +361,17 @@ test('model toggle PUT saves in arrival order when the later preflight is ready 
   const saved = [];
   let preflightCalls = 0;
   let syncCalls = 0;
-  const { PUT } = load('app/api/gateway/provider/route.ts', {
-    'next/server': { NextResponse: { json: (body, options) => ({ body, status: options?.status ?? 200 }) } },
-    child_process: {}, './keys': {},
-    '../sync': {
-      dockerUnreachableReason() {
-        const index = preflightCalls++;
-        if (index === 0) firstEntered.resolve();
-        return preflights[index].promise;
-      },
-      syncAllAgents: async () => ++syncCalls === 1 ? firstSync.promise : { ok: true },
+  const { PUT } = loadModelToggleRoute(modelId, (id, enabled) => {
+    assert.equal(id, modelId);
+    saved.push(enabled);
+    if (saved.length === 2) bothSaved.resolve();
+  }, {
+    dockerUnreachableReason() {
+      const index = preflightCalls++;
+      if (index === 0) firstEntered.resolve();
+      return preflights[index].promise;
     },
-    '@/lib/docker-utils': { detectProviderGatewayUrl: () => 'http://fixture.test/api/provider/v1' },
-    '@/lib/model-pricing': {}, '@/lib/model-details': {},
-    '@/lib/provider-labels': { PROVIDER_LABELS: {} },
-    '@/lib/model-catalogue': {
-      loadModelsConfig: () => [{ id: modelId, provider: 'deepseek' }],
-      toggleModelOverride(id, enabled) {
-        assert.equal(id, modelId);
-        saved.push(enabled);
-        if (saved.length === 2) bothSaved.resolve();
-      },
-    },
-    '@/lib/openrouter-pricing': {},
-    '@/lib/rev4a-auth': { requireAuthJWT: async () => null },
+    syncAllAgents: async () => ++syncCalls === 1 ? firstSync.promise : { ok: true },
   });
 
   const first = PUT({ json: async () => ({ modelId, enabled: false }) });
@@ -384,6 +390,43 @@ test('model toggle PUT saves in arrival order when the later preflight is ready 
   assert.deepEqual(responses.map(({ status, body }) => [status, body.enabled, body.sync.ok]),
     [[200, false, false], [200, true, true]]);
   console.log(`probe reversed PUT preflight readiness: saves=${JSON.stringify(saved)}, final enabled=${saved.at(-1)}`);
+});
+
+test('model toggle PUT skips sync on a missing model or save error and forwards a recovery warning', async () => {
+  const modelId = 'deepseek/example';
+  const warning = 'The damaged file was set aside.';
+  let toggleCalls = 0;
+  let syncCalls = 0;
+  const { PUT } = loadModelToggleRoute(modelId, () => {
+    toggleCalls++;
+    if (toggleCalls === 1) return false;
+    if (toggleCalls === 2) throw new Error('Permission denied');
+    return { warning };
+  }, {
+    dockerUnreachableReason: async () => undefined,
+    syncAllAgents: async () => { syncCalls++; return { ok: true }; },
+  });
+  const request = { json: async () => ({ modelId, enabled: false }) };
+
+  const missing = await PUT(request);
+  assert.equal(missing.status, 409);
+  assert.equal(missing.body.status, 'error');
+  assert.equal(missing.body.error, 'Not changed: the model is no longer in the catalogue');
+  assert.equal(syncCalls, 0);
+
+  const failed = await PUT(request);
+  assert.equal(failed.status, 500);
+  assert.equal(failed.body.status, 'error');
+  assert.equal(failed.body.error, 'Permission denied');
+  assert.equal(syncCalls, 0);
+
+  const saved = await PUT(request);
+  assert.equal(saved.status, 200);
+  assert.equal(saved.body.status, 'ok');
+  assert.equal(saved.body.enabled, false);
+  assert.equal(saved.body.warning, warning);
+  assert.equal(saved.body.sync.ok, true);
+  assert.equal(syncCalls, 1);
 });
 
 test('sync yields to timers, limits concurrency, and reports results in fleet order', async () => {

@@ -16,29 +16,50 @@ function declaration(name) {
 let passed = 0;
 function test(name, fn) { fn(); passed++; console.log(`ok   ${name}`); }
 
-test('image inspect, pull, tags and untag pass registry text as a single literal argument', () => {
-  for (const pin of [null, 'r2']) {
-    const registry = 'registry.example/space path/$(touch fixture);echo "$VALUE"';
-    const calls = [];
-    const logs = [];
-    const context = vm.createContext({
-      AGENT_VERSIONS: { supported: [{ version: '2026.9.9' }], localRepository: 'local/agent', registryRepository: 'unused' },
-      IMAGE_REVISION: { pinnedRevision: () => pin, registryTag: () => pin ? `2026.9.9-${pin}` : '2026.9.9',
-        revisionRef: () => 'local/agent:2026.9.9-r2' },
-      process: { env: { REV4A_AGENT_IMAGE_REGISTRY: registry } },
-      hasCmd: () => true, log: (...args) => logs.push(args),
-      execFileSync: (command, args, options) => {
-        calls.push({ command, args: [...args], options });
-        if (args[0] === 'image') throw new Error('fixture image absent');
-      },
-    });
-    vm.runInContext(`${declaration('ensureAgentImage')}\nensureAgentImage();`, context);
-    const remote = `${registry}:2026.9.9${pin ? '-r2' : ''}`;
-    const expected = [['image', 'inspect', 'local/agent:2026.9.9', '--format', '{{.Id}}'], ['pull', remote],
-      ...(pin ? [['tag', remote, 'local/agent:2026.9.9-r2']] : []),
-      ['tag', remote, 'local/agent:2026.9.9'], ['rmi', remote]];
-    assert.deepEqual(calls.map((call) => call.args), expected);
-    assert.ok(calls.every((call) => call.command === 'docker' && !call.options.shell));
+const imageList = ['image', 'ls', 'local/agent', '--format', '{{.Tag}}'];
+const dockerfile = '/mock/space path/$(fixture)/Dockerfile';
+
+function runImageCheck({ listing = '', registry, pin = null, failTag, failPull = false } = {}) {
+  const calls = [];
+  const logs = [];
+  const context = vm.createContext({
+    AGENT_VERSIONS: {
+      supported: [{ version: '2026.9.9' }, { version: '2026.9.3' }, { version: '2026.8.1' }],
+      localRepository: 'local/agent', registryRepository: 'registry/agent',
+    },
+    IMAGE_REVISION: {
+      pinnedRevision: () => pin,
+      registryTag: () => pin ? `2026.9.9-${pin}` : '2026.9.9',
+      revisionRef: () => `local/agent:2026.9.9-rev.${pin}`,
+    },
+    process: { env: { REV4A_AGENT_IMAGE_REGISTRY: registry } },
+    hasCmd: () => true, log: (...args) => logs.push(args), DOCKERFILE: dockerfile, join: path.join,
+    existsSync: () => true, readFileSync: () => 'ARG OPENCLAW_VERSION=2026.9.9\n',
+    execFileSync: (command, args, options) => {
+      calls.push({ command, args: [...args], options });
+      if (args[0] === 'image') {
+        if (listing instanceof Error) throw listing;
+        return Buffer.from(listing);
+      }
+      if (args[0] === 'pull' && failPull) throw new Error('fixture pull failed');
+      if (args[0] === 'tag' && args[2] === failTag) throw new Error('fixture tag failed');
+    },
+  });
+  vm.runInContext(`${declaration('ensureAgentImage')}\nensureAgentImage();`, context);
+  assert.ok(calls.every((call) => call.command === 'docker' && !call.options.shell));
+  assert.equal(calls[0].options.stdio, 'pipe');
+  assert.equal(calls[0].options.timeout, 10_000);
+  return { calls, argv: calls.map((call) => call.args), logs };
+}
+
+test('image listing, pull, tags and untag use literal argv on a fresh install', () => {
+  const customRegistry = 'registry.example/space path/$(touch fixture);echo "$VALUE"';
+  for (const [registry, pin] of [[customRegistry, null], [undefined, 'abc1234']]) {
+    const { calls, argv, logs } = runImageCheck({ registry, pin });
+    const remote = pin ? 'registry/agent:2026.9.9-abc1234' : `${customRegistry}:2026.9.9`;
+    assert.deepEqual(argv, [imageList, ['pull', remote],
+      ...(pin ? [['tag', remote, 'local/agent:2026.9.9-rev.abc1234']] : []),
+      ['tag', remote, 'local/agent:2026.9.9'], ['rmi', remote]]);
     assert.equal(calls[1].options.stdio, 'inherit');
     assert.equal(calls[1].options.timeout, 1_800_000);
     assert.equal(calls.at(-1).options.stdio, 'pipe');
@@ -46,26 +67,52 @@ test('image inspect, pull, tags and untag pass registry text as a single literal
   }
 });
 
-test('image fallback build preserves paths as argv and an existing image skips pulling', () => {
-  for (const existing of [true, false]) {
-    const calls = [];
-    const dockerfile = '/mock/space path/$(fixture)/Dockerfile';
-    const context = vm.createContext({
-      AGENT_VERSIONS: { supported: [{ version: '2026.9.9' }], localRepository: 'local/agent', registryRepository: 'registry/agent' },
-      IMAGE_REVISION: { pinnedRevision: () => null, registryTag: () => '2026.9.9' },
-      process: { env: {} }, hasCmd: () => true, log: () => {}, DOCKERFILE: dockerfile, join: path.join,
-      existsSync: () => true, readFileSync: () => 'ARG OPENCLAW_VERSION=2026.9.9\n',
-      execFileSync: (command, args, options) => {
-        calls.push({ command, args: [...args], options });
-        if (args[0] === 'image') { if (existing) return Buffer.from('image-id'); throw new Error('absent'); }
-        if (args[0] === 'pull') throw new Error('fixture pull failed');
-      },
-    });
-    vm.runInContext(`${declaration('ensureAgentImage')}\nensureAgentImage();`, context);
-    if (existing) assert.equal(calls.length, 1);
-    else assert.deepEqual(calls.at(-1).args, ['build', '--build-arg', 'OPENCLAW_VERSION=2026.9.9',
-      '-t', 'local/agent:2026.9.9', '-f', dockerfile, path.dirname(dockerfile)]);
+test('the newest supported image is already local', () => {
+  const { argv, logs } = runImageCheck({ listing: '2026.9.3\n 2026.9.9 \r\n' });
+  assert.deepEqual(argv, [imageList]);
+  assert.deepEqual(logs, [['IMAGE', 'Agent base image local/agent:2026.9.9 already exists']]);
+});
+
+test('older supported images skip pulling and name the newest local version', () => {
+  const { argv, logs } = runImageCheck({ listing: '2026.8.1\n\n2026.9.9-abc123\n2026.9.3\n' });
+  assert.deepEqual(argv, [imageList]);
+  assert.deepEqual(logs, [['IMAGE', 'OpenClaw 2026.9.9 is available: download it from the Agents page (keeping 2026.9.3 meanwhile)']]);
+});
+
+test('a failed image listing skips the download', () => {
+  const { argv, logs } = runImageCheck({ listing: new Error('fixture image listing timed out') });
+  assert.deepEqual(argv, [imageList]);
+  assert.deepEqual(logs, [['IMAGE', '⚠ Could not list the local agent images: skipping the image download at start-up (the Agents page or the setup wizard offers it)']]);
+});
+
+test('unsupported and revision tags still trigger the pull', () => {
+  const { argv } = runImageCheck({ listing: '2026.1.1\n2026.9.9-abc123\n<none>\n2026.9.3-rev.abc123\n' });
+  const remote = 'registry/agent:2026.9.9';
+  assert.deepEqual(argv, [imageList, ['pull', remote], ['tag', remote, 'local/agent:2026.9.9'], ['rmi', remote]]);
+});
+
+test('a failed revision tag or version tag after a successful pull skips the build', () => {
+  const remote = 'registry/agent:2026.9.9-abc1234';
+  const revision = 'local/agent:2026.9.9-rev.abc1234';
+  const local = 'local/agent:2026.9.9';
+  for (const failTag of [revision, local]) {
+    const { argv, logs } = runImageCheck({ pin: 'abc1234', failTag });
+    const expected = [imageList, ['pull', remote], ['tag', remote, revision]];
+    if (failTag === local) expected.push(['tag', remote, local]);
+    assert.deepEqual(argv, expected);
+    assert.deepEqual(logs, [
+      ['IMAGE', `Pulling agent base image ${remote}…`],
+      ['IMAGE', `⚠ The image was downloaded but could not be tagged as ${local}`],
+      ['IMAGE', `  Tag it manually: docker tag ${remote} ${revision} && docker tag ${remote} ${local}`],
+    ]);
   }
+});
+
+test('a failed pull falls back to a build with literal paths in argv', () => {
+  const { argv, logs } = runImageCheck({ failPull: true });
+  assert.deepEqual(argv, [imageList, ['pull', 'registry/agent:2026.9.9'],
+    ['build', '--build-arg', 'OPENCLAW_VERSION=2026.9.9', '-t', 'local/agent:2026.9.9', '-f', dockerfile, path.dirname(dockerfile)]]);
+  assert.ok(logs.some(([, message]) => message === '⚠ Pull from registry failed'));
 });
 
 test('git updates run sequential argv commands in the literal checkout path with one deadline', () => {
