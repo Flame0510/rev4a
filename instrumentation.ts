@@ -179,6 +179,9 @@ export async function register() {
     import('./lib/claude-lean-tools')
       .then(({ repairLeanClaudeToolsAtStartup }) => repairLeanClaudeToolsAtStartup())
       .catch((e) => console.warn(`[rev4a] Could not check Claude tools on startup: ${(e as Error)?.message ?? e}`));
+    void import('./lib/claude-context-cap')
+      .then(({ repairClaudeContextCapAtStartup }) => repairClaudeContextCapAtStartup())
+      .catch(() => console.warn('[claude] could not check context caps on startup'));
     if (process.env.REV4A_SUPERVISED === '1' && process.env.REV4A_DOMAIN?.trim()) {
       void import('./lib/domain-sync').then(({ syncDomainRoutes }) => syncDomainRoutes())
         .catch(() => console.warn('[domain] Could not load Caddy sync.'));

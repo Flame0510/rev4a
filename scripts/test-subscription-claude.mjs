@@ -699,6 +699,7 @@ function loadClaudeModule({ reads, execs, leanCalls = [], sandboxEnvAnswer = '{"
     '@/lib/subscriptions-parse': require('../lib/subscriptions-parse.js'),
     '@/lib/claude-sandbox-env': sandboxEnv,
     '@/lib/claude-lean-tools': { ensureLeanClaudeTools: async (c) => { leanCalls.push(c); return 'written'; } },
+    '@/lib/claude-context-cap': { ensureClaudeContextCap: async () => 'already' },
     '@/lib/claude-probe': { runClaudeProbe: async () => ({ failed: true }) },
   };
   vm.runInNewContext('(function(require,module,exports){' + code + '\n})', sandbox)(

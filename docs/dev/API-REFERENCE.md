@@ -4275,7 +4275,34 @@ the agent is waiting for a code or one has already been submitted. On exit 0 the
 `openclaw config patch --stdin`, reads it back and reports `connected` (with the account email and plan);
 otherwise it reports `failed` with a clear message. A wrong code exits 1 and the job reports
 Anthropic's own sentence ("That code wasn't accepted. …"). `timeout` (124) or the job deadline reports
-`expired`.
+`expired`. After enabling the route and applying lean tools, the job attempts the default context cap.
+A context cap failure is logged and the connection still completes.
+
+### `GET /api/subscriptions/anthropic/context?agent=<id>`
+
+Requires authentication and a running agent. Returns
+`{ supported, reason?, version, value, defaultCap, models: [{ id, contextTokens, contextWindow }] }`.
+`version` is the OpenClaw package version or `null`. The models are the adapter full rows and
+static models with a native window above 200000. `contextWindow` is the native window and
+`contextTokens` is the stored cap or `null`. `value` is the common cap, `"mixed"` when
+these settings differ (including unset rows), or `null` when no cap is set. `defaultCap`
+is 300000. Unsupported responses include an empty model list and one of `not-claude`,
+`unsupported-version`, `unknown-version`, `replace-mode`, `include`, `invalid-shape`,
+`custom-fields` or `catalogue-missing`.
+
+### `PUT /api/subscriptions/anthropic/context`
+
+Send `{ "agent": "atlas", "value": 300000 }` with one of 200000, 300000, 400000, 500000 or
+1000000. The save serializes with subscription changes and applies the selected value to every
+model in the GET inventory. Saving 1000000 lifts an earlier cap on a model with a native 1M
+window. The response is the same status shape as GET and reflects the confirmed settings.
+
+Both endpoints use `Cache-Control: no-store` and return errors as `{ error }`. Invalid input
+returns 400 and a missing agent returns 404. A stopped agent or a save that conflicts with
+the configuration or another operation returns 409. When read-back finds that eligibility,
+the OpenClaw version or the expected rows changed, Save returns 409 with `{ error, reason }`.
+The reason is an availability code above, `version-changed` or `rows-changed`. A read or save
+that cannot be verified because the config read fails returns 502, and unreachable Docker returns 503.
 
 ### `POST /api/subscriptions/anthropic/logout`
 **Body:** `{ "agentId": "atlas" }`. Starts the disconnect as a background job and answers **202**

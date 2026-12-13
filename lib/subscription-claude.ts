@@ -655,6 +655,11 @@ async function verifyAndConnect(j: Job): Promise<void> {
   await ensureSandboxEnvInAgent(j.container);
   // FEAT-27.1: Claude runs start lean. Not fatal: the connection reports connected either way.
   await ensureLeanClaudeTools(j.container);
+  // FEAT-30: cap Claude Code auto-compaction. Never throws in auto mode; the sign-in result does not depend on it.
+  // Loaded on demand, as the startup repair is; ensureClaudeContextCap logs its own outcomes.
+  await import('@/lib/claude-context-cap')
+    .then(({ ensureClaudeContextCap }) => ensureClaudeContextCap(j.container, { mode: 'auto' }))
+    .catch(() => console.warn(`[claude] could not check the context cap in ${j.container}`));
   if (j.cancelled) { finish(j, 'cancelled'); return; }
   // Reuse the usage call. An unreadable quota must never turn a successful sign-in into a failure.
   // Not cancellable (see cancelClaudeLogin): the agent is already connected, and the call is
@@ -836,6 +841,7 @@ async function removeClaudeRoute(container: string): Promise<void> {
  * and the `main` entry of `agents.list`, remove the Claude Code rule,
  * run Claude Code's own `auth logout` and check the agent is logged out. The binary stays: it is
  * the runtime the agent will use again on the next connect.
+ * The context cap rows also stay in place. They apply only to Anthropic runs.
  */
 export async function disconnectClaudeAgent(agentId: unknown): Promise<{ removed: number }> {
   const a = await findAgentContainer(agentId, { fresh: true });
