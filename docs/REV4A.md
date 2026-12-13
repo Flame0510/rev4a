@@ -17,6 +17,7 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 - **BUG-33** — Sync All, which also runs at every Rev4a start, no longer deletes an `auth-profiles.json` that OpenClaw has not imported, for example after restoring an old backup. It can hold a login and it can stop the agent from replying or starting, so Rev4a now renames it in the same folder and writes a line in the log. OpenClaw's `models.json` is no longer deleted either.
 - **BUG-55** — Editing a stopped agent (name, ports, or removing a memory or CPU limit) no longer starts it. The change is applied and the agent stays stopped until you start it, also when Rev4a restarts in the middle of the edit. If one of its ports cannot be opened, the error now shows when you start it.
 - **BUG-58** — **Roll back** now runs its checks (Docker's CPU count, network, ports, backup file) before it stops the agent and restores the backup. When one fails, for example because Docker is slow to answer, the agent keeps running as it was and you can try again. Before, the agent could be left stopped with the old version's data.
+- **BUG-56** — The CPU limit is now checked against the cores Docker can use, not the computer's. On Docker Desktop with a smaller virtual machine, a limit the panel accepted could fail with a raw Docker error. If Docker does not answer, setting a limit asks you to try again; agents without a limit are not affected. A saved default above Docker's cores stays saved, and the create page asks for a lower one.
 
 ## 1.46.0 — Safer rollbacks and host backups, a context limit for long Claude chats, a sturdier agent image
 
@@ -1064,7 +1065,7 @@ A memory limit is **always the operator's choice**: no agent gets one by itself,
 
 ### CPU limit per agent
 
-Under **Resources → Resources**, **CPU limit** shows **No limit** or the cap in cores out of the host's available cores. Choose **Edit** and enter a value from 0.1 to the host core count with up to two decimal places. Docker sets the cap live and throttles CPU usage when the container reaches it. To clear a cap, leave the field blank and choose **Apply and rebuild**. The rebuild uses the agent's current image and data volume. A running agent restarts; a stopped one stays stopped.
+Under **Resources → Resources**, **CPU limit** shows **No limit** or the cap out of the cores Docker can use. On Docker Desktop that is the number given to its virtual machine, which can be lower than the computer's. Choose **Edit** and enter a value from 0.1 to that number with up to two decimal places. Docker sets the cap live and throttles CPU usage when the container reaches it. To clear a cap, leave the field blank and choose **Apply and rebuild**. The rebuild uses the agent's current image and data volume. A running agent restarts; a stopped one stays stopped.
 
 Update, Rollback, Recreate, Edit and Move and start carry the CPU settings forward, including CPU pins and shares configured in Docker. If the Docker host's CPU capacity decreased, the rebuild warns when it reduces a cap or drops CPU pins that refer to unavailable CPUs. Restore stops and starts the same container. CPU and memory limit rebuilds never start an agent that a rollback which did not finish (interrupted or failed) left stopped. Set an optional prefill in **Configuration → Agent defaults**.
 

@@ -46,7 +46,7 @@ The default sort is **Name**. **Status** puts running agents first, then interme
 
 **Resources → Resources** in an agent's panel starts with its **memory limit**: the limit, the memory in use against it and an Edit button. A size is applied live without a restart; removing the limit rebuilds the container (a running agent restarts, a stopped one stays stopped, its data is kept). An "Out of memory" note shows when a process in that agent was killed for lack of memory in the last 24 hours.
 
-**CPU limit** is next to memory under **Resources → Resources** and in the create wizard. The default is **No limit**. Enter 0.1 to the server's available core count, with up to two decimal places. A cap applies live. To clear it, leave the field blank and select **Apply and rebuild** (a running agent restarts, a stopped one stays stopped). Update, Rollback, Recreate, Edit and Move and start keep the cap. Restore keeps the existing container. Set the wizard prefill in **Configuration → Agent defaults**.
+**CPU limit** is next to memory under **Resources → Resources** and in the create wizard. The default is **No limit**. Enter 0.1 to the number of cores Docker can use, with up to two decimal places (Docker Desktop can have fewer than the computer). A cap applies live. To clear it, leave the field blank and select **Apply and rebuild** (a running agent restarts, a stopped one stays stopped). Update, Rollback, Recreate, Edit and Move and start keep the cap. Restore keeps the existing container. Set the wizard prefill in **Configuration → Agent defaults**.
 
 **Agent Creation Wizard** (`/agents/create`) — two-step flow:
 1. Select **Custom Agent** under **Start from scratch**, then click **Next**. Additional installed templates appear under **Pre-built templates**.

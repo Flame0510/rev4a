@@ -105,6 +105,15 @@ test('create emits the selected cap alongside the memory limit and omits it by d
   assert.deepEqual(args.slice(args.indexOf('--memory'), -1), ['--memory', '536870912', '--memory-swap', '536870912', '--cpus', '2.25']);
 });
 
+/** The real server helper on a given answer of Docker. */
+function cpuServer(dockerCoreCount, extra = {}, globals = {}) {
+  return load('lib/agent-cpu-limit-server.ts', {
+    '@/lib/agent-cpu-limit': cpu,
+    '@/lib/agent-images': { dockerCoreCount, ...extra['@/lib/agent-images'] },
+    '@/lib/agent-recreate': extra['@/lib/agent-recreate'] ?? {},
+  }, { setTimeout, clearTimeout, ...globals });
+}
+
 function recreateFixture(engineCores = 4, portHolders = () => new Map()) {
   const calls = [];
   const runs = [];
@@ -113,14 +122,14 @@ function recreateFixture(engineCores = 4, portHolders = () => new Map()) {
   const module = load('lib/agent-recreate.ts', {
     '@/lib/agent-images': {
       inspectImageId: async () => imageId,
-      runDocker: async (args, opts) => {
-        if (args[0] === 'info') {
-          assert.deepEqual(Array.from(args), ['info', '--format', '{{.NCPU}}']);
-          calls.push('/info');
-          if (engineCores === 'timeout') throw new Error('docker info timed out');
-          opts.onStdout?.(String(engineCores === 'no network' ? 4 : engineCores));
-          return;
-        }
+      dockerCoreCount: async (options) => {
+        assert.equal(options?.fresh, true, 'a rebuild never uses the kept count');
+        calls.push('/info');
+        if (engineCores === 'timeout') throw new Error('docker info timed out');
+        if (engineCores === 0) throw new Error('Docker did not report its core count');
+        return engineCores === 'no network' ? 4 : engineCores;
+      },
+      runDocker: async (args) => {
         calls.push(args[0]);
         if (args[0] === 'network' && engineCores === 'no network') throw new Error('network bridge not found');
         if (args[0] !== 'run') return;
@@ -258,7 +267,7 @@ test('defaults PUT never overwrites an unreadable file and repairs an invalid on
     'next/server': { NextResponse: Response },
     '@/lib/rev4a-auth': { requireAuthJWT: async () => null },
     '@/lib/agent-defaults': defaults, '@/lib/agent-cpu-limit': cpu,
-    '@/lib/agent-memory-limit': memory, '@/lib/agent-cpu-limit-server': { hostCpuCores: () => 4 },
+    '@/lib/agent-memory-limit': memory, '@/lib/agent-cpu-limit-server': cpuServer(async () => 4),
   });
   const url = 'http://localhost/api/agent-defaults';
   const update = () => PUT(new Request(url, { method: 'PUT', body: '{"memoryLimitMb":4096}' }));
@@ -310,7 +319,7 @@ test('the CPU inspect deadline aborts an in-flight Docker inspect request', asyn
   });
   let expire;
   const { inspectCpuLimit } = load('lib/agent-cpu-limit-server.ts', {
-    'node:os': { availableParallelism: () => 8 }, '@/lib/agent-cpu-limit': cpu,
+    '@/lib/agent-cpu-limit': cpu,
     '@/lib/agent-images': {}, '@/lib/agent-recreate': { inspectAgentContainer },
   }, {
     setTimeout: (callback, ms) => { assert.equal(ms, 5000); expire = callback; },
@@ -412,9 +421,8 @@ test('CPU API validates before writes, updates live under a claim and uses an ed
   const calls = [];
   let current = { Id: 'container', HostConfig: { NanoCpus: 1_000_000_000 } };
   let busy = null;
-  const server = load('lib/agent-cpu-limit-server.ts', {
-    'node:os': { availableParallelism: () => 8 },
-    '@/lib/agent-cpu-limit': cpu,
+  let engine = async () => 8;
+  const server = cpuServer(() => engine(), {
     '@/lib/agent-images': { runDocker: async (args) => { calls.push(Array.from(args)); } },
     '@/lib/agent-recreate': { inspectAgentContainer: async () => current },
   });
@@ -449,7 +457,99 @@ test('CPU API validates before writes, updates live under a claim and uses an ed
   assert.deepEqual(calls.splice(0), ['claim', 'release', ['edit', null]]);
   current = { Id: 'container', HostConfig: { CpuQuota: 50_000, CpuPeriod: 100_000 } };
   assert.equal((await put({ limitCores: 2 })).status, 200);
-  assert.deepEqual(calls, ['claim', ['update', '--cpu-quota', '200000', 'container'], 'release']);
+  assert.deepEqual(calls.splice(0), ['claim', ['update', '--cpu-quota', '200000', 'container'], 'release']);
+
+  // BUG-56: the page still loads, a limit is refused before any claim, and removing one needs no count.
+  engine = async () => { throw new Error('docker info timed out'); };
+  assert.deepEqual(await (await GET(new Request(url), params)).json(), { limitCores: 0.5, hostCores: null, cpusetCpus: null });
+  const refused = await put({ limitCores: 2 });
+  assert.equal(refused.status, 503);
+  assert.match((await refused.json()).error, /did not report how many cores/);
+  assert.equal((await put({ limitCores: 'many' })).status, 400);
+  assert.deepEqual(calls, []);
+  assert.equal((await put({ limitCores: null })).status, 202);
+  assert.deepEqual(calls, ['claim', 'release', ['edit', null]]);
+});
+
+test('BUG-56: the defaults check a CPU value against Docker and never need it for anything else', async () => {
+  let written = null;
+  let engine = async () => 2;
+  const { GET, PUT } = load('app/api/agent-defaults/route.ts', {
+    'next/server': { NextResponse: Response }, '@/lib/rev4a-auth': { requireAuthJWT: async () => null },
+    '@/lib/agent-defaults': { readAgentDefaults: () => ({ memoryLimitMb: null, cpuLimitCores: 6 }), writeAgentDefaults: patch => { written = patch; return { memoryLimitMb: null, cpuLimitCores: 6, ...patch }; } },
+    '@/lib/agent-cpu-limit': cpu, '@/lib/agent-memory-limit': memory, '@/lib/agent-cpu-limit-server': cpuServer(() => engine()),
+  });
+  const url = 'http://localhost/api/agent-defaults';
+  const put = body => PUT(new Request(url, { method: 'PUT', body: JSON.stringify(body) }));
+  assert.deepEqual(await (await GET(new Request(url))).json(), { memoryLimitMb: null, cpuLimitCores: 6, hostCores: 2 }, 'a default saved above the count is shown as it is');
+  const tooMany = await put({ cpuLimitCores: 3 });
+  assert.equal(tooMany.status, 400);
+  assert.match((await tooMany.json()).error, /between 0\.1 and 2 cores/);
+  engine = async () => { throw new Error('docker info timed out'); };
+  assert.equal((await put({ cpuLimitCores: 1 })).status, 503);
+  assert.equal(written, null);
+  for (const body of [{ memoryLimitMb: 4096 }, { cpuLimitCores: null }]) {
+    const saved = await put(body);
+    assert.equal(saved.status, 200);
+    assert.equal((await saved.json()).hostCores, null);
+    assert.deepEqual({ ...written }, body);
+  }
+});
+
+test('BUG-56: a page shows an unknown count after 3 seconds instead of waiting for Docker', async () => {
+  let fire;
+  const server = cpuServer(() => new Promise(() => {}), {}, { setTimeout: (fn, ms) => { assert.equal(ms, 3_000); fire = fn; }, clearTimeout: () => {} });
+  const shown = server.displayCoreCount();
+  fire();
+  assert.equal(await shown, null);
+});
+
+test('BUG-56: one docker info serves callers for 30 seconds; a rebuild and a failure ask again', async () => {
+  const source = fs.readFileSync(new URL('../lib/agent-images.ts', import.meta.url), 'utf8');
+  const code = ts.transpileModule(source.slice(source.indexOf('const CORE_COUNT_TTL_MS')), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
+  let now = 1_000_000;
+  let reads = 0;
+  let answer = '2';
+  const module = { exports: {} };
+  vm.runInNewContext(code, { exports: module.exports, module, Error, Number, Promise, Date: { now: () => now }, runDocker: async (args, opts) => {
+    assert.deepEqual(Array.from(args), ['info', '--format', '{{.NCPU}}']);
+    assert.equal(opts.timeoutMs, 10_000);
+    reads++;
+    if (answer === 'timeout') throw new Error('docker info timed out');
+    if (typeof answer === 'function') answer = await new Promise(answer);
+    for (const line of String(answer).split('\n')) opts.onStdout(line);
+  } });
+  const { dockerCoreCount } = module.exports;
+  assert.deepEqual(Array.from(await Promise.all([dockerCoreCount(), dockerCoreCount()])), [2, 2]);
+  now += 29_999;
+  assert.equal(await dockerCoreCount(), 2);
+  assert.equal(reads, 1);
+  answer = '4';
+  assert.equal(await dockerCoreCount({ fresh: true }), 4);
+  assert.equal(await dockerCoreCount(), 4);
+  assert.equal(reads, 2);
+  now += 30_000;
+  for (const [next, expected] of [['timeout', /timed out/], ['', /did not report/], ['0', /did not report/], ['1.5', /did not report/], ['0x10', /did not report/], ['2\n99', /did not report/]]) {
+    answer = next;
+    await assert.rejects(dockerCoreCount(), expected);
+  }
+  answer = '6';
+  assert.equal(await dockerCoreCount(), 6);
+  assert.equal(reads, 9);
+
+  // A slow earlier read ends after a fresh one: it neither replaces its answer nor hides its failure.
+  for (const fresh of ['2', 'timeout']) {
+    now += 30_000;
+    let finish;
+    answer = resolve => { finish = resolve; };
+    const slow = dockerCoreCount();
+    answer = fresh;
+    await dockerCoreCount({ fresh: true }).catch(() => {});
+    finish('8');
+    assert.equal(await slow, 8);
+    answer = '3';
+    assert.equal(await dockerCoreCount(), fresh === '2' ? 2 : 3);
+  }
 });
 
 test('live CPU writes and lifecycle preflight exclude each other before Docker inspect', async () => {

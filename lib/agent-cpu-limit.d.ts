@@ -8,7 +8,7 @@ export interface CpuHostConfig {
 
 /** Validates optional decimal cores. Null, undefined and empty text mean no limit. */
 export function parseCpuLimitCores(input: unknown, hostCores?: number | null): number | null;
-export function parseCpuLimitRequest(body: unknown, hostCores: number, field?: string): number | null;
+export function parseCpuLimitRequest(body: unknown, hostCores?: number | null, field?: string): number | null;
 export function coresToNanoCpus(cores: number): number;
 export function nanoCpusToCores(nanoCpus: unknown): number | null;
 export function cpuLimitArgs(nanoCpus?: number | null): string[];

@@ -2,7 +2,7 @@ import { NextResponse } from 'next/server';
 import { isValidAgentId } from '@/lib/container';
 import { agentBusyReason, claimCpuLimit, releaseCpuLimit } from '@/lib/agent-busy';
 import { parseCpuLimitRequest } from '@/lib/agent-cpu-limit';
-import { applyCpuLimit, cpuLimitInfo, hostCpuCores, inspectCpuLimit } from '@/lib/agent-cpu-limit-server';
+import { applyCpuLimit, checkCpuLimitCores, cpuLimitErrorStatus, cpuLimitInfo, displayCoreCount, inspectCpuLimit } from '@/lib/agent-cpu-limit-server';
 import { EditRefusedError, startAgentEdit } from '@/lib/agent-edit';
 import { requireAuthJWT } from '@/lib/rev4a-auth';
 
@@ -19,8 +19,8 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
   const { id } = await params;
   if (!isValidAgentId(id)) return NextResponse.json({ error: 'Invalid agent id' }, { status: 400 });
   try {
-    const container = await inspectCpuLimit(id);
-    return container ? NextResponse.json(cpuLimitInfo(container), { headers: NO_STORE }) : missing(id);
+    const [container, hostCores] = await Promise.all([inspectCpuLimit(id), displayCoreCount()]);
+    return container ? NextResponse.json(cpuLimitInfo(container, hostCores), { headers: NO_STORE }) : missing(id);
   } catch (e) {
     return NextResponse.json({ error: (e as Error).message }, { status: 500 });
   }
@@ -31,7 +31,6 @@ export async function PUT(request: Request, { params }: { params: Promise<{ id: 
   if (denied) return denied;
   const { id } = await params;
   if (!isValidAgentId(id)) return NextResponse.json({ error: 'Invalid agent id' }, { status: 400 });
-  const hostCores = hostCpuCores();
   let body: unknown;
   try {
     body = await request.json();
@@ -39,10 +38,12 @@ export async function PUT(request: Request, { params }: { params: Promise<{ id: 
     return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 });
   }
   let limitCores: number | null;
+  let hostCores: number | null;
   try {
-    limitCores = parseCpuLimitRequest(body, hostCores);
+    limitCores = parseCpuLimitRequest(body);
+    hostCores = await checkCpuLimitCores(limitCores);
   } catch (e) {
-    return NextResponse.json({ error: (e as Error).message }, { status: 400 });
+    return NextResponse.json({ error: (e as Error).message }, { status: cpuLimitErrorStatus(e) });
   }
 
   try {
@@ -53,7 +54,7 @@ export async function PUT(request: Request, { params }: { params: Promise<{ id: 
     try {
       const container = await inspectCpuLimit(id);
       if (!container) return missing(id);
-      const current = cpuLimitInfo(container);
+      const current = cpuLimitInfo(container, hostCores);
       if (limitCores === current.limitCores) return NextResponse.json(current, { headers: NO_STORE });
       if (limitCores !== null) {
         await applyCpuLimit(container, limitCores);

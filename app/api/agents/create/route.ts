@@ -120,15 +120,19 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     // Validate optional limits before anything is created. Flags use the parsed values.
     let memoryLimitMb: number | null;
     let cpuLimitCores: number | null = null;
+    let limitErrorStatus = 400;
     try {
       memoryLimitMb = parseLimitMb(body.memoryLimitMb);
       if (body.cpuLimitCores !== undefined) {
         const { parseCpuLimitCores } = await import('@/lib/agent-cpu-limit');
-        const { hostCpuCores } = await import('@/lib/agent-cpu-limit-server');
-        cpuLimitCores = parseCpuLimitCores(body.cpuLimitCores, hostCpuCores());
+        cpuLimitCores = parseCpuLimitCores(body.cpuLimitCores);
+        if (cpuLimitCores !== null) {
+          const { checkCpuLimitCores, cpuLimitErrorStatus } = await import('@/lib/agent-cpu-limit-server');
+          await checkCpuLimitCores(cpuLimitCores).catch((e) => { limitErrorStatus = cpuLimitErrorStatus(e); throw e; });
+        }
       }
     } catch (e) {
-      return NextResponse.json({ success: false, error: (e as Error).message }, { status: 400 });
+      return NextResponse.json({ success: false, error: (e as Error).message }, { status: limitErrorStatus });
     }
 
     // Generate a unique container name (stable, never changes)

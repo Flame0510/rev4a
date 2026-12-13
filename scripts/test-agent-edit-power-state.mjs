@@ -58,9 +58,8 @@ function fixture(state, { failures = 0, afterWait, duringPorts, reread } = {}) {
   const editState = load('lib/agent-edit-state.ts', { '@/lib/agent-job-state': jobState });
   const ports = load('lib/agent-ports.ts');
   const images = {
-    inspectImageId: async () => IMAGE_ID, resolveEditImage: async () => 'image',
-    runDocker: async (args, opts) => {
-      if (args[0] === 'info') { opts.onStdout?.('4'); return; }
+    dockerCoreCount: async () => 4, inspectImageId: async () => IMAGE_ID, resolveEditImage: async () => 'image',
+    runDocker: async (args) => {
       docker.push(Array.from(args));
       if ((args[0] === 'run' || args[0] === 'create') && failures-- > 0) throw new Error('transient');
     },

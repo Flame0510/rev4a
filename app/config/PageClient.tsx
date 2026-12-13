@@ -315,7 +315,7 @@ export default function ConfigPageClient() {
  * only a prefill for new agents: no agent that exists is ever changed from here.
  * Saved on its own (GET/PUT /api/agent-defaults).
  */
-type AgentDefaultsResponse = { memoryLimitMb: number | null; cpuLimitCores: number | null; hostCores: number };
+type AgentDefaultsResponse = { memoryLimitMb: number | null; cpuLimitCores: number | null; hostCores: number | null };
 
 async function readAgentDefaultsResponse(response: Response): Promise<AgentDefaultsResponse> {
   const body = await response.json().catch(() => null);
@@ -323,7 +323,7 @@ async function readAgentDefaultsResponse(response: Response): Promise<AgentDefau
   if (!body
     || (body.memoryLimitMb !== null && !Number.isFinite(body.memoryLimitMb))
     || (body.cpuLimitCores !== null && !Number.isFinite(body.cpuLimitCores))
-    || !Number.isInteger(body.hostCores) || body.hostCores < 1) {
+    || (body.hostCores !== null && (!Number.isInteger(body.hostCores) || body.hostCores < 1))) {
     throw new Error('Could not read the agent defaults response');
   }
   return body;
