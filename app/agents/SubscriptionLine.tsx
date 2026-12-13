@@ -1,7 +1,7 @@
 'use client';
 
 /**
- * Read-only lines under the pickers of the MODEL section: one per connected subscription
+ * Lines under the pickers of the MODEL section: one per connected subscription
  * provider — ChatGPT's line as before (plan, usage windows, or "not connected") and, when the
  * agent's Claude plan is connected, a second line marked Experimental. The models themselves
  * are offered by the pickers (ModelSection); connecting an account happens on the Subscriptions
@@ -13,6 +13,7 @@ import { Button } from '@/app/components/ui';
 import { getSubscriptionProvider } from '@/lib/subscription-providers';
 import { EXPERIMENTAL_LABEL, getProviderCopy } from '@/app/subscriptions/providers';
 import { formatReset, reachedWindow, windowShort, type UsageAccount, type UsageResponse } from '@/app/subscriptions/usage';
+import ClaudeContextCap from './ClaudeContextCap';
 
 /**
  * The provider of the ChatGPT line: the ChatGPT (Codex) sign-in itself, bound explicitly so a
@@ -54,7 +55,11 @@ export function isClaudeConnected(status: ClaudeStatus | null): boolean {
 /** "Loading Claude models…", from the copy map. */
 const CLAUDE_MODELS_LOADING = getProviderCopy('anthropic')?.modelsLoading ?? '';
 
-export default function SubscriptionLine({ status, claudeStatus, loading, modelsLoading, claudeModelsLoading = false }: {
+export default function SubscriptionLine({
+  agentId, status, claudeStatus, loading, modelsLoading, claudeModelsLoading = false,
+  contextDisabled, contextSaving, onContextSavingChange,
+}: {
+  agentId: string;
   status: SubscriptionStatus | null;
   /** The agent's Claude row, read once by ModelSection (null while loading or when it cannot be read). */
   claudeStatus: ClaudeStatus | null;
@@ -64,6 +69,9 @@ export default function SubscriptionLine({ status, claudeStatus, loading, models
   modelsLoading: boolean;
   /** Claude is connected and its subscription models have not arrived yet. */
   claudeModelsLoading?: boolean;
+  contextDisabled: boolean;
+  contextSaving: boolean;
+  onContextSavingChange: (saving: boolean) => void;
 }) {
   const email = status?.connected && !status.error ? (status.email ?? null) : null;
   const usage = useAccountUsage(email, 'openai').account;
@@ -125,7 +133,7 @@ export default function SubscriptionLine({ status, claudeStatus, loading, models
           {claudeRead.termsRequired ? (
             <>
               <span>Anthropic needs this account to accept its updated terms; Claude cannot answer until then.</span>{' '}
-              <Button type="button" variant="primary" size="sm" onClick={() => { window.open('https://claude.ai', '_blank', 'noopener,noreferrer'); }}>Open claude.ai</Button>
+              <Button type="button" variant="primary" size="sm" disabled={contextSaving} onClick={() => { window.open('https://claude.ai', '_blank', 'noopener,noreferrer'); }}>Open claude.ai</Button>
             </>
           ) : claudeWindows.length > 0 && !claudeReached ? (
             <>
@@ -139,6 +147,13 @@ export default function SubscriptionLine({ status, claudeStatus, loading, models
           )}
           {' · '}{EXPERIMENTAL_LABEL}
           {claudeModelsLoading && CLAUDE_MODELS_LOADING && <> · {CLAUDE_MODELS_LOADING}</>}
+          <ClaudeContextCap
+            key={agentId}
+            agentId={agentId}
+            disabled={contextDisabled}
+            saving={contextSaving}
+            onSavingChange={onContextSavingChange}
+          />
         </div>
       )}
     </div>

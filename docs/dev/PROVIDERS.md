@@ -478,6 +478,38 @@ wait three minutes after a failed probe. Haiku also supplies quotas when `/usage
 **Check again** uses `terms=1` to join an in-flight probe or retry as often as every 10 s
 per account.
 
+### Claude Code context limit
+
+On connect and once per dashboard start for running agents with the Claude route on, Rev4a
+sets `models.providers.anthropic.models[].contextTokens` to 300,000 where a target model
+has no cap. OpenClaw forwards the budget as `CLAUDE_CODE_AUTO_COMPACT_WINDOW`. A running
+Claude Code process picks it up when OpenClaw respawns it. The startup pass skips agents busy
+with another operation. Use **Model → Context limit** in the
+agent panel to change the value per agent. Disconnect leaves the rows in place because they
+apply only to Anthropic runs.
+
+`lib/claude-context-adapters.json` holds entries for OpenClaw 2026.10.10, 2026.12.3 and
+2026.12.10. Older versions, versions without an exact adapter, and hand-managed
+`models.mode: "replace"` inventories are skipped. The adapter points to the version's
+static Anthropic plugin manifest. Automatic updates target static models whose native
+window exceeds 300,000 tokens and add named overrides that retain catalogue metadata. A remote-only
+model's config row replaces that metadata. The adapter therefore supplies the complete
+Claude Fable 5.2 row, including reasoning, input modalities and pricing. For existing full rows,
+Rev4a fills missing metadata keys and preserves operator values. Rev4a reads
+only the static manifest and uses the metadata in the adapter for remote-only models.
+
+The dashboard locks the config from read through verification and patches the full merged
+array because OpenClaw replaces arrays. It preserves row order and model metadata, as well
+as provider settings such as the base URL. A `$include` anywhere in the config skips the
+write and reports `include`. A model row with headers or fields outside the metadata
+whitelist reports `custom-fields` so those fields stay private and intact. The dashboard logs
+one warning per startup pass when it skips agents for this reason. Set these agents' limits by hand.
+Automatic updates preserve existing limits. Explicit saves and the status read cover
+static models with a native window above 200,000 tokens and every adapter full row.
+Saving **1M (no limit)** sets every target to 1,000,000 tokens, lifting earlier caps on
+models with a native 1M window. After a patch, Rev4a rechecks eligibility, the version and
+the merged rows before reporting success.
+
 ## Subscription usage pace
 
 Rev4a calculates pace for five-hour and weekly windows, including weekly windows for individual
