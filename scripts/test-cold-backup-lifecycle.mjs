@@ -1578,8 +1578,8 @@ await test('R3.4: interrupted Edit cannot restart while a cold backup owns the a
   h.setHelper();
   const edit = load('lib/agent-edit.ts', {
     console: { warn: warning => h.warnings.push(warning) },
-    activeEditAgentIds: () => new Set([agentId]), markInterruptedEdits: () => 1,
-    inspectAgentContainer: async () => h.inspectAgent(),
+    activeEditAgentIds: () => new Set([agentId]), markInterruptedEdits: () => 1, latestEdit: () => ({ was_running: null }),
+    inspectAgentContainer: async () => h.inspectAgent(), isAgentPoweredOn: container => container.State?.Running === true,
     require: name => name === '@/lib/agent-operation' ? loadOperation(loadBusy(h)) : { editRecoveryBlockReason: async () => null },
     startAndVerifyContainer: () => h.startAgent(),
   }, ['recoverInterruptedEdits']);

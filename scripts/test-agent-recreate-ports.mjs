@@ -15,7 +15,7 @@ function load(file, dependencies = {}) {
     fileName: file, compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
   }).outputText;
   const module = { exports: {} };
-  vm.runInNewContext(code, { module, exports: module.exports, console, process, Error, Set, Object, Array, Map, Number, Promise, Buffer, setTimeout,
+  vm.runInNewContext(code, { module, exports: module.exports, console, process, Error, Set, Object, Array, Map, Number, Promise, Buffer, AbortSignal, setTimeout,
     require: (name) => { assert.ok(Object.hasOwn(dependencies, name), `Unexpected dependency in ${file}: ${name}`); return dependencies[name]; },
   }, { filename: file });
   return module.exports;
@@ -35,7 +35,7 @@ const portsServer = load('lib/agent-ports-server.ts', {
 function recreateHarness(hostIp, getHostPortHolders = async () => new Map()) {
   const calls = [];
   const dependencies = {
-    '@/lib/docker-socket': {},
+    '@/lib/docker-socket': { dockerFetch: async () => ({ Id: 'original', State: { Running: true } }) },
     '@/lib/agent-images': { inspectImageId: async () => 'sha256:fixture', runDocker: async (args) => calls.push(args) },
     '@/lib/agent-ports': ports,
     '@/lib/agent-ports-server': { getHostPortHolders, describeHolder: () => '', agentPortsHostIp: () => hostIp, assertPortArgsHostIps: portsServer.assertPortArgsHostIps },
@@ -113,7 +113,7 @@ async function editPorts(hostIp, controlBindings, range = '3710-3719', extraBind
   const h = recreateHarness(hostIp);
   let finish;
   const finished = new Promise((resolve) => { finish = resolve; });
-  const inspected = { Id: 'original', HostConfig: { NetworkMode: 'bridge', PortBindings: {
+  const inspected = { Id: 'original', State: { Running: true }, HostConfig: { NetworkMode: 'bridge', PortBindings: {
     ...extraBindings, ...(controlBindings === undefined ? {} : { '3000/tcp': controlBindings }),
   } } };
   const edit = load('lib/agent-edit.ts', {
@@ -124,7 +124,7 @@ async function editPorts(hostIp, controlBindings, range = '3710-3719', extraBind
       return new Set();
     }, agentPortsHostIp: () => hostIp },
     '@/lib/agent-images': { resolveRecreateImage: async () => 'image', resolveEditImage: async () => 'image' },
-    '@/lib/agent-recreate': { inspectAgentContainer: async () => inspected, recreateAgentContainer: h.recreateAgentContainer },
+    '@/lib/agent-recreate': { isAgentPoweredOn: h.isAgentPoweredOn, inspectAgentContainer: async () => inspected, recreateAgentContainer: h.recreateAgentContainer },
     '@/lib/agent-busy': { agentBusyReason: async () => null },
     '@/lib/agent-update': { editRecoveryBlockReason: async () => null },
     '@/lib/agent-readiness': { waitForGatewayReady: async () => true },

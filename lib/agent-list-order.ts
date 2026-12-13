@@ -19,7 +19,7 @@ function compareNames(a: AgentIdentity, b: AgentIdentity): number {
 
 function statusRank(state: string): number {
   if (state === 'running') return 0;
-  if (state === 'exited' || state === 'dead') return 2;
+  if (state === 'exited' || state === 'created' || state === 'dead') return 2;
   return 1;
 }
 

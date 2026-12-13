@@ -332,8 +332,9 @@ test('memory and CPU rebuilds respect the shared rollback hold', async () => {
     '@/lib/agent-ports': {}, '@/lib/agent-ports-server': {},
     '@/lib/agent-images': { resolveEditImage: async () => 'current-image' },
     '@/lib/agent-recreate': {
+      isAgentPoweredOn: container => container.State.Running,
       inspectAgentContainer: async () => ({ Id: 'container', Name: '/agent', State: { Running: false } }),
-      recreateAgentContainer: async (_id, container, target, opts) => { rebuilds.push([container.Id, target, opts]); },
+      recreateAgentContainer: async (_id, container, target, opts) => { rebuilds.push([container.Id, target, opts]); return { started: true }; },
       startAndVerifyContainer: async (...args) => { recovered.push(args); return { ok: true }; },
     },
     '@/lib/agent-busy': { agentBusyReason: async () => null },
@@ -345,6 +346,7 @@ test('memory and CPU rebuilds respect the shared rollback hold', async () => {
     '@/lib/agent-edit-state': {
       isEditActive: () => false,
       activeEditAgentIds: () => new Set(['agent']), markInterruptedEdits: () => 1,
+      latestEdit: () => ({ was_running: 1 }),
       insertEdit: () => rebuilds.length + 1,
       updateEditRow: (_id, row) => completed.push(row.status),
     },

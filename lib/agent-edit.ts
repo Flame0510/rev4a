@@ -4,6 +4,7 @@
  * The container is rebuilt on its current image build when the local listing
  * identifies it, with the new environment value (`AGENT_NAME`), port bindings
  * and with any requested resource limit changes. The rebuild keeps the persistent volume.
+ * A stopped agent stays stopped: its new container is created and not started.
  * The job is recorded in `agent_edits` and runs in the background, so a
  * page reload or a Rev4a restart never loses track of it and a second edit (or a backup)
  * cannot start on top of the first (lib/agent-busy.ts answers 409 while one runs).
@@ -12,7 +13,7 @@ import { isValidAgentId } from '@/lib/container';
 import { portArgsFromBindings, validatePortInput } from '@/lib/agent-ports';
 import { agentPortsHostIp, getUsedHostPorts } from '@/lib/agent-ports-server';
 import { resolveEditImage } from '@/lib/agent-images';
-import { inspectAgentContainer, recreateAgentContainer, startAndVerifyContainer } from '@/lib/agent-recreate';
+import { inspectAgentContainer, isAgentPoweredOn, recreateAgentContainer, startAndVerifyContainer } from '@/lib/agent-recreate';
 import { agentBusyReason } from '@/lib/agent-busy';
 import { waitForGatewayReady } from '@/lib/agent-readiness';
 import { applyRuntimeConfig } from '@/lib/agent-setup';
@@ -86,7 +87,7 @@ export async function startAgentEdit(agentId: string, opts: EditOptions): Promis
     // removed — the only failure mode that could leave the agent without one.
     const portArgs = opts.portRange ? await parsePortArgs(opts.portRange, container) : undefined;
 
-    const id = insertEdit(agentId, displayName ?? null, portRange, !!opts.removeMemoryLimit);
+    const id = insertEdit(agentId, displayName ?? null, portRange, !!opts.removeMemoryLimit, isAgentPoweredOn(container));
     void runEdit(id, agentId, container, displayName ?? null, portArgs, !!opts.removeMemoryLimit, opts.cpuLimitCores).finally(() => {
       running.delete(agentId);
       if (process.env.REV4A_DOMAIN?.trim()) {
@@ -109,7 +110,8 @@ async function runEdit(id: number, agentId: string, container: NonNullable<Await
   try {
     const image = await resolveEditImage(container);
 
-    await recreateAgentContainer(agentId, container, image, {
+    const { started } = await recreateAgentContainer(agentId, container, image, {
+      keepPowerState: true,
       env: displayName ? { AGENT_NAME: displayName } : undefined,
       portArgs,
       // null rebuilds without any memory flag; undefined carries the container's own limit.
@@ -122,6 +124,13 @@ async function runEdit(id: number, agentId: string, container: NonNullable<Await
         try { updateEditRow(id, { error: warning }); } catch (e) { console.warn('[agent:edit] Could not save the warning:', (e as Error).message); }
       },
     });
+
+    // Nothing to wait for or to patch while it is off: the config is on the volume, and the next
+    // Start brings the credentials in line.
+    if (!started) {
+      updateEditRow(id, { status: 'done', error: warning });
+      return;
+    }
 
     if (!(await waitForGatewayReady(agentId, EDIT_READY_TIMEOUT_MS))) {
       throw new Error(`The gateway did not finish starting within ${EDIT_READY_TIMEOUT_MS / 60_000} minutes`);
@@ -148,6 +157,8 @@ export interface AgentEditView {
   displayName: string | null;
   portRange: string | null;
   memoryLimitRemoved: boolean;
+  /** Whether the agent was on when the edit started; null for edits by older releases. */
+  wasRunning: boolean | null;
   error: string | null;
   startedAtMs: number;
   finishedAtMs: number | null;
@@ -164,6 +175,7 @@ export function agentEditView(agentId: string): AgentEditView | null {
     displayName: row.display_name,
     portRange: row.port_range,
     memoryLimitRemoved: row.memory_limit_removed === 1,
+    wasRunning: row.was_running == null ? null : row.was_running === 1,
     error: row.error,
     startedAtMs: row.started_at,
     finishedAtMs: row.finished_at,
@@ -172,17 +184,20 @@ export function agentEditView(agentId: string): AgentEditView | null {
 
 /**
  * At startup no edit job can be running: rows still active were cut off by the restart.
- * They become `interrupted`; a container left stopped is started again, best-effort.
+ * They become `interrupted`; a container left stopped is started again, best-effort, unless the
+ * agent was already stopped when the edit began.
  */
 export async function recoverInterruptedEdits(): Promise<number> {
   const ids = activeEditAgentIds();
   if (ids.size === 0) return 0;
   const interrupted = markInterruptedEdits();
   for (const agentId of ids) {
+    // NULL on a row from an older release: start it, as that release would have.
+    if (latestEdit(agentId)?.was_running === 0) continue;
     // Bounded: startup awaits this loop.
     const container = await inspectAgentContainer(agentId, AbortSignal.timeout(10_000)).catch(() => null);
     const name = container?.Name?.replace(/^\//, '');
-    if (!container || !name || container.State?.Running) continue;
+    if (!container || !name || isAgentPoweredOn(container)) continue;
     const { editRecoveryBlockReason } = await import('@/lib/agent-update');
     const { AgentOperationBusyError, runAgentOperation } = await import('@/lib/agent-operation');
     const started = await runAgentOperation(agentId, async () => {

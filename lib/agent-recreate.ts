@@ -172,6 +172,11 @@ async function imageForRecreateRetry(image: string, requestedId: string | null):
   throw new Error(`Cannot retry the agent start: the requested image ${image} (${requestedId}) is no longer available locally`);
 }
 
+/** Whether the agent is meant to be up: a container in a restart loop is, between two attempts too. */
+export function isAgentPoweredOn(container: AgentContainerInspect | null | undefined): boolean {
+  return container?.State?.Running === true || container?.State?.Restarting === true;
+}
+
 /**
  * Remove the container and run a new one on `image` with the same parameters. The new
  * container is named after the agent id, as the create route names it. `opts.env`
@@ -182,14 +187,15 @@ async function imageForRecreateRetry(image: string, requestedId: string | null):
  * update, rollback, recreate and edit; a restore keeps the container), a number sets that limit with the swap equal to
  * it, null rebuilds without any limit (the only way to remove one: `docker update`
  * cannot). `opts.cpuLimitCores` carries, removes or replaces the CPU cap with the same
- * override semantics.
+ * override semantics. `opts.keepPowerState` creates the new container without starting it when the
+ * agent is off; without it the agent is always started. Returns whether it was started.
  */
 export async function recreateAgentContainer(
   agentId: string,
   container: AgentContainerInspect,
   image: string,
-  opts: { env?: Record<string, string>; portArgs?: string[]; memoryLimitMb?: number | null; cpuLimitCores?: number | null; gracefulStop?: boolean; onWarning?: (message: string) => void; backupHelperId?: string } = {},
-): Promise<void> {
+  opts: { env?: Record<string, string>; portArgs?: string[]; memoryLimitMb?: number | null; cpuLimitCores?: number | null; gracefulStop?: boolean; onWarning?: (message: string) => void; backupHelperId?: string; keepPowerState?: boolean } = {},
+): Promise<{ started: boolean }> {
   // A running container carries its attached networks; a container whose network
   // endpoint was lost (or one inspected while detached) reports none, so the mode it
   // was created with is the fallback. 'default' is docker's alias for the default bridge.
@@ -289,11 +295,25 @@ export async function recreateAgentContainer(
     }
   };
   await checkBackup();
+
+  // Read this same container again, right before its removal: a slow Start or Stop may have landed
+  // since the caller read it. Without a clear answer stop here, with the old container untouched:
+  // a guess could start an agent that is off, or leave off one that is on.
+  let start = true;
+  if (opts.keepPowerState) {
+    const now = await dockerFetch<AgentContainerInspect>('GET', `/containers/${container.Id}/json`, undefined, AbortSignal.timeout(10_000)).catch(() => null);
+    if (!now || now.Id !== container.Id || typeof now.State?.Running !== 'boolean') {
+      throw new Error('Docker did not say whether the agent is running. Nothing was changed: try again.');
+    }
+    start = isAgentPoweredOn(now);
+  }
   if (opts.gracefulStop) await removeAgentContainer(agentId, container.Id, opts.onWarning);
   else await runDocker(['rm', '-f', oldName], { timeoutMs: 60_000 });
 
   const runArgs = (img: string, retry = false): string[] => [
-    'run', '-d',
+    // `create` leaves a stopped agent stopped. Starting it and stopping it again would run its
+    // Gateway and its due cron jobs. A port or network Docker cannot set up then shows at Start.
+    ...(start ? ['run', '-d'] : ['create']),
     // The retry starts only a local image: never a pull of a missing tag from a registry.
     ...(retry ? ['--pull=never'] : []),
     // tini as PID 1 collects orphaned processes (zombies) — see the create route. An
@@ -354,6 +374,7 @@ export async function recreateAgentContainer(
       throw second;
     }
   }
+  return { started: start };
 }
 
 // ── The recreate action ──────────────────────────────────────────────────────

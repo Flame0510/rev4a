@@ -1492,6 +1492,7 @@ interface EditJob {
   status: 'rebuilding' | 'done' | 'failed' | 'interrupted';
   displayName: string | null;
   portRange: string | null;
+  wasRunning?: boolean | null;
   error: string | null;
 }
 
@@ -1510,7 +1511,8 @@ function EditBanner({ agentId, onChanged, ping }: { agentId: string; onChanged: 
 
   useEffect(() => {
     let alive = true;
-    let shown = false;
+    // An edit started here counts as shown: on a stopped agent it can end before the first poll.
+    let shown = ping > 0;
     let fetching = false;
     const tick = async () => {
       if (fetching || !alive) return;
@@ -1558,7 +1560,7 @@ function EditBanner({ agentId, onChanged, ping }: { agentId: string; onChanged: 
       <span style={{ display: 'inline-block', width: 8, height: 8, borderRadius: '50%', background: 'var(--violet)', animation: 'pulse 1s infinite', flexShrink: 0 }} />
       <span style={{ flex: 1, minWidth: 0, wordBreak: 'break-all' }}>
         Rebuilding the container{job.displayName ? ` as ${job.displayName}` : ''}
-        <span style={{ whiteSpace: 'nowrap' }}> (the agent restarts when done)</span>
+        <span style={{ whiteSpace: 'nowrap' }}> ({job.wasRunning === false ? 'the agent stays stopped' : 'the agent restarts when done'})</span>
         {job.error && <span style={{ display: 'block', color: 'var(--yellow)' }}>{job.error}</span>}
       </span>
     </div>
@@ -1815,7 +1817,7 @@ function DetailPanel({
                 ['Tag', agent.imageTag],
                 ['OpenClaw', agent.openclawVersion || 'unknown'],
                 ['Template', agent.template || '-'],
-                ['State', agent.state],
+                ['State', agent.state === 'created' ? 'stopped' : agent.state],
                 ['Ports', agent.ports || '-'],
                 ['Internal IP', agent.ip || '-'],
                 ['Created', fmtCreated(agent.created)],
@@ -1880,7 +1882,8 @@ function DetailPanel({
             <h2 className="agent-panel__name" title={agent.displayName || agent.name}>{agent.displayName || agent.name}</h2>
             <div className="agent-panel__meta agent-panel__container ui-muted" title={agent.name}>{agent.name}</div>
             <div className="agent-panel__meta ui-muted">
-              {agent.status || agent.state}{agent.openclawVersion && ` · OpenClaw ${agent.openclawVersion}`}
+              {/* A stopped agent that was edited has a container Docker calls "created". */}
+              {agent.state === 'created' ? 'Stopped' : agent.status || agent.state}{agent.openclawVersion && ` · OpenClaw ${agent.openclawVersion}`}
             </div>
           </div>
           <div className="agent-panel__actions">

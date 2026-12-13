@@ -463,7 +463,8 @@ The central container, running the Next.js dashboard + orchestration API.
   listing does not show is looked up by ID: kept by ID when it exists, the Recreate resolver only
   when Docker confirms it is gone, and the Edit is refused before anything is removed when Docker
   cannot tell. A newer downloaded build therefore reaches an agent only through Update or
-  Recreate, which take a cold backup first. Edit keeps the data volume
+  Recreate, which take a cold backup first. A stopped agent stays stopped (`docker create` instead of
+  `docker run`, `was_running` in the row for the startup recovery). Edit keeps the data volume
   and skips the cold backup. Like Restore, it returns 202 and runs in the background. The parameters
   live in the row, so recovery can tell what was being applied. The panel shows a banner
   and the agent card an `EDITING` chip.
