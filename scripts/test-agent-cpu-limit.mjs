@@ -105,7 +105,7 @@ test('create emits the selected cap alongside the memory limit and omits it by d
   assert.deepEqual(args.slice(args.indexOf('--memory'), -1), ['--memory', '536870912', '--memory-swap', '536870912', '--cpus', '2.25']);
 });
 
-function recreateFixture(engineCores = 4) {
+function recreateFixture(engineCores = 4, portHolders = () => new Map()) {
   const calls = [];
   const runs = [];
   const warnings = [];
@@ -117,18 +117,20 @@ function recreateFixture(engineCores = 4) {
         if (args[0] === 'info') {
           assert.deepEqual(Array.from(args), ['info', '--format', '{{.NCPU}}']);
           calls.push('/info');
-          opts.onStdout?.(String(engineCores));
+          if (engineCores === 'timeout') throw new Error('docker info timed out');
+          opts.onStdout?.(String(engineCores === 'no network' ? 4 : engineCores));
           return;
         }
         calls.push(args[0]);
+        if (args[0] === 'network' && engineCores === 'no network') throw new Error('network bridge not found');
         if (args[0] !== 'run') return;
         runs.push(Array.from(args));
         if (runs.length === 1) throw new Error('test first run failure');
       },
     },
     '@/lib/docker-socket': { dockerFetch: async () => assert.fail('recreate must ask the CLI engine for its cores') },
-    '@/lib/agent-ports': { hostPortsFromArgs: () => [], portArgsFromBindings: () => [] },
-    '@/lib/agent-ports-server': { agentPortsHostIp: () => null, assertPortArgsHostIps: () => {} },
+    '@/lib/agent-ports': { hostPortsFromArgs: () => [3700], portArgsFromBindings: () => [] },
+    '@/lib/agent-ports-server': { agentPortsHostIp: () => null, assertPortArgsHostIps: () => {}, getHostPortHolders: async opts => portHolders(opts), describeHolder: name => name },
     '@/lib/agent-setup': { getMountFlags: () => [] }, '@/lib/container': {}, '@/lib/backups-volume': {},
     '@/lib/cold-backup': {}, '@/lib/agent-readiness': {}, '@/app/api/gateway/sync': {},
     '@/lib/agent-recreate-state': {}, '@/lib/agent-busy': {}, '@/lib/agent-memory-limit': memory, '@/lib/agent-stop': {},
@@ -136,7 +138,7 @@ function recreateFixture(engineCores = 4) {
   const recreate = (cpuConfig) => module.recreateAgentContainer('agent', {
     HostConfig: { NetworkMode: 'bridge', Memory: 536_870_912, ...cpuConfig },
   }, 'image', { onWarning: (message) => { warnings.push(message); calls.push('warning'); } });
-  return { recreate, calls, runs, warnings, imageId };
+  return { module, recreate, calls, runs, warnings, imageId };
 }
 
 test('recreate and its BUG-48 retry use the same inspected CPU flags with memory', async () => {
@@ -183,6 +185,35 @@ test('recreate leaves the old container in place when it cannot verify Docker CP
   const { recreate, calls } = recreateFixture(0);
   await assert.rejects(recreate({ NanoCpus: 8_000_000_000 }), /Docker did not report its core count/);
   assert.deepEqual(calls, ['/info']);
+});
+
+test('BUG-58: a rebuild can be planned first; the plan is not read again, the ports are', async () => {
+  const agent = { HostConfig: { NetworkMode: 'bridge', Memory: 536_870_912, NanoCpus: 1_000_000_000 } };
+  const slow = recreateFixture('timeout');
+  await assert.rejects(slow.module.prepareAgentRebuild('agent', agent), /Cannot verify CPU settings for the rebuild: docker info timed out/);
+  const noNetwork = recreateFixture('no network');
+  await assert.rejects(noNetwork.module.prepareAgentRebuild('agent', agent), /Docker network bridge: network bridge not found/);
+  const taken = recreateFixture(4, opts => {
+    assert.equal(opts.strict, true, 'a failed read is not a free port');
+    return new Map([[3700, 'other']]);
+  });
+  await assert.rejects(taken.module.prepareAgentRebuild('agent', agent), /already published by other.*nothing was changed/);
+  assert.deepEqual([slow.calls, taken.calls], [['/info'], ['/info', 'network']], 'only reads');
+
+  let holders = new Map();
+  const h = recreateFixture(4, () => holders);
+  const plan = await h.module.prepareAgentRebuild('agent', agent);
+  await h.module.recreateAgentContainer('agent', agent, 'image', { plan });
+  assert.deepEqual(h.calls, ['/info', 'network', 'rm', 'run', 'rm', 'run']);
+  const direct = recreateFixture();
+  await direct.recreate({ NanoCpus: 1_000_000_000 });
+  assert.deepEqual(h.runs, direct.runs, 'same docker run as without a plan');
+
+  holders = new Map([[3700, 'late']]);
+  h.calls.length = 0;
+  await assert.rejects(h.module.recreateAgentContainer('agent', agent, 'image', { plan }),
+    /^Error: Port 3700 is already published by late\. The agent stays stopped\. Free the port, then use Roll back again\.$/);
+  assert.deepEqual(h.calls, [], 'the old container is not removed');
 });
 
 test('old defaults read as no CPU cap and writes of either field preserve the other', () => {

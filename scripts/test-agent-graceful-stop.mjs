@@ -104,7 +104,7 @@ for (const phase of ['before', 'after']) await test(`hung ${phase}-stop inspecti
   });
   const operation = replace(h);
   const settled = operation.then(() => null, error => error);
-  for (let i = 0; i < 15; i++) await Promise.resolve();
+  for (let i = 0; i < 30; i++) await Promise.resolve();
   assert.equal(pending.size, 1); const [timer] = pending.values(); assert.equal(timer.ms, 5000); timer.fn();
   const error = await settled;
   if (phase === 'before') { assert.match(error.message, /timed out/); assert.deepEqual(h.events, []); }

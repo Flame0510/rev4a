@@ -38,7 +38,7 @@ function recreateHarness(hostIp, getHostPortHolders = async () => new Map()) {
     '@/lib/docker-socket': { dockerFetch: async () => ({ Id: 'original', State: { Running: true } }) },
     '@/lib/agent-images': { inspectImageId: async () => 'sha256:fixture', runDocker: async (args) => calls.push(args) },
     '@/lib/agent-ports': ports,
-    '@/lib/agent-ports-server': { getHostPortHolders, describeHolder: () => '', agentPortsHostIp: () => hostIp, assertPortArgsHostIps: portsServer.assertPortArgsHostIps },
+    '@/lib/agent-ports-server': { getHostPortHolders, describeHolder: () => '', agentPortsHostIp: () => (typeof hostIp === 'function' ? hostIp() : hostIp), assertPortArgsHostIps: portsServer.assertPortArgsHostIps },
     '@/lib/agent-setup': { getMountFlags: () => [] },
     '@/lib/agent-memory-limit': { rebuildLimitArgs: () => [] },
   };
@@ -76,6 +76,15 @@ await test('setting to one IPv6 address: bracketed in -p', async () => {
   assert.deepEqual(publishes(h), ['[2001:db8::5]:3700:3000', '[2001:db8::5]:3701:3001']);
 });
 
+await test('BUG-58: a listen setting changed after the plan applies to the rebuild', async () => {
+  let hostIp = null;
+  const h = recreateHarness(() => hostIp);
+  const plan = await h.prepareAgentRebuild('agent_x', container);
+  hostIp = '127.0.0.1';
+  await h.recreateAgentContainer('agent_x', container, 'image', { plan });
+  assert.deepEqual(publishes(h), ['127.0.0.1:3700:3000', '127.0.0.1:3701:3001']);
+});
+
 await test('explicit portArgs (the range edit) are not rewritten by recreate', async () => {
   const h = recreateHarness('127.0.0.1');
   await h.recreateAgentContainer('agent_x', container, 'image', { portArgs: ports.portMappingArgs(3800, 3809, '127.0.0.1') });
@@ -103,6 +112,29 @@ await test('HIGH: a HostIp the host does not have refuses the recreate and the o
   const ok = recreateHarness(null);
   await ok.recreateAgentContainer('agent_x', { ...gone, HostConfig: { ...gone.HostConfig, PortBindings: { '3000/tcp': [{ HostIp: '10.0.0.5', HostPort: '3700' }] } } }, 'image');
   assert.ok(ok.calls.some((a) => a[0] === 'rm') && ok.calls.some((a) => a[0] === 'run'));
+});
+
+await test('BUG-58: a strict port read throws when Docker does not answer; the default one stays best-effort', async () => {
+  const signals = [];
+  const answers = { '/containers/json?all=true': () => [{ Id: 'a' }], '/containers/a/json': () => { throw new Error('Docker error 500: busy'); } };
+  const server = load('lib/agent-ports-server.ts', {
+    fs: { readFileSync: () => '' }, os: { networkInterfaces: () => ({}) },
+    '@/lib/docker-socket': { dockerFetch: async (_method, url, _body, signal) => { signals.push(signal); return answers[url](); } }, '@/lib/rev4a-paths': { ENV_FILE: '/virtual/.env' },
+    '@/lib/env-file': require('../lib/env-file.js'), './listen-addresses': listen, './domain.js': require('../lib/domain.js'),
+    './agent-ports': ports, './file-lock': {},
+  });
+  await assert.rejects(server.getHostPortHolders({ strict: true }), /busy/);
+  assert.ok(signals.every(signal => signal instanceof AbortSignal), 'a strict read has a deadline');
+  assert.equal((await server.getHostPortHolders()).size, 0);
+  answers['/containers/a/json'] = () => { throw new Error('Docker error 404: no such container'); };
+  assert.equal((await server.getHostPortHolders({ strict: true })).size, 0, 'a container removed meanwhile holds nothing');
+  answers['/containers/a/json'] = () => ({});
+  await assert.rejects(server.getHostPortHolders({ strict: true }), /unreadable container/);
+  answers['/containers/json?all=true'] = () => null;
+  await assert.rejects(server.getHostPortHolders({ strict: true }), /unreadable container list/);
+  answers['/containers/json?all=true'] = () => { throw new Error('timed out'); };
+  await assert.rejects(server.getHostPortHolders({ strict: true }), /timed out/);
+  assert.equal((await server.getHostPortHolders()).size, 0);
 });
 
 await test('create route builds its -p from the setting', () => {

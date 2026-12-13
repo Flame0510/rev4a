@@ -468,6 +468,9 @@ The central container, running the Next.js dashboard + orchestration API.
   and skips the cold backup. Like Restore, it returns 202 and runs in the background. The parameters
   live in the row, so recovery can tell what was being applied. The panel shows a banner
   and the agent card an `EDITING` chip.
+- **Agent rollbacks** (`runRollback` in `lib/agent-update.ts`) replace the volume before the container, so
+  `prepareAgentRebuild()` (`lib/agent-recreate.ts`) runs every check that can refuse the rebuild before the stop.
+  Its plan goes to `recreateAgentContainer()`, which asks again only for ports and addresses.
 - **Agent restores** are `lib/agent-restore.ts`, with additive preflight/phase/recovery fields in
   `agent_restores`. The 202 response claims the job; expensive checks run in the background before
   stopping the agent. The source is copied to a private directory on the backups filesystem and

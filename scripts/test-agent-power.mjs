@@ -725,6 +725,7 @@ for (const killReply of ['success', 'timed out']) {
         inspectImageId: async () => 'fixture-image',
         runDocker: async args => {
           const cmd = args[0];
+          if (cmd === 'network') return;
           events.push({ cmd, at: h.clock.now() });
           if (cmd === 'rm') currentId = null;
           if (cmd === 'run') { currentId = 'replacement-id'; running = true; }

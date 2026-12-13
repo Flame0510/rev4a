@@ -2015,12 +2015,17 @@ interrupted rollback is red again with Roll back.
    confirmed missing and the version is supported). An inconclusive lookup fails the
    job with `Could not check the local image for <version>; try again.` before any
    pull, retag, stop or volume restore.
-2. The agent is stopped. Rev4a removes any leftover labelled rollback helpers, then records
+2. Every check that can refuse the rollback runs while the agent is still untouched: Docker's
+   core count (for CPU settings), that the agent's network still exists, the ports and their addresses (a port read Docker does
+   not answer counts as a failure, not as a free port), the backup file and
+   leftover rollback helpers, which are removed. A failure here ends as `rollback_failed` with the
+   agent as it was. Then the agent is stopped. Rev4a records
    `extracting` with the reserved name before creating the network-isolated helper that extracts
    the pre-update backup. Rev4a removes confirmed exited helpers and records successful extraction
    after confirming a zero exit code and helper removal. If the archive vanished before the wipe,
    it restores the phase that applied before extraction.
-3. The container is recreated on `openclaw-agent-base:<from>` and must report that version.
+3. Ports and addresses are checked once more, then the container is recreated on
+   `openclaw-agent-base:<from>` and must report that version.
 
 The restored `openclaw.json` stays in place; credential assignments are re-applied in the background after the previous version starts and its Gateway is ready. Everything the agent did after the backup is lost. `409` when there is nothing
 to roll back, the backup is gone, or an update or backup is running.

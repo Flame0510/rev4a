@@ -87,9 +87,15 @@ function fixture(options = {}) {
       return 'version' in options ? options.version : version;
     },
     localVersionExists: async () => true,
-    backupMountSource: async () => '/backups',
+    backupMountSource: async () => (options.sourceGone ? null : '/backups'),
     localImageRef: value => `openclaw-agent-base:${value}`,
-    recreateAgentContainer: async () => { events.push('recreate'); },
+    prepareAgentRebuild: async () => {
+      events.push('prepare');
+      if (options.prepareError) throw new Error(options.prepareError);
+      return 'plan';
+    },
+    stopAgentContainer: async () => { events.push('stop'); },
+    recreateAgentContainer: async (_id, _container, _image, opts) => { assert.deepEqual({ ...opts }, { plan: 'plan' }); events.push('recreate'); },
     waitForGatewayReady: async () => true,
     dockerExecNoFail: async () => version,
     parseOpenClawVersion: value => value,
@@ -152,7 +158,7 @@ function fixture(options = {}) {
     },
   });
   return { ...exports, row, events, warnings, get helper() { return helper; },
-    extract: (phase = row.rollback_phase) => exports.runRollback(row, container, helperName, phase) };
+    extract: (phase = row.rollback_phase, target = container) => exports.runRollback(row, target, helperName, phase) };
 }
 
 for (const [label, options, allowed, state] of [
@@ -214,7 +220,7 @@ for (const at of [9_999, 10_000, 10_001]) {
 test('retry removes leftover helper by ID before writing phase and creating; extraction is confirmed before rebuild', async () => {
   const f = fixture({ helper: true });
   await f.extract();
-  assert.deepEqual(f.events, ['ps', 'rm', 'ps', 'legacy ps', 'extracting', 'create', 'start', 'inspect', 'ps', 'rm', 'ps', 'extracted', 'recreate', 'rolled_back']);
+  assert.deepEqual(f.events, ['prepare', 'ps', 'rm', 'ps', 'legacy ps', 'extracting', 'create', 'start', 'inspect', 'ps', 'rm', 'ps', 'extracted', 'recreate', 'rolled_back']);
   assert.equal(f.row.rollback_phase, 'extracted');
   assert.equal(f.row.rollback_helper, null);
 });
@@ -328,10 +334,33 @@ for (const [label, options, expected, phase, retainsHelper] of [
     assert.equal(f.row.rollback_helper, retainsHelper ? helperName : null);
     assert.match(f.row.error, expected);
     assert.equal(f.events.includes('recreate'), false);
-    if (options.removalFails) assert.deepEqual(f.events, ['ps', 'rm', 'ps', 'rollback_failed']);
-    if (options.legacyWriter) assert.deepEqual(f.events, ['ps', 'legacy ps', 'rollback_failed']);
+    if (options.removalFails) assert.deepEqual(f.events, ['prepare', 'ps', 'rm', 'ps', 'rollback_failed']);
+    if (options.legacyWriter) assert.deepEqual(f.events, ['prepare', 'ps', 'legacy ps', 'rollback_failed']);
   });
 }
+
+const runningContainer = { ...container, State: { Running: true } };
+for (const [label, options, expected] of [
+  ['a Docker timeout', { prepareError: 'docker info timed out' }, /docker info timed out/],
+  ['a missing backup', { sourceGone: true }, /no longer exists/],
+  ['a helper that cannot be removed', { helper: true, removalFails: true }, /Could not confirm removal/],
+]) {
+  test(`BUG-58: ${label} fails the rollback before the agent is stopped or its data touched`, async () => {
+    const f = fixture({ ...options, row: { status: 'rolling_back', rollback_phase: 'pending' } });
+    await f.extract('pending', runningContainer);
+    assert.equal(f.row.status, 'rollback_failed');
+    assert.equal(f.row.rollback_phase, 'pending', 'an intact volume can start on its installed version');
+    assert.match(f.row.error, expected);
+    for (const event of ['stop', 'extracting', 'create', 'recreate']) assert.ok(!f.events.includes(event), event);
+  });
+}
+
+test('BUG-58: a running agent is stopped after the checks and right before the extraction', async () => {
+  const f = fixture({ row: { status: 'rolling_back', rollback_phase: 'pending' } });
+  await f.extract('pending', runningContainer);
+  assert.equal(f.row.status, 'rolled_back');
+  assert.deepEqual(f.events.slice(0, 5), ['prepare', 'ps', 'stop', 'extracting', 'create']);
+});
 
 test('a removal timeout with confirmed absence still records extracted', async () => {
   const f = fixture({ removalTimeout: true });
