@@ -54,7 +54,8 @@ export async function DELETE(request: NextRequest, ctx: Ctx): Promise<NextRespon
     cancelled = await cancelColdBackup(id, request.nextUrl?.searchParams.get('helperId') ?? undefined);
   } catch (e) {
     if (e instanceof ColdBackupChangedError) return NextResponse.json({ error: e.message }, { status: 409 });
-    return NextResponse.json({ error: `Could not cancel the backup: ${(e as Error).message}` }, { status: 502 });
+    const { message } = e as Error;
+    return NextResponse.json({ error: message.startsWith('The backup ended') ? message : `Could not cancel the backup: ${message}` }, { status: 502 });
   }
   return cancelled
     ? NextResponse.json({ cancelled: true })

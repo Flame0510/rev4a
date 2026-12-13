@@ -643,6 +643,10 @@ await test('a failed Save shows a readable error for an HTML body and lets the n
   panel.startRead();
   assert.equal(panel.requests.length, 3, 'the read after a failed Save must run');
   assert.equal(panel.requests[2].options.method, undefined);
+  panel.requests[2].reply(previous);
+  await settleFetch();
+  assert.ok(findElement(panel.render(), (node) => node.props?.children === 'Could not reach the Claude context limit (HTTP 504).'), 'the error survives the read');
+  assert.equal(select().value, '400000', 'the unsaved choice survives the read');
 });
 
 await test('a control remounted during a Save reads only after the Save ends', async () => {

@@ -26,7 +26,7 @@ function load(source, globals) {
 }
 
 const source = ts.createSourceFile('agent-update.ts', readFileSync('lib/agent-update.ts', 'utf8'), ts.ScriptTarget.Latest, true);
-const recovery = ['recoverInterruptedUpdates', 'rollbackHoldReason', 'rollbackHoldMessage', 'rollbackBackupExists', 'rollbackWriterReason', 'backupFileExists', 'listRollbackHelpers', 'cleanInactiveRollbackHelpers', 'listLegacyRollbackWriters', 'INACTIVE_ROLLBACK_HELPER_STATES'].map(name => {
+const recovery = ['recoverInterruptedUpdates', 'isUnfinishedRollback', 'rollbackMark', 'runningRollbackMark', 'rollbackHoldReason', 'rollbackHoldMessage', 'rollbackBackupExists', 'rollbackWriterReason', 'backupFileExists', 'listRollbackHelpers', 'cleanInactiveRollbackHelpers', 'listLegacyRollbackWriters', 'INACTIVE_ROLLBACK_HELPER_STATES'].map(name => {
   const method = source.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === name
     || ts.isVariableStatement(node) && node.declarationList.declarations.some(decl => decl.name.getText(source) === name));
   assert.ok(method, name);

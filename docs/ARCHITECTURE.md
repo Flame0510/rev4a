@@ -856,7 +856,7 @@ in a separate patch. Only an accepted patch creates `/opt/rev4a-image/heartbeat-
 The entrypoint checks this image marker outside `/root` before filling a missing heartbeat
 value. OpenClaw versions that moved heartbeat to Automations boot without that default.
 
-From the next image build, the entrypoint and gateway auth check use
+From image build 7209169 (OpenClaw 2026.12.3), the entrypoint and gateway auth check use
 `/usr/local/lib/rev4a/openclaw-config.js` to read the saved configuration. The reader
 tries strict JSON first and loads OpenClaw's own JSON5 parser on a syntax failure.
 The plugin path is patched first so the search provider can pass validation. If the

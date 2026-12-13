@@ -39,6 +39,8 @@ const LABEL_LEAVE_STOPPED = 'rev4a.backup.leave-stopped';
 const LABEL_CONTAINER = 'rev4a.backup.agent-container';
 const LABEL_LAUNCH = 'rev4a.backup.launch';
 const LABEL_STARTED = 'rev4a.backup.started-at';
+const LABEL_ROLLBACK_MARK = 'rev4a.backup.rollback-mark';
+const HELD_AFTER_BACKUP = 'The backup ended, but the agent was not restarted:';
 /** GNU tar counts checkpoints in records of 10 240 bytes of the uncompressed stream. */
 const TAR_RECORD_BYTES = 10_240;
 const CHECKPOINT_RECORDS = 2_000;
@@ -257,6 +259,8 @@ interface RestartRecord {
   containerId?: string;
   settleUntil?: number;
   stopUnconfirmed?: boolean;
+  /** The agent ran with this unfinished rollback on record when the backup stopped it. */
+  rollbackMark?: string;
   result?: FinalResult;
 }
 
@@ -276,6 +280,7 @@ function readRestart(agentId: string): RestartRecord | undefined {
       || (record.containerId !== undefined && typeof record.containerId !== 'string')
       || (record.settleUntil !== undefined && !Number.isFinite(record.settleUntil))
       || (record.stopUnconfirmed !== undefined && typeof record.stopUnconfirmed !== 'boolean')
+      || (record.rollbackMark !== undefined && typeof record.rollbackMark !== 'string')
       || (record.result && (record.result.state?.agentId !== agentId || typeof record.result.state.file !== 'string'))) {
       throw new Error('Invalid cold backup restart record');
     }
@@ -468,14 +473,18 @@ async function restorePower(agentId: string, record: RestartRecord, checkRollbac
     if ((await readAgentHelper(agentId)).kind !== 'absent') throw new Error('Could not confirm the backup helper is gone before restarting the agent');
     let reason: string | null = null;
     if (checkRollbackHold) {
-      const { rollbackHoldReason } = await import('@/lib/agent-update');
+      const { rollbackHoldReason, runningRollbackMark } = await import('@/lib/agent-update');
       reason = await rollbackHoldReason(agentId, current);
+      // Same mark: the agent ran on this exact data until this backup stopped it, and no rollback was
+      // tried since. If Docker cannot tell, this throws and the kept record is retried.
+      if (reason && record.rollbackMark && await runningRollbackMark(agentId) === record.rollbackMark) reason = null;
     }
     if (readRestart(agentId)?.helperId !== record.helperId) return record.result;
     if (reason) {
       clearRestart(agentId, record.helperId);
       console.warn(`[cold-backup] ${agentId}: ${reason}`);
-      return record.result;
+      const message = `${HELD_AFTER_BACKUP} ${reason}`;
+      return record.result && { ...record.result, state: { ...record.result.state, status: 'failed', error: message } };
     }
     const powerUrl = `/containers/${encodeURIComponent(current.Id)}/json`;
     saveRestart(agentId, { ...record, containerId: current.Id, stopUnconfirmed: false, settleUntil: Date.now() + 60_000 + POWER_SETTLE_MS });
@@ -603,7 +612,7 @@ function finishJob(
       ? prior?.settleUntil ?? Date.now() + POWER_SETTLE_MS : undefined;
     let record = {
       agentId, helperId: helper.Id, createdAt: prior?.createdAt ?? Date.now(), containerId: labels[LABEL_CONTAINER],
-      settleUntil, stopUnconfirmed: settlePower, result: resultFor(completeBeforeRemoval),
+      settleUntil, stopUnconfirmed: settlePower, rollbackMark: labels[LABEL_ROLLBACK_MARK], result: resultFor(completeBeforeRemoval),
     };
     // Persist before Docker can remove the only copy of the previous running state.
     const recordsPower = willRestart && (!previousRecord || prior);
@@ -782,6 +791,10 @@ export async function startColdBackup(
         ? `agent-${agentId}-prerecreate-${timestamp()}.tar.gz`
         : `agent-${agentId}-cold-${timestamp()}.tar.gz`;
     const wasRunning = container.State.Running || container.State.Restarting === true;
+    // Lifecycle jobs (leaveStopped) decide about the restart themselves. If Docker cannot tell whether a
+    // rollback is writing, this refuses the backup while the agent still runs.
+    const mark = container.State.Running && !container.State.Restarting && !opts.leaveStopped
+      ? await (await import('@/lib/agent-update')).runningRollbackMark(agentId) : null;
     const launch = randomUUID();
     let helperId: string | undefined;
     let stopAttempted = false;
@@ -800,6 +813,7 @@ export async function startColdBackup(
         '--label', `${LABEL_CONTAINER}=${containerId}`,
         '--label', `${LABEL_LAUNCH}=${launch}`,
         '--label', `${LABEL_STARTED}=${Date.now()}`,
+        ...(mark ? ['--label', `${LABEL_ROLLBACK_MARK}=${mark}`] : []),
         '-e', `FILE=${file}`,
         '-e', `HOSTDIR=${BACKUPS_DIR}`,
         ...helperOwnerEnv(),
@@ -840,7 +854,7 @@ export async function startColdBackup(
         try {
           // A timed-out start may be in flight even if inspect still says 'created'.
           const helper = 'helper' in read ? read.helper : {
-            Id: helperId, Config: { Labels: { [LABEL_FILE]: file, [LABEL_PREV]: wasRunning ? 'running' : 'stopped', [LABEL_CONTAINER]: containerId } },
+            Id: helperId, Config: { Labels: { [LABEL_FILE]: file, [LABEL_PREV]: wasRunning ? 'running' : 'stopped', [LABEL_CONTAINER]: containerId, ...(mark ? { [LABEL_ROLLBACK_MARK]: mark } : {}) } },
           };
           const result = await finishJob(agentId, helper, { cancelled: true, stopMayBeInFlight, restorePreviousPower: stopAttempted });
           if (result?.state.error?.includes(COLD_BACKUP_START_GUIDANCE)) throw new Error(result.state.error);
@@ -911,6 +925,8 @@ async function cancelBackup(agentId: string, expectedHelperId: string | undefine
     // (explicit or automatic) rechecks the rollback hold before restoring the previous power state.
     result = await finishJob(agentId, read.helper, { cancelled, deadline, checkRollbackHold: true });
   }
+  // Only the person who pressed Cancel needs this; lifecycle jobs report their own outcome.
+  if (!automatic && result?.state.kind === 'manual' && result.state.error?.startsWith(HELD_AFTER_BACKUP)) throw new Error(result.state.error);
   if (result?.state.error?.includes(COLD_BACKUP_START_GUIDANCE)) throw new Error(result.state.error);
   return !joinsFinalization && (result?.cancelled ?? false);
 }

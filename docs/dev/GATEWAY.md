@@ -665,7 +665,7 @@ The wizard uses this authenticated endpoint at Finish; Setup restart retains its
    container, so the route no longer runs it). The Gateway sync (`PUT /api/gateway/provider`)
    never touches model references — only `models.providers` is synced.
 
-   From the next image build, the entrypoint's default check and
+   From image build 7209169 (OpenClaw 2026.12.3), the entrypoint's default check and
    `rev4a-gateway-auth` share a reader for the saved `openclaw.json`. It tries
    strict JSON first and uses OpenClaw's own JSON5 parser if that fails. Gateway
    auth still uses `--token` when the saved config sets its own auth or is

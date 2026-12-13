@@ -205,7 +205,7 @@ function fixture({ running = false, startedRunning = true } = {}) {
         '@/lib/docker-socket': { dockerFetch }, '@/lib/docker-socket-path': { dockerRequestJson: dockerFetch },
         '@/lib/container': { isValidAgentId: value => value === agentId },
         '@/lib/agent-busy': { currentBusyReason: (...args) => h.busy?.currentBusyReason(...args) ?? null },
-        '@/lib/agent-update': h.rollback ?? { rollbackHoldReason: async () => null },
+        '@/lib/agent-update': h.rollback ?? { rollbackHoldReason: async () => null, runningRollbackMark: async () => null },
         '@/lib/agent-images': { runDocker, stopContainer },
         '@/lib/agent-power': {
           hasPendingPowerCommand: () => false,
@@ -374,7 +374,8 @@ const rollbackHelperId = 'a'.repeat(64);
 const rollbackHelperName = 'rev4a-rollback-fixture';
 
 function rollback(latestUpdate, helperState, extra = {}) {
-  const methods = ['ROLLBACK_HOLD', 'INACTIVE_ROLLBACK_HELPER_STATES', 'rollbackHoldReason', 'rollbackHoldMessage',
+  const methods = ['ROLLBACK_HOLD', 'INACTIVE_ROLLBACK_HELPER_STATES', 'isUnfinishedRollback', 'rollbackMark',
+    'runningRollbackMark', 'rollbackHoldReason', 'rollbackHoldMessage',
     'rollbackBackupExists', 'rollbackWriterReason', 'listRollbackHelpers', 'cleanInactiveRollbackHelpers',
     'listLegacyRollbackWriters', 'removeRollbackHelpers', 'runRollback'];
   return load('lib/agent-update.ts', {
@@ -519,6 +520,118 @@ if (!base) {
     assert.equal(h.events.filter(event => event[0] === 'agent-start').length, 0);
     assert.equal(h.warnings.filter(warning => warning.includes('half restored')).length, 1);
     console.log(JSON.stringify({ savedIntent: 'retired', after30s: h.running, starts: 0 }));
+  });
+
+  const legacyRow = () => ({ id: 7, updated_at: 100, status: 'rollback_failed', rollback_phase: null, resolved_at: null, backup_file: archive });
+  const legacyBackup = async ({ row = legacyRow(), writer = () => undefined, setup, finish, opts = { kind: 'manual' } } = {}) => {
+    const h = fixture({ running: true });
+    h.rollback = rollback(() => row, writer);
+    h.reload();
+    setup?.(h);
+    await h.backup.startColdBackup(agentId, opts);
+    const mark = h.helper.Config.Labels['rev4a.backup.rollback-mark'];
+    assert.equal(h.running, false);
+    if (finish) await finish(h, row);
+    else h.complete();
+    await h.advance(h.now() + 60_000);
+    return { h, mark, starts: h.events.filter(event => event[0] === 'agent-start').length };
+  };
+
+  for (const [label, finish] of [
+    ['completes', undefined],
+    ['is cancelled', h => h.backup.cancelColdBackup(agentId)],
+    ['outlives a Rev4a restart', async h => { h.complete(); await h.reload().reconcileColdBackups(); }],
+  ]) {
+    await test(`BUG-52: an agent that ran after a legacy failed rollback starts again when its Backup ${label}`, async () => {
+      const { h, mark, starts } = await legacyBackup({ finish });
+      assert.equal(mark, '7:100');
+      assert.equal(starts, 1);
+      assert.equal(h.running, true);
+      assert.equal(h.records.size, 0);
+      assert.deepEqual(h.warnings.filter(warning => warning.includes('half restored')), []);
+    });
+  }
+
+  await test('BUG-52: the saved restart record alone carries the mark after the helper is gone', async () => {
+    for (const [rollbackMark, starts] of [['7:100', 1], ['7:99', 0], [undefined, 0]]) {
+      const h = fixture();
+      h.rollback = rollback(legacyRow, () => undefined);
+      h.reload();
+      h.records.set(recordFile, JSON.stringify({ agentId, helperId: original, containerId, createdAt: initialDate, rollbackMark }));
+      await h.backup.reconcileColdBackups();
+      await h.advance(60_000);
+      assert.equal(h.events.filter(event => event[0] === 'agent-start').length, starts, String(rollbackMark));
+      assert.equal(h.records.size, 0);
+    }
+  });
+
+  let writing = false;
+  for (const [label, options] of [
+    ['a newer attempt on the same row', { finish: (h, row) => { row.updated_at = 101; h.complete(); } }],
+    ['a newer rollback row', { finish: (h, row) => { row.id = 8; h.complete(); } }],
+    ['a rollback helper that is writing', { writer: () => writing ? 'running' : undefined, finish: h => { writing = true; h.complete(); } }],
+    ['a known extraction phase', { row: { ...legacyRow(), rollback_phase: 'extracting' }, noMark: true }],
+    ['a helper already writing before the Backup', { writer: () => 'running', noMark: true }],
+  ]) {
+    await test(`BUG-52: ${label} keeps the agent stopped after its Backup and says so`, async () => {
+      const { h, mark, starts } = await legacyBackup(options);
+      assert.equal(mark, options.noMark ? undefined : '7:100');
+      assert.equal(starts, 0);
+      assert.equal(h.running, false);
+      assert.equal(h.records.size, 0);
+      assert.equal(h.archives.size, 1, 'the finished archive is kept');
+      const state = await h.backup.coldBackupStatus(agentId);
+      assert.equal(state.status, 'failed');
+      assert.match(state.error, /The backup ended, but the agent was not restarted: .*half restored/);
+    });
+  }
+
+  await test('BUG-52: a Docker timeout before the Backup refuses it and leaves the agent running', async () => {
+    const h = fixture({ running: true });
+    h.rollback = rollback(legacyRow, () => { throw new Error('docker ps timed out'); });
+    h.reload();
+    await assert.rejects(h.backup.startColdBackup(agentId, { kind: 'manual' }), /Docker did not confirm whether a rollback/);
+    assert.equal(h.running, true);
+    assert.equal(h.helper, undefined);
+    assert.equal(h.backup.isColdBackupClaimed(agentId), false);
+  });
+
+  await test('BUG-52: a Docker timeout after the Backup is retried instead of leaving the agent stopped', async () => {
+    let failures = 0;
+    const { h, starts } = await legacyBackup({
+      writer: () => { if (failures > 0) { failures--; throw new Error('docker ps timed out'); } },
+      finish: h => { failures = 2; h.complete(); },
+    });
+    assert.equal(failures, 0);
+    assert.equal(starts, 1);
+    assert.equal(h.running, true);
+    assert.equal(h.records.size, 0);
+  });
+
+  await test('BUG-52: Cancel reports that a hold kept the agent stopped', async () => {
+    const { h, starts } = await legacyBackup({ finish: async (h, row) => {
+      row.updated_at = 101;
+      await assert.rejects(h.backup.cancelColdBackup(agentId), /The backup ended, but the agent was not restarted: .*half restored/);
+    } });
+    assert.equal(starts, 0);
+    assert.equal(h.helper, undefined);
+    assert.equal(h.records.size, 0);
+  });
+
+  await test('BUG-52: only a manual Backup of a running agent takes the mark', async () => {
+    for (const [state, opts] of [
+      [{ Running: false }, { kind: 'manual' }],
+      [{ Running: true, Restarting: true }, { kind: 'manual' }],
+      [{ Running: true }, { kind: 'preupdate', leaveStopped: true }],
+    ]) {
+      const h = fixture({ running: state.Running });
+      h.rollback = rollback(legacyRow, () => undefined);
+      h.reload();
+      const inspect = h.inspectAgent;
+      h.inspectAgent = () => ({ ...inspect(), State: { ...state, Running: h.running } });
+      await h.backup.startColdBackup(agentId, opts);
+      assert.equal(h.helper.Config.Labels['rev4a.backup.rollback-mark'], undefined, JSON.stringify(state));
+    }
   });
 
   await test('BUG-52: only a successful Restore resolves the latest held row, independently of clocks', async () => {

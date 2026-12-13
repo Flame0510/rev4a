@@ -591,7 +591,7 @@ function coldBackupFixture({ stopReplyAt = 300_000, killReplyAt = 45_200, startR
       },
     },
     '@/lib/agent-power': h.power, '@/lib/agent-busy': h.busy,
-    '@/lib/agent-update': { rollbackHoldReason: async () => null },
+    '@/lib/agent-update': { rollbackHoldReason: async () => null, runningRollbackMark: async () => null },
     '@/lib/rev4a-paths': { BACKUPS_DIR: '/backups', ensureBackupsDir() {} },
     '@/lib/backups': { dirHasBackup: () => false, removeDirFile: () => 'removed' },
     '@/lib/backups-volume': { helperOwnerEnv: () => [], isDockerNotFound: error => /^Docker error 404/.test(error.message) },

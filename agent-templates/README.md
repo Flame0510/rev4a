@@ -42,7 +42,7 @@ images and to `.rev4a-doctor-version` for subsequent boots. Doctor and marker-wr
 failures are logged and retried on the next boot. The Gateway still starts.
 The entrypoint patches a missing plugin path first, then batches any other missing
 defaults. It includes the heartbeat default only if the image marker is present.
-From the next image build, the entrypoint and `rev4a-gateway-auth` share a reader
+From image build 7209169 (OpenClaw 2026.12.3), the entrypoint and `rev4a-gateway-auth` share a reader
 that tries strict JSON first, then uses the JSON5 parser bundled with OpenClaw to
 read the values saved in `openclaw.json`. If the batch fails, the entrypoint reads
 the file again and retries only the defaults still missing, in order. It logs which
@@ -66,7 +66,7 @@ anyone keeping a list:
   recorded. A recording failure is one `[rev4a-apt]` line on stderr and never changes
   the exit code. The image's own apt files are listed in
   `/usr/local/share/rev4a/apt-baseline`, written at build time, and are not copied.
-  From the next image build, the recorder warns and skips non-regular keys, files
+  From image build 7209169 (OpenClaw 2026.12.3), the recorder warns and skips non-regular keys, files
   larger than 1 MiB, and files named or resolved under `/proc`, `/sys`, `/dev`, or
   `/run`. It replaces a backup destination symlink and skips files with symlinked
   parents inside the backup directory.
@@ -97,7 +97,7 @@ anyone keeping a list:
   or newer. The entire run is bounded to 15 minutes.
 - The restore writes back only paths under `/etc/apt/` and `/usr/share/keyrings/` plus
   key files a saved source names, including custom locations such as
-  `/usr/local/share/keyrings/`. From the next image build it removes a saved copy of
+  `/usr/local/share/keyrings/`. From image build 7209169 (OpenClaw 2026.12.3) it removes a saved copy of
   a path under `/proc`, `/sys`, `/dev` or `/run` (older images could save one; it is
   never an apt key) and logs it; it logs and skips saved files larger than 1 MiB, a
   destination that is a symlink, and a destination whose directory resolves into those
