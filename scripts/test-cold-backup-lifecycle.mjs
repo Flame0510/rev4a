@@ -1441,6 +1441,8 @@ await test('R4.1: a Recreate is admitted through the real busy guard (it must no
     agentBusyReason: busy.agentBusyReason,
     inspectAgentContainer: async () => h.inspectAgent(), resolveRecreateImage: async () => 'image',
     insertRecreate: () => { inserted++; return 1; }, runRecreate: async () => {},
+    // A running agent has no hold: rollbackHoldReason answers null for it.
+    require: name => name === '@/lib/agent-update' ? { rollbackHoldReason: async () => null } : {},
   }, ['startAgentRecreate']);
   assert.equal(await api.startAgentRecreate(agentId), 1);
   assert.equal(inserted, 1);

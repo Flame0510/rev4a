@@ -3,6 +3,7 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { Button, Select } from '@/app/components/ui';
 import type { ClaudeContextStatus } from '@/lib/claude-context-cap';
+import { CLAUDE_CONTEXT_UNAVAILABLE } from '@/lib/claude-context-messages';
 
 const URL = '/api/subscriptions/anthropic/context';
 const OPTIONS = [
@@ -13,20 +14,12 @@ const OPTIONS = [
   { value: '1000000', label: '1M (no limit)' },
 ];
 
-const unavailable: Record<NonNullable<ClaudeContextStatus['reason']>, string> = {
-  'not-claude': 'This agent is not connected to Claude.',
-  'unsupported-version': 'Needs OpenClaw 2026.10.10 or later.',
-  'unknown-version': 'Not available for this OpenClaw version yet.',
-  'replace-mode': 'The model list of this agent is managed by hand (models.mode replace).',
-  'include': 'The configuration of this agent uses $include; set the limit by hand.',
-  'invalid-shape': 'The agent’s Anthropic model configuration could not be read safely.',
-  'custom-fields': 'This agent has hand-written model settings Rev4a cannot rewrite safely; set the limit by hand.',
-  'catalogue-missing': 'The agent’s Anthropic model catalogue is unavailable.',
-};
+const unavailable = CLAUDE_CONTEXT_UNAVAILABLE;
 
 async function readResponse(response: Response): Promise<ClaudeContextStatus> {
-  const data = await response.json();
-  if (!response.ok) throw new Error(data?.error || 'Could not load the Claude context limit.');
+  // A proxy in front of Rev4a can answer a long Save with an HTML error page: never show a parser error.
+  const data = await response.json().catch(() => null);
+  if (!response.ok || !data) throw new Error(data?.error || `Could not reach the Claude context limit (HTTP ${response.status}).`);
   return data;
 }
 
@@ -111,11 +104,12 @@ export default function ClaudeContextCap({ agentId, disabled, saving, onSavingCh
       setStatus(result);
       setSelection(null);
       setMessage({ text: 'Context limit saved.', error: false });
+      // Only a successful Save already shows the stored value; after a failure the next read must run.
+      justSavedRef.current = true;
     } catch (error) {
       setMessage({ text: (error as Error).message || 'Could not save the Claude context limit.', error: true });
     } finally {
       savingRef.current = false;
-      justSavedRef.current = true;
       onSavingChange(false);
     }
   };

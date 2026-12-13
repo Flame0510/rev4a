@@ -401,7 +401,8 @@ export async function startAgentRecreate(agentId: string): Promise<number> {
     // The job's own claim must be excluded here too, or every Recreate refuses itself.
     const busyAfterReads = await agentBusyReason(agentId, { lifecycleClaim: running });
     if (busyAfterReads) throw new RecreateRefusedError(busyAfterReads);
-    if (!container.State?.Running) {
+    {
+      // rollbackHoldReason decides what counts as running (a crash-looping container does not).
       const { rollbackHoldReason } = await import('@/lib/agent-update');
       const reason = await rollbackHoldReason(agentId, container);
       if (reason) throw new RecreateRefusedError(reason, 'rollback_hold');

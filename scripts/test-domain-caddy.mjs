@@ -890,6 +890,7 @@ test('allocator exempts a routed host port only for its existing TCP container p
     '@/lib/agent-images': {},
     '@/lib/agent-recreate': { inspectAgentContainer: async () => inspectAgent(fleet[0]) },
     '@/lib/agent-busy': { agentBusyReason: async () => null },
+    '@/lib/agent-update': { editRecoveryBlockReason: async () => null },
     '@/lib/agent-readiness': {},
     '@/lib/agent-setup': {},
     '@/app/api/gateway/sync': {},

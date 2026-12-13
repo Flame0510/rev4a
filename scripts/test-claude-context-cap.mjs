@@ -417,6 +417,7 @@ function contextRoute(capModule) {
   const route = load('app/api/subscriptions/anthropic/context/route.ts', {
     'next/server': { NextResponse: Response },
     '@/lib/rev4a-auth': { requireAuthJWT: async () => null },
+    '@/lib/claude-context-messages': load('lib/claude-context-messages.ts', {}),
     '@/lib/agent-busy': {
       async agentBusyReason(id, { lifecycleClaim }) {
         assert.deepEqual([...lifecycleClaim], [id]);
@@ -536,6 +537,7 @@ function panelHarness() {
   const { default: Panel } = load('app/agents/ClaudeContextCap.tsx', {
     'react/jsx-runtime': require('react/jsx-runtime'),
     '@/app/components/ui': { Select: 'Select', Button: 'Button' },
+    '@/lib/claude-context-messages': load('lib/claude-context-messages.ts', {}),
     react: {
       useState(initial) {
         const index = stateIndex++;
@@ -548,7 +550,7 @@ function panelHarness() {
     },
     fetch(url, options) {
       const { promise, resolve } = Promise.withResolvers();
-      requests.push({ url, options, reply: (status) => resolve(Response.json(status)) });
+      requests.push({ url, options, reply: (status) => resolve(Response.json(status)), replyRaw: (response) => resolve(response) });
       return promise;
     },
   });
@@ -622,6 +624,25 @@ await test('assistant Agents Model guidance mentions Context limit for a connect
   const source = readFileSync(new URL('../app/api/assistant/route.ts', import.meta.url), 'utf8');
   const agents = source.match(/  '\/agents': \{([\s\S]*?)\n  \},/)[1];
   assert.match(agents, /Open Model.*connected Claude plan.*Context limit on the Claude line/);
+});
+
+await test('a failed Save shows a readable error for an HTML body and lets the next read run', async () => {
+  const panel = panelHarness();
+  const previous = mod.claudeContextStatus(capped);
+  const select = () => findElement(panel.render(), (node) => node.type === 'Select').props;
+  const button = () => findElement(panel.render(), (node) => node.type === 'Button').props;
+  panel.render();
+  panel.startRead();
+  panel.requests[0].reply(previous);
+  await settleFetch();
+  select().onChange({ target: { value: '400000' } });
+  const saving = button().onClick();
+  panel.requests[1].replyRaw(new Response('<html>Gateway Timeout</html>', { status: 504 }));
+  await saving;
+  assert.ok(findElement(panel.render(), (node) => node.props?.children === 'Could not reach the Claude context limit (HTTP 504).'));
+  panel.startRead();
+  assert.equal(panel.requests.length, 3, 'the read after a failed Save must run');
+  assert.equal(panel.requests[2].options.method, undefined);
 });
 
 await test('a control remounted during a Save reads only after the Save ends', async () => {
