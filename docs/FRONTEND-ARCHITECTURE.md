@@ -565,6 +565,9 @@ for runtime settings, and **Open Gateway** to reach Sync All Agents for the
 provider patch. The toast also says the agent was created with warnings.
 
 BACKUP loads an active restore before a cold backup, because a restore owns its cold recovery copy.
+The archive list shows the count and total from `sizeBytes`, explains retention, and labels each row
+using `kind` and the source `version` where available. Rows wrap the filename and kind above the
+actions on narrow panels. Responses from an older server without `kind` use the filename for the label.
 Polling aborts an earlier request before the next tick and stale responses cannot replace new state.
 It shows preflight/recovery/startup phases, retains failure/recovery guidance after reload, and labels
 legacy completed rows without readiness evidence. It does not convert an old status into a proven

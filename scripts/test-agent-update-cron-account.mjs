@@ -93,7 +93,8 @@ await test('actual Update records account-adoption failure as a successful updat
     isColdBackupRunning:async()=>false,
     COLD_BACKUP_WAIT_TIMEOUT_MS:1,MIGRATION_READY_TIMEOUT_MS:1,DEFAULT_FINISH_TIMINGS:{},waitForGatewayReady:async()=>true,inspectAgentContainer:async()=>({State:{Running:true}}),localImageRef:v=>v,recreateAgentContainer:async()=>{},
     finishAfterRecreate:async ports=>{await ports.verify();verified=true;},verifyNow:async()=>({verification:{ok:true}}),verifyJsonForStore:()=>null,
-    adoptCronInferenceAccount:async(...args)=>{assert.equal(args[3],1);assert.equal(verified,true);attempts++;throw Error('controlled failure');},pruneAgentImages:async()=>[],shortError:e=>e.message};
+    adoptCronInferenceAccount:async(...args)=>{assert.equal(args[3],1);assert.equal(verified,true);attempts++;throw Error('controlled failure');},pruneAgentImages:async()=>[],shortError:e=>e.message,
+    pruneBackups: async () => [], KEEP_LIFECYCLE_BACKUPS: 2, forgetBackupAvailability: () => {} };
   vm.createContext(context);vm.runInContext(compiled,context);await context.runUpdate(1,'agent_fixture','container','2026.9.9','2026.10.10');
   assert.equal(attempts,1);assert.equal(writes.at(-1).status,'done');assert.equal(JSON.parse(writes.at(-1).cron_account_json).failed,1);
 });
@@ -161,6 +162,7 @@ async function startupFixture({ startingProbes = 0, cronReplies = ['[]'], stopAt
     finishAfterRecreate: async ports => { await ports.onVerifying(); await ports.verify(); },
     verifyNow: async () => ({ verification: { ok: true } }), verifyJsonForStore: () => null,
     adoptCronInferenceAccount: async () => null, pruneAgentImages: async () => [], shortError: e => e.message,
+    pruneBackups: async () => [], KEEP_LIFECYCLE_BACKUPS: 2, forgetBackupAvailability: () => {},
   };
   vm.createContext(context);
   vm.runInContext(updateCode, context);

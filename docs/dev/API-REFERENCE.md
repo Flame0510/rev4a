@@ -1626,11 +1626,15 @@ exists but cannot be listed, never as an empty list.
 
 **Response:**
 ```json
-{ "backups": [ { "name": "agent-prometheus-2026-07-12_043512345.tar.gz", "size": "227.4 MB", "sizeBytes": 238442455, "date": "12/07/2026 04:35", "epoch": 1752292512 } ] }
+{ "backups": [ { "name": "agent-prometheus-preupdate-2026.12.3-2026-12-13_043512345.tar.gz", "size": "227.4 MB", "sizeBytes": 238442455, "date": "13/12/2026 04:35", "epoch": 1797136512, "kind": "before-update", "version": "2026.12.3" } ] }
 ```
 
-Archives are created by the cold backup (`POST /api/agents/[id]/cold-backup`) and
-excluded the npm package cache (`~/.npm/_cacache/`). Sorted most-recent-first.
+Archives use the cold backup flow and exclude the npm package cache (`~/.npm/_cacache/`).
+They are sorted by modification time, newest first. `kind` is `manual`, `before-update`,
+`before-recreate`, `before-restore` or `other` (including legacy dated archives).
+Only `before-update` includes `version`, the source OpenClaw version or `null` if unknown.
+A cold archive referenced by `agent_restores.recovery_file` is `before-restore`. If restore
+history cannot be read, cold archives are listed as `manual`.
 
 
 ---
@@ -1832,8 +1836,9 @@ Flow (each step recorded in `agent_recreates`):
 3. The gateway is waited for (`/startupz`, up to 5 minutes), then `applyRuntimeConfig()`
    (`lib/agent-setup.ts`) guarantees the hooks, shared skills, provider proxy and
    Control UI origin policy.
-4. On success, older `prerecreate` archives are pruned to the newest two per agent
-   (manual `cold` and `preupdate` archives are never touched).
+4. After success, or after failure handling finishes with a verified backup and confirmed backup
+   cleanup, Rev4a prunes older `prerecreate` archives to the newest two per agent. A failed job's
+   own archive is protected. Pruning skips if the backup failed or its cleanup is unconfirmed.
 
 On failure, Rev4a tries to restart the original container only if it still exists,
 was running when the job was admitted and was stopped by the backup. If the rebuild
@@ -1977,7 +1982,11 @@ the background.
    minutes for `/startupz` to report `started` with the target version, then re-applies
    its config and provider block.
 5. **`verifying`**: every session has at least as many events as before and every cron
-   job is still there → `done`, then unused agent images are removed (`pruneAgentImages`).
+   job is still there → `done`. Rev4a then removes unused agent images (`pruneAgentImages`)
+   and older `preupdate` archives, keeping the newest two per agent across source versions.
+   The latest update's rollback archive is protected even if its modification time is older.
+   The rollback archive availability cache is cleared after pruning. Failed or interrupted updates
+   and rollback never prune archives. Cleanup is best-effort and leaves the job result intact.
 
 A failure between the cold backup stopping the old container and the recreate restarting it
 starts the old container again once backup cleanup is confirmed. A failure after the recreate

@@ -13,15 +13,32 @@ import os from 'node:os';
 import path from 'node:path';
 import { register } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import http from 'node:http';
 import { execFileSync, spawnSync } from 'node:child_process';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const testData = fs.mkdtempSync(path.join(os.tmpdir(), 'rev4a-backups-data-'));
+process.env.REV4A_DATA_DIR = testData;
+process.env.REV4A_DB = path.join(testData, 'events.db');
+process.on('exit', () => fs.rmSync(testData, { recursive: true, force: true }));
+
+// Exercise backup behavior at the Docker API boundary without opening a socket.
+let dockerMode = 404;
+globalThis.rev4aTestBackupDockerFetch = async (method, url) => {
+  assert.equal(method, 'GET');
+  assert.equal(url, '/volumes/rev4a-backups');
+  if (dockerMode === 200) return { Name: 'rev4a-backups' };
+  throw new Error(`Docker error ${dockerMode}: {"message":"x"}`);
+};
 const hooks = `
 import { existsSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 const ROOT = ${JSON.stringify(root)};
 export async function resolve(specifier, context, next) {
+  if (specifier === '@/lib/docker-socket') return {
+    url: 'data:text/javascript,' + encodeURIComponent(
+      'export const dockerFetch = globalThis.rev4aTestBackupDockerFetch; export const resolveDockerSocket = () => null;'),
+    shortCircuit: true,
+  };
   if (specifier.startsWith('@/')) {
     const base = ROOT + '/' + specifier.slice(2);
     for (const e of ['.ts', '.js']) if (existsSync(base + e)) return next(pathToFileURL(base + e).href, context);
@@ -480,16 +497,6 @@ await test('an invalid REV4A_LEGACY_BACKUP_VOLUME disables the volume side (chil
   assert.match(r.stderr, /not a valid Docker volume name/);
 });
 
-const sockDir = tmp();
-const sockPath = path.join(sockDir, 'docker.sock');
-let dockerMode = 404;
-const dockerSrv = http.createServer((req, res) => {
-  res.statusCode = dockerMode;
-  res.setHeader('content-type', 'application/json');
-  res.end(dockerMode === 200 ? JSON.stringify({ Name: 'rev4a-backups' }) : JSON.stringify({ message: 'x' }));
-});
-await new Promise((r) => dockerSrv.listen(sockPath, r));
-process.env.DOCKER_HOST = `unix://${sockPath}`;
 const vol = await import('../lib/backups-volume.ts');
 
 await test('legacyVolumeExists: 404 is false, 200 is true, a real failure is null', async () => {
@@ -543,12 +550,34 @@ await test('delete during a running migration is refused with BackupsMigratingEr
 await test('prune during a running migration skips and returns []; after it ends it prunes again', async () => {
   dockerMode = 404;
   const dir = tmp();
-  for (const n of ['1', '2', '3']) put(dir, `agent-a1-cold-2026-10-24_00000000${n}.tar.gz`, 7);
+  for (const n of ['1', '2', '3']) put(dir, `agent-a1-preupdate-2026.12.3-2026-10-24_00000000${n}.tar.gz`, 7);
   mig.recordMigrationState(stateOf({ status: 'running' }));
-  assert.deepEqual(await vol.pruneBackups('a1', 'cold', 1, dir), []);
+  assert.deepEqual(await vol.pruneBackups('a1', 'preupdate', 2, dir), []);
   assert.equal(fs.readdirSync(dir).length, 3);
   mig.recordMigrationState(stateOf({ status: 'done', volumeRemoved: true }));
-  assert.equal((await vol.pruneBackups('a1', 'cold', 1, dir)).length, 2);
+  assert.deepEqual(await vol.pruneBackups('a1', 'preupdate', 2, dir), ['agent-a1-preupdate-2026.12.3-2026-10-24_000000001.tar.gz']);
+});
+await test('pre-update pruning keeps the newest two across labels and the latest SQLite row’s oldest archive', async () => {
+  const { insertUpdate, updateRow } = await import('../lib/agent-update-state.ts');
+  const dir = tmp();
+  const rollback = 'agent-foo-preupdate-2026.9.9-2026-10-24_000000001.tar.gz';
+  const stale = 'agent-foo-preupdate-2026.9.9-2026-10-24_000000002.tar.gz';
+  const newest = ['agent-foo-preupdate-2026.12.3-2026-10-24_000000003.tar.gz', 'agent-foo-preupdate-2026.12.4-2026-10-24_000000004.tar.gz'];
+  const other = [
+    'agent-foo-bar-preupdate-2026.9.9-2026-10-24_000000001.tar.gz',
+    'agent-foo-cold-2026-10-24_000000001.tar.gz',
+    'agent-foo-prerecreate-2026-10-24_000000001.tar.gz',
+    'agent-foo-2026-10-24_0000.tar.gz',
+  ];
+  put(dir, rollback, 7, 1);
+  for (const name of [stale, ...newest]) put(dir, name, 7, 2); // Same mtime second: use the timestamp, regardless of label.
+  for (const name of other) put(dir, name, 7, 1);
+  const earlier = insertUpdate('foo', '2026.9.9', '2026.12.3', 'fixture');
+  updateRow(earlier, { status: 'done', backup_file: stale });
+  const latest = insertUpdate('foo', '2026.9.9', '2026.12.4', 'fixture');
+  updateRow(latest, { status: 'rollback_failed', backup_file: rollback });
+  assert.deepEqual(await vol.pruneBackups('foo', 'preupdate', 2, dir), [stale]);
+  assert.deepEqual(fs.readdirSync(dir).sort(), [rollback, ...newest, ...other].sort());
 });
 await test('done with the volume removed: plain-file operations work with Docker down', async () => {
   dockerMode = 500;
@@ -582,7 +611,6 @@ await test('the migration headroom is 1 GiB and the stop message names the free 
   assert.match(s.reason, /not enough free space/);
 });
 mig.recordMigrationState(stateOf({}));
-dockerSrv.close();
 
 // ── Migration: busy re-check, temps, space with a leftover, stop reasons ─────
 

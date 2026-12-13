@@ -24,6 +24,7 @@ import { useAgentsLive } from './useAgentsLive';
 import { formatAgentsLiveTitle, formatRunningSessions, formatSpendToday, isSpendFromToday, LIVE_SNAPSHOT_FRESH_MS, spendTodayFor } from '@/lib/agent-live';
 import { validatePortInput, type PortBindings } from '@/lib/agent-ports';
 import { agentPortsLabel, requestAgentLifecycle } from '@/lib/agent-start';
+import { backupArchiveDetails, formatBackupSize, type BackupArchiveDetails } from '@/lib/backups-names';
 import { needsModelSetup } from '@/lib/agent-model-setup';
 import {
   emptyListMessage, matchesSearch, needsAttention, parseAgentFilter, parseAgentSort, sortAgents,
@@ -1979,8 +1980,28 @@ interface RestoreJob {
   recoveryFile?: string | null;
 }
 
+interface BackupFile {
+  name: string;
+  size: string;
+  sizeBytes: number;
+  date: string;
+  kind?: BackupArchiveDetails['kind'];
+  version?: string | null;
+}
+
+function backupKindLabel(file: BackupFile): string {
+  const { kind, version } = file.kind ? file : backupArchiveDetails(file.name);
+  switch (kind) {
+    case 'manual': return 'Manual';
+    case 'before-update': return version ? `Before update from ${version}` : 'Before update';
+    case 'before-recreate': return 'Before recreate';
+    case 'before-restore': return 'Before restore';
+    default: return 'Other';
+  }
+}
+
 function BackupSection({ active, agentName, agentId, agentBusy, onStarted, onChanged }: { active: boolean; agentName: string; agentId: string; agentBusy?: boolean; onStarted?: (kind: 'backup' | 'restore') => void; onChanged?: () => void }) {
-  const [backups, setBackups] = useState<{ name: string; size: string; date: string }[]>([]);
+  const [backups, setBackups] = useState<BackupFile[]>([]);
   const [loading, setLoading] = useState(false);
   const [backup, setBackup] = useState<ColdBackupJob | null>(null);
   const [restore, setRestore] = useState<RestoreJob | null>(null);
@@ -2046,7 +2067,7 @@ function BackupSection({ active, agentName, agentId, agentBusy, onStarted, onCha
     try {
       const res = await fetch(`/api/agents/${agentName}/backup`, { signal: controller.signal });
       if (res.ok && !controller.signal.aborted && abortRef.current === controller) {
-        const data: { backups: { name: string; size: string; date: string }[] } = await res.json();
+        const data: { backups: BackupFile[] } = await res.json();
         if (!isCurrent(generation) || controller.signal.aborted || abortRef.current !== controller) return;
         setBackups(data.backups ?? []);
       }
@@ -2192,7 +2213,7 @@ function BackupSection({ active, agentName, agentId, agentBusy, onStarted, onCha
     if (!active) return;
     void loadBackups();
     return () => abortRef.current?.abort();
-  }, [active, loadBackups]);
+  }, [active, agentBusy, loadBackups]);
 
   const handleBackup = async () => {
     const claim = beginAction({ kind: 'starting' });
@@ -2335,6 +2356,7 @@ function BackupSection({ active, agentName, agentId, agentBusy, onStarted, onCha
   const running = backup?.status === 'running';
   const restoring = restore?.status === 'restoring';
   const actionsLocked = running || restoring || restore?.status === 'unresolved' || busy !== null || !!agentBusy;
+  const backupBytes = backups.reduce((total, file) => total + file.sizeBytes, 0);
 
   return (
     <div style={{ border: '1px solid var(--border)', borderRadius: 0, background: 'var(--bg)', overflow: 'hidden' }}>
@@ -2429,6 +2451,15 @@ function BackupSection({ active, agentName, agentId, agentBusy, onStarted, onCha
           <div style={{ fontSize: 11, color: '#888' }}>No backups yet.</div>
         )}
         {backups.length > 0 && (
+          <div style={{ fontSize: 11, color: 'var(--text)' }}>
+            {backups.length} {backups.length === 1 ? 'archive' : 'archives'} · {formatBackupSize(backupBytes)}
+          </div>
+        )}
+        <div style={{ fontSize: 11, color: 'var(--text-dim)' }}>
+          Rev4a keeps the newest two archives made before an update and the newest two made before a recreate.
+          Older ones are removed after a successful update or after a recreate. Manual backups stay until you delete them.
+        </div>
+        {backups.length > 0 && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
             <div style={{ fontSize: 11, color: 'var(--text-dim)' }}>
               Restore puts an archive&apos;s data back on this agent&apos;s current OpenClaw version.
@@ -2441,7 +2472,10 @@ function BackupSection({ active, agentName, agentId, agentBusy, onStarted, onCha
               // it, they move to a second line rather than squeezing the name to one
               // character per line.
               <div key={b.name} style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8, fontSize: 11, fontFamily: 'var(--font-mono)', padding: '4px 0' }}>
-                <span style={{ flex: '1 1 220px', minWidth: 0, color: 'var(--text)', wordBreak: 'break-all' }}>{b.name}</span>
+                <div style={{ flex: '1 1 220px', minWidth: 0, overflowWrap: 'anywhere' }}>
+                  <div style={{ color: 'var(--text)' }}>{b.name}</div>
+                  <div style={{ color: 'var(--text-dim)' }}>{backupKindLabel(b)}</div>
+                </div>
                 <span style={{ color: '#888', whiteSpace: 'nowrap', flexShrink: 0 }}>{b.size}</span>
                 <span style={{ color: '#666', whiteSpace: 'nowrap', flexShrink: 0 }}>{b.date}</span>
                 <span style={{ display: 'flex', gap: 8, flexShrink: 0, marginLeft: 'auto' }}>
