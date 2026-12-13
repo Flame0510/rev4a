@@ -161,7 +161,8 @@ shows **No model** and **Connect subscription**, and Channel Manager blocks addi
 **Agent created with warnings** means the agent was kept after a setup failure.
 For a config warning, use **Check the model** (it opens model setup, or the Model section when a model is set; OpenClaw may then show its own update notice, which can be ignored). For a runtime warning, use
 **Open the agent** and choose **Recreate**. For a provider warning, use
-**Open Gateway** and choose **Sync All Agents**.
+**Open Gateway** and choose **Sync All Agents**. For a token warning, use **Open Agents**, then
+**Gateway token** and **Save & Sync**.
 
 ### Lineage (`/lineage`)
 Interactive graph showing session family trees from each agent's container. Filter by period (5m, 10m, 15m, 1h, 6h, 1d by default, 7d, 30d or all), agent, **Active only** or **Show cron**. The browser remembers the period. Select an agent from Running, Stopped or Removed, or activate its graph node to filter to it. Click a session node to inspect it. The live feed follows the filters. Cost totals cover all agents and display that label when an agent is selected. ChatGPT subscription sessions show `subscription` in place of a price.

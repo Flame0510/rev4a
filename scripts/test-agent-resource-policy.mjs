@@ -248,6 +248,7 @@ function createRoute(admit) {
   const next = { NextResponse: { json: (body, options = {}) => ({ status: options.status ?? 200, body }) } };
   const mocks = {
     'next/server': next,
+    '@/lib/agent-busy': {}, '@/lib/agent-token': {},
     '@/lib/docker-exec': { dockerExec: async () => { throw new Error('Unexpected Docker mutation'); } },
     crypto: { randomBytes: () => Buffer.from('00000001', 'hex') }, fs, path,
     '../../gateway/sync': {}, '../../gateway/provider/keys': { loadProviderKeys: () => ({ keys: {}, state: 'missing' }) },

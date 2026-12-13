@@ -1341,6 +1341,10 @@ Create a new agent container from a template. `docker run` is spawned without a 
 
 **Gateway readiness.** Create waits up to 300 s for `/startupz` on native and emulated images. During the wait it reads the container state with the Docker CLI (`docker inspect`, the same client and engine as `docker run`, never the API socket, which can point at another engine) and fails at once when the container has exited, is restarting, or the CLI says it does not exist. A Gateway that answers ready on a running container is kept even after an earlier restart; the server logs the restart count. A failed state read without a confirmed exit or removal lets the wait continue. The route declares `maxDuration` 600 s (enforced only by platforms that apply it; a self-hosted `rev4a serve` does not cut requests).
 
+**Reservation.** From just before `docker run` until the response, rollback included, the agent counts as busy: Start, Stop, Restart, Delete, Recreate, Edit, Update, Restore, backups and limit changes on it answer `409` ("This agent is still being created…"). Workspace, channel and provider writes are not refused: they share the config lock or replace single files. A create that hangs cannot be cancelled with Delete; it ends by itself at the readiness deadline and cleans up. The reservation is in memory, so a Rev4a restart ends it.
+
+**Ports.** `portRange` is checked at the start (`400`). The Create page sends it only when the user typed one; a suggestion left untouched means automatic. The ports are settled just before `docker run`, one create at a time, with a fresh read of the ports in use: two creates sent together get different automatic blocks, and the second of two with the same typed range gets `400`. If Docker cannot say which ports are in use, nothing is created (`500`).
+
 **Rollback.** After `docker run` is attempted, a failed run or readiness check triggers cleanup of the container and the data volume `agent-<container>-data`. Cleanup keeps a volume if it existed before the request or Docker could not confirm its prior state. The response describes what was removed, for example "The agent and its data were removed." The server logs the removal (`[agent:create] rollback: …`). Container removal uses immediate force removal with a 30 s deadline; when Docker answers "No such container" (the container already went away) it counts as removed, so the volume this request created is still removed. Before cleanup on a readiness failure, Create tries for up to 10 s to read the last 50 container log lines and saves them to `<REV4A_DATA>/create-failures/<container>-<time>.log` (directory 0700, file 0600; the 5 newest files are kept). Gateway output can quote configuration and credentials, so it never goes to the server log, which gets one line with the file path; the file sits next to `data/provider-keys.json` and adds no reader. Known Gateway tokens and provider keys (raw and JSON-escaped) and common credential shapes are also masked, and each line is capped at 500 characters before any pattern runs.
 
 **Readiness errors (500).** The examples below show the response when cleanup removes both the container and its volume. Emulated images include the hint "(the image runs under emulation on this host, so it is slower)".
@@ -1379,7 +1383,7 @@ Create a new agent container from a template. `docker run` is spawned without a 
 
 A successful response always includes `warnings`, an array of entries with a
 `step` and a fixed, credential-free `message`. An empty array means none of the
-three steps below reported a failure. If one fails after readiness, the response keeps
+four steps below reported a failure. If one fails after readiness, the response keeps
 `success: true` and the container and volume stay in place.
 
 | `step` | Failed operation | Recovery action |
@@ -1387,6 +1391,7 @@ three steps below reported a failure. If one fails after readiness, the response
 | `config` | Create-specific configuration write | Set the model again from the agent's Model section |
 | `runtime` | At least one Rev4a runtime patch | Recreate the agent |
 | `provider` | Write of the Rev4a provider block | Run **Sync All Agents** on the Gateway page |
+| `token` | Write of a gateway token saved while the create was running | Save the token again (**Gateway token**, **Save & Sync**) |
 
 **Post-creation pipeline:**
 1. OpenClaw gateway starts with `--allow-unconfigured` and uses the default config seeded by the image.
@@ -2649,7 +2654,7 @@ The token is stored in `data/agents-token.json`.
 Update the shared agents gateway token and push it to every agent container: running ones are
 restarted with it, stopped ones get it on their volume and use it at their next start (since 1.30.1;
 before, stopped agents kept the old token, even across Recreate, because the token file on the volume
-wins over the container environment). Agents with a long operation in flight (update, recreate,
+wins over the container environment). Agents with a long operation in flight (create, update, recreate,
 restore, edit, backup) and paused agents are skipped and listed, and a container that could not be updated is reported instead of
 being swallowed.
 
@@ -2667,7 +2672,7 @@ being swallowed.
 
 **Side effects:**
 - Writes the new token to `data/agents-token.json` (mode 0600, also on a file written by an older release)
-- Saves and agent creates are serialized by one process-wide lock (`lib/agent-token-lock.ts`): two saves end with the file and every container on the last token, and a save during a create waits for the new container to exist
+- Saves and agent creates are serialized by one process-wide lock (`lib/agent-token-lock.ts`): two saves end with the file and every container on the last token, and a save during a create waits for the new container to exist. That agent is then listed in `skipped`, because it is still being created; the create gives it the new token and restarts it before it ends
 - If Docker cannot be reached the file is still written and the answer is `502 { success: false, error: "Docker is not reachable: …" }`; when some containers failed, `success` is `false` and `error` summarizes them (the page shows it)
 - Writes the token file (`/root/.agent-token`, mode 0600, replaced atomically) into every running container with `AGENT_ID` label. The token is sent on stdin to a constant script, so the write never puts it in host or container argv (the gateway process itself receives it in `OPENCLAW_GATEWAY_TOKEN` from the image entrypoint, `agent-templates/base-image/entrypoint.sh`, not as `--token`; images built before SEC-13 and agents whose `openclaw.json` sets `gateway.auth` still use `--token`); every `error` returned (per container and the outer one) has the token replaced with `***`
 - Checks the running agent's temporary token file against the expected UTF-8 byte count, including the final newline. A mismatch leaves the previous token file in place and reports the agent as failed.
