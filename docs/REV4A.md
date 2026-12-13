@@ -18,6 +18,7 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 - **BUG-55** — Editing a stopped agent (name, ports, or removing a memory or CPU limit) no longer starts it. The change is applied and the agent stays stopped until you start it, also when Rev4a restarts in the middle of the edit. If one of its ports cannot be opened, the error now shows when you start it.
 - **BUG-58** — **Roll back** now runs its checks (Docker's CPU count, network, ports, backup file) before it stops the agent and restores the backup. When one fails, for example because Docker is slow to answer, the agent keeps running as it was and you can try again. Before, the agent could be left stopped with the old version's data.
 - **BUG-56** — The CPU limit is now checked against the cores Docker can use, not the computer's. On Docker Desktop with a smaller virtual machine, a limit the panel accepted could fail with a raw Docker error. If Docker does not answer, setting a limit asks you to try again; agents without a limit are not affected. A saved default above Docker's cores stays saved, and the create page asks for a lower one.
+- **PERF-3f** — Creating an agent no longer makes the rest of the dashboard wait on its Docker commands, also when the create fails and Rev4a cleans up after it.
 
 ## 1.46.0 — Safer rollbacks and host backups, a context limit for long Claude chats, a sturdier agent image
 
@@ -1327,8 +1328,8 @@ of `agent-templates/`. Templates can also include `SOUL.md`, `IDENTITY.md`,
 agent deletes it when setup is complete.
 
 At container creation these files are **copied** into `/root/.openclaw/workspace/`
-via `docker cp` (not bind-mounted), so agent edits never spill back to the Rev4a
-repo. The copy is skipped when the workspace is already populated (see
+through `docker exec` (not bind-mounted), so agent edits never spill back to the Rev4a
+repo. Each file is installed whole, and only when the workspace has no file with that name (see
 [Agent persistence](#agent-persistence--lifecycle)).
 
 ---

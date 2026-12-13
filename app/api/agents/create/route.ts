@@ -1,5 +1,4 @@
 import { NextResponse, type NextRequest } from 'next/server';
-import { execSync, execFileSync } from 'child_process';
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -7,7 +6,8 @@ import { patchRev4aProvider } from '../../gateway/sync';
 import { loadProviderKeys } from '../../gateway/provider/keys';
 import { resolveCreateModel } from '@/lib/agent-model-setup';
 import { withAgentConfigLock } from '@/lib/agent-config-lock';
-import { writeContainerFileAtomic } from '@/lib/container-file-write';
+import { writeContainerFileAtomicAsync } from '@/lib/container-file-write';
+import { dockerExec, dockerExecWithInput } from '@/lib/docker-exec';
 import { extractProviderAndModel } from '@/app/api/provider/upstream';
 import { DB_FILE, AGENTS_TOKEN_FILE, PROVIDER_KEYS_FILE, templatesDir } from '@/lib/rev4a-paths';
 import { getMountFlags, applyRuntimeConfig, withControlUiPolicy } from '@/lib/agent-setup';
@@ -31,6 +31,18 @@ import { CREATE_WARNING_MESSAGES, type CreateWarning } from '@/lib/agent-create-
 
 // Port block discovery and validation are shared with the edit (rename/ports) flow, so
 // both offer the same ranges and the same error messages (lib/agent-ports.ts).
+
+/**
+ * Writes stdin to "$1" only when nothing is there yet. `ln` fails on an existing name, so a file saved
+ * from the Workspace page while Create runs is never replaced; "$2" is the byte count, so a stream cut
+ * short is never installed.
+ */
+const SEED_FILE_SCRIPT = `[ -e "$1" ] && exit 0
+t="$1.rev4a-seed-$$"
+trap 'rm -f "$t"' EXIT
+trap 'exit 1' HUP INT TERM
+cat > "$t" && [ "$(wc -c < "$t")" -eq "$2" ] || exit 1
+ln "$t" "$1" 2>/dev/null || [ -e "$1" ]`;
 
 export const dynamic = 'force-dynamic';
 // docker run (60 s) + startup (300 s) + seeding and runtime patches (up to ~170 s) or diagnostics (10 s) and rollback.
@@ -66,10 +78,6 @@ interface CreateBody {
   /** Optional memory limit in MB (256 to 1048576); absent, null or 0 means no limit. */
   memoryLimitMb?: number | string | null;
   cpuLimitCores?: number | string | null;
-}
-
-function shellQuote(value: string): string {
-  return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
 function readAgentsToken(): string {
@@ -175,10 +183,10 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
 
     // Check if name is already in use by a container, running or not: a stopped agent
     // keeps its name and its port block, so both would clash on start.
-    const existing = execSync(
-      `docker ps -a --filter "label=AGENT_ID=${containerName}" --format '{{.Names}}'`,
-      { encoding: 'utf-8', timeout: 5000 },
-    ).trim();
+    const existing = (await dockerLines(
+      ['ps', '-a', '--filter', `label=AGENT_ID=${containerName}`, '--format', '{{.Names}}'],
+      5000,
+    )).join('\n');
     if (existing) {
       return NextResponse.json(
         { success: false, error: `Agent '${displayName}' already exists (container: ${existing})` },
@@ -230,7 +238,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     releaseResources = await acquireAgentResourcePreflight({
       version: newestLocal, operation: 'create', targetAgentId: containerName, limitMb: memoryLimitMb,
     });
-    const network = getNetwork();
+    const network = await getNetwork();
 
     // Read agents token for new containers
     releaseTokenLock = await acquireTokenLock();
@@ -245,7 +253,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
 
     // `rev4a serve` creates this network at start-up, but skips it when Docker was
     // not ready yet; without it `docker run --network` fails. Idempotent.
-    ensureNetworkExists(network);
+    await ensureNetworkExists(network);
 
     // Every agent gets a host port range for direct access. The Control UI link
     // is built per click by /api/agents/[id]/open-control-ui, from the host the
@@ -291,7 +299,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       image,
     });
     const volumeName = agentVolumeName(containerName);
-    rollbackTarget = { container: containerName, volume: volumeName, volumeExisted: volumeExists(volumeName) };
+    rollbackTarget = { container: containerName, volume: volumeName, volumeExisted: await volumeExists(volumeName) };
     let runOutput = '';
     await runDocker(runArgs, {
       env: { OPENCLAW_GATEWAY_TOKEN: agentsToken },
@@ -349,7 +357,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
         outcome === 'timeout' ? measureCreateCpu(containerName, containerId) : null,
         emulation,
       ]);
-      const removed = rollbackCreate(rollbackTarget);
+      const removed = await rollbackCreate(rollbackTarget);
       rollbackTarget = null;
       return NextResponse.json(
         {
@@ -367,10 +375,9 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     const warnings: CreateWarning[] = [];
     try {
       // Create workspace dir
-      execSync(
-        `docker exec ${containerName} mkdir -p /root/.openclaw/workspace`,
-        { timeout: 10000, stdio: 'pipe' },
-      );
+      await dockerExec(containerName, ['mkdir', '-p', '/root/.openclaw/workspace'], {
+        timeoutMs: 10000, rejectOnHostTimeout: true,
+      });
 
       // Copy template files into the container workspace.
       // Skip files that already exist (user may have edited them on a prior
@@ -378,21 +385,13 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       for (const tf of templateFiles) {
         const src = path.join(templateDir, tf);
         if (!fs.existsSync(src) || !fs.statSync(src).isFile()) continue;
-        // Check if the file already exists in the container workspace
         try {
-          execSync(
-            `docker exec ${containerName} test -f /root/.openclaw/workspace/${tf}`,
-            { timeout: 5000, stdio: 'pipe' },
-          );
-          // File exists — skip to preserve user edits
-          continue;
-        } catch {
-          // File does not exist — copy it
-        }
-        try {
-          execSync(
-            `docker cp ${shellQuote(src)} ${containerName}:/root/.openclaw/workspace/`,
-            { timeout: 10000, stdio: 'pipe' },
+          const content = fs.readFileSync(src); // raw bytes: a template need not be UTF-8
+          await dockerExecWithInput(
+            containerName,
+            ['sh', '-c', SEED_FILE_SCRIPT, 'sh', `/root/.openclaw/workspace/${tf}`, String(content.length)],
+            content,
+            { timeoutMs: 10000 },
           );
         } catch (cpErr) {
           console.warn(`[create] Failed to copy ${tf} to ${containerName}:`, redactedMessage(cpErr, agentsToken));
@@ -403,10 +402,9 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       // (credentials, subscriptions) can land between the read and the write and be lost.
       await withAgentConfigLock(containerName, async () => {
         // Read the config OpenClaw generated on first boot
-        const raw = execSync(
-          `docker exec ${containerName} cat /root/.openclaw/openclaw.json`,
-          { timeout: 8000, encoding: 'utf-8', stdio: 'pipe' },
-        ).trim();
+        const raw = (await dockerExec(containerName, ['cat', '/root/.openclaw/openclaw.json'], {
+          timeoutMs: 8000, rejectOnHostTimeout: true,
+        })).trim();
         const config = JSON.parse(raw);
 
         // Merge all required sections in one pass (one write; the Gateway reloads the file by itself)
@@ -445,7 +443,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
         // Merge model + update + gateway settings (create-specific, not in applyRuntimeConfig)
 
         // Single write
-        writeContainerFileAtomic(containerName, '/root/.openclaw/openclaw.json', JSON.stringify(config, null, 2), { timeoutMs: 15000 });
+        await writeContainerFileAtomicAsync(containerName, '/root/.openclaw/openclaw.json', JSON.stringify(config, null, 2), { timeoutMs: 15000 });
       });
 
       // No restart: the Gateway watches openclaw.json and reloads it by itself
@@ -511,7 +509,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
   } catch (e: unknown) {
     let removed = '';
     if (rollbackTarget && !finished) {
-      removed = ' ' + rollbackCreate(rollbackTarget);
+      removed = ' ' + await rollbackCreate(rollbackTarget);
       rollbackTarget = null;
     }
     const error = redactSecret(redactSecret((e as Error).message || 'Unknown error', createToken), laterToken) + removed;
@@ -530,16 +528,20 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
  * request created it (it did not exist before the run), its data volume. Returns the sentence for the
  * error message. Best effort and logged; a volume that existed before is never touched.
  */
-function rollbackCreate(t: { container: string; volume: string; volumeExisted: boolean }): string {
+async function rollbackCreate(t: { container: string; volume: string; volumeExisted: boolean }): Promise<string> {
   let containerGone = false;
+  let missing = false;
   try {
-    execFileSync('docker', ['rm', '-f', t.container], { stdio: ['ignore', 'ignore', 'pipe'], timeout: 30000 });
+    // Every line is checked: the rejection of runDocker carries only the first and the last one.
+    await runDocker(['rm', '-f', t.container], {
+      timeoutMs: 30000,
+      onLine: (line) => { if (/no such container/i.test(line)) missing = true; },
+    });
     containerGone = true;
-  } catch (e) {
+  } catch {
     // The container is already gone (it exited and was removed, or never stayed): nothing left to remove,
     // so the volume this request created is still cleaned up below.
-    const stderr = String((e as { stderr?: unknown }).stderr ?? '');
-    if (/no such container/i.test(stderr)) containerGone = true;
+    containerGone = missing;
   }
   // Whatever happens next, the cached volume list (5 minutes) is out of date: the System page must see a kept volume at its next poll.
   invalidateVolumesCache();
@@ -551,7 +553,10 @@ function rollbackCreate(t: { container: string; volume: string; volumeExisted: b
     console.log(`[agent:create] rollback: removed container ${t.container}; volume ${t.volume} existed before this request and was kept`);
     return 'The container was removed.';
   }
-  if (removeVolume(t.volume)) {
+  const volumeRemoved = await removeVolume(t.volume);
+  // Again: a System page read during the removal may have cached the list with this volume still in it.
+  invalidateVolumesCache();
+  if (volumeRemoved) {
     console.log(`[agent:create] rollback: removed container ${t.container} and volume ${t.volume}`);
     return 'The agent and its data were removed.';
   }
@@ -598,23 +603,28 @@ function isValidModel(modelId: string): boolean {
   return isModelOffered(provider, model);
 }
 
-function ensureNetworkExists(name: string): void {
+/** Run `docker <args>` and return its non-empty stdout lines, trimmed. Rejects when docker fails. */
+async function dockerLines(args: string[], timeoutMs: number): Promise<string[]> {
+  const lines: string[] = [];
+  await runDocker(args, { timeoutMs, onStdout: (line) => lines.push(line.trim()) });
+  return lines;
+}
+
+async function ensureNetworkExists(name: string): Promise<void> {
   try {
-    execFileSync('docker', ['network', 'inspect', name], { stdio: 'ignore', timeout: 5000 });
+    await runDocker(['network', 'inspect', name], { timeoutMs: 5000 });
   } catch {
     try {
-      execFileSync('docker', ['network', 'create', name], { stdio: 'ignore', timeout: 10000 });
+      await runDocker(['network', 'create', name], { timeoutMs: 10000 });
     } catch { /* let docker run report it */ }
   }
 }
 
-function getNetwork(): string {
+/** The first Docker network whose name starts with `openclaw` (older installs), else the default one. */
+async function getNetwork(): Promise<string> {
   try {
-    const networks = execSync(
-      `docker network ls --format '{{.Name}}' | grep -E '^openclaw.*'`,
-      { encoding: 'utf-8', timeout: 3000 },
-    ).trim().split('\n').filter(Boolean);
-    return networks[0] || DEFAULT_NETWORK;
+    const networks = await dockerLines(['network', 'ls', '--format', '{{.Name}}'], 3000);
+    return networks.find((name) => /^openclaw/.test(name)) ?? DEFAULT_NETWORK;
   } catch {
     return DEFAULT_NETWORK;
   }
