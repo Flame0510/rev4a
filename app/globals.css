@@ -1451,6 +1451,9 @@ body > .error-panel { height: 100%; }
 .ui-input--error,
 .ui-select--error { border-color: var(--red); }
 .ui-input::placeholder { color: #555; }
+/* Agent panel, Model tab: a select with its Save button, both the same height. */
+.context-limit__row { display: flex; align-items: stretch; gap: 8px; }
+.context-limit__row .ui-select { flex: 1; }
 
 /* ── Modal ─────────────────────────────────────────────────── */
 .ui-modal-overlay {
