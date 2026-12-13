@@ -1559,7 +1559,8 @@ same guard protects Update and Rollback, whose rows record the same text.
 `PATCH` itself does not change the memory limit; removing one is `PUT /api/agents/[id]/memory-limit` with `null`, which starts the same edit job (the container is rebuilt without the memory flags, `memoryLimitRemoved: true` in the edit view).
 
 **Errors:** `400` invalid body, invalid port range or empty display name; `409` an edit,
-recreate, restore, update or backup of this agent is already running.
+recreate, restore, update or backup of this agent is already running, or the agent is stopped
+under an unresolved rollback hold (`{ "error": "<message>" }`, no `code`).
 
 ---
 
