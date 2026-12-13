@@ -382,6 +382,7 @@ CREATE TABLE agent_edits (
   display_name TEXT,            -- the name being applied, when it was a rename
   port_range   TEXT,            -- the range being applied, when it was a port change
   memory_limit_removed INTEGER, -- 1 when the edit removed the memory limit; NULL on older rows
+  was_running  INTEGER,         -- 1 or 0: was the agent on when the edit began; NULL on older rows
   error        TEXT,
   started_at   INTEGER NOT NULL,
   updated_at   INTEGER NOT NULL,
@@ -394,7 +395,9 @@ CREATE INDEX idx_agent_edits_agent ON agent_edits(agent_id, started_at);
 One row per edit attempt (`lib/agent-edit.ts`): the container is rebuilt with the new
 name/ports, no backup involved. Persisted for the same reason as the others
 (`GET /api/agents/[id]`); at startup an active row becomes `interrupted` with the
-container started again. Rows are never pruned.
+container started again, unless `was_running` is 0. Rows are never pruned.
+
+`was_running` was added after 1.46.0 in the same guarded way. NULL reads as running, which is what the older release did.
 
 `memory_limit_removed` was added later: `initializeRev4aDb()` adds it to an existing table with a guarded `ALTER TABLE … ADD COLUMN` (safe to run twice), and rows from before read as not removed. A previous Rev4a ignores the column and the file, so the data itself runs on it; but a rebuild by the previous Rev4a does not carry an agent's memory limit, so an agent with a limit loses it when an older version recreates, updates or edits it.
 

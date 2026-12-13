@@ -155,11 +155,13 @@ async function editProbe(h, inspected, { realRecreate = false } = {}) {
     '@/lib/agent-ports': {}, '@/lib/agent-ports-server': {},
     '@/lib/agent-images': h,
     '@/lib/agent-recreate': {
+      isAgentPoweredOn: () => true,
       inspectAgentContainer: async () => inspected,
       recreateAgentContainer: async (agentId, original, image, opts) => {
         assert.equal(original, inspected); assert.equal(opts.env.AGENT_NAME, 'Renamed');
         replacements.push({ agentId, image });
         if (recreation) await recreation.recreateAgentContainer(agentId, original, image, opts);
+        return { started: true };
       },
     },
     '@/lib/agent-busy': { agentBusyReason: async () => null },

@@ -22,7 +22,7 @@ test('name sort uses display names, numeric and case-insensitive comparison, the
   assert.deepEqual(sortAgents([...agents].reverse(), 'name', []).others.map((row) => row.agentId), ids);
 });
 
-test('status ranks running, intermediate states, then exited or dead, with name order inside each rank', () => {
+test('status ranks running, intermediate states, then created, exited or dead, with name order inside each rank', () => {
   const agents = [
     agent('dead', 'Agent 10', 'dead'),
     agent('exited', 'Agent 2', 'exited'),
@@ -34,7 +34,7 @@ test('status ranks running, intermediate states, then exited or dead, with name 
     agent('running', 'Agent 9'),
   ];
   assert.deepEqual(sortAgents(agents, 'status', []).others.map((row) => row.agentId), [
-    'running', 'restarting', 'paused', 'created', 'other', 'unknown', 'exited', 'dead',
+    'running', 'restarting', 'paused', 'other', 'unknown', 'exited', 'created', 'dead',
   ]);
 });
 

@@ -20,6 +20,8 @@ export interface AgentEditRow {
   port_range: string | null;
   /** 1 when the edit removed the memory limit; rows from before the column read null. */
   memory_limit_removed: number | null;
+  /** 1 or 0: was the agent on when the edit was admitted. NULL on rows from before the column. */
+  was_running?: number | null;
   error: string | null;
   started_at: number;
   updated_at: number;
@@ -33,14 +35,16 @@ const state = createJobState({
   initialStatus: 'rebuilding',
   activeStatuses: ACTIVE_EDIT_STATUSES,
   finalStatuses: FINAL,
-  insertColumns: ['display_name', 'port_range', 'memory_limit_removed'],
+  // was_running goes in with the INSERT: written later, a crash in between would leave a row whose
+  // recovery starts a stopped agent.
+  insertColumns: ['display_name', 'port_range', 'memory_limit_removed', 'was_running'],
   writableColumns: [],
 });
 
 type Writable = Partial<Pick<AgentEditRow, 'status' | 'error'>>;
 
-export function insertEdit(agentId: string, displayName: string | null, portRange: string | null, memoryLimitRemoved = false): number {
-  return state.insert(agentId, displayName, portRange, memoryLimitRemoved ? 1 : 0);
+export function insertEdit(agentId: string, displayName: string | null, portRange: string | null, memoryLimitRemoved: boolean, wasRunning: boolean): number {
+  return state.insert(agentId, displayName, portRange, memoryLimitRemoved ? 1 : 0, wasRunning ? 1 : 0);
 }
 
 export function updateEditRow(id: number, fields: Writable): void {

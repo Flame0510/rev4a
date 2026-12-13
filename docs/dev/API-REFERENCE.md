@@ -1500,8 +1500,13 @@ Edit an agent's display name, its port range, or both. The job runs in the backg
 exact current image build (never a newer downloaded build of the same version). When Docker
 confirms that image is gone it uses the Recreate image resolver; when Docker cannot tell, the
 edit fails before anything is removed. The rebuild keeps the persistent
-volume and skips the cold backup. Rev4a then waits up to 5 minutes for the gateway
-and re-applies the runtime config.
+volume and skips the cold backup. For an agent that is on, Rev4a then waits up to
+5 minutes for the gateway and re-applies the runtime config. A stopped agent stays stopped: its new container is
+created and not started, so a port or network Docker cannot set up shows at the next Start.
+An agent in a restart loop counts as running. `edit.wasRunning` in `GET` below is the state
+when the edit was accepted (`null` for edits by older releases). A slow Start or Stop that
+ends before the rebuild decides instead. If Docker cannot say whether the agent is on, the
+edit fails before it changes anything.
 
 Only Edit (including removal of a memory limit) and Recreate opt into graceful removal
 in the shared rebuild. The original inspected container ID is verified against its
@@ -1576,7 +1581,7 @@ banner polls to resume after a reload. `status`: `rebuilding` → `done` | `fail
   "edit": {
     "id": 4, "agentId": "agent_2a3c3a07", "status": "rebuilding",
     "displayName": "test 2 async", "portRange": null,
-    "memoryLimitRemoved": false,
+    "memoryLimitRemoved": false, "wasRunning": true,
     "error": null, "startedAtMs": 1790007512520, "finishedAtMs": null
   }
 }
@@ -2925,9 +2930,9 @@ The agent's memory limit, read from the container inspect.
 ### `PUT /api/agents/[id]/memory-limit`
 `{ "limitMb": 2048 }` sets the limit **live** with `docker update --memory <b> --memory-swap <b>` (both flags together, swap equal; no restart; it also works on a stopped container) and answers `200` with the new GET body. If the re-read after the update fails or times out, the answer carries the applied value (`limitMb`, usage and total `null`), never the old one. While the update runs the agent is claimed: an edit, recreate, update or restore that starts meanwhile answers `409`.
 
-`{ "limitMb": null }` removes it. `docker update` cannot (0 means "unchanged"), so an edit job (`startAgentEdit` with `removeMemoryLimit`) rebuilds the container without the flags — no backup, the data volume is kept — and the answer is `202 { "started": true, "id": 4 }`, followed through `GET /api/agents/[id]` like any edit. Answers `200` with the current body when there is nothing to remove. The edit is recorded in `agent_edits.memory_limit_removed`.
+`{ "limitMb": null }` removes it. `docker update` cannot (0 means "unchanged"), so an edit job (`startAgentEdit` with `removeMemoryLimit`) rebuilds the container without the flags — no backup, the data volume is kept, a stopped agent stays stopped — and the answer is `202 { "started": true, "id": 4 }`, followed through `GET /api/agents/[id]` like any edit. Answers `200` with the current body when there is nothing to remove. The edit is recorded in `agent_edits.memory_limit_removed`.
 
-**Auth:** browser cookie or Bearer `REV4A_TOKEN`. **Errors:** `400` invalid id, missing `limitMb`, or a value outside 256–1048576 MB or not a whole number (`0`, `''` and `"0"` included: only a literal JSON `null` removes the limit); `404` no container; `409` another long operation is running, or recovery has put the stopped agent on hold and removal would start it.
+**Auth:** browser cookie or Bearer `REV4A_TOKEN`. **Errors:** `400` invalid id, missing `limitMb`, or a value outside 256–1048576 MB or not a whole number (`0`, `''` and `"0"` included: only a literal JSON `null` removes the limit); `404` no container; `409` another long operation is running, or recovery has put the stopped agent on hold.
 
 ### `GET /api/agent-defaults` / `PUT /api/agent-defaults`
 
@@ -2945,7 +2950,7 @@ The agent's memory limit, read from the container inspect.
 
 **Auth:** browser cookie or Bearer `REV4A_TOKEN`. Browser writes use the API's same-origin checks.
 
-Send `{ "limitCores": 0.5 }` to apply a cap live with `docker update --cpus`. Containers configured with CFS flags use `docker update --cpu-quota` and adjust the period only when necessary to express the requested cap. A live change returns `200` with the GET shape. Use `{ "limitCores": null }` or an empty field value to remove a cap. This starts an edit job that keeps the existing data volume, valid CPU pins and CPU shares and returns `202 { "started": true, "id": 123 }`. Follow that edit through `GET /api/agents/[id]`. A request for the current value returns `200` without a write.
+Send `{ "limitCores": 0.5 }` to apply a cap live with `docker update --cpus`. Containers configured with CFS flags use `docker update --cpu-quota` and adjust the period only when necessary to express the requested cap. A live change returns `200` with the GET shape. Use `{ "limitCores": null }` or an empty field value to remove a cap. This starts an edit job that keeps the existing data volume, valid CPU pins and CPU shares, leaves a stopped agent stopped, and returns `202 { "started": true, "id": 123 }`. Follow that edit through `GET /api/agents/[id]`. A request for the current value returns `200` without a write.
 
 Missing or invalid values return `400`. The allowed range is 0.1 through `hostCores`, with up to two decimal places. Busy agents and rebuilds refused by stopped-agent recovery checks return `409`. The same recovery checks apply to memory-limit removal.
 
