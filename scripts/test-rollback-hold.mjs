@@ -17,8 +17,8 @@ const helperId = 'a'.repeat(64);
 const helperName = 'rev4a-rollback-agent_fixture-42-test-uuid';
 const container = { Id: 'agent-container', Image: 'image-id', Name: '/agent-name', State: { Running: false } };
 const source = ts.createSourceFile('agent-update.ts', readFileSync(new URL('../lib/agent-update.ts', import.meta.url), 'utf8'), ts.ScriptTarget.Latest, true);
-const names = new Set(['rollbackHoldReason', 'rollbackHoldMessage', 'rollbackBackupExists', 'rollbackWriterReason', 'backupFileExists', 'listRollbackHelpers', 'cleanInactiveRollbackHelpers', 'removeRollbackHelpers', 'listLegacyRollbackWriters', 'runRollback', 'runRollbackStart']);
-const constants = new Set(['ROLLBACK_HOLD', 'INACTIVE_ROLLBACK_HELPER_STATES']);
+const names = new Set(['isUnfinishedRollback', 'runningRollbackMark', 'rollbackHoldReason', 'rollbackHoldMessage', 'rollbackBackupExists', 'rollbackWriterReason', 'backupFileExists', 'listRollbackHelpers', 'cleanInactiveRollbackHelpers', 'removeRollbackHelpers', 'listLegacyRollbackWriters', 'runRollback', 'runRollbackStart']);
+const constants = new Set(['ROLLBACK_HOLD', 'rollbackMark', 'INACTIVE_ROLLBACK_HELPER_STATES']);
 const declarations = source.statements.filter(node => ts.isFunctionDeclaration(node) && names.has(node.name?.text)
   || ts.isVariableStatement(node) && node.declarationList.declarations.some(decl => constants.has(decl.name.getText(source))));
 assert.equal(declarations.length, names.size + constants.size);

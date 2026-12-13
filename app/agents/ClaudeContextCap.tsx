@@ -37,7 +37,10 @@ export default function ClaudeContextCap({ agentId, disabled, saving, onSavingCh
   const savingRef = useRef(false);
   /** This instance just finished a Save and already shows the PUT's status: skip the read that follows. */
   const justSavedRef = useRef(false);
+  /** The agent whose Save just failed: the read that follows keeps the error and the unsaved choice. */
+  const failedSaveRef = useRef<string | null>(null);
   const helpId = useId();
+  const selectId = useId();
 
   useEffect(() => {
     // A Save is running, here or in an instance this one replaced (the Model tab can remount the
@@ -54,8 +57,11 @@ export default function ClaudeContextCap({ agentId, disabled, saving, onSavingCh
     const isCurrent = () => !controller.signal.aborted && generation === saveGeneration.current;
     readRef.current = controller;
     setStatus(null);
-    setSelection(null);
-    setMessage(null);
+    if (failedSaveRef.current !== agentId) {
+      setSelection(null);
+      setMessage(null);
+    }
+    failedSaveRef.current = null;
     void fetch(`${URL}?agent=${encodeURIComponent(agentId)}`, { signal: controller.signal })
       .then(readResponse)
       .then((data) => {
@@ -107,6 +113,7 @@ export default function ClaudeContextCap({ agentId, disabled, saving, onSavingCh
       // Only a successful Save already shows the stored value; after a failure the next read must run.
       justSavedRef.current = true;
     } catch (error) {
+      failedSaveRef.current = agentId;
       setMessage({ text: (error as Error).message || 'Could not save the Claude context limit.', error: true });
     } finally {
       savingRef.current = false;
@@ -116,9 +123,11 @@ export default function ClaudeContextCap({ agentId, disabled, saving, onSavingCh
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 4, marginTop: 6 }}>
-      <div style={{ display: 'flex', alignItems: 'flex-end', flexWrap: 'wrap', gap: 8 }}>
+      {/* The label sits outside the row, so Save gets exactly the height of the select. */}
+      <label className="ui-field__label" htmlFor={selectId}>Context limit</label>
+      <div className="context-limit__row">
         <Select
-          label="Context limit"
+          id={selectId}
           options={options}
           value={selection ?? current}
           disabled={disabled || saving}
@@ -128,7 +137,7 @@ export default function ClaudeContextCap({ agentId, disabled, saving, onSavingCh
             setMessage(null);
           }}
         />
-        <Button type="button" size="sm" loading={saving} disabled={disabled || saving || !dirty} onClick={save}>
+        <Button type="button" variant="primary" size="sm" loading={saving} disabled={disabled || saving || !dirty} onClick={save}>
           {saving ? 'Saving…' : 'Save'}
         </Button>
       </div>

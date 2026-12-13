@@ -444,6 +444,29 @@ async function rollbackHoldMessage(update: AgentUpdateRow, backupExists?: boolea
     : ROLLBACK_HOLD + ' If the pre-update backup is gone, restore another backup of this agent or delete it.';
 }
 
+function isUnfinishedRollback(update: AgentUpdateRow | null): update is AgentUpdateRow {
+  return !!update && update.resolved_at == null &&
+    (update.status === 'rollback_failed' || (update.status === 'interrupted' && update.error === INTERRUPTED_ROLLBACK));
+}
+
+/** Claiming, failing and interrupting a rollback all stamp updated_at, so a later attempt changes the mark. */
+const rollbackMark = (update: AgentUpdateRow) => `${update.id}:${update.updated_at}`;
+
+/**
+ * For an agent that runs now although a rollback from Rev4a 1.45.0 or earlier failed: that release
+ * recorded no extraction phase, and the usual cause is a slow start on good data. A backup that
+ * stops the agent keeps this mark, so the same agent can come back afterwards. Null when nothing
+ * is held, the phase is known, or a rollback helper is writing. Throws when Docker cannot tell.
+ */
+export async function runningRollbackMark(agentId: string): Promise<string | null> {
+  const update = latestUpdate(agentId);
+  if (!isUnfinishedRollback(update) || update.rollback_phase != null) return null;
+  let writing = false;
+  if (!await rollbackWriterReason(agentId, () => { writing = true; })) return rollbackMark(update);
+  if (writing) return null;
+  throw new Error('Docker did not confirm whether a rollback of this agent is still writing to its data. Try again.');
+}
+
 /** Call under the operation claim. Power routes can read fresh state only when a hold is possible. */
 export async function rollbackHoldReason(
   agentId: string,
@@ -453,8 +476,7 @@ export async function rollbackHoldReason(
   // A crash-looping container reports Running and Restarting together: it is not running.
   if (typeof inspected !== 'function' && inspected.State?.Running && !inspected.State.Restarting) return null;
   const update = latestUpdate(agentId);
-  if (!update || update.resolved_at != null ||
-      (update.status !== 'rollback_failed' && (update.status !== 'interrupted' || update.error !== INTERRUPTED_ROLLBACK))) return null;
+  if (!isUnfinishedRollback(update)) return null;
   const container = typeof inspected === 'function' ? await inspected().catch(() => null) : inspected;
   if (!container) return rollbackHoldMessage(update);
   if (container.State?.Running && !container.State.Restarting) return null;

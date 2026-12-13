@@ -1660,7 +1660,10 @@ has started; the work continues in a helper container, `rev4a-backup-<id>`.
    for progress.
 3. `tar -tzf` reads the whole archive back with its own progress checkpoints and must
    find `.openclaw/openclaw.json` before the helper renames it to `.tar.gz`.
-4. The agent is started again if it was running.
+4. The agent is started again if it was running, unless a rollback hold applies
+   (`rollback_hold`, see `POST lifecycle`): the job then ends as `failed` with the reason and
+   the finished archive is kept. A hold left by Rev4a 1.45.0 or earlier does not apply to an
+   agent that was running when the backup started, if no rollback was tried since.
 
 The helper labels record the agent's previous power state and whether a lifecycle job
 owns the handoff. Startup checks surviving helpers and pending agent restarts in the
@@ -1708,7 +1711,8 @@ Cancel the running job: the helper is removed, the partial archive deleted (a fa
 deletion is logged) and the agent started again if it was running. If Cancel arrives after
 the rename, Rev4a keeps the finished archive. Returns `409` when nothing is running or
 the selected backup already finished. Returns `502` with an error when cleanup or the
-restart fails to complete within its deadline. If Docker cannot confirm helper removal,
+restart fails to complete within its deadline, or when a rollback hold keeps the agent
+stopped after a manual backup. If Docker cannot confirm helper removal,
 Rev4a leaves the agent stopped. Once Docker answers, check Agents > Backups, cancel
 any remaining backup and start the agent from its panel.
 
