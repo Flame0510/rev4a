@@ -5,6 +5,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
+import Database from 'better-sqlite3';
 import ts from 'typescript';
 
 const base = process.env.BUG75_BASE_REF;
@@ -29,7 +30,8 @@ function load(file, globals, names) {
     let code = source(file);
     if (names) {
       const ast = ts.createSourceFile(file, code, ts.ScriptTarget.Latest, true);
-      code = ast.statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
+      code = ast.statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text)
+        || ts.isVariableStatement(node) && node.declarationList.declarations.some(decl => names.includes(decl.name.getText(ast))))
         .map(node => node.getText(ast)).join('\n') + `\nObject.assign(exports, { ${names.join(', ')} });`;
     }
     compiled.set(key, ts.transpileModule(code, {
@@ -203,6 +205,7 @@ function fixture({ running = false, startedRunning = true } = {}) {
         '@/lib/docker-socket': { dockerFetch }, '@/lib/docker-socket-path': { dockerRequestJson: dockerFetch },
         '@/lib/container': { isValidAgentId: value => value === agentId },
         '@/lib/agent-busy': { currentBusyReason: (...args) => h.busy?.currentBusyReason(...args) ?? null },
+        '@/lib/agent-update': h.rollback ?? { rollbackHoldReason: async () => null },
         '@/lib/agent-images': { runDocker, stopContainer },
         '@/lib/agent-power': {
           hasPendingPowerCommand: () => false,
@@ -324,7 +327,7 @@ await test('4/I1/I2: launch name conflict never removes a legitimate helper or r
   assert.ok(!h.events.some(event => ['rm', 'agent-start'].includes(event[0])));
 });
 
-function restore(h, { onRow, onExtractCreated, ...overrides } = {}) {
+function restore(h, { onRow, onExtractCreated, completeRestore, restoreId = 1, ...overrides } = {}) {
   const rows = [];
   const initial = h.inspectAgent();
   let extractExists = false;
@@ -336,6 +339,13 @@ function restore(h, { onRow, onExtractCreated, ...overrides } = {}) {
     prepareRestore: async () => ({ directory: '/backups/.rev4a-restore-source-fixture', container: initial, name: agentName, inspection: {} }),
     inspectAgentContainer: async () => h.inspectAgent(),
     safeFailure: error => error.message, updateRestoreRow: (_id, row) => { rows.push(row); onRow?.(row); },
+    completeRestoreAndResolveRollback(id, agent) {
+      completeRestore?.(id, agent);
+      rows.push({ status: 'done', phase: 'complete' });
+    },
+    require: name => name === '@/lib/agent-update' ? h.rollback ?? {
+      rollbackWriterReason: async () => null, rollbackHoldReason: async () => null,
+    } : {},
     startAndVerifyContainer: () => h.startAgent(), waitForGatewayReady: async () => true,
     reapplyWhenReady: async () => {}, patchRev4aProvider: async () => {}, invalidateAgentReads() {},
     dockerRequestJson: async () => extractExists ? { Id: 'extract', State: { Running: false, ExitCode: 0 }, Config: { Labels: extractLabels } } : null,
@@ -343,7 +353,7 @@ function restore(h, { onRow, onExtractCreated, ...overrides } = {}) {
       if (argv[0] === 'create') {
         assert.equal(h.helper, undefined, 'the safety backup must be finalized before extraction');
         assert.equal(options.timeoutMs, 30 * minute);
-        extractLabels = { 'rev4a.restore.agent': agentId, 'rev4a.restore.id': '1' };
+        extractLabels = { 'rev4a.restore.agent': agentId, 'rev4a.restore.id': String(restoreId) };
         extractExists = true;
         h.events.push(['extract-create']);
         onExtractCreated?.();
@@ -353,8 +363,224 @@ function restore(h, { onRow, onExtractCreated, ...overrides } = {}) {
     },
     ...overrides,
   };
-  const api = load('lib/agent-restore.ts', deps, ['runRestore', 'inspectRestoreHelper', 'removeRestoreHelper', 'stopRestoreAgent', 'deleteRestoreSource']);
-  return { rows, run: () => api.runRestore(1, agentId, 'source.tar.gz') };
+  const methods = ['runRestore', 'inspectRestoreHelper', 'removeRestoreHelper', 'stopRestoreAgent', 'deleteRestoreSource'];
+  if (source('lib/agent-restore.ts').includes('function assertNoRollbackWriter(')) methods.push('assertNoRollbackWriter');
+  const api = load('lib/agent-restore.ts', deps, methods);
+  return { rows, run: () => api.runRestore(restoreId, agentId, 'source.tar.gz') };
+}
+
+const interruptedRollback = 'Rev4a restarted while this step was running: rolling_back';
+const rollbackHelperId = 'a'.repeat(64);
+const rollbackHelperName = 'rev4a-rollback-fixture';
+
+function rollback(latestUpdate, helperState, extra = {}) {
+  const methods = ['ROLLBACK_HOLD', 'INACTIVE_ROLLBACK_HELPER_STATES', 'rollbackHoldReason', 'rollbackHoldMessage',
+    'rollbackBackupExists', 'rollbackWriterReason', 'listRollbackHelpers', 'cleanInactiveRollbackHelpers',
+    'listLegacyRollbackWriters', 'removeRollbackHelpers', 'runRollback'];
+  return load('lib/agent-update.ts', {
+    latestUpdate, INTERRUPTED_ROLLBACK: interruptedRollback,
+    backupFileExists: async () => true,
+    localVersionExists: async () => true, backupMountSource: async () => '/backups',
+    shortError: error => error.message, RESTORE_TIMEOUT_MS: minute,
+    runDocker: async (args, opts) => {
+      if (args[0] === 'ps') {
+        const state = helperState();
+        if (state && args.includes(`label=rev4a.rollback.agent=${agentId}`)) {
+          opts.onStdout(`${rollbackHelperId} ${rollbackHelperName} ${state}`);
+        }
+        return;
+      }
+      await extra.command(args, opts);
+    },
+    ...extra.globals,
+  }, methods);
+}
+
+if (!base) {
+  for (const [kind, liveWriter] of [['migrating', false], ['backing_up', false], ['recreate', false], ['recreate', true]]) {
+    await test(`BUG-52: delayed ${kind} startup recovery rechecks a newly failed rollback${liveWriter ? ' with a writer' : ''}`, async () => {
+      const h = fixture();
+      const row = { id: 1, agent_id: agentId, status: 'interrupted', backup_file: archive, from_version: '2026.9.9' };
+      let state;
+      h.rollback = rollback(() => row, () => state, {
+        globals: { updateRow: (_id, fields) => Object.assign(row, fields) },
+        async command(args, opts) {
+          if (args[0] === 'create') state = 'created';
+          else if (args[0] === 'start') {
+            state = liveWriter ? 'running' : 'exited';
+            throw new Error('tar failed');
+          } else if (args[0] === 'inspect') opts.onStdout(JSON.stringify({ Running: liveWriter, ExitCode: 2 }));
+          else if (args[0] === 'rm') state = undefined;
+          else assert.fail(`unexpected rollback command: ${args}`);
+        },
+      });
+      h.reload();
+      let finishInspection;
+      const delayed = new Promise(resolve => { finishInspection = resolve; });
+      let reads = 0;
+      let inspectionUnderReservation;
+      const inspectAgentContainer = async () => {
+        if (++reads === 1) await delayed;
+        if (reads === 3) inspectionUnderReservation = h.backup.isColdBackupClaimed(agentId);
+        return h.inspectAgent();
+      };
+      const warnings = [];
+      const recoveryDeps = {
+        ...h.backup, ...h.clock,
+        inspectAgentContainer, shortError: error => error.message,
+        currentBusyReason: () => null,
+        latestRecreate: () => ({ was_running: 1, backup_file: null, started_at: 1 }),
+        activeRecreateAgentIds: () => new Set([agentId]), markInterruptedRecreates: () => 1,
+        console: { warn: warning => warnings.push(warning) },
+        require: name => ({
+          '@/lib/agent-update': h.rollback,
+          '@/lib/agent-power': { powerCommandsSettled: async () => true, runPowerCommand: () => h.startAgent() },
+        })[name],
+      };
+      const recovery = load('lib/agent-recreate.ts', recoveryDeps, [
+        'startAndVerifyContainer', 'startAndVerifyContainerAfterBackup', 'inspectAgentForRecovery',
+        'recoverInterruptedRecreates', 'finishInterruptedRecreate',
+      ]);
+      const update = load('lib/agent-update.ts', {
+        ...recoveryDeps,
+        latestUpdate: () => ({ backup_file: null, started_at: 1 }),
+        activeUpdateRows: () => [{ id: row.id, agentId, status: kind }], markInterruptedUpdates: () => 1,
+        startAndVerifyContainer: recovery.startAndVerifyContainerAfterBackup,
+      }, ['recoverInterruptedUpdates']);
+      const job = kind === 'recreate' ? recovery.recoverInterruptedRecreates() : update.recoverInterruptedUpdates();
+      await flush();
+      assert.equal(reads, 1);
+      row.status = 'rolling_back';
+      await h.rollback.runRollback(row, h.inspectAgent(), rollbackHelperName, 'pending');
+      assert.equal(row.status, 'rollback_failed');
+      assert.equal(row.rollback_phase, 'extracting');
+      finishInspection();
+      await job;
+      await h.advance(30_000);
+      const starts = h.events.filter(event => event[0] === 'agent-start');
+      assert.equal(inspectionUnderReservation, true);
+      assert.equal(h.running, false);
+      assert.deepEqual(starts, []);
+      assert.equal(h.records.size, 0);
+      assert.equal(warnings.length, 1);
+      assert.match(warnings[0], /half restored/);
+      console.log(JSON.stringify({ kind, liveWriter, status: row.status, phase: row.rollback_phase, error: row.error, starts, inspectionUnderReservation }));
+    });
+  }
+
+  for (const blockedAt of ['after backup', 'after helper creation', 'failure recovery']) {
+    await test(`BUG-52: Restore blocked ${blockedAt} cannot restart through the cold-backup watcher`, async () => {
+      const h = fixture({ running: true });
+      let writer = false;
+      let checks = 0;
+      let recoveryRow = null;
+      const row = { status: 'rollback_failed', rollback_phase: 'extracting' };
+      h.rollback = rollback(() => recoveryRow, () => { checks++; return writer ? 'running' : undefined; });
+      h.reload();
+      const job = restore(h, {
+        onRow(patch) {
+          if (blockedAt === 'after backup' && patch.phase === 'backed_up') writer = true;
+        },
+        onExtractCreated() { if (blockedAt === 'after helper creation') writer = true; },
+        ...(blockedAt === 'failure recovery' ? {
+          waitForColdBackup: async (...args) => {
+            const result = await h.backup.waitForColdBackup(...args);
+            recoveryRow = row;
+            return { ...result, status: 'failed' };
+          },
+        } : {}),
+      });
+      h.clock.setTimeout(() => h.complete(), 1_000);
+      await h.drive(job.run());
+      const restartRecords = h.records.size;
+      await h.advance(h.now() + 30_000);
+      const starts = h.events.filter(event => event[0] === 'agent-start').length;
+      const extracts = h.events.filter(event => event[0] === 'extract-start').length;
+      assert.equal(restartRecords, 0);
+      assert.equal(starts, 0);
+      assert.equal(extracts, 0);
+      assert.equal(h.running, false);
+      assert.equal(job.rows.at(-1).status, 'failed');
+      assert.match(job.rows.at(-1).error, /still writing|half restored/);
+      console.log(JSON.stringify({ blockedAt, phase: job.rows.at(-1).phase, restartRecords, after30s: h.running, starts, extracts, checks }));
+    });
+  }
+
+  await test('BUG-52: an old saved backup restart is retired by the watcher when the volume is held', async () => {
+    const h = fixture();
+    const row = { status: 'rollback_failed', rollback_phase: 'extracting' };
+    h.rollback = rollback(() => row, () => undefined);
+    h.reload();
+    h.records.set(recordFile, JSON.stringify({ agentId, helperId: original, containerId, createdAt: initialDate }));
+    await h.backup.reconcileColdBackups();
+    await h.advance(30_000);
+    assert.equal(h.running, false);
+    assert.equal(h.records.size, 0);
+    assert.equal(h.events.filter(event => event[0] === 'agent-start').length, 0);
+    assert.equal(h.warnings.filter(warning => warning.includes('half restored')).length, 1);
+    console.log(JSON.stringify({ savedIntent: 'retired', after30s: h.running, starts: 0 }));
+  });
+
+  await test('BUG-52: only a successful Restore resolves the latest held row, independently of clocks', async () => {
+    const db = new Database(':memory:');
+    try {
+      db.exec(`CREATE TABLE agent_upgrades (
+        id INTEGER PRIMARY KEY, agent_id TEXT, status TEXT, error TEXT, rollback_phase TEXT,
+        finished_at INTEGER, resolved_at INTEGER, resolution TEXT
+      );
+      CREATE TABLE agent_restores (
+        id INTEGER PRIMARY KEY, agent_id TEXT, status TEXT, phase TEXT, updated_at INTEGER, finished_at INTEGER
+      )`);
+      const insert = db.prepare('INSERT INTO agent_upgrades VALUES (?, ?, ?, ?, ?, ?, NULL, NULL)');
+      const latest = () => db.prepare('SELECT * FROM agent_upgrades WHERE agent_id = ? ORDER BY id DESC LIMIT 1').get(agentId);
+      const completion = load('lib/agent-update-state.ts', {
+        INTERRUPTED_ROLLBACK: interruptedRollback,
+        openDb: () => ({ prepare: db.prepare.bind(db), transaction: db.transaction.bind(db), close() {} }),
+        Date: { now: () => 100 },
+      }, ['completeRestoreAndResolveRollback']).completeRestoreAndResolveRollback;
+      insert.run(1, agentId, 'rollback_failed', 'tar failed', 'extracting', 200);
+      insert.run(2, agentId, 'interrupted', interruptedRollback, 'extracting', 201);
+      insert.run(3, 'another_agent', 'rollback_failed', 'tar failed', 'extracting', 201);
+      const h = fixture();
+      h.rollback = rollback(latest, () => undefined);
+      const hold = () => h.rollback.rollbackHoldReason(agentId, { ...h.inspectAgent(), State: { Running: false } });
+      let restoreId = 0;
+      const run = async options => {
+        db.prepare("INSERT INTO agent_restores (id, agent_id, status) VALUES (?, ?, 'restoring')").run(++restoreId, agentId);
+        const job = restore(h, { completeRestore: completion, restoreId, ...options });
+        if (!options) h.clock.setTimeout(() => h.complete(), 1_000);
+        await h.drive(job.run());
+        return job.rows.at(-1);
+      };
+      const preflight = { prepareRestore: async () => { throw new Error('preflight failed'); } };
+      assert.equal((await run(preflight)).phase, 'preflight_failed');
+      assert.match(await hold(), /half restored/);
+      assert.equal(latest().resolved_at, null);
+      assert.equal((await run()).status, 'done');
+      assert.equal(await hold(), null);
+      assert.deepEqual(db.prepare('SELECT status, phase, finished_at FROM agent_restores WHERE id = 2').get(),
+        { status: 'done', phase: 'complete', finished_at: 100 });
+      const resolved = latest();
+      assert.equal(resolved.resolved_at, 100);
+      assert.equal(resolved.finished_at, 201);
+      assert.equal(resolved.resolution, 'The agent was restored from a backup after an unfinished rollback');
+      assert.equal((await run(preflight)).phase, 'preflight_failed');
+      assert.equal(await hold(), null);
+      assert.deepEqual(latest(), resolved);
+      assert.equal(db.prepare('SELECT count(*) AS count FROM agent_upgrades WHERE resolved_at IS NOT NULL').get().count, 1);
+      insert.run(4, agentId, 'rollback_failed', 'new rollback failed', 'extracting', 99);
+      assert.match(await hold(), /half restored/);
+      db.exec(`CREATE TRIGGER reject_resolution BEFORE UPDATE OF resolved_at ON agent_upgrades
+        BEGIN SELECT RAISE(ABORT, 'fixture write failure'); END`);
+      db.prepare("INSERT INTO agent_restores (id, agent_id, status) VALUES (4, ?, 'restoring')").run(agentId);
+      assert.throws(() => completion(4, agentId), /fixture write failure/);
+      const afterWriteFailure = db.prepare('SELECT status, finished_at FROM agent_restores WHERE id = 4').get();
+      assert.deepEqual(afterWriteFailure, { status: 'restoring', finished_at: null });
+      assert.equal(latest().resolved_at, null);
+      console.log(JSON.stringify({ beforeRestore: 'HOLD', rollbackFinishedAt: resolved.finished_at, resolvedAt: resolved.resolved_at,
+        afterRestore: 'allowed', afterFailedPreflight: 'allowed', afterNewRollback: 'HOLD', afterWriteFailure }));
+    } finally { db.close(); }
+  });
 }
 
 function slowVolume(h) {

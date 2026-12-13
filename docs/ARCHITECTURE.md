@@ -278,6 +278,27 @@ The central container, running the Next.js dashboard + orchestration API.
   (`resolved_at`, `resolution`; `status` untouched) only for an update that never produced a verification result (a slow start, or an interruption during `migrating` or `verifying` — never an interrupted rollback), and only with evidence checked now: running, ready,
   on `to_version`, baseline verification passing; at startup (not awaited) and on panel reads (at most
   every 5 minutes per agent). A rollback restores the pre-update backup on the previous version.
+  Rollback reserves a unique name at claim and records `extracting` before creating the
+  network-isolated Docker helper. It removes confirmed exited helpers and records `extracted`
+  only after a successful exit and confirmed removal. If the archive vanished before the wipe,
+  it restores the phase that applied before extraction. A retry removes leftover labelled helpers
+  and checks potentially legacy attempts for an anonymous helper before extraction.
+  A shared hold protects stopped agents during startup recovery, Start, Restart, Move and start,
+  Recreate and Edit. Interrupted Update and Recreate recovery check it again under their final
+  backup restart reservation, using a fresh container inspection and the latest update row.
+  Once Docker confirms there are no rollback writers, `pending` allows the
+  existing image to start, and `extracted` requires a match with the pre-update version.
+  `extracting` stays held even after backup deletion. Only a legacy row with NULL phase and a
+  missing backup falls back to the version check. Docker helpers in running, restarting or paused
+  state block recovery. Startup, the hold check, Roll back and Restore attempt to remove inactive
+  labelled helpers by ID, even if the archive has disappeared; a helper Docker still lists after that
+  attempt (in any state) keeps blocking, since a created one could still be started. A container that
+  reports Running and Restarting together (a crash loop) counts as stopped for the hold, and a backup
+  Cancel rechecks the hold before restoring the previous power state. Manual Restore checks for labelled
+  and legacy writers at admission and again before replacing data. Restore retires the cold-backup
+  restart intent if a rollback writer or hold blocks recovery. The backup watcher also checks the
+  hold before honoring a saved intent. A Restore that verifies Gateway readiness records a
+  resolution on the latest held rollback row.
   Both run inside the Rev4a process; `markInterruptedUpdates()` at startup turns an
   unfinished one into `interrupted`. `lib/agent-busy.ts` gives the routes one 409 reason
   for "edit, update, recreate, restore or backup running". After a successful update, `pruneAgentImages()`

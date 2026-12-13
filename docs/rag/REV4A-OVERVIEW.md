@@ -116,10 +116,14 @@ type the agent's name and warns that everything done since the backup is lost); 
 red with Roll back. Rev4a re-applies its config before it marks an update resolved. The collapsed **Update
 history** lists the last 20 updates (date, versions, status, error, resolution, pre-update backup file) as read-only entries.
 
-If Rev4a restarts during **Rollback**, the panel shows it as interrupted. Startup starts
-a stopped container only when it already runs the previous OpenClaw version. If the
-stopped container runs a different version or its version cannot be read, it stays
-stopped to protect the restored data. Press **Roll back to …** (the previous version) again in **Maintenance → OpenClaw Version** (offered while the pre-update backup is still listed).
+If Rev4a restarts during **Rollback**, the panel shows it as interrupted. Startup and
+manual starts check for rollback writers and require either an intact volume or a confirmed
+extraction on the previous OpenClaw version.
+Start, Restart, Move and start, Recreate and Edit refuse a held agent. Use **Roll back
+to …** in **Maintenance → OpenClaw Version** to finish the restore while the backup is
+still listed. An incomplete extraction stays held even if the backup is deleted. If the backup
+is gone, restore another compatible backup once the helper has finished writing, or delete the
+agent. A successful Restore resolves the hold.
 
 **Restore** under **Maintenance → Backup** puts back the selected archive's data on the agent's current
 OpenClaw version. Compatible data from older OpenClaw versions migrates on start, and Rev4a refuses archives

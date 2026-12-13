@@ -33,6 +33,7 @@ import {
   runDocker,
 } from '@/lib/agent-images';
 import { stopAgentContainer } from '@/lib/agent-power';
+import { isArchiveName } from '@/lib/backups';
 import { backupMountSource, locateBackup } from '@/lib/backups-volume';
 import { COLD_BACKUP_START_GUIDANCE, cancelColdBackup, coldBackupStatus, isColdBackupRunning, releaseColdBackup, startColdBackup, waitForColdBackup } from '@/lib/cold-backup';
 import { inspectAgentContainer, recreateAgentContainer, startAndVerifyContainer as restartPreviousContainer, startAndVerifyContainerAfterBackup as startAndVerifyContainer, type AgentContainerInspect } from '@/lib/agent-recreate';
@@ -50,8 +51,10 @@ import { DEFAULT_FINISH_TIMINGS, INTERRUPTED_ROLLBACK, dueForRecheck, evaluateRe
 import { adoptCronInferenceAccount, type CronAccountAdoption } from '@/lib/agent-update-cron-account';
 import { readPreUpdateCronEvidence } from '@/lib/backup-cron-evidence';
 import { configErrorSummary, redactSecret } from '@/lib/redact-secret';
-import { AGENTS_TOKEN_FILE } from '@/lib/rev4a-paths';
+import { AGENTS_TOKEN_FILE, BACKUPS_DIR } from '@/lib/rev4a-paths';
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
+import path from 'node:path';
 import { acquireAgentResourcePreflight } from '@/lib/agent-resource-preflight';
 
 /** A migration runs `doctor --fix` before the Gateway starts; allow for large state. */
@@ -379,8 +382,7 @@ function shortError(e: unknown): string {
 /**
  * At startup no update can still be running: rows still active were cut off by the
  * restart. They become `interrupted` and an agent the pre-update backup left stopped is
- * started again. During rollback the archive may already be restored, so recovery
- * only starts a stopped container if it runs the version that matches the archive.
+ * started again. Interrupted rollbacks use the same hold as manual starts.
  * The row stays `interrupted`, so the operator can still roll back.
  */
 export async function recoverInterruptedUpdates(): Promise<number> {
@@ -389,22 +391,36 @@ export async function recoverInterruptedUpdates(): Promise<number> {
   // Always clear stale repair reservations, even without an interrupted update.
   // A repair never owns container power state and must not add restart candidates.
   const interrupted = markInterruptedUpdates();
-  await Promise.all(rows.map(async ({ id, agentId, status, fromVersion }) => {
+  await Promise.all(rows.map(async ({ id, agentId, status }) => {
     const container = await inspectAgentContainer(agentId, 'startup-recovery').catch((error) => {
       console.warn(`[agent:update] ${agentId}: could not inspect the previous container for recovery: ${shortError(error)}. ${COLD_BACKUP_START_GUIDANCE}`);
       return null;
     });
+    if (status === 'rolling_back') {
+      const { runAgentOperation } = await import('@/lib/agent-operation');
+      await runAgentOperation(agentId, async () => {
+        const current = await inspectAgentContainer(agentId, AbortSignal.timeout(10_000));
+        const name = current?.Name?.replace(/^\//, '');
+        if (!current || !name || current.State?.Running) {
+          await rollbackWriterReason(agentId);
+          return;
+        }
+        let helpers: string[] = [];
+        const reason = await rollbackHoldReason(agentId, current, (names) => { helpers = names; });
+        if (reason) {
+          const detail = helpers.length ? ` Docker still lists rollback helpers: ${helpers.join(', ')}.` : '';
+          console.warn(`[agent:update] ${agentId}: interrupted rollback (row ${id}). ${reason}${detail}`);
+          return;
+        }
+        const started = await restartPreviousContainer(agentId, name, false, current.Id);
+        if (!started.ok) console.warn(`[agent:update] ${agentId} did not come back after an interrupted rollback: ${started.error}.`);
+      }).catch((error: unknown) => {
+        console.warn(`[agent:update] ${agentId}: could not recover interrupted rollback (row ${id}): ${shortError(error)}`);
+      });
+      return;
+    }
     const name = container?.Name?.replace(/^\//, '');
     if (!container || !name || container.State?.Running) return;
-    if (status === 'rolling_back') {
-      // Bounded as a whole. Unknown counts as a version mismatch.
-      const lookup = listLocalAgentImages({ timeoutMs: 5_000 })
-        .then((images) => containerOpenClawVersion({ id: container.Id, name, imageId: container.Image ?? '', running: false }, images));
-      if (!(await rollbackVersionMatches(fromVersion, lookup))) {
-        console.warn(`[agent:update] ${agentId}: a rollback (row ${id}) was interrupted by a Rev4a restart; the agent stays stopped instead of starting another OpenClaw version on the restored data. Use Roll back in its OPENCLAW VERSION section if it is offered (it needs the pre-update backup and its previous version).`);
-        return;
-      }
-    }
     const job = status === 'backing_up' ? jobs.get(id) : undefined;
     const restart = startAndVerifyContainer(agentId, name, job?.backup_file ?? null,
       job ? { kind: 'preupdate', startedAtMs: job.started_at } : undefined).then((started) => {
@@ -416,19 +432,50 @@ export async function recoverInterruptedUpdates(): Promise<number> {
   return interrupted;
 }
 
-/** An edit that would start a stopped container must respect startup recovery. */
-export async function editRecoveryBlockReason(agentId: string, container: AgentContainerInspect): Promise<string | null> {
-  if (container.State?.Running) return null;
+const ROLLBACK_HOLD = "A rollback that did not finish may have left this agent's data half restored, so it stays stopped. Use Roll back in its OpenClaw Version section to restore the pre-update backup.";
+type RollbackContainerInspect = Pick<AgentContainerInspect, 'Id' | 'Image' | 'Name' | 'State'>;
+
+async function rollbackBackupExists(update: AgentUpdateRow): Promise<boolean> {
+  return !!update.backup_file && await backupFileExists(update.backup_file, true).catch(() => true);
+}
+
+async function rollbackHoldMessage(update: AgentUpdateRow, backupExists?: boolean): Promise<string> {
+  return (backupExists ?? await rollbackBackupExists(update)) ? ROLLBACK_HOLD
+    : ROLLBACK_HOLD + ' If the pre-update backup is gone, restore another backup of this agent or delete it.';
+}
+
+/** Call under the operation claim. Power routes can read fresh state only when a hold is possible. */
+export async function rollbackHoldReason(
+  agentId: string,
+  inspected: RollbackContainerInspect | (() => Promise<RollbackContainerInspect>),
+  onHelpers?: (names: string[]) => void,
+): Promise<string | null> {
+  // A crash-looping container reports Running and Restarting together: it is not running.
+  if (typeof inspected !== 'function' && inspected.State?.Running && !inspected.State.Restarting) return null;
   const update = latestUpdate(agentId);
-  // An interrupted rollback, or a rollback that failed after restoring the older archive, leaves data the
-  // current image may not be able to run: only a matching version may start.
-  const heldByRollback = (update?.status === 'interrupted' && update.error === INTERRUPTED_ROLLBACK) || update?.status === 'rollback_failed';
-  if (!update || !heldByRollback) return null;
+  if (!update || update.resolved_at != null ||
+      (update.status !== 'rollback_failed' && (update.status !== 'interrupted' || update.error !== INTERRUPTED_ROLLBACK))) return null;
+  const container = typeof inspected === 'function' ? await inspected().catch(() => null) : inspected;
+  if (!container) return rollbackHoldMessage(update);
+  if (container.State?.Running && !container.State.Restarting) return null;
+  // An unlinked archive can still be open in tar. Confirm that there is no writer first.
+  if (await rollbackWriterReason(agentId, onHelpers)) return rollbackHoldMessage(update);
+  if (update.rollback_phase === 'pending') return null;
+  const legacy = update.rollback_phase == null;
+  const backupExists = legacy ? await rollbackBackupExists(update) : undefined;
+  if (update.rollback_phase !== 'extracted' && !(legacy && backupExists === false)) {
+    return rollbackHoldMessage(update, backupExists);
+  }
   const name = (container.Name ?? '').replace(/^\//, '');
   const lookup = listLocalAgentImages({ timeoutMs: 5_000 })
     .then((images) => containerOpenClawVersion({ id: container.Id, name, imageId: container.Image ?? '', running: false }, images));
   if (await rollbackVersionMatches(update.from_version, lookup)) return null;
-  return 'A rollback that did not finish left this agent stopped. Use Roll back in OpenClaw Version before rebuilding it.';
+  return rollbackHoldMessage(update, backupExists);
+}
+
+/** An edit that would start a stopped container must respect the same hold. */
+export function editRecoveryBlockReason(agentId: string, container: AgentContainerInspect): Promise<string | null> {
+  return rollbackHoldReason(agentId, container);
 }
 
 /** The agent's current version and the version an Update would move it to, if any. */
@@ -456,11 +503,100 @@ const RESTORE_TIMEOUT_MS = 60 * 60 * 1000;
 const ROLLBACK_READY_TIMEOUT_MS = 5 * 60 * 1000;
 const ROLLBACK_FROM: readonly AgentUpdateRow['status'][] = ['done', 'failed', 'interrupted', 'rollback_failed'];
 
+type RollbackHelper = { id: string; name: string; state: string };
+const INACTIVE_ROLLBACK_HELPER_STATES = ['created', 'exited', 'dead', 'removing'];
+
+/** Include stopped helpers and use the same Docker CLI context as the extraction. */
+async function listRollbackHelpers(agentId: string): Promise<RollbackHelper[]> {
+  const helpers: RollbackHelper[] = [];
+  await runDocker([
+    'ps', '-a', '--no-trunc', '--filter', `label=rev4a.rollback.agent=${agentId}`, '--format', '{{.ID}} {{.Names}} {{.State}}',
+  ], {
+    timeoutMs: 5_000,
+    onStdout(line) {
+      const [id, name, state] = line.trim().split(/\s+/);
+      helpers.push({ id, name, state });
+    },
+  });
+  if (helpers.some(({ id, name, state }) => !/^[a-f0-9]{64}$/.test(id) || !name ||
+    !['running', 'restarting', 'paused', ...INACTIVE_ROLLBACK_HELPER_STATES].includes(state))) {
+    throw new Error('Docker returned unreadable rollback helper identities or states');
+  }
+  return helpers;
+}
+
+async function removeRollbackHelpers(agentId: string, exitedHelper?: string): Promise<void> {
+  try {
+    const helpers = await listRollbackHelpers(agentId);
+    if (!helpers.length) return;
+    for (const { id, name } of helpers) {
+      if (exitedHelper && name !== exitedHelper) continue;
+      // The command can time out after succeeding. The independent list confirms removal.
+      await runDocker(['rm', '-f', id], { timeoutMs: 20_000 }).catch(() => {});
+    }
+    if ((await listRollbackHelpers(agentId)).length) throw new Error('Docker still lists a rollback helper');
+  } catch (error) {
+    throw new Error(`Could not confirm removal of the rollback helper for ${agentId}: ${shortError(error)}`);
+  }
+}
+
+/** Remove by ID without force so a helper that has since started cannot be killed here. */
+async function cleanInactiveRollbackHelpers(agentId: string, helpers: RollbackHelper[]): Promise<RollbackHelper[]> {
+  const inactive = helpers.filter(({ state }) => INACTIVE_ROLLBACK_HELPER_STATES.includes(state));
+  if (!inactive.length) return helpers;
+  for (const { id } of inactive) {
+    await runDocker(['rm', id], { timeoutMs: 5_000 }).catch(() => {});
+  }
+  const remaining = await listRollbackHelpers(agentId);
+  for (const { id, name } of inactive) {
+    if (remaining.some((helper) => helper.id === id)) console.warn(`[agent:rollback] ${agentId}: could not remove rollback helper ${name}`);
+  }
+  return remaining;
+}
+
+/** Legacy helpers were anonymous and removed automatically by Docker when done. */
+async function listLegacyRollbackWriters(agentId: string): Promise<string[]> {
+  const rows: string[] = [];
+  await runDocker([
+    'ps', '-a', '--no-trunc', '--filter', `volume=agent-${agentId}-data`, '--format', '{{json .}}',
+  ], { timeoutMs: 5_000, onStdout: (line) => { rows.push(line); } });
+  const writers: string[] = [];
+  for (const row of rows) {
+    const info = JSON.parse(row) as { Command?: string; Names?: string; State?: string };
+    if (typeof info?.Command !== 'string' || typeof info.Names !== 'string' || !info.Names) {
+      throw new Error('Docker returned unreadable container identities');
+    }
+    if (info.Command.includes('test -f') && info.Command.includes('/backup/$FILE') && info.Command.includes('tar xzf') && info.Command.includes('-C /target')) {
+      if (!info.State) throw new Error('Docker returned an unreadable rollback helper state');
+      if (!INACTIVE_ROLLBACK_HELPER_STATES.includes(info.State)) writers.push(info.Names);
+    }
+  }
+  return writers;
+}
+
+/** A Restore can replace held data once Docker confirms that rollback writers are gone. */
+export async function rollbackWriterReason(agentId: string, onHelpers?: (names: string[]) => void): Promise<string | null> {
+  const reason = 'A rollback of this agent is still writing to its data. Wait for it to finish, then try again.';
+  try {
+    const helpers = await cleanInactiveRollbackHelpers(agentId, await listRollbackHelpers(agentId));
+    // Any helper still listed after cleanup counts: a created helper whose removal failed can still be started.
+    const names = helpers.map(({ name }) => name);
+    if (!names.length) names.push(...await listLegacyRollbackWriters(agentId));
+    if (!names.length) return null;
+    onHelpers?.(names);
+    return reason;
+  } catch {
+    return reason;
+  }
+}
+
 /**
  * Whether the backup file exists: a plain file check in the backups folder, plus one helper container
  * for the legacy volume only while it exists. A Docker failure there throws instead of reading as "deleted".
  */
-async function backupFileExists(file: string): Promise<boolean> {
+async function backupFileExists(file: string, strict = false): Promise<boolean> {
+  // The general listing ignores unreadable entries. A start cannot use that as proof of deletion.
+  if (strict && isArchiveName(file) && fs.lstatSync(path.join(BACKUPS_DIR, file), { throwIfNoEntry: false })?.isFile()) return true;
   return (await locateBackup(file)) !== null;
 }
 
@@ -510,6 +646,11 @@ export async function startAgentRollback(agentId: string): Promise<number> {
 async function runRollbackStart(agentId: string): Promise<number> {
   const row = latestUpdate(agentId);
   if (!row || !ROLLBACK_FROM.includes(row.status)) throw new UpdateRefusedError('There is no update of this agent to roll back');
+  try {
+    await cleanInactiveRollbackHelpers(agentId, await listRollbackHelpers(agentId));
+  } catch (error) {
+    console.warn(`[agent:rollback] ${agentId}: could not check for inactive rollback helpers: ${shortError(error)}`);
+  }
   if (!row.backup_file || !row.from_version) throw new UpdateRefusedError('This update has no pre-update backup to restore');
   // Refused up front, not mid-way: a version this build no longer lists has no image it can recreate.
   if (!isSupportedVersion(row.from_version)) {
@@ -527,8 +668,9 @@ async function runRollbackStart(agentId: string): Promise<number> {
   if (!container) throw new UpdateRefusedError(`No container found with AGENT_ID '${agentId}'`);
 
   // A rollback clears any earlier resolution: if it is cut off, the row is red again with Roll back.
-  claimRollbackUpdate(row);
-  void runRollback(row, container).finally(() => {
+  const helper = `rev4a-rollback-${agentId}-${row.id}-${randomUUID()}`;
+  const phaseBeforeExtraction = claimRollbackUpdate(row, helper);
+  void runRollback(row, container, helper, phaseBeforeExtraction).finally(() => {
     running.delete(agentId);
     if (process.env.REV4A_DOMAIN?.trim()) {
       void import('@/lib/domain-sync').then(({ syncDomainRoutes }) => syncDomainRoutes())
@@ -543,7 +685,9 @@ async function runRollbackStart(agentId: string): Promise<number> {
  * previous image. Rev4a's config patches are not re-applied — the restored `openclaw.json` is the
  * one that version accepted; only the agent's enabled credentials are, in the background.
  */
-async function runRollback(row: AgentUpdateRow, container: AgentContainerInspect): Promise<void> {
+async function runRollback(
+  row: AgentUpdateRow, container: AgentContainerInspect, helper: string, phaseBeforeExtraction: AgentUpdateRow['rollback_phase'],
+): Promise<void> {
   const agentId = row.agent_id;
   const fromVersion = row.from_version as string;
   const file = row.backup_file as string;
@@ -565,16 +709,49 @@ async function runRollback(row: AgentUpdateRow, container: AgentContainerInspect
     // Where the archive is now: the backups folder, or the legacy volume until it is migrated.
     const backupSource = await backupMountSource(file);
     if (!backupSource) throw new Error(`The pre-update backup '${file}' no longer exists`);
+    await removeRollbackHelpers(agentId);
+    if (row.rollback_phase == null && (row.status === 'interrupted' || row.status === 'rollback_failed')) {
+      const writers = await listLegacyRollbackWriters(agentId).catch(() => null);
+      if (!writers) throw new Error('Could not confirm the previous rollback helper is gone. Retry Roll back when Docker is available');
+      if (writers.length) throw new Error(`Docker still lists a previous rollback helper (${writers.join(', ')}). Retry Roll back after it exits and is removed`);
+    }
+
+    updateRow(row.id, { rollback_phase: 'extracting', rollback_helper: helper });
     await runDocker(
       [
-        'run', '--rm',
+        'create', '--name', helper, '--label', `rev4a.rollback.agent=${agentId}`,
+        '--label', `rev4a.rollback.id=${row.id}`, '--network', 'none',
         '-v', `agent-${agentId}-data:/target`,
         '-v', `${backupSource}:/backup:ro`,
         'alpine', 'sh', '-c',
-        'test -f "/backup/$FILE" || exit 3; rm -rf /target/* /target/.[!.]* /target/..?* 2>/dev/null; tar xzf "/backup/$FILE" -C /target',
+        // Only the check before the wipe can report a missing archive.
+        'test -f "/backup/$FILE" || exit 3; rm -rf /target/* /target/.[!.]* /target/..?* && tar xzf "/backup/$FILE" -C /target || exit 1',
       ],
       { timeoutMs: RESTORE_TIMEOUT_MS, env: { FILE: file } },
     );
+    const attachFailure = await runDocker(['start', '--attach', helper], { timeoutMs: RESTORE_TIMEOUT_MS })
+      .then(() => null, (error: unknown) => ({ error }));
+    let output = '';
+    await runDocker(['inspect', '--type', 'container', '--format', '{{json .State}}', helper], {
+      timeoutMs: 5_000,
+      onStdout: (line) => { output += line; },
+    });
+    const state = JSON.parse(output) as { Running?: boolean; ExitCode?: number } | null;
+    const archiveMissing = state?.Running === false && state.ExitCode === 3;
+    if (state?.Running === false) {
+      try {
+        await removeRollbackHelpers(agentId, helper);
+      } catch (error) {
+        if (archiveMissing) throw new Error(`The pre-update backup '${file}' no longer exists. ${shortError(error)}`);
+        throw error;
+      }
+      if (archiveMissing) updateRow(row.id, { rollback_phase: phaseBeforeExtraction, rollback_helper: null });
+      else if (attachFailure || state.ExitCode !== 0) updateRow(row.id, { rollback_helper: null });
+    }
+    if (archiveMissing) throw new Error(`The pre-update backup '${file}' no longer exists`);
+    if (attachFailure) throw attachFailure.error;
+    if (state?.Running !== false || state.ExitCode !== 0) throw new Error('The rollback extraction helper did not confirm a successful exit');
+    updateRow(row.id, { rollback_phase: 'extracted', rollback_helper: null });
 
     await recreateAgentContainer(agentId, container, localImageRef(fromVersion));
     if (!(await waitForGatewayReady(agentId, ROLLBACK_READY_TIMEOUT_MS))) {

@@ -13,6 +13,7 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
 ## Unreleased
 
+- **BUG-52** — Start, Restart, Move and start, Recreate, edits that rebuild a stopped agent and automatic recovery all keep it stopped when an unfinished OpenClaw rollback may have left its data half restored. Use **Roll back** under **Maintenance → OpenClaw Version** to restore the pre-update backup and start the previous version. Once the rollback helper has finished writing, restoring another compatible backup also clears the hold. Rev4a cleans up inactive rollback helpers even if the pre-update backup is gone.
 - **BUG-34** — Host backups now include the real files when `data/` or another top-level folder is a symlink. Previously the archive held only the link for that folder, so a linked `data/` left it without databases and restore refused it. A backup that would contain any other link now exits with status 1, lists the offending entries and removes the failed archive. To restore from a host with a linked folder, set `REV4A_DATA_DIR` to a fresh real directory. An in-place restore over the link is refused before the service stops.
 - **BUG-86** — With Claude Code 2.1.346 or later in the agent, Subscriptions and the dashboard showed only the per-model weekly limit (for example Fable) of a Claude subscription. The 5-hour and all-models weekly limits are back; they appear again at the next usage read after the update.
 - Switching a Rev4a credential on or off now preserves the agent's own `gh`, `supabase`, Trello and Notion CLI logins (DEBT-6). Credentials leaves files written by Rev4a before 1.17.0 in place and no longer counts them as installed credentials: an agent that holds only such a file now shows its switch OFF although the old token still works inside the agent, and the stored credential can be deleted. An agent created before 1.17.0 and never toggled since may still have those files. If you confirm they came from the old Rev4a delivery, remove them by hand inside that agent. The paths are `/root/.config/gh`, `/root/.local/share/gh`, `/root/.supabase/access-token`, `/root/.config/trello` and `/root/.config/notion`. You can also remove any obsolete Rev4a integration rows from `/root/.openclaw/workspace/TOOLS.md`.
@@ -1128,9 +1129,14 @@ a re-created agent keeps the workspace the user edited.
 | **Delete** | **destructive**: removes container **+ volume + all backups**. Cannot be undone |
 
 If Rev4a restarts during **Rollback**, **Maintenance → OpenClaw Version** shows the job as
-interrupted. Startup resumes a stopped container only if it already runs the previous
-OpenClaw version. A stopped container on a different or unreadable version stays stopped
-to protect the restored backup from migration. The panel shows the update as interrupted ("Rev4a restarted while this step was running: rolling_back") with **Roll back to …** (the previous version) while the pre-update backup is still listed: press it again.
+interrupted. Startup and manual starts first verify that no rollback helper is still writing. They
+can start an intact volume if Rollback stopped before modifying it, or a confirmed extraction
+on the previous OpenClaw version. An incomplete extraction stays held even if the backup
+is deleted. Old rollback rows without extraction evidence stay held while their backup
+exists. Once that backup is gone, an old row can clear on the previous version. Use
+**Roll back to …** again while the pre-update backup is still listed. With the backup gone,
+restore another backup after the helper has finished writing or delete the agent. A successful
+Restore records a resolution on the unfinished rollback.
 
 If Docker fails to start the rebuilt container, Rev4a retries once on the build that was
 requested (its image id when Docker reported it, otherwise the same reference), only from

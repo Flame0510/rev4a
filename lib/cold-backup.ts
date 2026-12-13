@@ -413,7 +413,7 @@ async function findAgentContainer(agentId: string): Promise<{ id: string; name: 
   return { id, name };
 }
 
-async function restorePower(agentId: string, record: RestartRecord): Promise<FinalResult | undefined> {
+async function restorePower(agentId: string, record: RestartRecord, checkRollbackHold = true): Promise<FinalResult | undefined> {
   if (owners.get(agentId) === record.helperId) return record.result;
   const pendingPowerError = () => new Error(`${EARLIER_POWER_COMMAND_ERROR} ${COLD_BACKUP_START_GUIDANCE}`);
   if (!hasPendingPowerCommand(agentId) && record.settleUntil && record.settleUntil > Date.now()) {
@@ -466,7 +466,17 @@ async function restorePower(agentId: string, record: RestartRecord): Promise<Fin
       throw new Error('The previous container no longer belongs to this agent');
     }
     if ((await readAgentHelper(agentId)).kind !== 'absent') throw new Error('Could not confirm the backup helper is gone before restarting the agent');
+    let reason: string | null = null;
+    if (checkRollbackHold) {
+      const { rollbackHoldReason } = await import('@/lib/agent-update');
+      reason = await rollbackHoldReason(agentId, current);
+    }
     if (readRestart(agentId)?.helperId !== record.helperId) return record.result;
+    if (reason) {
+      clearRestart(agentId, record.helperId);
+      console.warn(`[cold-backup] ${agentId}: ${reason}`);
+      return record.result;
+    }
     const powerUrl = `/containers/${encodeURIComponent(current.Id)}/json`;
     saveRestart(agentId, { ...record, containerId: current.Id, stopUnconfirmed: false, settleUntil: Date.now() + 60_000 + POWER_SETTLE_MS });
     let startError: unknown;
@@ -565,7 +575,7 @@ async function removeHelper(helperId: string, deadline: number): Promise<void> {
 function finishJob(
   agentId: string,
   helper: HelperInspect,
-  { cancelled = false, deadline = performance.now() + CANCEL_TIMEOUT_MS, stopMayBeInFlight = false, restorePreviousPower = true } = {},
+  { cancelled = false, deadline = performance.now() + CANCEL_TIMEOUT_MS, stopMayBeInFlight = false, restorePreviousPower = true, checkRollbackHold = true } = {},
 ): Promise<FinalResult | undefined> {
   return finalize(agentId, helper.Id, async () => {
     const labels = helper.Config?.Labels ?? {};
@@ -606,7 +616,7 @@ function finishJob(
     }
     if (record.result.state.status !== 'succeeded') await removePartial(file);
     if (previousRecord && !prior) watch(agentId, previousRecord.helperId);
-    return recordsPower ? restorePower(agentId, record) : record.result;
+    return recordsPower ? restorePower(agentId, record, checkRollbackHold) : record.result;
   }).catch(error => {
     watch(agentId, helper.Id);
     throw error;
@@ -694,8 +704,8 @@ function watch(agentId: string, helperId: string, repairLegacy = false): void {
             console.warn(`[cold-backup] ${agentId}: backup wait ended: ${errorText(error)}. ${COLD_BACKUP_START_GUIDANCE}`);
           }
         }
-        if (deadlineExpired && await cancelColdBackup(agentId, helperId)) {
-          console.warn(`[cold-backup] ${agentId}: cancelled the unfinished backup and recovered its previous power state`);
+        if (deadlineExpired && await cancelColdBackup(agentId, helperId, true)) {
+          console.warn(`[cold-backup] ${agentId}: cancelled the unfinished backup`);
         }
       }
       unknownSince = undefined;
@@ -874,15 +884,15 @@ async function reconcileFailedCreate(agentId: string, launch: string): Promise<v
 }
 
 /** Cancel only the observed helper, or the helper originally selected by the caller. */
-export async function cancelColdBackup(agentId: string, expectedHelperId?: string): Promise<boolean> {
+export async function cancelColdBackup(agentId: string, expectedHelperId?: string, automatic = false): Promise<boolean> {
   const deadline = performance.now() + CANCEL_TIMEOUT_MS;
   const signal = AbortSignal.timeout(CANCEL_RESPONSE_MS);
-  return untilAborted(cancelBackup(agentId, expectedHelperId, deadline), signal, () => {
+  return untilAborted(cancelBackup(agentId, expectedHelperId, deadline, automatic), signal, () => {
     throw new Error(`Docker did not finish backup cleanup within 120 seconds. ${COLD_BACKUP_START_GUIDANCE}`);
   });
 }
 
-async function cancelBackup(agentId: string, expectedHelperId: string | undefined, deadline: number): Promise<boolean> {
+async function cancelBackup(agentId: string, expectedHelperId: string | undefined, deadline: number, automatic: boolean): Promise<boolean> {
   if (expectedHelperId === undefined && launching.has(agentId)) return false;
   const pending = finalizing.get(agentId);
   const read = await readAgentHelper(agentId, expectedHelperId);
@@ -896,7 +906,10 @@ async function cancelBackup(agentId: string, expectedHelperId: string | undefine
   } else {
     if (read.kind === 'unknown') throw new Error(`Could not confirm the backup helper state: ${errorText(read.error)}. ${COLD_BACKUP_START_GUIDANCE}`);
     if (!('helper' in read)) return false;
-    result = await finishJob(agentId, read.helper, { cancelled: read.kind === 'running', deadline });
+    const cancelled = read.kind === 'running';
+    // Removing the backup helper proves nothing about a rollback helper, so every Cancel
+    // (explicit or automatic) rechecks the rollback hold before restoring the previous power state.
+    result = await finishJob(agentId, read.helper, { cancelled, deadline, checkRollbackHold: true });
   }
   if (result?.state.error?.includes(COLD_BACKUP_START_GUIDANCE)) throw new Error(result.state.error);
   return !joinsFinalization && (result?.cancelled ?? false);
@@ -926,7 +939,7 @@ export async function recoverColdBackup(
     const startedAtMs = Number.isFinite(helperStarted) && helperStarted > 0 ? helperStarted : null;
     try { await waitForColdBackup(agentId, { ...COLD_BACKUP_PROGRESS_LIMITS, expectedHelperId, startedAtMs }); }
     catch (error) {
-      if (await cancelColdBackup(agentId, expectedHelperId)) {
+      if (await cancelColdBackup(agentId, expectedHelperId, true)) {
         console.warn(`[cold-backup] ${agentId}: stopped an interrupted backup: ${errorText(error)}`);
       }
     }
