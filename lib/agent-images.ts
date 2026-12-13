@@ -687,3 +687,36 @@ export async function resolveEditImage(container: Parameters<typeof resolveRecre
   } catch { /* Docker did not answer: refuse below */ }
   throw new Error('Docker did not confirm this agent\'s current image, so the edit was not applied. Try again in a moment.');
 }
+
+// ── Docker's core count ──────────────────────────────────────────────────────
+
+const CORE_COUNT_TTL_MS = 30_000;
+let coreCount: { cores: number; at: number } | null = null;
+let coreCountRead: Promise<number> | null = null;
+let coreCountSeq = 0;
+
+/**
+ * The cores a container can use. Docker Desktop runs a VM that may have fewer than this computer.
+ * Asked through the CLI, the same engine `docker run` goes to (the API socket can point at another
+ * one). Kept for 30 seconds, since the VM can be resized; `fresh` always asks. Throws when Docker
+ * does not say: no caller may fall back to this computer's count.
+ */
+export function dockerCoreCount({ fresh = false }: { fresh?: boolean } = {}): Promise<number> {
+  const age = coreCount ? Date.now() - coreCount.at : -1;
+  if (!fresh && coreCount && age >= 0 && age < CORE_COUNT_TTL_MS) return Promise.resolve(coreCount.cores);
+  if (!fresh && coreCountRead) return coreCountRead;
+  const seq = ++coreCountSeq;
+  const read = (async () => {
+    coreCount = null;
+    const out: string[] = [];
+    await runDocker(['info', '--format', '{{.NCPU}}'], { timeoutMs: 10_000, onStdout: (line) => { out.push(line.trim()); } });
+    // The CLI prints 0 when it cannot reach the engine.
+    const cores = out.length === 1 && /^[1-9]\d*$/.test(out[0]) ? Number(out[0]) : NaN;
+    if (!Number.isSafeInteger(cores)) throw new Error('Docker did not report its core count');
+    // A slow earlier read must not replace what a later one found, or clear its failure.
+    if (seq === coreCountSeq) coreCount = { cores, at: Date.now() };
+    return cores;
+  })().finally(() => { if (coreCountRead === read) coreCountRead = null; });
+  coreCountRead = read;
+  return read;
+}

@@ -84,7 +84,7 @@ export default function CreatePageClient({ templates, models, usedNames, usedPor
   // null means no limit. The picker opens on the global default, which is none unless set.
   const [memoryLimitMb, setMemoryLimitMb] = useState<number | null>(defaultMemoryLimitMb ?? null);
   const [memoryError, setMemoryError] = useState('');
-  const [cpuDefaults, setCpuDefaults] = useState<{ cpuLimitCores: number | null; hostCores: number } | null>();
+  const [cpuDefaults, setCpuDefaults] = useState<{ cpuLimitCores: number | null; hostCores: number | null } | null>();
   const [cpuOverride, setCpuOverride] = useState<string | null>(null);
   const cpuValue = cpuOverride ?? cpuDefaults?.cpuLimitCores?.toString() ?? '';
   const hostCores = cpuDefaults?.hostCores ?? null;

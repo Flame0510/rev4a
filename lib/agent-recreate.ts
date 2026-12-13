@@ -10,7 +10,7 @@
  * its own environment (`-e KEY`), so the gateway token never sits in the process table.
  */
 import { dockerFetch } from '@/lib/docker-socket';
-import { inspectImageId, runDocker, resolveRecreateImage } from '@/lib/agent-images';
+import { dockerCoreCount, inspectImageId, runDocker, resolveRecreateImage } from '@/lib/agent-images';
 import { hostPortsFromArgs, portArgsFromBindings } from '@/lib/agent-ports';
 import { getHostPortHolders, describeHolder, agentPortsHostIp, assertPortArgsHostIps } from '@/lib/agent-ports-server';
 import { getMountFlags, applyRuntimeConfig } from '@/lib/agent-setup';
@@ -226,16 +226,9 @@ async function planRebuild(agentId: string, container: AgentContainerInspect, op
   const carriesBandwidth = opts.cpuLimitCores === undefined && ((hostConfig?.NanoCpus ?? 0) > 0 || (hostConfig?.CpuQuota ?? 0) > 0);
   let cpuHostCores: number | undefined;
   if (carriesBandwidth || hostConfig?.CpusetCpus || opts.cpuLimitCores != null) {
-    // Docker Desktop's engine may have fewer CPUs than the machine running Rev4a. Asked through the CLI,
-    // the same engine the `docker run` below goes to (the API socket can point at another one).
-    let ncpuOut = '';
-    await runDocker(['info', '--format', '{{.NCPU}}'], { timeoutMs: 10_000, onStdout: (line) => { ncpuOut += line; } })
+    // Not the kept count: a wrong one would fail `docker run` after the old container is gone.
+    cpuHostCores = await dockerCoreCount({ fresh: true })
       .catch((e: Error) => { throw new Error(`Cannot verify CPU settings for the rebuild: ${shortDockerError(e)}`); });
-    const NCPU = Number(ncpuOut.trim());
-    if (typeof NCPU !== 'number' || !Number.isSafeInteger(NCPU) || NCPU < 1) {
-      throw new Error('Cannot verify CPU settings for the rebuild: Docker did not report its core count');
-    }
-    cpuHostCores = NCPU;
   }
   const resourceArgs = rebuildLimitArgs(hostConfig, {
     ...opts,
