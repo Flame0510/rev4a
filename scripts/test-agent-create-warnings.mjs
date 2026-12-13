@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 /** Exercise the real Create route and runtime setup with Docker fully mocked. */
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -73,9 +74,11 @@ function createRoute({
   failConfig, failedPatches, throwRuntime, failProvider, hasKey = true,
   outcome = 'ready', restartCount = 0, emulated = false, volumeExisted = false,
   containerMissing = false, removeFails = false, authorized = true,
+  networks = [], networkMissing = false, nameTaken = false, templates = [], volumeRemoveFails = false,
 } = {}) {
   const calls = [];
   const dockerCalls = [];
+  const seeded = [];
   const logs = [];
   const setup = loadAgentSetup({ calls, logs, failedPatches });
   if (throwRuntime) setup.applyRuntimeConfig = async () => { throw failure; };
@@ -110,22 +113,28 @@ function createRoute({
 
   const route = load('app/api/agents/create/route.ts', {
     'next/server': { NextResponse: { json: (body, options = {}) => ({ body, status: options.status ?? 200 }) } },
-    child_process: {
-      execSync(cmd) {
-        dockerCalls.push(cmd);
-        return cmd.endsWith('cat /root/.openclaw/openclaw.json') ? '{}' : '';
+    // No child_process here on purpose: the route must reach Docker only through async helpers (PERF-3f).
+    '@/lib/docker-exec': {
+      async dockerExec(container, argv, opts) {
+        assert.equal(container, agentId);
+        assert.equal(opts.rejectOnHostTimeout, true);
+        dockerCalls.push(['docker exec', ...argv].join(' '));
+        await new Promise((resolve) => setImmediate(resolve));
+        if (argv[0] === 'cat') return '{}';
+        return '';
       },
-      execFileSync(bin, args) {
-        dockerCalls.push([bin, ...args].join(' '));
-        if (containerMissing && args[0] === 'rm') throw Object.assign(new Error('Command failed'), { stderr: Buffer.from(`Error response from daemon: No such container: ${agentId}\n`) });
-        if (removeFails && args[0] === 'rm') throw Object.assign(new Error('Command failed'), { stderr: Buffer.from('Error response from daemon: cannot remove container: device busy\n') });
+      async dockerExecWithInput(container, argv, input) {
+        assert.equal(container, agentId);
+        seeded.push({ argv, input });
+        return '';
       },
     },
     crypto: { randomBytes: () => Buffer.from('00000001', 'hex') },
     fs: {
-      existsSync: (file) => file === templateDir,
-      statSync: () => ({ isDirectory: () => true }),
+      existsSync: (file) => file === templateDir || templates.includes(path.basename(file)),
+      statSync: () => ({ isDirectory: () => true, isFile: () => true }),
       readFileSync(file) {
+        if (file.startsWith(templateDir)) return Buffer.from([0x61, 0xe9, 0x0d, 0x0a, 0xc3, 0xa8, 0x62]); // not valid UTF-8 on purpose
         assert.equal(file, tokenFile);
         return JSON.stringify({ token: tokenReads++ ? 'fixture-later-"token"' : 'fixture-agents-token' });
       },
@@ -147,7 +156,8 @@ function createRoute({
     '@/lib/agent-create-warnings': warningModule,
     '@/lib/agent-config-lock': configLock,
     '@/lib/container-file-write': {
-      writeContainerFileAtomic() {
+      async writeContainerFileAtomicAsync() {
+        await new Promise((resolve) => setImmediate(resolve));
         calls.push('config');
         if (failConfig) throw failure;
       },
@@ -158,9 +168,22 @@ function createRoute({
     '@/lib/agent-images': {
       listLocalAgentImages: async () => [],
       newestLocalSupportedVersion: () => '2026.10.10',
-      async runDocker(_args, { onLine }) {
-        dockerCalls.push('docker run');
-        onLine(containerId);
+      async runDocker(args, { onLine, onStdout, timeoutMs }) {
+        assert.ok(timeoutMs > 0);
+        // buildCreateRunArgs is mocked to []: no arguments means `docker run`.
+        dockerCalls.push(args.length ? ['docker', ...args].join(' ') : 'docker run');
+        await new Promise((resolve) => setImmediate(resolve));
+        if (args.length === 0) onLine(containerId);
+        if (args[0] === 'ps' && nameTaken) onStdout('taken-container');
+        if (args[0] === 'network' && args[1] === 'ls') networks.forEach((name) => onStdout(name));
+        if (args[0] === 'network' && args[1] === 'inspect' && networkMissing) throw new Error('network not found');
+        // runDocker rejects with Docker's own stderr line.
+        if (args[0] === 'rm' && containerMissing) {
+          // The cause between two warnings: the rejection keeps only the first and the last line.
+          for (const line of ['WARNING: one', `Error response from daemon: No such container: ${agentId}`, 'WARNING: two']) onLine?.(line);
+          throw new Error('WARNING: one (WARNING: two)');
+        }
+        if (args[0] === 'rm' && removeFails) throw new Error('Error response from daemon: cannot remove container: device busy');
       },
     },
     '@/lib/agent-versions': { localImageRef: (version) => `test:${version}` },
@@ -189,9 +212,9 @@ function createRoute({
       return { Architecture: emulated && apiPath.startsWith('/images/') ? 'amd64' : 'arm64' };
     } },
     '@/lib/agent-volumes-server': {
-      volumeExists: () => volumeExisted,
-      invalidateVolumesCache() {},
-      removeVolume(name) { dockerCalls.push(`docker volume rm ${name}`); return true; },
+      volumeExists: async () => volumeExisted,
+      invalidateVolumesCache() { dockerCalls.push('invalidate'); },
+      async removeVolume(name) { dockerCalls.push(`docker volume rm ${name}`); return !volumeRemoveFails; },
     },
     '@/lib/agent-resource-preflight': {
       acquireAgentResourcePreflight: async () => () => {},
@@ -199,7 +222,7 @@ function createRoute({
     },
   }, logs);
 
-  return { route, calls, dockerCalls, logs, dataDir };
+  return { route, calls, dockerCalls, seeded, logs, dataDir };
 }
 
 const request = { json: async () => ({ name: 'Warnings test agent', template: 'custom' }) };
@@ -291,6 +314,90 @@ await test('rollback keeps an existing volume, cleans up after an already missin
   assert.deepEqual(rollbacks(r.dockerCalls), [`docker rm -f ${agentId}`]);
   assert.match(res.body.error, /Containers page/);
   assert.match(r.logs.at(-1), /left in place/);
+});
+
+await test('rollback forgets the cached volume list after the container and again after the volume', async () => {
+  for (const volumeRemoveFails of [false, true]) {
+    const r = createRoute({ outcome: 'crashed', volumeRemoveFails });
+    const res = await r.route.POST(request);
+    assert.deepEqual(r.dockerCalls.slice(-4), [`docker rm -f ${agentId}`, 'invalidate', `docker volume rm ${volume}`, 'invalidate']);
+    // A volume that could not be removed must be reported, not taken for removed.
+    assert.match(res.body.error, volumeRemoveFails ? /its data volume could not be/ : /The agent and its data were removed/);
+  }
+});
+
+await test('the name check runs first and stops a create whose name is taken', async () => {
+  const { route, dockerCalls } = createRoute({ nameTaken: true });
+  const { body, status } = await route.POST(request);
+  assert.equal(status, 409);
+  assert.match(body.error, /already exists \(container: taken-container\)/);
+  assert.deepEqual(dockerCalls, [`docker ps -a --filter label=AGENT_ID=${agentId} --format {{.Names}}`]);
+});
+
+await test('network: the first openclaw* name wins, else the default; a missing one is created before docker run', async () => {
+  for (const [networks, expected] of [
+    [['bridge', 'my-openclaw', 'openclaw-net', 'openclaw-two'], 'openclaw-net'],
+    [['bridge', 'my-openclaw'], 'rev4a-network'],
+  ]) {
+    const { route, dockerCalls } = createRoute({ networks, networkMissing: true });
+    assert.equal((await route.POST(request)).body.network, expected);
+    const create = dockerCalls.indexOf(`docker network create ${expected}`);
+    assert.ok(create > 0 && create < dockerCalls.indexOf('docker run'));
+  }
+});
+
+await test('templates: a file is written whole and never over one that exists, even one saved meanwhile', async () => {
+  const { route, seeded } = createRoute({ templates: ['AGENTS.md', 'SOUL.md'] });
+  assert.equal((await route.POST(request)).status, 200);
+  assert.deepEqual(seeded.map(({ argv }) => argv[4]), ['AGENTS.md', 'SOUL.md'].map((f) => `/root/.openclaw/workspace/${f}`));
+  // Run the real script on the host shell.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'perf3f-seed-'));
+  fixtureDirs.push(dir);
+  const { argv, input } = seeded[0];
+  const script = argv[2];
+  const target = path.join(dir, 'AGENTS.md');
+  const run = (text, stdin, size) => spawnSync('sh', ['-c', text, 'sh', target, String(size)], { input: stdin }).status;
+  assert.notEqual(run(script, input.slice(0, 5), argv[5]), 0);
+  assert.deepEqual(fs.readdirSync(dir), [], 'a stream cut short installs nothing and leaves nothing');
+  assert.equal(run(script, input, argv[5]), 0);
+  assert.equal(fs.readFileSync(target).equals(input), true);
+  fs.writeFileSync(target, 'operator edit');
+  assert.equal(run(script, input, argv[5]), 0);
+  assert.equal(fs.readFileSync(target, 'utf8'), 'operator edit');
+  // Saved between the first check and the install: the same script with the save injected before `ln`.
+  fs.rmSync(target);
+  const racing = script.replace('\nln ', '\nprintf "operator edit" > "$1"\nln ');
+  assert.notEqual(racing, script);
+  assert.equal(run(racing, input, argv[5]), 0);
+  assert.equal(fs.readFileSync(target, 'utf8'), 'operator edit');
+  assert.deepEqual(fs.readdirSync(dir), ['AGENTS.md']);
+});
+
+await test('volume helpers: an unanswered check reads as "existed", removal reports its result', async () => {
+  const seen = [];
+  let answer = async () => {};
+  const helpers = load('lib/agent-volumes-server.ts', Object.fromEntries([
+    '@/lib/docker-socket-path', '@/lib/agent-busy', '@/lib/agent-recreate-state', '@/lib/agent-update-state',
+    '@/lib/agent-edit-state', '@/lib/container', '@/lib/container-metrics', '@/lib/docker-stats', '@/lib/metrics-db', '@/lib/agent-volumes',
+  ].map((id) => [id, {}]).concat([['@/lib/agent-images', { runDocker: (args, opts) => { seen.push(args.join(' ')); return answer(opts); } }]])));
+  assert.equal(await helpers.volumeExists(volume), false);
+  answer = async ({ onStdout }) => onStdout(`${volume}-other`);
+  assert.equal(await helpers.volumeExists(volume), false);
+  answer = async ({ onStdout }) => onStdout?.(volume);
+  assert.equal(await helpers.volumeExists(volume), true);
+  assert.equal(await helpers.removeVolume(volume), true);
+  answer = async () => { throw new Error('docker volume timed out'); };
+  assert.equal(await helpers.volumeExists(volume), true);
+  assert.equal(await helpers.removeVolume(volume), false);
+  assert.equal(seen[0], `volume ls -q --filter name=^${volume}$`);
+  assert.equal(seen[3], `volume rm -f ${volume}`);
+});
+
+await test('no synchronous child process in the create route or its volume helpers', () => {
+  for (const file of ['app/api/agents/create/route.ts', 'lib/agent-volumes-server.ts']) {
+    const source = fs.readFileSync(new URL(`../${file}`, import.meta.url), 'utf8');
+    assert.doesNotMatch(source, /child_process|execSync|execFileSync|spawnSync|writeContainerFileAtomic\(/, file);
+  }
 });
 
 await test('unauthorized Create returns 401 without Docker calls', async () => {

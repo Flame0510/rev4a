@@ -1313,7 +1313,7 @@ no key) or `missing` (no longer in the catalogue). `null` when no primary is set
 has it — so `offered` with `resolvable: false` means the container is out of sync.
 
 ### `POST /api/agents/create`
-Create a new agent container from a template. `docker run` is spawned without a shell and the gateway token is handed to docker through its environment (`-e OPENCLAW_GATEWAY_TOKEN`), so it never appears in argv; error messages returned or logged have the token replaced with `***`. Since 1.30.0 the success response no longer returns the gateway token (`controlToken`); Open builds the Control UI link server-side.
+Create a new agent container from a template. `docker run` is spawned without a shell and the gateway token is handed to docker through its environment (`-e OPENCLAW_GATEWAY_TOKEN`), so it never appears in argv; error messages returned or logged have the token replaced with `***`. Since 1.30.0 the success response no longer returns the gateway token (`controlToken`); Open builds the Control UI link server-side. Every Docker call in the route and in its rollback is asynchronous, so other requests are served while an agent is being created or cleaned up.
 
 **Auth:** `requireAuthJWT` accepts a session cookie or the configured `REV4A_TOKEN` as a bearer token.
 
