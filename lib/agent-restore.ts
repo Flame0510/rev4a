@@ -12,6 +12,7 @@ import { BACKUPS_DIR } from '@/lib/rev4a-paths';
 import { isValidBackupFile } from '@/lib/backups';
 import { inspectAgentContainer, startAndVerifyContainer, type AgentContainerInspect } from '@/lib/agent-recreate';
 import { markInterruptedRestores, insertRestore, isRestoreActive, latestRestore, updateRestoreRow, type AgentRestoreRow } from '@/lib/agent-restore-state';
+import { completeRestoreAndResolveRollback } from '@/lib/agent-update-state';
 import { agentBusyReason } from '@/lib/agent-busy';
 import { reapplyWhenReady } from '@/lib/credentials/delivery';
 import { patchRev4aProvider } from '@/app/api/gateway/sync';
@@ -99,6 +100,15 @@ function safeFailure(error: unknown): string {
     ? error.message : 'The restore operation failed; inspect the recovery backup before retrying';
 }
 
+async function assertNoRollbackWriter(agentId: string, onBlocked?: () => void): Promise<void> {
+  const { rollbackWriterReason } = await import('@/lib/agent-update');
+  const reason = await rollbackWriterReason(agentId);
+  if (reason) {
+    onBlocked?.();
+    throw new RestoreRefusedError(reason);
+  }
+}
+
 export async function startAgentRestore(agentId: string, file: string): Promise<number> {
   if (!isValidAgentId(agentId)) throw new RestoreRefusedError('Invalid agent id');
   if (!isValidBackupFile(agentId, file)) throw new RestoreRefusedError('Invalid backup file name');
@@ -109,6 +119,7 @@ export async function startAgentRestore(agentId: string, file: string): Promise<
   try {
     const busy = await agentBusyReason(agentId, { lifecycleClaim: running });
     if (busy) throw new RestoreRefusedError(busy);
+    await assertNoRollbackWriter(agentId);
     const source = await fsp.lstat(path.join(BACKUPS_DIR, file)).catch(() => null);
     if (!source?.isFile()) throw new RestoreRefusedError('The backup is not available as a local regular archive. Wait for the legacy backups migration or select a completed local backup.');
     // Persist the claim before slow inspection so other lifecycle actions see it.
@@ -169,6 +180,11 @@ async function runRestore(id: number, agentId: string, file: string): Promise<vo
   let helperName: string | null = null;
   let helperGone = true;
   let unresolved = false;
+  let recoverBackupPower = true;
+  const retireBackupRestart = () => {
+    recoverBackupPower = false;
+    if (backupHelperId) removeColdBackupRestart(agentId);
+  };
   try {
     // Pin, full inspection and SQLite integrity can take minutes. They belong to
     // the persisted background job, and still precede every stop or volume write.
@@ -192,11 +208,12 @@ async function runRestore(id: number, agentId: string, file: string): Promise<vo
     const stopped = await inspectAgentContainer(agentId, AbortSignal.timeout(10_000));
     if (stopped?.Id !== plan.container.Id || stopped?.Image !== plan.container.Image || stopped?.State?.Running) throw new RestoreRefusedError('The agent changed or restarted during backup; no volume was replaced');
     if (await isColdBackupRunning(agentId, backupHelperId, 'retry')) throw new RestoreRefusedError('Could not confirm the backup helper is gone before extraction');
+    await assertNoRollbackWriter(agentId, retireBackupRestart);
     helperName = `rev4a-restore-${agentId}-${id}-${randomUUID()}`;
     updateRestoreRow(id, { phase: 'extracting', helper_name: helperName, source_directory: plan.directory });
     // From here a failed restore is handled as a potentially partial replacement.
     // Keep the live backup claim but retire its automatic restart intent.
-    if (backupHelperId) removeColdBackupRestart(agentId);
+    retireBackupRestart();
     helperGone = false;
     replacing = true;
     await runDocker([
@@ -206,6 +223,7 @@ async function runRestore(id: number, agentId: string, file: string): Promise<vo
       'test -f /backup/source.tar.gz && find /target -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + && tar xzf /backup/source.tar.gz -C /target',
     ], { timeoutMs: EXTRACT_TIMEOUT_MS });
     if (await isColdBackupRunning(agentId, backupHelperId, 'retry')) throw new RestoreRefusedError('Could not confirm the backup helper is gone before extraction');
+    await assertNoRollbackWriter(agentId);
     await runDocker(['start', '--attach', helperName], { timeoutMs: EXTRACT_TIMEOUT_MS });
     const extracted = await inspectRestoreHelper(helperName);
     if (extracted?.State?.Running !== false || extracted.State.ExitCode !== 0) throw new RestoreRefusedError('The extraction helper did not confirm a successful exit');
@@ -218,8 +236,8 @@ async function runRestore(id: number, agentId: string, file: string): Promise<vo
       throw new RestoreRefusedError('The restored Gateway did not finish startup');
     }
     if (backupHelperId) releaseColdBackup(agentId, backupHelperId);
+    completeRestoreAndResolveRollback(id, agentId);
     void reapplyWhenReady(plan.name).catch(() => console.warn('[restore] credential re-apply failed after Gateway readiness'));
-    updateRestoreRow(id, { status: 'done', phase: 'complete' });
     // The archive brings the Gateway key and catalogue it was taken with (another agent's key, or
     // one rotated since), possibly with a copy in an auth profile: write this agent's block and drop
     // that copy. After `done`, so a Rev4a restart meanwhile cannot mark a finished restore
@@ -258,13 +276,20 @@ async function runRestore(id: number, agentId: string, file: string): Promise<vo
         if (!cleanupConfirmed || current?.Id !== plan.container.Id || await isColdBackupRunning(agentId, backupHelperId, 'retry').catch(() => true)) {
           failure += ` Could not confirm a safe restart of the previous container. ${COLD_BACKUP_START_GUIDANCE}`;
         } else if (current?.State?.Running === false) {
-          const started = await startAndVerifyContainer(agentId, plan.name, true);
-          if (started.ok && backupHelperId) releaseColdBackup(agentId, backupHelperId);
-          if (!started.ok) failure += ` The previous container did not come back: ${started.error}. ${COLD_BACKUP_START_GUIDANCE}`;
-          // The daemon may have removed the agent's route while it was stopped.
-          if (started.ok && process.env.REV4A_DOMAIN?.trim()) {
-            void import('@/lib/domain-sync').then(({ syncDomainRoutes }) => syncDomainRoutes())
-              .catch(() => console.warn('[domain] Could not load Caddy sync.'));
+          const { rollbackHoldReason, rollbackWriterReason } = await import('@/lib/agent-update');
+          const reason = await rollbackWriterReason(agentId) ?? await rollbackHoldReason(agentId, current);
+          if (reason) {
+            retireBackupRestart();
+            if (!failure.includes(reason)) failure += ` ${reason}`;
+          } else if (recoverBackupPower) {
+            const started = await startAndVerifyContainer(agentId, plan.name, true);
+            if (started.ok && backupHelperId) releaseColdBackup(agentId, backupHelperId);
+            if (!started.ok) failure += ` The previous container did not come back: ${started.error}. ${COLD_BACKUP_START_GUIDANCE}`;
+            // The daemon may have removed the agent's route while it was stopped.
+            if (started.ok && process.env.REV4A_DOMAIN?.trim()) {
+              void import('@/lib/domain-sync').then(({ syncDomainRoutes }) => syncDomainRoutes())
+                .catch(() => console.warn('[domain] Could not load Caddy sync.'));
+            }
           }
         }
       }
@@ -272,7 +297,7 @@ async function runRestore(id: number, agentId: string, file: string): Promise<vo
     if (replacing && plan) invalidateAgentReads(plan.name);
     updateRestoreRow(id, { status: unresolved ? 'unresolved' : 'failed', phase: unresolved ? 'cleanup_unresolved' : replacing ? 'replacement_failed' : plan ? 'backup_failed' : 'preflight_failed', error: failure });
   } finally {
-    if (backupHelperId) releaseColdBackup(agentId, backupHelperId, true);
+    if (backupHelperId) releaseColdBackup(agentId, backupHelperId, recoverBackupPower);
     if (plan && helperGone && !unresolved) await deleteRestoreSource(plan.directory);
   }
 }

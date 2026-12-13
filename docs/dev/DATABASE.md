@@ -201,7 +201,9 @@ CREATE TABLE agent_upgrades (
   resolution    TEXT,            -- why, e.g. "verified on 2026.9.9 after a slow start"
   cron_repair_json TEXT,         -- separate retirement audit; original verification is preserved
   cron_account_json TEXT,        -- best-effort account adoption result; NULL on old updates
-  cron_model_repair_claim INTEGER -- additive, nullable exclusive repair reservation
+  cron_model_repair_claim INTEGER, -- additive, nullable exclusive repair reservation
+  rollback_phase TEXT,           -- pending, extracting or extracted, NULL without evidence
+  rollback_helper TEXT           -- reserved Docker helper name for the attempt
 );
 
 CREATE INDEX idx_agent_upgrades_agent ON agent_upgrades(agent_id, started_at);
@@ -211,11 +213,38 @@ One row per update attempt (`lib/agent-update.ts`); a rollback moves the same ro
 `rolling_back`. Created by `lib/db-bootstrap.mjs`. At startup, rows still in an active
 status are marked `interrupted`. The newest rows of each agent are kept (job-history retention).
 
+`rollback_phase` and `rollback_helper` are added by guarded `ADD COLUMN` calls. Both
+are NULL on existing rows. The rollback claim reserves a fresh helper name in the same
+write as `rolling_back`. The initial `pending` phase means the rollback has left the
+volume intact. A retry of an unfinished rollback carries forward the existing phase
+until it begins extraction, since the current volume can still contain partial data
+or require the previous OpenClaw version.
+
+The worker records `extracting` before creating the helper. It records `extracted`
+and clears the name after verifying successful extraction and helper removal. After
+an exit that confirms the archive was missing before the wipe, it restores the prior
+phase once Docker confirms the helper is gone. Other extraction failures keep
+`extracting`. Recovery also removes inactive labelled helpers when it finds them,
+including when the pre-update archive is gone. Removing a helper leaves the recorded
+phase unchanged.
+
+Bootstrap creates the idempotent `clear_legacy_rollback_evidence` trigger after
+adding both columns. A transition into `rolling_back` that preserves both fields
+clears them, covering claims from Rev4a 1.45.0 after a downgrade without changing
+that release's status or timestamps.
+
 `resolved_at` / `resolution` (and a filled `verify_json`) are written by `lib/agent-update.ts`
 (`checkUpdateResolution`) only for an update that stopped before its own verification (`verify_json` NULL; a slow-start timeout written by the update itself, or an interruption during `migrating` or `verifying`; a recorded verification failure, a version mismatch or an interrupted rollback is never eligible) and only when, checked at that moment, the container runs, its Gateway is
 ready, it reports `to_version` and the stored `baseline_json` verification passes. The row's `status`,
 `error` and `finished_at` are not touched, so an older Rev4a reads the row as before (a failed update
 that was in fact fine). The write is guarded on `status IN ('failed','interrupted')` and `resolved_at IS NULL`, so a rollback starting meanwhile cannot be stamped. Both columns are added by `addMissingColumns`, safe to run twice.
+
+After a Restore verifies the Gateway, `lib/agent-update-state.ts` writes Restore completion
+and the rollback resolution in one transaction. It sets `resolved_at` and `resolution` on
+the latest update row if it is an unresolved failed or
+interrupted rollback. The resolution reads “The agent was restored from a backup after
+an unfinished rollback”. The update keeps its original status, error, verification and
+timestamps. A subsequent Roll back clears the resolution when it claims the row.
 
 Cron-retirement repair is a separate path, not broader slow-start eligibility. `cron_repair_json`
 records a bounded ownership audit of the exact pre-update archive and current preservation checks.

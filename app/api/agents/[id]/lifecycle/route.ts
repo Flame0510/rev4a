@@ -6,7 +6,8 @@ import { agentBusyReason } from '@/lib/agent-busy';
 import { reapplyWhenReady } from '@/lib/credentials/delivery';
 import { currentAgentPortsListen } from '@/lib/agent-ports-server';
 import { agentPortContainerState, publishesDifferently } from '@/lib/agent-ports';
-import { startAgentRecreate, recreateErrorStatus } from '@/lib/agent-recreate';
+import { startAgentRecreate, recreateErrorBody, recreateErrorStatus } from '@/lib/agent-recreate';
+import { rollbackHoldReason } from '@/lib/agent-update';
 import { AgentOperationBusyError, runAgentOperation } from '@/lib/agent-operation';
 import { EARLIER_POWER_COMMAND_ERROR, inspectRoutePower, PowerCommandTimeout, powerCommandTimeoutMessage, powerCommandsSettled, resolvePowerContainer, runPowerCommand, stopAgentContainer, waitForPowerCommandCompletion } from '@/lib/agent-power';
 
@@ -86,6 +87,8 @@ export async function POST(
       const setting = currentAgentPortsListen();
       if (publishesDifferently(initial.HostConfig?.PortBindings, setting.hostIp)) {
         if (!body.ports) {
+          const reason = await rollbackHoldReason(id, { ...initial, Id: containerId, Name: containerName });
+          if (reason) return NextResponse.json({ error: reason, code: 'rollback_hold' }, { status: 409 });
           return NextResponse.json({
             error: "This agent's ports do not match the Remote access setting.",
             code: 'ports_differ', setting: setting.mode,
@@ -100,7 +103,7 @@ export async function POST(
             const rowId = await startAgentRecreate(id);
             return NextResponse.json({ started: true, id: rowId }, { status: 202 });
           } catch (e) {
-            return NextResponse.json({ error: (e as Error).message }, { status: recreateErrorStatus(e) });
+            return NextResponse.json(recreateErrorBody(e), { status: recreateErrorStatus(e) });
           }
         }
       }
@@ -110,6 +113,10 @@ export async function POST(
       // Asking consumes no cooldown. Recheck after the final async busy probe.
       if (isLifecycleCoolingDown(id)) {
         return NextResponse.json({ error: 'Rate limited — wait a few seconds', status: 'cooling_down' }, { status: 429 });
+      }
+      if (action !== 'stop') {
+        const reason = await rollbackHoldReason(id, async () => ({ ...await inspectRoutePower(containerId), Id: containerId, Name: containerName }));
+        if (reason) return NextResponse.json({ error: reason, code: 'rollback_hold' }, { status: 409 });
       }
       markLifecycleCooldown(id);
 

@@ -21,6 +21,9 @@ for (const table of ['agent_upgrades', 'agent_recreates', 'agent_restores', 'age
 }
 const connection = { prepare: db.prepare.bind(db), transaction: db.transaction.bind(db), close() {} };
 let busy = null, syncBusy = null, inspectHook, probeHook, commands, recreates, state, ip, setting, settingReads;
+const holdMessage = "A rollback that did not finish may have left this agent's data half restored, so it stays stopped. Use Roll back in its OpenClaw Version section to restore the pre-update backup.";
+let held = false;
+const rollback = { rollbackHoldReason: async () => held ? holdMessage : null };
 const busyDeps = {
   agentBusyReason: async () => { probeHook?.(); return busy; },
   currentBusyReason: () => syncBusy, holdAgentOperation: () => () => {},
@@ -29,6 +32,7 @@ const operations = load('lib/agent-operation.ts', { '@/lib/db': { openDb: () => 
 function reset() {
   for (const table of ['agent_upgrades', 'agent_recreates', 'agent_restores', 'agent_edits']) db.exec(`DELETE FROM ${table}`);
   busy = null; syncBusy = null; inspectHook = null; probeHook = null; commands = []; recreates = []; state = 'exited'; ip = '0.0.0.0'; settingReads = 0;
+  held = false;
   setting = { mode: 'local', hostIp: '127.0.0.1' };
 }
 reset();
@@ -51,6 +55,7 @@ const deps = {
   },
   '@/lib/container': { isValidAgentId: id => id === 'agent_fixture', isLifecycleCoolingDown: () => false, markLifecycleCooldown() {} },
   '@/lib/rev4a-auth': { requireAuthJWT: async () => null }, '@/lib/agent-busy': busyDeps,
+  '@/lib/agent-update': rollback,
   '@/lib/agent-operation': operations, '@/lib/credentials/delivery': { reapplyWhenReady: async () => {} },
   '@/lib/agent-ports-server': { currentAgentPortsListen: () => { settingReads++; return setting; } }, '@/lib/agent-ports': rules,
   '@/lib/agent-recreate': { RecreateRefusedError, recreateErrorStatus: () => 409, startAgentRecreate: async id => { recreates.push(id); return 73; } },
@@ -124,6 +129,7 @@ for (const wasRunning of [false, true]) for (const failure of ['backup', 'addres
   const worker = load('lib/agent-recreate.ts', {
     '@/lib/docker-socket': { dockerFetch: async (_method, url) => url.startsWith('/containers/json') ? (container ? [{ Id: container.Id }] : []) : container },
     '@/lib/agent-images': { resolveRecreateImage: async () => 'image', runDocker },
+    '@/lib/agent-update': rollback,
     '@/lib/agent-power': powerFor(runDocker),
     '@/lib/agent-ports': rules, '@/lib/agent-ports-server': { agentPortsHostIp: () => '127.0.0.1', assertPortArgsHostIps: () => { if (failure === 'address') throw new Error('address disappeared'); }, getHostPortHolders: async () => new Map(), describeHolder: () => '' },
     '@/lib/agent-setup': { getMountFlags: () => [], applyRuntimeConfig: async () => {} }, '@/lib/container': { isValidAgentId: () => true },
@@ -137,6 +143,19 @@ for (const wasRunning of [false, true]) for (const failure of ['backup', 'addres
   if (wasRunning) await worker.startAgentRecreate('agent_fixture');
   else {
     const actualRoute = load('app/api/agents/[id]/lifecycle/route.ts', { ...deps, '@/lib/agent-recreate': worker });
+    if (failure === 'backup') {
+      held = true;
+      const actualRestart = load('app/api/agents/[id]/restart/route.ts', { ...deps, '@/lib/agent-recreate': worker });
+      for (const [label, route] of [['lifecycle', actualRoute], ['restart', actualRestart]]) {
+        const result = await post(route, { action: 'start', ports: 'move' });
+        assert.deepEqual(result, { status: 409, body: { error: holdMessage, code: 'rollback_hold' } });
+        assert.deepEqual(commands, []);
+        assert.deepEqual(dockerCommands, []);
+        assert.deepEqual(inserts, []);
+        console.log(`ROLLBACK_HOLD ${label} move status=${result.status} code=${result.body.code} commands=${JSON.stringify(dockerCommands)} jobs=${inserts.length}`);
+      }
+      held = false;
+    }
     assert.equal((await post(actualRoute, { action: 'start', ports: 'move' })).status, 202);
   }
   for (let i = 0; i < 30 && !finalRow; i++) await new Promise(resolve => setImmediate(resolve));
@@ -160,6 +179,7 @@ for (const [persisted, expectStart] of [[0, false], [1, true], [null, true]]) {
     '@/lib/docker-socket': { dockerFetch: async (_method, url) => url.startsWith('/containers/json') ? [{ Id: container.Id }] : container },
     '@/lib/agent-images': { resolveRecreateImage: async () => 'image', runDocker },
     '@/lib/agent-power': powerFor(runDocker),
+    '@/lib/agent-update': { rollbackHoldReason: async () => null },
     '@/lib/agent-ports': rules, '@/lib/agent-ports-server': { agentPortsHostIp: () => null, assertPortArgsHostIps: () => {}, getHostPortHolders: async () => new Map(), describeHolder: () => '' },
     '@/lib/agent-setup': { getMountFlags: () => [], applyRuntimeConfig: async () => {} }, '@/lib/container': { isValidAgentId: () => true },
     '@/lib/backups-volume': { pruneBackups: async () => [] },

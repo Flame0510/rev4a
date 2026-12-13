@@ -163,6 +163,7 @@ async function editProbe(h, inspected, { realRecreate = false } = {}) {
       },
     },
     '@/lib/agent-busy': { agentBusyReason: async () => null },
+    '@/lib/agent-update': { editRecoveryBlockReason: async () => null },
     '@/lib/agent-readiness': { waitForGatewayReady: async () => true },
     '@/lib/agent-setup': { applyRuntimeConfig: async () => {} },
     '@/app/api/gateway/sync': { patchRev4aProvider: async () => {} },
@@ -191,6 +192,7 @@ async function rollbackProbe(h, running = false) {
   const update = load('lib/agent-update.ts', {
     '@/lib/docker-exec': {}, '@/lib/container': { isValidAgentId: () => true },
     '@/lib/gateway-cli': {}, '@/lib/agent-versions': versions, '@/lib/agent-images': h,
+    '@/lib/backups': {},
     '@/lib/backups-volume': {
       locateBackup: async () => 'dir',
       backupMountSource: async () => { effects.push('volume'); throw new Error('PROBE STOP before volume access'); },
@@ -213,7 +215,7 @@ async function rollbackProbe(h, running = false) {
     '@/lib/credentials/delivery': {}, '@/lib/agent-update-resolution': {}, '@/lib/agent-update-cron-account': {},
     '@/lib/backup-cron-evidence': {}, '@/lib/redact-secret': { redactSecret: text => text },
     '@/lib/rev4a-paths': { AGENTS_TOKEN_FILE: '/unused' },
-    'node:fs': { readFileSync: () => '' }, '@/lib/agent-resource-preflight': {},
+    'node:crypto': { randomUUID: () => 'fixture-uuid' }, 'node:fs': { readFileSync: () => '' }, 'node:path': {}, '@/lib/agent-resource-preflight': {},
   });
   assert.equal(await update.startAgentRollback(row.agent_id), row.id);
   for (let i = 0; i < 1000 && !rows.some(r => r.status === 'rollback_failed'); i++) await Promise.resolve();

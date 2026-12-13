@@ -1594,6 +1594,8 @@ body as lifecycle Start below. `as_is` restarts its existing container; `move` s
 shared Recreate job and returns **202** `{ "started": true, "id": <job id> }`.
 Invalid `ports` returns **400**. A busy agent returns **409** before any port choice;
 ownership is rechecked after inspect and immediately before the Docker command.
+An unresolved rollback hold on a stopped agent returns **409** with
+`{ "error": "<message>", "code": "rollback_hold" }` before any restart or port move.
 Running restart does not read the port setting and keeps its existing success response.
 
 **Response:**
@@ -1721,14 +1723,19 @@ Start a persisted background restore (`lib/agent-restore.ts`). Returns `202` wit
 `{ "started": true, "id": <job id> }` after claiming the job; inspect GET for its outcome.
 Authentication: browser cookie or bearer token.
 
-1. Validate the name/local regular source and agent busy state. Heavy preflight then runs in the background.
+1. Validate the name/local regular source and agent busy state. Refuse with `409` if a labelled or
+   legacy rollback helper is running, restarting or paused, or Docker cannot confirm whether there
+   is a writer. Rev4a attempts to remove inactive labelled helpers; one it cannot remove also refuses. Heavy preflight then runs in the background.
 2. Pin the source privately on the backups filesystem and validate archive, config, core SQLite/WAL integrity
    and compatibility with the agent's actual image. Failure leaves the running agent and volume untouched.
 3. Take a cold recovery backup using the existing manual cold-backup filename format. Record it before clearing.
    The safety backup allows 30 minutes to measure the volume, 10 minutes between checkpoints thereafter,
    and up to 6 hours in total. On failure, cancel the identified helper, clean its partial archive
-   and restore the previous running state once Docker confirms cleanup.
-4. Extract only the pinned source with a 30-minute extraction limit, start the container and wait for Gateway `/startupz` readiness before `done`.
+   and restore the previous running state once Docker confirms cleanup and the rollback checks allow it.
+   A rollback writer or hold that prevents a restart also clears the saved cold-backup restart intent.
+4. Recheck for rollback writers before extraction. Extract only the pinned source with a 30-minute
+   limit, start the container and wait for Gateway `/startupz` readiness before `done`. A successful
+   Restore also records a resolution on the latest update if its unfinished rollback is still held.
 5. After `done`, in the background: re-apply credentials and write the agent's own `models.providers.rev4a` block (key, identity header, catalogue), removing a copied key from its auth profiles. Best effort; a failure is logged as `[restore] provider patch failed` and the next fleet sync writes the block too.
 
 Unknown targets, corrupt evidence and incompatibility fail preflight explicitly. A versioned archive
@@ -1844,6 +1851,8 @@ by an earlier release uses the 6-hour ceiling because its verification is silent
 
 **Errors:** `404` when no image can be resolved; `409` when there is no container, an
 update, a recreate, a restore, an edit or a backup of this agent is running.
+A stopped agent under an unresolved rollback hold returns **409** with
+`{ "error": "<message>", "code": "rollback_hold" }` before starting a Recreate job.
 
 ---
 
@@ -1902,10 +1911,15 @@ The agent's OpenClaw version, the update it could take, and its latest update
 - `update.status`: `pending` → `backing_up` → `migrating` → `verifying` → `done` |
   `failed`; `interrupted` after a Rev4a restart cut it off; `rolling_back` →
   `rolled_back` | `rollback_failed` for a rollback. When startup interrupts `rolling_back`,
-  it starts a stopped container only if its OpenClaw version matches `fromVersion`.
-  A stopped container with a different or unreadable version (lookup bounded to 10 s) stays
-  stopped; `update.error` keeps the standard `Rev4a restarted while this step was running:
-  rolling_back`, so the panel offers **Roll back to …** (the previous version) again while the pre-update backup exists (`backupAvailable`) and the row has its previous version (`fromVersion`), and the server log gives the reason.
+  it applies the same hold as manual Start. Docker must confirm no rollback helper remains.
+  An intact volume (`pending`) can start on its installed version. A completed extraction
+  (`extracted`) must match `fromVersion` (lookup bounded to 10 s). A missing archive permits
+  the version-only fallback for legacy rows with NULL phase. An incomplete extraction
+  (`extracting`) stays stopped. `update.error` keeps the standard
+  `Rev4a restarted while this step was running: rolling_back`, so the panel offers
+  **Roll back to …** (the previous version) again while the pre-update backup exists
+  (`backupAvailable`) and the row has its previous version (`fromVersion`). The server log
+  gives the reason and names any rollback helper Docker found.
 - `update.laterJob`: for a `failed` or `interrupted` update, the agent's latest recreate or latest restore when it
   finished `done` strictly after the update ended (`finished_at`, else `updated_at`), the more recent of the
   two: `{ "kind": "recreate" | "restore", "atMs": … }`; `null` otherwise. A rollback restores the
@@ -1977,11 +1991,16 @@ resolved (`resolvedAtMs` set) is still accepted: the panel offers it as "Roll ba
 name to be typed; the route itself does not ask. Starting a rollback clears `resolved_at` and `resolution`, so an
 interrupted rollback is red again with Roll back.
 
-1. The previous version's image is made local (pulled only when its version tag is
+1. Rev4a attempts to remove inactive labelled rollback helpers before checking archive availability.
+   The previous version's image is made local (pulled only when its version tag is
    confirmed missing and the version is supported). An inconclusive lookup fails the
    job with `Could not check the local image for <version>; try again.` before any
    pull, retag, stop or volume restore.
-2. The agent is stopped and its volume replaced by the pre-update backup.
+2. The agent is stopped. Rev4a removes any leftover labelled rollback helpers, then records
+   `extracting` with the reserved name before creating the network-isolated helper that extracts
+   the pre-update backup. Rev4a removes confirmed exited helpers and records successful extraction
+   after confirming a zero exit code and helper removal. If the archive vanished before the wipe,
+   it restores the phase that applied before extraction.
 3. The container is recreated on `openclaw-agent-base:<from>` and must report that version.
 
 The restored `openclaw.json` stays in place; credential assignments are re-applied in the background after the previous version starts and its Gateway is ready. Everything the agent did after the backup is lost. `409` when there is nothing
@@ -1999,6 +2018,10 @@ Start, stop or restart an agent container.
 Redundant actions are no-ops: starting a running container, or stopping a stopped
 one, succeeds without touching it.
 After an actual start or restart, credential assignments are re-applied in the background once the Gateway is ready.
+
+Start and Restart on a stopped agent under an unresolved rollback hold return **409**
+with `{ "error": "<message>", "code": "rollback_hold" }`, including an explicit
+`ports: "move"`. The error points the operator to **Roll back** in **OpenClaw Version**.
 
 **Port choice (1.29.0):** when starting a stopped container (including Restart),
 its inspected bindings are compared with the current Remote access agent-port setting.

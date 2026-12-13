@@ -64,6 +64,8 @@ function harness(sample, { legacy = false, removal = 'normal', agentRunning = fa
         readdirSync: () => [],
       },
       '@/lib/container': { isValidAgentId: () => true },
+      // Every Cancel rechecks the rollback hold (BUG-52); these fixtures hold no rollback.
+      '@/lib/agent-update': { rollbackHoldReason: async () => null },
       '@/lib/rev4a-paths': { BACKUPS_DIR: '/backups', ensureBackupsDir() {} },
       util: { promisify: () => async () => ({ stdout: getState().log, stderr: '' }) },
       '@/lib/backup-helper': { HELPER_PREFIX: 'rev4a-backup-', LABEL_AGENT: 'rev4a.backup.agent', LABEL_KIND: 'rev4a.backup.kind' },
