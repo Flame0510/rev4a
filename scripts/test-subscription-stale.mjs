@@ -104,7 +104,7 @@ function harness(provider, kind) {
     child_process: { execFile: (_cmd, _args, _options, callback) => callback(null, { stdout: 'fixture\tcontainer-fixture\trunning' }) },
     util: { promisify },
     '@/lib/agent-names': { getAgentDisplayNames: async () => new Map() },
-    '@/lib/agent-versions': { SUPPORTED_VERSIONS: [{ version: '2026.10.10' }] },
+    '@/lib/agent-versions': { SUPPORTED_VERSIONS: [{ version: '2026.10.10' }], KNOWN_VERSIONS: [{ version: '2026.10.10' }] },
     '@/lib/agent-images': {},
     '@/lib/docker-socket-path': { dockerRequestJson: async () => null },
   });

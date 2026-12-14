@@ -22,7 +22,7 @@
 import { dockerExec, dockerExecNoFail } from '@/lib/docker-exec';
 import { isValidAgentId } from '@/lib/container';
 import { gatewayCliArgv } from '@/lib/gateway-cli';
-import { compareVersions, isSupportedVersion, localImageRef, parseOpenClawVersion } from '@/lib/agent-versions';
+import { compareVersions, isKnownVersion, isRetiredVersion, isSupportedVersion, localImageRef, parseOpenClawVersion } from '@/lib/agent-versions';
 import {
   containerOpenClawVersion,
   listLocalAgentImages,
@@ -511,10 +511,12 @@ export function editRecoveryBlockReason(agentId: string, container: AgentContain
 /** The agent's current version and the version an Update would move it to, if any. */
 export async function updateCandidate(agentId: string): Promise<{
   currentVersion: string | null;
+  /** Older than every version this Rev4a supports. */
+  retired: boolean;
   candidate: { fromVersion: string; toVersion: string } | null;
 }> {
   const container = await inspectAgentContainer(agentId);
-  if (!container) return { currentVersion: null, candidate: null };
+  if (!container) return { currentVersion: null, retired: false, candidate: null };
   const images = await listLocalAgentImages();
   const currentVersion = await containerOpenClawVersion(
     { id: container.Id, name: (container.Name ?? '').replace(/^\//, ''), imageId: container.Image ?? '', running: container.State?.Running === true },
@@ -524,7 +526,7 @@ export async function updateCandidate(agentId: string): Promise<{
   const candidate = currentVersion && newest && compareVersions(newest, currentVersion) > 0
     ? { fromVersion: currentVersion, toVersion: newest }
     : null;
-  return { currentVersion, candidate };
+  return { currentVersion, retired: isRetiredVersion(currentVersion), candidate };
 }
 
 // ── Rollback ─────────────────────────────────────────────────────────────────
@@ -682,9 +684,9 @@ async function runRollbackStart(agentId: string): Promise<number> {
     console.warn(`[agent:rollback] ${agentId}: could not check for inactive rollback helpers: ${shortError(error)}`);
   }
   if (!row.backup_file || !row.from_version) throw new UpdateRefusedError('This update has no pre-update backup to restore');
-  // Refused up front, not mid-way: a version this build no longer lists has no image it can recreate.
-  if (!isSupportedVersion(row.from_version)) {
-    throw new UpdateRefusedError(`This Rev4a no longer supports OpenClaw ${row.from_version} (the version this update moved away from), so it cannot roll back to it`);
+  // Refused up front, not mid-way: a version this build no longer knows has no image it can recreate.
+  if (!isKnownVersion(row.from_version)) {
+    throw new UpdateRefusedError(`This Rev4a does not know OpenClaw ${row.from_version} (the version this update moved away from), so it cannot roll back to it`);
   }
   let exists: boolean;
   try {
@@ -724,7 +726,7 @@ async function runRollback(
   try {
     // Unknown throws before stopping the agent or touching its image/volume; false means missing.
     if ((await localVersionExists(fromVersion)) === false) {
-      if (!isSupportedVersion(fromVersion)) {
+      if (!isKnownVersion(fromVersion)) {
         throw new Error(`The image for OpenClaw ${fromVersion} is not available locally and this Rev4a cannot download it`);
       }
       await pullAgentImage(fromVersion);

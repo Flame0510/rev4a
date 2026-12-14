@@ -9,7 +9,7 @@
  * with the entrypoint's precedence — `/root/.agent-token`, then the container's
  * `OPENCLAW_GATEWAY_TOKEN` — so it never reaches argv on the host.
  *
- * Browser approval is part of OpenClaw 9.x, the only major this build supports. An
+ * Browser approval is part of OpenClaw since 2026.9. An
  * agent whose Gateway cannot be read answers "unknown" rather than guessing.
  */
 import { dockerExec, dockerExecNoFail } from '@/lib/docker-exec';

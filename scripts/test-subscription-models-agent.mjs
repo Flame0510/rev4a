@@ -70,7 +70,7 @@ function harness(provider, { otherReady = true, ownReady = true, email = true, c
     ...shared,
     child_process: { execFile: (_cmd, _args, _options, callback) => callback(null, { stdout: 'agent-a\tcontainer-a\trunning\nagent-b\tcontainer-b\trunning' }) },
     '@/lib/agent-names': { getAgentDisplayNames: async () => new Map() },
-    '@/lib/agent-versions': { SUPPORTED_VERSIONS: [{ version: '2026.10.10' }] },
+    '@/lib/agent-versions': { SUPPORTED_VERSIONS: [{ version: '2026.10.10' }], KNOWN_VERSIONS: [{ version: '2026.10.10' }] },
     '@/lib/agent-images': {},
     '@/lib/docker-socket-path': { dockerRequestJson: async () => null },
     '@/lib/subscription-providers': providers,

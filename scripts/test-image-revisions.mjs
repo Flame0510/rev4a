@@ -18,7 +18,7 @@ const rev = require('../lib/image-revision.js');
 const table = JSON.parse(readFileSync(new URL('../lib/agent-versions.json', import.meta.url), 'utf8'));
 const REPO = table.localRepository;
 // Same shapes as the typed wrappers in lib/agent-versions.ts.
-const pinnedImageRevision = (v) => rev.pinnedRevision(table.supported.find((e) => e.version === v));
+const pinnedImageRevision = (v) => rev.pinnedRevision([...table.supported, ...table.retired].find((e) => e.version === v));
 const registryImageTag = (v) => rev.registryTag(v, pinnedImageRevision(v));
 const localRevisionRef = (v, sha) => rev.revisionRef(REPO, v, sha);
 const localImageRevision = (v, images, pin = pinnedImageRevision(v)) => rev.localImageRevision(REPO, v, images, pin);

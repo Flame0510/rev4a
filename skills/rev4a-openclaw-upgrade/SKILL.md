@@ -677,11 +677,10 @@ on hosts with real data. Each item needs the owner's ok; none is skipped silentl
    agreed days (24-72 h): `dmesg` OOM lines, `RestartCount`, update rows not `done` (`[agent:update]`
    in the Rev4a log), costs and sessions still flowing, channel replies, the motivating failure. The
    owner updates the other agents only after it.
-6. **Withdraw plan, written before item 4.** To stop offering TO, remove it from
-   `lib/agent-versions.json` in a patch release. Agents already on TO then run an unsupported version:
-   they keep running, but cannot be recreated once their image is pruned (`lib/agent-images.ts`), and a
-   rollback is refused once their FROM is no longer listed. Write what those operators do, and keep
-   FROM listed.
+6. **Withdraw plan, written before item 4.** To stop offering TO, move it from
+   `supported` to `retired` in `lib/agent-versions.json` in a patch release. Agents already on TO keep
+   running and can be recreated, and their rollback to FROM works while FROM is in either list. Write what
+   those operators do.
 
 ## Minor track
 

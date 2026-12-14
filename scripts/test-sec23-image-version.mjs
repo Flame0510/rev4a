@@ -566,8 +566,10 @@ await test('the existing download consumer also refuses unknown instead of pulli
       '@/lib/agent-images': { ...h, listLocalAgentImages: async () => { throw new Error('Docker request timed out'); } },
       '@/lib/docker-socket': { dockerAvailable: () => true },
     }, { process: { cwd: () => '/unused' }, AbortController });
-    await assert.rejects(download.downloadAgentImage({ version: oldVersion }), {
-      message: `Could not check the local image for ${oldVersion}; try again.`,
+    const version = versions.newestSupportedVersion();
+    await assert.rejects(download.downloadAgentImage({ version: oldVersion }), { message: `OpenClaw ${oldVersion} is not supported by this Rev4a` });
+    await assert.rejects(download.downloadAgentImage({ version }), {
+      message: `Could not check the local image for ${version}; try again.`,
     });
     assert.deepEqual(h.commands, []);
     assert.equal(download.getLastDownloadResult().result, 'failed');
@@ -626,7 +628,7 @@ await test('resolver preserves all three tag and image states for supported and 
             throw new Error('Docker request timed out');
           },
         });
-        const refused = tag === 'missing' && image === 'missing' && !versions.isSupportedVersion(version);
+        const refused = tag === 'missing' && image === 'missing' && !versions.isKnownVersion(version);
         let selected = 'refused';
         if (refused) await assert.rejects(h.resolveRecreateImage(inspection('victim')), /not available locally/);
         else selected = await h.resolveRecreateImage(inspection('victim'));

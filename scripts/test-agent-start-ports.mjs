@@ -138,7 +138,7 @@ const { GET } = load('app/api/agents/route.ts', {
     snapshotImages: async () => [],
   },
   '@/lib/agent-images': { describeAgentImages: () => [], newestLocalSupportedVersion: () => null, containerOpenClawVersion: async () => null, imageOpenClawVersion: async () => null },
-  '@/lib/agent-versions': { LOCAL_IMAGE_REPOSITORY: 'base', compareVersions: () => 0, newBuildAvailableFor: () => false },
+  '@/lib/agent-versions': { LOCAL_IMAGE_REPOSITORY: 'base', compareVersions: () => 0, isRetiredVersion: () => false, newBuildAvailableFor: () => false },
   '@/lib/agent-ports-server': { currentAgentPortsListen: () => { listReads++; return setting; } }, '@/lib/agent-ports': portsRules,
   '@/lib/domain': require('../lib/domain.js'),
   '@/lib/domain-urls': { domainIsConfigured: () => true, readAgentPublicRoutes: async () => {

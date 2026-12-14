@@ -122,7 +122,7 @@ test('attention omits routine states and notices without an actionable issue', (
     { state: 'exited', gatewayState: 'not_ready' },
     { state: 'paused', gatewayState: 'not_ready' },
     { gatewayState: 'starting' },
-    { pendingBrowsers: 0, portsDiffer: false, modelMissing: false },
+    { pendingBrowsers: 0, portsDiffer: false, modelMissing: false, versionRetired: false },
     ...['ok', 'unknown', 'deprecated', 'subscription'].map((modelHealth) => ({ modelHealth })),
     { updateAvailable: true },
     { newBuildAvailable: true },
@@ -135,9 +135,9 @@ test('attention omits routine states and notices without an actionable issue', (
 });
 
 test('Overview reasons link to the relevant tabs with stable keys and plural counts', () => {
-  const reasons = attentionReasons({ state: 'running', modelMissing: true, modelHealth: 'disabled', gatewayState: 'not_ready', pendingBrowsers: 2, portsDiffer: true });
+  const reasons = attentionReasons({ state: 'running', modelMissing: true, modelHealth: 'disabled', gatewayState: 'not_ready', pendingBrowsers: 2, portsDiffer: true, versionRetired: true });
   assert.deepEqual(reasons.map(({ key, tab }) => [key, tab]), [
-    ['no-model', 'model'], ['model-health', 'model'], ['gateway', 'access'], ['browsers', 'access'], ['ports', 'maintenance'],
+    ['no-model', 'model'], ['model-health', 'model'], ['gateway', 'access'], ['browsers', 'access'], ['ports', 'maintenance'], ['version', 'maintenance'],
   ]);
   assert.equal(reasons[3].label, '2 browsers waiting');
 });

@@ -3,7 +3,7 @@ import { type NextRequest } from "next/server";
  * POST /api/agents/download-image
  *
  * Downloads one OpenClaw version of the agent base image in the background.
- * Body (optional): `{ "version": "2026.9.3" }` — a supported version; without it, the
+ * Body (optional): `{ "version": "2026.12.3" }` — a supported version; without it, the
  * newest supported version the registry publishes. Returns 202 with the version;
  * poll GET /api/agents/image-status for completion, percent and the latest status line.
  *

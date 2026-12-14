@@ -62,6 +62,7 @@ interface HistoryEntry {
 
 interface UpdateInfo {
   currentVersion: string | null;
+  retired?: boolean;
   candidate: { fromVersion: string; toVersion: string } | null;
   update: UpdateView | null;
   history?: HistoryEntry[];
@@ -313,6 +314,13 @@ export default function UpdateSection({
       <div style={{ fontSize: 12, color: 'var(--text)', marginBottom: 6 }}>
         OpenClaw {info?.currentVersion ?? 'version unknown'}
       </div>
+
+      {info?.retired && !active && (
+        <div style={{ ...metaStyle, margin: '0 0 6px' }}>
+          This Rev4a no longer supports OpenClaw {info.currentVersion}. The agent keeps working, but new features are not checked on it.
+          {candidate ? ' Update it when you can.' : ' Download a newer version from the Agents page, then update it here.'}
+        </div>
+      )}
 
       {update && active && update.status !== 'rolling_back' && (
         <div style={{ margin: '6px 0 10px' }}>

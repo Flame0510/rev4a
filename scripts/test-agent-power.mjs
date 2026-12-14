@@ -750,7 +750,7 @@ for (const killReply of ['success', 'timed out']) {
       '@/lib/docker-exec': { dockerExecNoFail: async () => version },
       '@/lib/container': { isValidAgentId: () => true },
       '@/lib/gateway-cli': {},
-      '@/lib/agent-versions': { isSupportedVersion: () => true, localImageRef: () => 'fixture-image', parseOpenClawVersion: text => text },
+      '@/lib/agent-versions': { isSupportedVersion: () => true, isKnownVersion: () => true, localImageRef: () => 'fixture-image', parseOpenClawVersion: text => text },
       '@/lib/agent-images': {
         localVersionExists: async () => true,
         runDocker: async (args, opts) => {

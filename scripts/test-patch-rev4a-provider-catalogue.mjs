@@ -72,7 +72,7 @@ function loadSync(catalogue, writes, dockerCalls = [], { keys = providerKeys, pr
     '@/lib/container-file-write': { ContainerConfigError, writeContainerFileAtomicAsync: async () => assert.fail('Unexpected atomic write') },
     '@/lib/redact-secret': { configErrorSummary },
     '@/lib/docker-utils': { detectProviderGatewayUrl: () => 'http://fixture.test/api/provider/v1' },
-    '@/lib/agent-versions': { parseOpenClawVersion: () => null, isSupportedVersion: () => false, newestSupportedVersion: () => null },
+    '@/lib/agent-versions': { parseOpenClawVersion: () => null, isKnownVersion: () => false, newestSupportedVersion: () => null },
     '@/lib/agent-update-state': { activeUpdateAgentIds: () => [], isUpdateActive: () => false },
     '@/lib/agent-recreate-state': { activeRecreateAgentIds: () => [], isRecreateActive: () => false },
     '@/lib/agent-restore-state': { activeRestoreAgentIds: () => [], isRestoreActive: () => false },

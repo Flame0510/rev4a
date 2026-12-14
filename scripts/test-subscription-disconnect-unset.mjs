@@ -142,7 +142,7 @@ function harness(provider, { defaults = {}, list = [], blockWrite, keepNull = fa
   const subscriptions = load('lib/subscriptions.ts', {
     ...shared, util: { promisify },
     '@/lib/agent-names': { getAgentDisplayNames: async () => new Map() },
-    '@/lib/agent-versions': { SUPPORTED_VERSIONS: [{ version: '2026.10.10' }] },
+    '@/lib/agent-versions': { SUPPORTED_VERSIONS: [{ version: '2026.10.10' }], KNOWN_VERSIONS: [{ version: '2026.10.10' }] },
     '@/lib/agent-images': {},
     '@/lib/docker-socket-path': {},
     '@/lib/subscription-providers': providers,

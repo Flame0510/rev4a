@@ -14,6 +14,7 @@ import { dockerExecNoFail } from '@/lib/docker-exec';
 import {
   LOCAL_IMAGE_REPOSITORY,
   compareVersions,
+  isKnownVersion,
   isSupportedVersion,
   identityRevision,
   identityTagForImage,
@@ -509,7 +510,8 @@ export async function pullAgentImage(
   version: string,
   opts: { onLine?: (line: string) => void; signal?: AbortSignal } = {},
 ): Promise<void> {
-  if (!isSupportedVersion(version)) throw new Error(`OpenClaw ${version} is not supported by this Rev4a`);
+  // Also a retired version: a rollback or a recreate may need its image again. Downloads are checked by their callers.
+  if (!isKnownVersion(version)) throw new Error(`OpenClaw ${version} is not supported by this Rev4a`);
   const remote = `${registryRepository()}:${registryImageTag(version)}`;
   const pin = pinnedImageRevision(version);
   await runDocker(['pull', remote], { ...opts, timeoutMs: PULL_TIMEOUT_MS });
@@ -637,7 +639,7 @@ export async function resolveRecreateImage(container: {
       await runDocker(['tag', imageId, ref], { timeoutMs: 30_000 });
       return ref;
     }
-    if (isSupportedVersion(version)) {
+    if (isKnownVersion(version)) {
       await pullAgentImage(version);
       return ref;
     }

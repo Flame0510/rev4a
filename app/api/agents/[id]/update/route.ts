@@ -27,9 +27,9 @@ export async function GET(request: NextRequest, { params }: Ctx): Promise<NextRe
   try {
     // ?fresh=1 (opening a rollback confirmation): do not trust the 60 s cache of the backup check.
     if (new URL(request.url).searchParams.get('fresh') === '1') forgetBackupAvailability(id);
-    const { currentVersion, candidate } = await updateCandidate(id);
+    const { currentVersion, retired, candidate } = await updateCandidate(id);
     return NextResponse.json(
-      { currentVersion, candidate, update: await agentUpdateView(id), history: agentUpdateHistory(id) },
+      { currentVersion, retired, candidate, update: await agentUpdateView(id), history: agentUpdateHistory(id) },
       { headers: { 'Cache-Control': 'no-store' } },
     );
   } catch (e) {
