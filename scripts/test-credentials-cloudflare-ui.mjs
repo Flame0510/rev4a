@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-/** Run the Credentials page and Cloudflare controls with deferred fetches and a fake clock. */
+/** Run the Credentials page (busy agents included) and Cloudflare controls with deferred fetches and a fake clock. */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { runInNewContext } from 'node:vm';
@@ -30,7 +30,7 @@ function harness(fetch, file = 'app/credentials/PageClient.tsx', exportName = 'd
   const toasts = [];
   const input = { value: 'fixture' };
   const window = new EventTarget();
-  const document = Object.assign(new EventTarget(), { visibilityState: 'visible' });
+  const document = Object.assign(new EventTarget(), { visibilityState: 'visible', hidden: false });
   const nextSlot = (initial) => slots[cursor++] ?? (slots[cursor - 1] = initial());
   const memo = (callback, deps, schedule) => {
     const slot = nextSlot(() => ({}));
@@ -64,6 +64,7 @@ function harness(fetch, file = 'app/credentials/PageClient.tsx', exportName = 'd
   const paths = {
     './CloudflareProfileControls': 'app/credentials/CloudflareProfileControls.tsx',
     '@/lib/credentials/cloudflare-profile': 'lib/credentials/cloudflare-profile.ts',
+    '@/lib/hooks/useVisiblePolling': 'lib/hooks/useVisiblePolling.ts',
   };
   function load(file) {
     const source = fs.readFileSync(new URL(`../${file}`, import.meta.url), 'utf8');
@@ -88,6 +89,7 @@ function harness(fetch, file = 'app/credentials/PageClient.tsx', exportName = 'd
     focus() { window.dispatchEvent(new Event('focus')); },
     visible(value) {
       document.visibilityState = value ? 'visible' : 'hidden';
+      document.hidden = !value;
       document.dispatchEvent(new Event('visibilitychange'));
     },
     render(props) {
@@ -511,4 +513,199 @@ test('a reloaded pending paste-back attempt keeps Finish and uses its server dea
   ui.advance(2000);
   assert.ok(find(ui.render(), 'Button', 'Connect'));
   assert.match(ui.toasts[0][0], /expired/);
+});
+
+/** A page with one MongoDB credential; assignments reads are answered by the test, in any order. */
+async function busyPage(agents, put) {
+  const reads = [];
+  let detects = 0;
+  const row = { container: 'agent_a', agentId: 'agent_a' };
+  const ui = harness((url, opts) => {
+    if (url === base) return response({ profiles: [{ id: 'mongo', providerId: 'mongodb', label: 'Mongo' }], providers: [{ id: 'mongodb', label: 'MongoDB', category: 'db', fields: [] }] });
+    if (url === `${base}/assignments`) return new Promise((resolve) => reads.push({ signal: opts.signal, answer: (data, ok) => resolve(response(data, ok)) }));
+    if (url === `${base}/detect`) {
+      detects++;
+      return response({ agents: [{ ...row, credentials: [{ providerId: 'mongodb', present: false, profileId: null, profileIds: [] }] }] });
+    }
+    if (url === `${base}/mongo/assignments`) return put();
+    assert.fail(`Unexpected fixture request to ${url}`);
+  });
+  const page = {
+    ...ui, reads,
+    detects: () => detects,
+    toggle: () => find(ui.render(), 'Switch'),
+    async answer(index, data, ok) { reads[index].answer(data, ok); await flush(); ui.render(); await flush(); },
+  };
+  ui.render();
+  await flush();
+  await page.answer(0, agents);
+  return page;
+}
+const REASON = 'A lifecycle operation for this agent is in progress';
+const agentsWith = (busy, extra = []) => ({ assignments: [], knownAgents: ['agent_a'], agents: [{ container: 'agent_a', displayName: null, running: true, busy }, ...extra] });
+const BUSY = agentsWith(REASON);
+const FREE = agentsWith(null);
+
+test('a busy agent unlocks without a reload, says why meanwhile, and detect runs once at the end', async () => {
+  const page = await busyPage(BUSY);
+  assert.equal(page.toggle().disabled, true);
+  const note = `Busy: ${REASON} — updates by itself when it finishes`;
+  assert.ok(find(page.render(), 'div', note), 'the reason is text on the row');
+  assert.equal(page.detects(), 1);
+  page.advance(4999);
+  assert.equal(page.reads.length, 1);
+  page.advance(1);
+  assert.equal(page.reads.length, 2);
+  page.advance(20_000);
+  assert.equal(page.reads.length, 2, 'never overlaps a read in flight');
+  await page.answer(1, BUSY);
+  assert.equal(page.toggle().disabled, true);
+  assert.equal(page.detects(), 1, 'no detect while the job runs');
+  page.advance(5000);
+  await page.answer(2, FREE);
+  assert.equal(page.toggle().disabled, false);
+  assert.equal(find(page.render(), 'div', note), undefined);
+  assert.equal(page.detects(), 2);
+  page.advance(120_000);
+  assert.equal(page.reads.length, 3, 'no polling once nothing is busy');
+  assert.equal(page.detects(), 2);
+});
+
+test('an idle page never polls', async () => {
+  const page = await busyPage(FREE);
+  page.advance(300_000);
+  assert.equal(page.reads.length, 1);
+});
+
+test('a failed poll or an answer without agents keeps the state and is retried', async () => {
+  const page = await busyPage(BUSY);
+  for (const [data, ok] of [[{ error: 'down' }, false], [{ assignments: [], knownAgents: [], agents: [] }, true]]) {
+    page.advance(5000);
+    await page.answer(page.reads.length - 1, data, ok);
+    assert.equal(page.toggle().disabled, true, 'the switch is still shown, still locked');
+    assert.equal(page.detects(), 1);
+  }
+  page.advance(5000);
+  assert.equal(page.reads.length, 4);
+  await page.answer(3, FREE);
+  assert.equal(page.toggle().disabled, false);
+});
+
+test('detect waits until no agent is busy', async () => {
+  const other = (busy) => [{ container: 'agent_b', displayName: null, running: true, busy }];
+  const page = await busyPage(agentsWith(REASON, other(REASON)));
+  for (const [a, b] of [[null, REASON], [REASON, null], [null, REASON]]) {
+    page.advance(5000);
+    await page.answer(page.reads.length - 1, agentsWith(a, other(b)));
+    assert.equal(page.toggle().disabled, a !== null);
+    assert.equal(page.detects(), 1);
+  }
+  page.advance(5000);
+  await page.answer(page.reads.length - 1, agentsWith(null, other(null)));
+  assert.equal(page.detects(), 2);
+});
+
+test('a late poll answer never overwrites a newer read', async () => {
+  const on = { agentId: 'agent_a', profileId: 'mongo', enabled: true };
+  const withB = (assignments) => ({ ...agentsWith(null, [{ container: 'agent_b', displayName: null, running: true, busy: REASON }]), assignments });
+  const page = await busyPage(withB([]), () => response({ results: [{ status: 'ok' }] }));
+  const detectsBefore = page.detects();
+  page.advance(5000);
+  const click = page.toggle().onChange(true);
+  await flush();
+  assert.equal(page.reads.length, 3, 'the poll and the read after the switch');
+  page.reads[2].answer(withB([on]));
+  await click;
+  await page.answer(1, FREE);
+  // The fixture container never holds it, so a switched-on credential reads as Redeliver.
+  assert.ok(find(page.render(), 'Button', 'Redeliver'), 'the switched-on setting is kept');
+  assert.equal(page.detects(), detectsBefore + 1, 'the stale answer starts no detect');
+  page.advance(5000);
+  assert.equal(page.reads.length, 4, 'agent_b is still known as busy');
+});
+
+test('a switch refused by a job started later locks the row, then unlocks it', async () => {
+  const page = await busyPage(FREE, () => response({ error: REASON }, false));
+  const refused = page.toggle().onChange(true);
+  await flush();
+  assert.equal(page.toasts.at(-1)[0], REASON);
+  assert.equal(page.detects(), 1, 'detect waits for the busy state');
+  await page.answer(1, BUSY);
+  await refused;
+  assert.equal(page.detects(), 2);
+  assert.equal(page.toggle().disabled, true);
+  page.advance(5000);
+  await page.answer(2, FREE);
+  assert.equal(page.toggle().disabled, false);
+});
+
+test('a refused switch never hides the switches or drops a busy flag when the re-read fails', async () => {
+  for (const [data, ok] of [[{ error: 'down' }, false], [{ assignments: [], knownAgents: [], agents: [] }, true]]) {
+    const other = [{ container: 'agent_b', displayName: null, running: true, busy: REASON }];
+    const page = await busyPage(agentsWith(null, other), () => response({ error: 'Refused' }, false));
+    const refused = page.toggle().onChange(true);
+    await flush();
+    await page.answer(1, data, ok);
+    await refused;
+    assert.ok(page.toggle(), 'the switch is still shown');
+    page.advance(5000);
+    assert.equal(page.reads.length, 3, 'agent_b is still known as busy');
+  }
+});
+
+test('a busy agent missing while its container is replaced stays busy, but not for ever', async () => {
+  const other = { container: 'agent_b', displayName: null, running: true, busy: null };
+  const onlyB = { assignments: [], knownAgents: ['agent_b'], agents: [other] };
+  const page = await busyPage(agentsWith(REASON, [other]));
+  const poll = async (data) => { page.advance(5000); await page.answer(page.reads.length - 1, data); };
+  for (let i = 0; i < 24; i++) await poll(onlyB);
+  assert.equal(page.toggle().disabled, true);
+  assert.equal(page.detects(), 1, 'no detect while the agent is being replaced');
+  await poll(agentsWith(REASON, [other]));
+  await poll(agentsWith(null, [other]));
+  assert.equal(page.toggle().disabled, false);
+  assert.equal(page.detects(), 2);
+
+  const gone = await busyPage(agentsWith(REASON, [other]));
+  for (let i = 0; i < 25; i++) { gone.advance(5000); await gone.answer(gone.reads.length - 1, onlyB); }
+  gone.advance(60_000);
+  assert.equal(gone.reads.length, 26, 'a removed agent does not keep the page polling');
+});
+
+test('an ordinary read without agents keeps the known busy agents', async () => {
+  const other = [{ container: 'agent_b', displayName: null, running: true, busy: REASON }];
+  const page = await busyPage(agentsWith(null, other), () => response({ results: [{ status: 'ok' }] }));
+  const click = page.toggle().onChange(true);
+  await flush();
+  await page.answer(1, { assignments: [], knownAgents: [], agents: [] });
+  await click;
+  page.advance(5000);
+  assert.equal(page.reads.length, 3);
+});
+
+test('a poll leaves the field to an ordinary read in flight', async () => {
+  const other = [{ container: 'agent_b', displayName: null, running: true, busy: REASON }];
+  const page = await busyPage(agentsWith(null, other), () => response({ results: [{ status: 'ok' }] }));
+  const click = page.toggle().onChange(true);
+  await flush();
+  page.advance(5000);
+  await flush();
+  assert.equal(page.reads.length, 2, 'no second read beside the one after the switch');
+  await page.answer(1, agentsWith(null, other));
+  await click;
+  page.advance(5000);
+  assert.equal(page.reads.length, 3, 'polling goes on');
+});
+
+test('polling pauses in a hidden tab, reads on return and stops on unmount', async () => {
+  const page = await busyPage(BUSY);
+  page.visible(false);
+  page.advance(60_000);
+  assert.equal(page.reads.length, 1);
+  page.visible(true);
+  assert.equal(page.reads.length, 2);
+  page.unmount();
+  assert.equal(page.reads[1].signal.aborted, true);
+  page.advance(120_000);
+  assert.equal(page.reads.length, 2);
 });
