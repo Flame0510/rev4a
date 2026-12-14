@@ -51,6 +51,10 @@ export async function register() {
     }).catch(() => console.warn('[rev4a] Could not start the price schedule re-sync'));
     // Updates cut off by the restart: no job runs in a fresh process, so any update
     // still marked active becomes `interrupted` and waits for the operator.
+    // A backup check helper left by a rollback of the previous process: it only read, so it goes.
+    void import('./lib/agent-update')
+      .then(({ removeLeftoverArchiveChecks }) => removeLeftoverArchiveChecks())
+      .catch((error) => console.warn(`[rev4a] Could not remove leftover backup check helpers: ${(error as Error)?.message ?? error}`));
     const updateRecovery = import('./lib/agent-update')
       .then(({ recoverInterruptedUpdates }) => recoverInterruptedUpdates())
       .then((interrupted) => {

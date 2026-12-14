@@ -1,11 +1,12 @@
 import { NextResponse } from 'next/server';
 import { isValidAgentId } from '@/lib/container';
 import { requireAuthJWT } from '@/lib/rev4a-auth';
-import { BackupsMigratingError, deleteBackupFile, listAgentBackups } from '@/lib/backups-volume';
+import { BackupInUseError, BackupsMigratingError, deleteBackupFile, listAgentBackups } from '@/lib/backups-volume';
 import { isValidBackupFile } from '@/lib/backups';
 import { backupArchiveDetails, formatBackupSize } from '@/lib/backups-names';
 import { retainedRestoreRecoveryFiles } from '@/lib/agent-restore-state';
-import { forgetBackupAvailability } from '@/lib/agent-update';
+import { forgetBackupAvailability, rollbackReaderReason } from '@/lib/agent-update';
+import { latestUpdate } from '@/lib/agent-update-state';
 
 export const dynamic = 'force-dynamic';
 
@@ -86,10 +87,16 @@ export async function DELETE(request: Request,
       return NextResponse.json({ error: 'Invalid backup file name' }, { status: 400 });
     }
 
+    // A rollback helper can outlive its rollback (attach timeout, restart) and still be about to read its
+    // archive: Docker is asked (read-only), for the latest rollback's archive only. Unknown counts as reading.
+    if (latestUpdate(id)?.backup_file?.toLowerCase() === file.toLowerCase()) {
+      const reading = await rollbackReaderReason(id);
+      if (reading) return NextResponse.json({ error: reading }, { status: 409 });
+    }
     try {
       await deleteBackupFile(file);
     } catch (e) {
-      if (e instanceof BackupsMigratingError) return NextResponse.json({ error: e.message }, { status: 409 });
+      if (e instanceof BackupsMigratingError || e instanceof BackupInUseError) return NextResponse.json({ error: e.message }, { status: 409 });
       throw e;
     }
 

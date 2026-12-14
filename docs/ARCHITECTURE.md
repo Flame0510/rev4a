@@ -474,7 +474,16 @@ The central container, running the Next.js dashboard + orchestration API.
   Its plan goes to `recreateAgentContainer()`, which asks again only for ports and addresses.
   Before that, `assertRollbackArchiveReadable()` lists the whole archive with the same `tar` that extracts it, in a
   read-only helper without the agent's volume, so a damaged backup never costs the current data. It runs before
-  the stop to add no downtime, and uses `tar t` because `gzip -t` accepts a tar cut short inside a valid gzip stream.
+  the stop to add no downtime (the Docker command has the extraction's one-hour limit), and uses `tar t` because
+  `gzip -t` accepts a tar cut short inside a valid gzip stream. The helper carries `rev4a.archive-check.agent=<id>`;
+  at startup Rev4a removes, best effort, the ones a previous process left behind (never one this process is running).
+  A delete from the panel is kept away from the archive a rollback reads: `deleteBackupFile()` refuses
+  (`BackupInUseError`) the archive of a rollback in `rolling_back` (file names compared without case), and a rollback
+  does not start while a delete of its archive is in progress in this process (a counted mark). Each check runs in
+  the same tick as the claim or mark it guards. For the agent's latest rollback archive the delete route also asks
+  Docker, read-only (`rollbackReaderReason()`, which never removes a helper), for a rollback helper that outlived its
+  rollback (attach timeout, restart) and answers `409` while one that is not exited is listed or Docker cannot tell. Not covered: a delete helper container that outlives a CLI timeout, and the legacy
+  volume migration removing a source under a helper that outlived its rollback (both pre-existing and rare).
 - **Agent restores** are `lib/agent-restore.ts`, with additive preflight/phase/recovery fields in
   `agent_restores`. The 202 response claims the job; expensive checks run in the background before
   stopping the agent. The source is copied to a private directory on the backups filesystem and

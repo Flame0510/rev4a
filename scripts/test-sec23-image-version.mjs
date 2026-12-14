@@ -197,6 +197,7 @@ async function rollbackProbe(h, running = false) {
     '@/lib/backups': {},
     '@/lib/backups-volume': {
       locateBackup: async () => 'dir',
+      backupDeletionRunning: () => false,
       backupMountSource: async () => { effects.push('volume'); throw new Error('PROBE STOP before volume access'); },
     },
     '@/lib/cold-backup': {},

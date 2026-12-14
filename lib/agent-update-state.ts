@@ -85,6 +85,22 @@ export function claimRollbackUpdate(row: AgentUpdateRow, helper: string): AgentU
   return phase;
 }
 
+/**
+ * Whether a running rollback restores this archive: deleting it then could leave the agent's volume empty.
+ * Compared without case, like a case-insensitive backups folder would. An extraction helper that outlived
+ * its rollback (attach timeout, restart) is not in this table: the delete route asks Docker for it.
+ */
+export function rollbackUsesBackup(file: string): boolean {
+  const db = openDb(true);
+  try {
+    return !!db.prepare(
+      "SELECT 1 FROM agent_upgrades WHERE status = 'rolling_back' AND backup_file = ? COLLATE NOCASE LIMIT 1",
+    ).get(file);
+  } finally {
+    db.close();
+  }
+}
+
 export function latestUpdate(agentId: string): AgentUpdateRow | null {
   return state.latest<AgentUpdateRow>(agentId);
 }

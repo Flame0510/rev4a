@@ -34,7 +34,7 @@ import {
 } from '@/lib/agent-images';
 import { stopAgentContainer } from '@/lib/agent-power';
 import { isArchiveName } from '@/lib/backups';
-import { backupMountSource, KEEP_LIFECYCLE_BACKUPS, locateBackup, pruneBackups } from '@/lib/backups-volume';
+import { backupDeletionRunning, backupMountSource, KEEP_LIFECYCLE_BACKUPS, locateBackup, pruneBackups } from '@/lib/backups-volume';
 import { COLD_BACKUP_START_GUIDANCE, cancelColdBackup, coldBackupStatus, isColdBackupRunning, releaseColdBackup, startColdBackup, waitForColdBackup } from '@/lib/cold-backup';
 import { inspectAgentContainer, prepareAgentRebuild, recreateAgentContainer, startAndVerifyContainer as restartPreviousContainer, startAndVerifyContainerAfterBackup as startAndVerifyContainer, type AgentContainerInspect } from '@/lib/agent-recreate';
 import { applyRuntimeConfig } from '@/lib/agent-setup';
@@ -606,6 +606,22 @@ async function listLegacyRollbackWriters(agentId: string): Promise<string[]> {
   return writers;
 }
 
+/**
+ * For a backup delete: whether a rollback helper of this agent may still open its archive. Read-only, unlike
+ * rollbackWriterReason, whose cleanup could remove the helper a live rollback has just created. A created helper
+ * counts (it may be about to start); an exited or dead one does not. Unknown counts as reading.
+ */
+export async function rollbackReaderReason(agentId: string): Promise<string | null> {
+  const reason = 'A rollback of this agent may still read this backup. Wait for it to finish, then try again.';
+  try {
+    const helpers = (await listRollbackHelpers(agentId)).filter(({ state }) => state !== 'exited' && state !== 'dead');
+    if (helpers.length || (await listLegacyRollbackWriters(agentId)).length) return reason;
+    return null;
+  } catch {
+    return reason;
+  }
+}
+
 /** A Restore can replace held data once Docker confirms that rollback writers are gone. */
 export async function rollbackWriterReason(agentId: string, onHelpers?: (names: string[]) => void): Promise<string | null> {
   const reason = 'A rollback of this agent is still writing to its data. Wait for it to finish, then try again.';
@@ -699,6 +715,10 @@ async function runRollbackStart(agentId: string): Promise<number> {
   const container = await inspectAgentContainer(agentId, AbortSignal.timeout(10_000));
   if (!container) throw new UpdateRefusedError(`No container found with AGENT_ID '${agentId}'`);
 
+  // Synchronous from here to the claim: a delete of this archive either finished before or is refused after.
+  if (backupDeletionRunning(row.backup_file)) {
+    throw new UpdateRefusedError(`The pre-update backup ${row.backup_file} is being deleted`);
+  }
   // A rollback clears any earlier resolution: if it is cut off, the row is red again with Roll back.
   const helper = `rev4a-rollback-${agentId}-${row.id}-${randomUUID()}`;
   const phaseBeforeExtraction = claimRollbackUpdate(row, helper);
@@ -712,18 +732,44 @@ async function runRollbackStart(agentId: string): Promise<number> {
   return row.id;
 }
 
+const ARCHIVE_CHECK_LABEL = 'rev4a.archive-check.agent';
+// Checks this process runs now: the startup sweep never removes one of them.
+const activeArchiveChecks: Set<string> = ((globalThis as { __rev4aArchiveChecks?: Set<string> }).__rev4aArchiveChecks ??= new Set());
+
+/**
+ * A check helper outlives its rollback only when the CLI timed out and Docker refused the removal, or the
+ * dashboard stopped mid-check. It only reads, so it is removed at startup; a check this process started meanwhile
+ * is skipped. Called once from instrumentation.ts, not awaited. Best effort: a failure is only logged.
+ */
+export async function removeLeftoverArchiveChecks(): Promise<void> {
+  const found: { id: string; name: string }[] = [];
+  await runDocker(['ps', '-a', '--no-trunc', '--filter', `label=${ARCHIVE_CHECK_LABEL}`, '--format', '{{.ID}} {{.Names}}'], {
+    timeoutMs: 10_000,
+    onStdout: (line) => {
+      const [id, name] = line.trim().split(/\s+/);
+      if (/^[a-f0-9]{64}$/.test(id) && name) found.push({ id, name });
+    },
+  });
+  // Read after the listing: a check started since is either not listed or already in the set.
+  const ids = found.filter(({ name }) => !activeArchiveChecks.has(name)).map(({ id }) => id);
+  if (!ids.length) return;
+  await runDocker(['rm', '-f', ...ids], { timeoutMs: 30_000 });
+  console.log(`[agent:rollback] removed ${ids.length} leftover backup check helper(s)`);
+}
+
 /**
  * Read the whole pre-update archive in a read-only helper that never mounts the agent's volume. `tar t`
  * reads what the extraction will read: it also catches a tar cut short inside a valid gzip stream, which
  * `gzip -t` accepts. Throws when the archive is gone, damaged, or Docker cannot tell.
  */
-async function assertRollbackArchiveReadable(source: string, file: string): Promise<void> {
+async function assertRollbackArchiveReadable(agentId: string, source: string, file: string): Promise<void> {
   const name = `rev4a-archive-check-${randomUUID()}`;
   let answer = '';
+  activeArchiveChecks.add(name);
   try {
     await runDocker(
       [
-        'run', '--rm', '--name', name, '--network', 'none', '-v', `${source}:/backup:ro`, 'alpine', 'sh', '-c',
+        'run', '--rm', '--name', name, '--label', `${ARCHIVE_CHECK_LABEL}=${agentId}`, '--network', 'none', '-v', `${source}:/backup:ro`, 'alpine', 'sh', '-c',
         'test -f "/backup/$FILE" || { echo missing; exit 0; }; if tar tzf "/backup/$FILE" 2>/tmp/error >/dev/null; then echo readable; else echo "damaged $(tail -n 1 /tmp/error)"; fi',
       ],
       { timeoutMs: RESTORE_TIMEOUT_MS, env: { FILE: file }, onStdout: (line) => { answer ||= line.trim(); } },
@@ -732,6 +778,8 @@ async function assertRollbackArchiveReadable(source: string, file: string): Prom
     // A timed-out CLI leaves the container reading.
     await runDocker(['rm', '-f', name], { timeoutMs: 20_000 }).catch(() => {});
     throw new Error(`Could not check the pre-update backup, so nothing was changed: ${shortError(error)}`);
+  } finally {
+    activeArchiveChecks.delete(name);
   }
   if (answer === 'readable') return;
   if (answer === 'missing') throw new Error(`The pre-update backup '${file}' no longer exists`);
@@ -763,7 +811,7 @@ async function runRollback(
     // Reading a large archive takes minutes, so it comes before the checks that can go stale.
     const checkedSource = await backupMountSource(file);
     if (!checkedSource) throw new Error(`The pre-update backup '${file}' no longer exists`);
-    await assertRollbackArchiveReadable(checkedSource, file);
+    await assertRollbackArchiveReadable(agentId, checkedSource, file);
 
     // Every check that can refuse the rollback runs before the stop, so a slow Docker or a taken port
     // leaves the agent as it is. After the extraction the old version's data sits under the new container.
