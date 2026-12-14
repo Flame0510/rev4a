@@ -20,8 +20,8 @@ const helperId = 'a'.repeat(64);
 const helperName = 'rev4a-rollback-agent_fixture-42-test-uuid';
 const container = { Id: 'agent-container', Image: 'image-id', Name: '/agent-name', State: { Running: false } };
 const source = ts.createSourceFile('agent-update.ts', readFileSync(new URL('../lib/agent-update.ts', import.meta.url), 'utf8'), ts.ScriptTarget.Latest, true);
-const names = new Set(['isUnfinishedRollback', 'runningRollbackMark', 'rollbackHoldReason', 'rollbackHoldMessage', 'rollbackBackupExists', 'rollbackWriterReason', 'backupFileExists', 'listRollbackHelpers', 'cleanInactiveRollbackHelpers', 'removeRollbackHelpers', 'listLegacyRollbackWriters', 'assertRollbackArchiveReadable', 'runRollback', 'runRollbackStart']);
-const constants = new Set(['ROLLBACK_HOLD', 'rollbackMark', 'INACTIVE_ROLLBACK_HELPER_STATES']);
+const names = new Set(['rollbackReaderReason', 'isUnfinishedRollback', 'runningRollbackMark', 'rollbackHoldReason', 'rollbackHoldMessage', 'rollbackBackupExists', 'rollbackWriterReason', 'backupFileExists', 'listRollbackHelpers', 'cleanInactiveRollbackHelpers', 'removeRollbackHelpers', 'listLegacyRollbackWriters', 'assertRollbackArchiveReadable', 'runRollback', 'runRollbackStart']);
+const constants = new Set(['ROLLBACK_HOLD', 'rollbackMark', 'INACTIVE_ROLLBACK_HELPER_STATES', 'ARCHIVE_CHECK_LABEL', 'activeArchiveChecks']);
 const declarations = source.statements.filter(node => ts.isFunctionDeclaration(node) && names.has(node.name?.text)
   || ts.isVariableStatement(node) && node.declarationList.declarations.some(decl => constants.has(decl.name.getText(source))));
 assert.equal(declarations.length, names.size + constants.size);
@@ -71,6 +71,9 @@ function fixture(options = {}) {
     console: { warn: warning => warnings.push(warning) },
     RESTORE_TIMEOUT_MS: 60_000, ROLLBACK_READY_TIMEOUT_MS: 60_000,
     latestUpdate: () => options.noRow ? null : row,
+    backupDeletionRunning: file => { assert.equal(file, backup); return !!options.deleting; },
+    forgetBackupAvailability: () => {},
+    claimRollbackUpdate: (claimed, name) => { events.push('claim'); Object.assign(claimed, { status: 'rolling_back', rollback_helper: name }); return claimed.rollback_phase; },
     latestRestore: () => options.restore ?? null,
     isArchiveName: () => true,
     BACKUPS_DIR: '/backups',
@@ -120,7 +123,7 @@ function fixture(options = {}) {
       if (command === 'run') {
         events.push('check');
         assert.deepEqual(Array.from(args.slice(0, -1)), [
-          'run', '--rm', '--name', 'rev4a-archive-check-check-uuid', '--network', 'none',
+          'run', '--rm', '--name', 'rev4a-archive-check-check-uuid', '--label', `rev4a.archive-check.agent=${agentId}`, '--network', 'none',
           '-v', `${options.migratedDuringCheck ? 'rev4a-backups' : '/backups'}:/backup:ro`, 'alpine', 'sh', '-c',
         ]);
         assert.equal(opts.env.FILE, backup);
@@ -252,6 +255,48 @@ test('retry removes leftover helper by ID before writing phase and creating; ext
   assert.deepEqual(f.events, ['check', 'prepare', 'ps', 'rm', 'ps', 'legacy ps', 'extracting', 'create', 'start', 'inspect', 'ps', 'rm', 'ps', 'extracted', 'recreate', 'rolled_back']);
   assert.equal(f.row.rollback_phase, 'extracted');
   assert.equal(f.row.rollback_helper, null);
+});
+
+test('BUG-89: a rollback is refused while its pre-update backup is being deleted, before the claim', async () => {
+  const f = fixture({ deleting: true });
+  await assert.rejects(f.runRollbackStart(agentId), /is being deleted/);
+  assert.ok(!f.events.includes('claim'));
+  assert.equal(f.row.status, 'rollback_failed');
+});
+
+test('BUG-89: deleting the latest rollback archive asks Docker for a surviving helper first', async () => {
+  for (const [writing, other, status, deletes] of [
+    ['A rollback of this agent may still read this backup. Wait for it to finish, then try again.', false, 409, 0],
+    [null, false, 200, 1],
+    ['writing', true, 200, 1],
+  ]) {
+    let deleted = 0; let asked = 0;
+    const route = loadRoute('backup', {
+      '@/lib/container': { isValidAgentId: () => true },
+      '@/lib/backups-volume': { BackupInUseError: class extends Error {}, BackupsMigratingError: class extends Error {}, deleteBackupFile: async () => { deleted++; }, listAgentBackups: async () => [] },
+      '@/lib/backups': { isValidBackupFile: () => true },
+      '@/lib/backups-names': {},
+      '@/lib/agent-restore-state': {},
+      '@/lib/agent-update': { forgetBackupAvailability() {}, rollbackReaderReason: async id => { asked++; assert.equal(id, agentId); return writing; } },
+      '@/lib/agent-update-state': { latestUpdate: () => ({ backup_file: backup }) },
+    });
+    const file = other ? 'agent-agent_fixture-cold.tar.gz' : backup.toUpperCase().replace('.TAR.GZ', '.tar.gz');
+    const result = await route.DELETE({ url: `http://x/api/agents/${agentId}/backup?file=${encodeURIComponent(file)}` }, { params: Promise.resolve({ id: agentId }) });
+    assert.equal(result.status, status);
+    assert.equal(deleted, deletes);
+    assert.equal(asked, other ? 0 : 1);
+  }
+});
+
+test('BUG-89: the delete-side reader check never removes a helper and counts created ones', async () => {
+  for (const [helperState, expected] of [['created', true], ['running', true], ['exited', false], ['dead', false]]) {
+    const f = fixture({ helper: true, helperState });
+    const reason = await f.rollbackReaderReason(agentId);
+    assert.equal(reason !== null, expected, helperState);
+    assert.ok(!f.events.includes('rm'), 'read-only');
+  }
+  const failing = fixture({ helperLookupError: true });
+  assert.match(await failing.rollbackReaderReason(agentId), /may still read/);
 });
 
 test('exited helpers are cleaned even when the archive is missing, and incomplete extraction stays held', async () => {

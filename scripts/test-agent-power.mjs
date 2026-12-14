@@ -774,7 +774,7 @@ for (const killReply of ['success', 'timed out']) {
         },
       },
       '@/lib/agent-power': { stopAgentContainer: (id, target) => h.power.stopAgentContainer(id, target, stopDeps) },
-      '@/lib/backups-volume': { locateBackup: async () => 'dir', backupMountSource: async () => '/backups' },
+      '@/lib/backups-volume': { locateBackup: async () => 'dir', backupMountSource: async () => '/backups', backupDeletionRunning: () => false },
       '@/lib/backups': {},
       '@/lib/cold-backup': {},
       '@/lib/agent-recreate': { ...worker, inspectAgentContainer: async () => original },

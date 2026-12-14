@@ -42,7 +42,7 @@ for (const outcome of [true, false, 'throw']) {
       './lib/credentials/delivery': { repairCredentialTimeoutsAtStartup: () => { events.push('repair'); } },
       './lib/credentials/retry': { startCredentialRetry: () => { events.push('retry'); } },
       './lib/price-schedule-sync': { startPriceScheduleSync: (ok) => events.push(['prices', ok]) },
-      './lib/agent-update': { recoverInterruptedUpdates: async () => 0, resolveFailedUpdatesAtStartup: async () => {} },
+      './lib/agent-update': { removeLeftoverArchiveChecks: async () => {}, recoverInterruptedUpdates: async () => 0, resolveFailedUpdatesAtStartup: async () => {} },
       './lib/backup-cron-evidence': { readPreUpdateCronEvidence() {} },
       './lib/agent-update-cron-account': { startCronAccountModelRecovery() {} },
       './lib/agent-recreate': { recoverInterruptedRecreates: async () => { events.push('recreate'); return 0; } },

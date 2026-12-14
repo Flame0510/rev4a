@@ -596,6 +596,56 @@ await test('pre-update pruning keeps the newest two across labels and the latest
   assert.deepEqual(await vol.pruneBackups('foo', 'preupdate', 2, dir), [stale]);
   assert.deepEqual(fs.readdirSync(dir).sort(), [rollback, ...newest, ...other].sort());
 });
+await test('BUG-89: the archive a running rollback restores cannot be deleted; others and later deletes can', async () => {
+  dockerMode = 404;
+  const { insertUpdate, updateRow } = await import('../lib/agent-update-state.ts');
+  const dir = tmp();
+  const used = 'agent-bug89-preupdate-2026.9.9-2026-10-24_000000001.tar.gz';
+  const other = 'agent-bug89-cold-2026-10-24_000000001.tar.gz';
+  put(dir, used, 7);
+  put(dir, other, 7);
+  const id = insertUpdate('bug89', '2026.9.9', '2026.12.3', 'fixture');
+  updateRow(id, { status: 'rolling_back', backup_file: used });
+  await assert.rejects(vol.deleteBackupFile(used, dir), (e) => e instanceof vol.BackupInUseError && /restoring this backup/.test(e.message));
+  assert.ok(fs.existsSync(path.join(dir, used)), 'a refused delete keeps the file');
+  assert.equal(vol.backupDeletionRunning(used), false);
+  await vol.deleteBackupFile(other, dir);
+  assert.ok(!fs.existsSync(path.join(dir, other)));
+  updateRow(id, { status: 'rollback_failed' });
+  const pending = vol.deleteBackupFile(used, dir);
+  assert.equal(vol.backupDeletionRunning(used), true, 'marked in the same tick as the check');
+  await pending;
+  assert.equal(vol.backupDeletionRunning(used), false);
+  assert.ok(!fs.existsSync(path.join(dir, used)));
+});
+await test('BUG-89: two overlapping deletes of one archive keep it marked until the last ends', async () => {
+  dockerMode = 404;
+  const dir = tmp();
+  const file = 'agent-bug89b-cold-2026-10-24_000000001.tar.gz';
+  put(dir, file, 7);
+  const first = vol.deleteBackupFile(file, dir);
+  const second = vol.deleteBackupFile(file, dir);
+  assert.equal(vol.backupDeletionRunning(file), true);
+  assert.equal(globalThis.__rev4aBackupDeletes.get(file), 2, 'each delete is counted, so the first to end leaves the mark');
+  await Promise.all([first, second]);
+  assert.equal(vol.backupDeletionRunning(file), false);
+});
+await test('BUG-89: the guard ignores case, and only a running rollback blocks (a stale row never locks the file)', async () => {
+  dockerMode = 404;
+  const { insertUpdate, updateRow } = await import('../lib/agent-update-state.ts');
+  const dir = tmp();
+  const file = 'agent-bug89c-preupdate-2026.9.9-2026-10-24_000000001.tar.gz';
+  put(dir, file, 7);
+  const id = insertUpdate('bug89c', '2026.9.9', '2026.12.3', 'fixture');
+  updateRow(id, { status: 'rolling_back', backup_file: file });
+  await assert.rejects(vol.deleteBackupFile(file.replace('agent-bug89c', 'agent-BUG89C'), dir), (e) => e instanceof vol.BackupInUseError);
+  const pending = vol.deleteBackupFile('agent-other-cold-2026-10-24_000000001.tar.gz', dir);
+  assert.equal(vol.backupDeletionRunning('AGENT-OTHER-cold-2026-10-24_000000001.tar.gz'), true);
+  await pending;
+  updateRow(id, { status: 'rollback_failed', rollback_phase: 'extracting', rollback_helper: 'rev4a-rollback-x' });
+  await vol.deleteBackupFile(file, dir);
+  assert.ok(!fs.existsSync(path.join(dir, file)), 'a stopped rollback leaves the decision to the route (Docker writers)');
+});
 await test('done with the volume removed: plain-file operations work with Docker down', async () => {
   dockerMode = 500;
   const dir = tmp();

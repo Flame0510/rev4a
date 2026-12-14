@@ -13,7 +13,7 @@ import { runDocker } from '@/lib/agent-images';
 import { BACKUPS_DIR } from '@/lib/rev4a-paths';
 import { recordedMigrationState } from '@/lib/backups-migration';
 import { retainedRestoreRecoveryFiles } from '@/lib/agent-restore-state';
-import { latestUpdate } from '@/lib/agent-update-state';
+import { latestUpdate, rollbackUsesBackup } from '@/lib/agent-update-state';
 import {
   BACKUP_VOLUME,
   LEGACY_VOLUME_ENABLED,
@@ -61,6 +61,25 @@ export class BackupsMigratingError extends Error {
     super('Backups are being moved to the data folder; try again when it ends');
     this.name = 'BackupsMigratingError';
   }
+}
+
+/** Thrown by a delete of the archive a running rollback restores; nothing is deleted. */
+export class BackupInUseError extends Error {
+  constructor() {
+    super('A rollback of this agent is restoring this backup; try again when it ends');
+    this.name = 'BackupInUseError';
+  }
+}
+
+// Archives being deleted now. A rollback start checks this and claims its row in the same tick, and a
+// delete checks the rollback rows and adds its file in the same tick, so the two never overlap.
+// On globalThis: Next can load this module once per route bundle.
+// Counted: two deletes of one file can overlap, and the first to end must not clear the second.
+const deleting: Map<string, number> = ((globalThis as { __rev4aBackupDeletes?: Map<string, number> }).__rev4aBackupDeletes ??= new Map());
+
+/** Whether a delete of this archive is in progress in this process. */
+export function backupDeletionRunning(file: string): boolean {
+  return (deleting.get(file.toLowerCase()) ?? 0) > 0;
 }
 
 /** Whether the migration is copying files out of the volume right now. */
@@ -156,11 +175,25 @@ const VOLUME_RM_SCRIPT = [
  * Remove an archive from the directory (fs, helper fallback) and from the legacy volume when it is there.
  * Throws, before deleting anything, when Docker cannot say whether the volume exists. A volume file with the
  * same name as a directory file but another size is a conflict copy of the migration and is left alone.
- * Throws BackupsMigratingError, deleting nothing, while the migration is copying (the copy would come back).
+ * Throws BackupsMigratingError, deleting nothing, while the migration is copying (the copy would come back),
+ * and BackupInUseError while a rollback restores this archive.
  */
 export async function deleteBackupFile(file: string, dir: string = BACKUPS_DIR): Promise<void> {
   if (!isArchiveName(file)) throw new Error('Invalid backup file name');
   if (migrationRunning()) throw new BackupsMigratingError();
+  if (rollbackUsesBackup(file)) throw new BackupInUseError();
+  // Keyed without case: on a case-insensitive folder two spellings are one file.
+  const key = file.toLowerCase();
+  deleting.set(key, (deleting.get(key) ?? 0) + 1);
+  try {
+    await removeBackupFile(file, dir);
+  } finally {
+    const left = (deleting.get(key) ?? 1) - 1;
+    if (left > 0) deleting.set(key, left); else deleting.delete(key);
+  }
+}
+
+async function removeBackupFile(file: string, dir: string): Promise<void> {
   const volume = await legacyVolumeExistsOrThrow();
   let dirSize: number | null = null;
   try {

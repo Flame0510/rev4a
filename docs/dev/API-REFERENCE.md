@@ -1671,7 +1671,7 @@ folder by the server; a file `fs` may not delete falls back to one helper contai
 
 **Error (400):** invalid or path-traversing file name.
 
-**Error (409):** the backups migration is running (`Backups are being moved to the data folder; try again when it ends`); nothing is deleted.
+**Error (409):** the backups migration is running (`Backups are being moved to the data folder; try again when it ends`), or a rollback of this agent is restoring this archive (`A rollback of this agent is restoring this backup; try again when it ends`), or, for the agent's latest rollback archive, Docker still lists a rollback helper of the agent that has not exited, or cannot tell (`A rollback of this agent may still read this backup…`); nothing is deleted. While a delete of an archive is in progress, a rollback that would restore it is refused (`409`, `The pre-update backup <file> is being deleted`).
 
 ### `POST /api/agents/[id]/cold-backup`
 Cold backup of the agent's volume (`lib/cold-backup.ts`). Returns `202` once the job
@@ -2035,7 +2035,7 @@ interrupted rollback is red again with Roll back.
    pull, retag, stop or volume restore.
 2. Every check that can refuse the rollback runs while the agent is still untouched. First a read-only
    helper reads the whole pre-update archive (the agent keeps running meanwhile; a large archive can take
-   minutes). A damaged one ends with `The pre-update backup '<file>' is damaged or cannot be read (<reason>)…`.
+   minutes; the Docker command is stopped after one hour). A damaged one ends with `The pre-update backup '<file>' is damaged or cannot be read (<reason>)…`.
    Then Docker's
    core count (for CPU settings), that the agent's network still exists, the ports and their addresses (a port read Docker does
    not answer counts as a failure, not as a free port), the backup file and
