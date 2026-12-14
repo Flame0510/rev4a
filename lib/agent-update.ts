@@ -22,7 +22,7 @@
 import { dockerExec, dockerExecNoFail } from '@/lib/docker-exec';
 import { isValidAgentId } from '@/lib/container';
 import { gatewayCliArgv } from '@/lib/gateway-cli';
-import { compareVersions, isSupportedVersion, localImageRef, parseOpenClawVersion } from '@/lib/agent-versions';
+import { compareVersions, isKnownVersion, isRetiredVersion, isSupportedVersion, localImageRef, parseOpenClawVersion } from '@/lib/agent-versions';
 import {
   containerOpenClawVersion,
   listLocalAgentImages,
@@ -34,9 +34,9 @@ import {
 } from '@/lib/agent-images';
 import { stopAgentContainer } from '@/lib/agent-power';
 import { isArchiveName } from '@/lib/backups';
-import { backupMountSource, locateBackup } from '@/lib/backups-volume';
+import { backupMountSource, KEEP_LIFECYCLE_BACKUPS, locateBackup, pruneBackups } from '@/lib/backups-volume';
 import { COLD_BACKUP_START_GUIDANCE, cancelColdBackup, coldBackupStatus, isColdBackupRunning, releaseColdBackup, startColdBackup, waitForColdBackup } from '@/lib/cold-backup';
-import { inspectAgentContainer, recreateAgentContainer, startAndVerifyContainer as restartPreviousContainer, startAndVerifyContainerAfterBackup as startAndVerifyContainer, type AgentContainerInspect } from '@/lib/agent-recreate';
+import { inspectAgentContainer, prepareAgentRebuild, recreateAgentContainer, startAndVerifyContainer as restartPreviousContainer, startAndVerifyContainerAfterBackup as startAndVerifyContainer, type AgentContainerInspect } from '@/lib/agent-recreate';
 import { applyRuntimeConfig } from '@/lib/agent-setup';
 import { probeGateway, waitForGatewayReady } from '@/lib/agent-readiness';
 import { patchRev4aProvider } from '@/app/api/gateway/sync';
@@ -322,11 +322,6 @@ async function runUpdate(id: number, agentId: string, name: string, fromVersion:
     catch { cronAccount = { associated: 0, noBindingNeeded: 0, alreadyAssociated: 0, skipped: 0, failed: 1,
       note: 'Cron inference account adoption could not be completed. Select the intended account for affected jobs in OpenClaw.' }; }
     updateRow(id, { status: 'done', error: null, cron_account_json: cronAccount ? JSON.stringify(cronAccount) : null });
-
-    // Retention: images nothing needs any more (lib/agent-images.ts). Best-effort.
-    pruneAgentImages()
-      .then((removed) => { if (removed.length) console.log(`[agent:update] removed unused agent images: ${removed.join(', ')}`); })
-      .catch((err: unknown) => console.warn('[agent:update] image cleanup failed:', (err as Error).message));
   } catch (e) {
     if (backupPending) {
       try { await cancelColdBackup(agentId, helperId); } catch (cancelError) {
@@ -355,8 +350,21 @@ async function runUpdate(id: number, agentId: string, name: string, fromVersion:
     }
     if (helperId) releaseColdBackup(agentId, helperId);
     updateRow(id, { status: 'failed', error: shortError(e) });
+    return;
   } finally {
     if (helperId) releaseColdBackup(agentId, helperId, true);
+  }
+
+  pruneAgentImages()
+    .then((removed) => { if (removed.length) console.log(`[agent:update] removed unused agent images: ${removed.join(', ')}`); })
+    .catch((err: unknown) => console.warn('[agent:update] image cleanup failed:', (err as Error).message));
+  try {
+    const removed = await pruneBackups(agentId, 'preupdate', KEEP_LIFECYCLE_BACKUPS);
+    if (removed.length) console.log(`[agent:update] removed old preupdate backups: ${removed.join(', ')}`);
+  } catch (e) {
+    console.warn('[agent:update] backup cleanup failed:', shortError(e));
+  } finally {
+    forgetBackupAvailability(agentId);
   }
 }
 
@@ -503,10 +511,12 @@ export function editRecoveryBlockReason(agentId: string, container: AgentContain
 /** The agent's current version and the version an Update would move it to, if any. */
 export async function updateCandidate(agentId: string): Promise<{
   currentVersion: string | null;
+  /** Older than every version this Rev4a supports. */
+  retired: boolean;
   candidate: { fromVersion: string; toVersion: string } | null;
 }> {
   const container = await inspectAgentContainer(agentId);
-  if (!container) return { currentVersion: null, candidate: null };
+  if (!container) return { currentVersion: null, retired: false, candidate: null };
   const images = await listLocalAgentImages();
   const currentVersion = await containerOpenClawVersion(
     { id: container.Id, name: (container.Name ?? '').replace(/^\//, ''), imageId: container.Image ?? '', running: container.State?.Running === true },
@@ -516,7 +526,7 @@ export async function updateCandidate(agentId: string): Promise<{
   const candidate = currentVersion && newest && compareVersions(newest, currentVersion) > 0
     ? { fromVersion: currentVersion, toVersion: newest }
     : null;
-  return { currentVersion, candidate };
+  return { currentVersion, retired: isRetiredVersion(currentVersion), candidate };
 }
 
 // ── Rollback ─────────────────────────────────────────────────────────────────
@@ -674,9 +684,9 @@ async function runRollbackStart(agentId: string): Promise<number> {
     console.warn(`[agent:rollback] ${agentId}: could not check for inactive rollback helpers: ${shortError(error)}`);
   }
   if (!row.backup_file || !row.from_version) throw new UpdateRefusedError('This update has no pre-update backup to restore');
-  // Refused up front, not mid-way: a version this build no longer lists has no image it can recreate.
-  if (!isSupportedVersion(row.from_version)) {
-    throw new UpdateRefusedError(`This Rev4a no longer supports OpenClaw ${row.from_version} (the version this update moved away from), so it cannot roll back to it`);
+  // Refused up front, not mid-way: a version this build no longer knows has no image it can recreate.
+  if (!isKnownVersion(row.from_version)) {
+    throw new UpdateRefusedError(`This Rev4a does not know OpenClaw ${row.from_version} (the version this update moved away from), so it cannot roll back to it`);
   }
   let exists: boolean;
   try {
@@ -716,17 +726,15 @@ async function runRollback(
   try {
     // Unknown throws before stopping the agent or touching its image/volume; false means missing.
     if ((await localVersionExists(fromVersion)) === false) {
-      if (!isSupportedVersion(fromVersion)) {
+      if (!isKnownVersion(fromVersion)) {
         throw new Error(`The image for OpenClaw ${fromVersion} is not available locally and this Rev4a cannot download it`);
       }
       await pullAgentImage(fromVersion);
     }
 
-    const name = (container.Name ?? '').replace(/^\//, '');
-    if (container.State?.Running || container.State?.Restarting) {
-      if (!container.Id) throw new Error('Docker did not return the container ID for Rollback');
-      await stopAgentContainer(agentId, container.Id);
-    }
+    // Every check that can refuse the rollback runs before the stop, so a slow Docker or a taken port
+    // leaves the agent as it is. After the extraction the old version's data sits under the new container.
+    const plan = await prepareAgentRebuild(agentId, container);
 
     // Where the archive is now: the backups folder, or the legacy volume until it is migrated.
     const backupSource = await backupMountSource(file);
@@ -736,6 +744,12 @@ async function runRollback(
       const writers = await listLegacyRollbackWriters(agentId).catch(() => null);
       if (!writers) throw new Error('Could not confirm the previous rollback helper is gone. Retry Roll back when Docker is available');
       if (writers.length) throw new Error(`Docker still lists a previous rollback helper (${writers.join(', ')}). Retry Roll back after it exits and is removed`);
+    }
+
+    const name = (container.Name ?? '').replace(/^\//, '');
+    if (container.State?.Running || container.State?.Restarting) {
+      if (!container.Id) throw new Error('Docker did not return the container ID for Rollback');
+      await stopAgentContainer(agentId, container.Id);
     }
 
     updateRow(row.id, { rollback_phase: 'extracting', rollback_helper: helper });
@@ -775,7 +789,7 @@ async function runRollback(
     if (state?.Running !== false || state.ExitCode !== 0) throw new Error('The rollback extraction helper did not confirm a successful exit');
     updateRow(row.id, { rollback_phase: 'extracted', rollback_helper: null });
 
-    await recreateAgentContainer(agentId, container, localImageRef(fromVersion));
+    await recreateAgentContainer(agentId, container, localImageRef(fromVersion), { plan });
     if (!(await waitForGatewayReady(agentId, ROLLBACK_READY_TIMEOUT_MS))) {
       throw new Error(`OpenClaw ${fromVersion} did not finish starting within ${ROLLBACK_READY_TIMEOUT_MS / 60_000} minutes`);
     }

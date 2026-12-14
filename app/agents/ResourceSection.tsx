@@ -341,7 +341,7 @@ function MemoryLimitRow({ active, agentId, container, agentBusy, onStarted, open
       >
         <div style={{ fontSize: 13, lineHeight: 1.6, color: '#aaa', marginBottom: 24 }}>
           {confirm === 'remove'
-            ? 'Removing the limit rebuilds the container: the agent restarts (no backup, the data volume is kept).'
+            ? 'Removing the limit rebuilds the container (no backup, the data volume is kept). A running agent restarts; a stopped one stays stopped.'
             : `This agent uses ${formatMb(info.usageMb)} now. A limit below that kills its processes at once and restarts it.`}
         </div>
         <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
@@ -502,7 +502,7 @@ function CpuLimitRow({ active, agentId, agentBusy, onStarted }: {
         {!parsed.error && parsed.cores !== info?.limitCores && (
           <p className="ui-text-small ui-muted">
             {rebuild
-              ? 'This change takes effect on recreate. Applying it now rebuilds and starts the agent with its existing data volume.'
+              ? 'Removing the cap rebuilds the container with its existing data volume. A running agent restarts; a stopped one stays stopped.'
               : 'Applies live without a restart.'}
           </p>
         )}

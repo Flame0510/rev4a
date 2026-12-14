@@ -13,7 +13,6 @@
  * Sizes come from the daemon's latest storage reading in metrics.db. The Docker volume list is
  * cached for 5 minutes and one in-flight read is shared. Container mounts are read fresh.
  */
-import { execFileSync } from 'child_process';
 import { dockerRequestJson } from '@/lib/docker-socket-path';
 import { runDocker } from '@/lib/agent-images';
 import { agentBusyReason } from '@/lib/agent-busy';
@@ -60,23 +59,23 @@ export function dockerGet<T>(apiPath: string): Promise<T> {
  * Whether the volume exists. When Docker cannot answer this returns true: the caller only deletes a
  * volume it knows it created, so "unknown" must read as "not ours to delete".
  */
-export function volumeExists(name: string): boolean {
+export async function volumeExists(name: string): Promise<boolean> {
   try {
-    const out = execFileSync('docker', ['volume', 'ls', '-q', '--filter', `name=^${name}$`], {
-      encoding: 'utf-8',
-      timeout: 10_000,
-      stdio: ['ignore', 'pipe', 'ignore'],
+    let found = false;
+    await runDocker(['volume', 'ls', '-q', '--filter', `name=^${name}$`], {
+      timeoutMs: DOCKER_READ_TIMEOUT_MS,
+      onStdout: (line) => { if (line.trim() === name) found = true; },
     });
-    return out.split('\n').some((l) => l.trim() === name);
+    return found;
   } catch {
     return true;
   }
 }
 
-/** `docker volume rm -f`; true when the volume is gone afterwards. Never throws. */
-export function removeVolume(name: string): boolean {
+/** `docker volume rm -f`; true when the volume is gone afterwards. Never rejects. */
+export async function removeVolume(name: string): Promise<boolean> {
   try {
-    execFileSync('docker', ['volume', 'rm', '-f', name], { stdio: 'ignore', timeout: 30_000 });
+    await runDocker(['volume', 'rm', '-f', name], { timeoutMs: 30_000 });
     return true;
   } catch {
     return false;

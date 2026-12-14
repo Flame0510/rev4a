@@ -22,7 +22,7 @@ test('name sort uses display names, numeric and case-insensitive comparison, the
   assert.deepEqual(sortAgents([...agents].reverse(), 'name', []).others.map((row) => row.agentId), ids);
 });
 
-test('status ranks running, intermediate states, then exited or dead, with name order inside each rank', () => {
+test('status ranks running, intermediate states, then created, exited or dead, with name order inside each rank', () => {
   const agents = [
     agent('dead', 'Agent 10', 'dead'),
     agent('exited', 'Agent 2', 'exited'),
@@ -34,7 +34,7 @@ test('status ranks running, intermediate states, then exited or dead, with name 
     agent('running', 'Agent 9'),
   ];
   assert.deepEqual(sortAgents(agents, 'status', []).others.map((row) => row.agentId), [
-    'running', 'restarting', 'paused', 'created', 'other', 'unknown', 'exited', 'dead',
+    'running', 'restarting', 'paused', 'other', 'unknown', 'exited', 'created', 'dead',
   ]);
 });
 
@@ -122,7 +122,7 @@ test('attention omits routine states and notices without an actionable issue', (
     { state: 'exited', gatewayState: 'not_ready' },
     { state: 'paused', gatewayState: 'not_ready' },
     { gatewayState: 'starting' },
-    { pendingBrowsers: 0, portsDiffer: false, modelMissing: false },
+    { pendingBrowsers: 0, portsDiffer: false, modelMissing: false, versionRetired: false },
     ...['ok', 'unknown', 'deprecated', 'subscription'].map((modelHealth) => ({ modelHealth })),
     { updateAvailable: true },
     { newBuildAvailable: true },
@@ -135,9 +135,9 @@ test('attention omits routine states and notices without an actionable issue', (
 });
 
 test('Overview reasons link to the relevant tabs with stable keys and plural counts', () => {
-  const reasons = attentionReasons({ state: 'running', modelMissing: true, modelHealth: 'disabled', gatewayState: 'not_ready', pendingBrowsers: 2, portsDiffer: true });
+  const reasons = attentionReasons({ state: 'running', modelMissing: true, modelHealth: 'disabled', gatewayState: 'not_ready', pendingBrowsers: 2, portsDiffer: true, versionRetired: true });
   assert.deepEqual(reasons.map(({ key, tab }) => [key, tab]), [
-    ['no-model', 'model'], ['model-health', 'model'], ['gateway', 'access'], ['browsers', 'access'], ['ports', 'maintenance'],
+    ['no-model', 'model'], ['model-health', 'model'], ['gateway', 'access'], ['browsers', 'access'], ['ports', 'maintenance'], ['version', 'maintenance'],
   ]);
   assert.equal(reasons[3].label, '2 browsers waiting');
 });

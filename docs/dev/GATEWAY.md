@@ -107,9 +107,7 @@ the Gateway:
    `docker exec` when running, through `docker cp` otherwise (stopped, paused, created), since `exec`
    cannot reach them. An unreadable file, invalid JSON, or empty object stops
    the sync for that container. It is reported in `sync.failed` and its file is left intact
-5. **Cleans up** stale `models.json` and `auth-profiles.json` on running containers
-   with a supported OpenClaw version, which stores credentials in SQLite
-6. **Writes** the file back with only `models.providers.rev4a` replaced. For a
+5. **Writes** the file back with only `models.providers.rev4a` replaced. For a
    running container, `docker exec` streams the config to a unique
    `.openclaw.json.XXXXXX` file beside the target. Rev4a checks the UTF-8 byte
    count, applies the target's mode, and renames the complete file over it for
@@ -121,22 +119,28 @@ the Gateway:
    unchanged, or a file that cannot be read back, is reported without a second
    copy: a non-atomic restore could tear a file that was intact. These containers apply a
    verified update when started or resumed
-7. **Removes a copied key** on running containers: see [The Gateway key copied into an auth profile](#the-gateway-key-copied-into-an-auth-profile)
+6. **Removes a copied key** on running containers: see [The Gateway key copied into an auth profile](#the-gateway-key-copied-into-an-auth-profile)
+7. **Sets aside a leftover `auth-profiles.json`** on running agents with a supported or retired version, once the entrypoint and
+   OpenClaw's doctor have ended: doctor did not import it, and while it is there OpenClaw can refuse every reply or
+   stop during startup, over and over. It is renamed to `auth-profiles.json.rev4a-<ms>` in the same folder, never
+   deleted (`lib/agent-legacy-auth.ts`). An agent that restarts in a loop recovers at its next restart; one that runs
+   but does not reply needs a restart. An agent still starting is left for the next sync, with a log line. OpenClaw's
+   `models.json` is left alone: no supported version reads provider settings from it
 8. **Does NOT restart** the gateway
 
 Steps 4–7 run in order inside each agent's `openclaw.json` write queue
 (`lib/agent-config-lock.ts`), as does `patchRev4aProvider`: a credential, subscription, Telegram or
 model write to the same agent waits its turn instead of racing the sync and losing an update.
 The sync takes an initial snapshot of active jobs and backups. It also checks
-current lifecycle claims and cold backup state inside the queue before reading,
-cleaning up legacy files, and writing. An agent skipped by these checks appears
+current lifecycle claims and cold backup state inside the queue before reading
+and before writing. An agent skipped by these checks appears
 in `sync.failed`. The outcome lists follow Docker's discovery order.
 
 ### The Gateway key copied into an auth profile
 
 OpenClaw's Doctor copies a plain `models.providers.rev4a.apiKey` into an auth profile in the
 state database: `rev4a:default` (type `api_key`), then `rev4a:models-json` when it runs again
-with another key. The step is in every supported release (2026.9.3 to 2026.12.3) and in 2026.12.10.
+with another key. The step is in every release Rev4a knows (2026.9.3 to 2026.12.3) and in 2026.12.10.
 The entrypoint runs Doctor whenever the image's OpenClaw version differs from the one it last
 recorded: after an update, a restore of an archive from an older version, or a missing or failed
 marker write. A user can also run it by hand. A stored profile is tried before the config key, so
@@ -158,7 +162,7 @@ Two parts fix it:
   id. Never with `credentialType: "api_key"`, which would also strip the key from openclaw.json.
   The call rewrites openclaw.json (it drops the profile's `auth.profiles` entry), so it runs
   inside the agent's config lock. It runs at the end of `patchRev4aProvider` (so after every
-  create, update, edit and recreate), after a successful restore, and in every fleet sync for
+  update, edit and recreate; a new agent has no copy, so create normally skips it), after a successful restore, and in every fleet sync for
   each running agent after its file is written. The check is one short `node` read of the
   profile store; the OpenClaw CLI starts only when a copy is there and the Gateway answers
   ready (a Gateway still starting is left for the next sync). Only plain profile ids are sent
@@ -203,7 +207,7 @@ keys for running and stopped agents; skipped/failed agents need a later sync/pat
 
 Every model in the `rev4a` block carries a `cost` — `{ input, output, cacheRead,
 cacheWrite }` in $ per 1M tokens, from `priceAt()` in `lib/model-pricing.ts`. That is the
-field OpenClaw's own cost accounting reads first after an agent's `models.json`, so each
+field OpenClaw's own cost accounting reads from `openclaw.json`, so each
 agent prices every call, session and day itself, with the cache split out, and shows it in
 its own Control UI too. Rev4a computes no cost: the daemon reads OpenClaw's figures into
 `costs.db` and the Costs page (`/costs`) shows them (see
@@ -231,7 +235,7 @@ its own Control UI too. Rev4a computes no cost: the daemon reads OpenClaw's figu
   minute — and exactly at a change due within the minute — whether the bands in force
   differ from the ones last written, and runs a full sync when they do; a sync that
   missed an agent is retried every 5 minutes, at most 3 times for one band — an agent busy
-  with an update, recreate or edit writes the prices itself when it finishes, and one in a
+  with an update or recreate writes the prices itself when it finishes, and one in an edit, a
   restore or a subscription sign-in gets a fleet sync once that ends; the
   bands count as written after any sync, since a sync that misses one agent writes all the
   others — and a new change is written at once, whatever retry was pending. A check rather than one timer to the next
@@ -623,16 +627,16 @@ The wizard uses this authenticated endpoint at Finish; Setup restart retains its
    to the file directly without restarting the gateway.
 
    The model `input` list follows each agent's OpenClaw version
-   (`lib/agent-versions.json`, resolved by `containerVersion()`): 2026.9.3 and 2026.9.9 accept
+   (`lib/agent-versions.json`, resolved by `containerVersion()`): every listed version accepts
    `text | image | audio | video`, an older release may accept less, and one unknown
    value makes it discard the whole generated catalogue
-   (`model catalog load issue`). That is why a version stays in the table while agents
-   still run it.
+   (`model catalog load issue`). That is why a version that is no longer supported stays in the
+   table, under `retired`.
 
 5. **The image seeds openclaw.json** — The entrypoint resolves the auth token and
    starts the gateway with `--allow-unconfigured`. The create route
-   (`POST /api/agents/create`) writes Control UI, model and provider settings
-   after the gateway is ready.
+   (`POST /api/agents/create`) writes Control UI, system rules, shared skills, model and
+   provider settings in one write after the gateway is ready.
    Before the gateway starts, the entrypoint runs `openclaw doctor --fix --non-interactive`
    when `/root/.openclaw/.rev4a-doctor-version` is missing or differs from the running
    version. New volumes inherit the defaults and run doctor on first boot to initialize
@@ -644,9 +648,12 @@ The wizard uses this authenticated endpoint at Finish; Setup restart retains its
    See [REV4A.md](../REV4A.md#agent-templates).
 
 6. **Model setup after gateway readiness** — Create waits for the gateway to finish
-   starting and writes the Control UI origin policy (`gateway.controlUi`). The
+   starting, then writes the Control UI origin policy (`gateway.controlUi`), the rules hook,
+   the shared skills directory, the model and the provider block in one file write, so it
+   normally starts no `openclaw config patch` (each is a full CLI start, slow on a busy host). The
    runtime config pass after create, recreate, update or edit checks the saved
-   policy, rules hook and shared skills directory before patching. Timed-out
+   policy, rules hook and shared skills directory before patching. When a patch times out, the
+   file is read again, and a setting that is there counts as applied. The other timed-out
    runtime config steps are retried in the background once the Gateway is ready.
    Retries wait for active lifecycle jobs, including update verification, for
    up to 10 minutes of busy waiting. Success requires a config read that confirms
@@ -654,8 +661,11 @@ The wizard uses this authenticated endpoint at Finish; Setup restart retains its
    or report that readiness or lifecycle ownership prevented the retry.
    A create with a model writes its primary and fallbacks.
    A create with `noModel: true` leaves `agents.defaults.model` absent. When the
-   shared Rev4a key exists, create also writes the provider block from
-   `buildRev4aProviderConfig()` with `openclaw config patch --stdin`. If the key
+   shared Rev4a key exists, the same write carries the provider block from
+   `rev4aProviderBlock()`. `patchRev4aProvider()` (`openclaw config patch --stdin`) runs at create
+   only when that write did not carry the block, and after recreate, update, edit and restore; a
+   timeout there is a failure only if the block is not in the file after five reads, 2 seconds apart. Both build
+   the block while they hold the agent's config lock, so they never replace a newer key or catalogue. If the key
    is unavailable during create, a successful sync after the key becomes
    available writes the block.
    Rev4a's config patch callers use `gatewayCliArgv` to read the current Gateway token inside

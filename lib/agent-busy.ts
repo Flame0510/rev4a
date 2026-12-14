@@ -4,7 +4,7 @@
  * (lib/agent-recreate.ts), an update (lib/agent-update.ts), a cold backup
  * (lib/cold-backup.ts), a subscription login (lib/subscription-login.ts for ChatGPT,
  * lib/subscription-claude.ts for Claude) or a subscription disconnect (lib/subscription-actions.ts),
- * or a live resource limit being applied. The routes that
+ * or a live resource limit being applied, or still being created. The routes that
  * change an agent answer 409 with this reason.
  */
 import { isColdBackupClaimed, isColdBackupRunning } from '@/lib/cold-backup';
@@ -32,10 +32,12 @@ const g = globalThis as unknown as {
   __rev4aMemoryLimitClaims?: Set<string>;
   __rev4aCpuLimitClaims?: Set<string>;
   __rev4aLifecycleClaims?: Set<ReadonlySet<string>>;
+  __rev4aCreatingAgents?: Set<string>;
 };
 const memoryLimitClaims: Set<string> = (g.__rev4aMemoryLimitClaims ??= new Set<string>());
 const cpuLimitClaims: Set<string> = (g.__rev4aCpuLimitClaims ??= new Set<string>());
 const lifecycleClaims = (g.__rev4aLifecycleClaims ??= new Set<ReadonlySet<string>>());
+const creatingAgents: Set<string> = (g.__rev4aCreatingAgents ??= new Set<string>());
 const CPU_LIMIT_BUSY = 'A CPU limit change for this agent is being applied';
 
 /** Keep lifecycle admission closed until the holder releases its own claim. */
@@ -43,6 +45,15 @@ export function holdAgentOperation(agentId: string): () => void {
   const claim = new Set([agentId]);
   lifecycleClaims.add(claim);
   return () => { lifecycleClaims.delete(claim); };
+}
+
+/**
+ * Claims an agent from just before its `docker run` until Create has finished or rolled back. In memory
+ * only: after a Rev4a restart nothing is creating it any more, so it can be deleted.
+ */
+export function holdAgentCreate(agentId: string): () => void {
+  creatingAgents.add(agentId);
+  return () => { creatingAgents.delete(agentId); };
 }
 
 /** Takes the claim; false when another operation already owns this agent. */
@@ -95,6 +106,7 @@ export function currentBusyReason(agentId: string, opts?: {
   if (isEditActive(agentId)) return 'An edit of this agent is running';
   // The generic claim comes after the named jobs, so a request during an Update still says "update".
   if (opts?.includePreparing) {
+    if (creatingAgents.has(agentId)) return 'This agent is still being created. Wait for it to finish, then try again';
     for (const claim of lifecycleClaims) {
       if (claim.size === 0) lifecycleClaims.delete(claim);
       if (claim !== opts.lifecycleClaim && claim.has(agentId)) return 'A lifecycle operation for this agent is in progress';

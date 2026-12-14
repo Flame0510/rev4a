@@ -180,9 +180,10 @@ The central container, running the Next.js dashboard + orchestration API.
   takes each agent's own list (`containerVersion()`: image tag, else the entrypoint's
   `.last-version` file), so an agent on an older supported release is never sent an
   `input` value it would reject — one unknown value discards the whole generated
-  catalogue. A version stays listed while agents still run it, and listing it is also what
-  lets a rollback pull its image: a rollback whose target
-  is no longer listed is refused up front (`startAgentRollback()`) instead of restoring a
+  catalogue. Two or three versions are supported at a time. A version that leaves the window moves to
+  `retired` in the same file: it is no longer downloaded, created or updated to, but agents on it keep
+  working, can be updated, and a recreate or a rollback to it still pulls its image. The dashboard marks
+  them (`versionRetired`). A rollback whose target is in neither list is refused up front (`startAgentRollback()`) instead of restoring a
   volume on a version this build cannot run. `lib/agent-images.ts`
   lists local `openclaw-agent-base:<version>` images through the Docker API, reads an
   agent's version (image label or tag, else `openclaw --version` in the container, cached
@@ -302,7 +303,10 @@ The central container, running the Next.js dashboard + orchestration API.
   Both run inside the Rev4a process; `markInterruptedUpdates()` at startup turns an
   unfinished one into `interrupted`. `lib/agent-busy.ts` gives the routes one 409 reason
   for "edit, update, recreate, restore or backup running". After a successful update, `pruneAgentImages()`
-  keeps only images in use plus the newest and previous versions.
+  keeps only images in use plus the newest and previous versions. After the row is `done`,
+  `pruneBackups()` keeps the newest two `preupdate` archives for the agent across all source versions,
+  then Rev4a invalidates the rollback archive availability cache. Failed and interrupted updates and
+  Rollback do not trigger pruning.
   `lib/agent-update-cron.ts` holds the narrow, tested transition policy: only the upstream-owned
   `skill-collection-review:` retirement on 2026.9.3/2026.9.9 to 2026.10.10 is exempt. User jobs,
   changed owners, unrelated declared jobs and unreadable/partial inventories remain failures.
@@ -341,8 +345,13 @@ The central container, running the Next.js dashboard + orchestration API.
   runs, then `/startupz`, then the runtime config. It answers `202` and runs in the
   background, so a page reload or a Rev4a restart does not lose it; at startup a job
   still active becomes `interrupted` and the agent is started again — after its backup
-  helper has finished, never while the archive is written. On success the older
-  `prerecreate` archives are pruned to the newest two. The same `recreateAgentContainer()`
+  helper has finished, never while the archive is written. After `done`, or after `failed` once failure
+  handling finishes with a verified archive and confirmed backup cleanup, Rev4a prunes `prerecreate`
+  archives to the newest two and protects a failed job's own archive. For either pruning hook, the latest
+  update row's `backup_file` and retained Restore recovery references are protected regardless of age.
+  Pruning skips while backups are being migrated or the reference lookups fail. This cleanup is
+  best-effort, logs the removed names, and runs only from these job completion paths.
+  The same `recreateAgentContainer()`
   serves the edit route (`PATCH` → 202, no backup), Update and Rollback.
   Before removing the old container, it reads that agent's `/root/.agent-token` with a
   5 s `docker cp` timeout and a 6 s deadline for the read. A valid token from the file aligns `OPENCLAW_GATEWAY_TOKEN` with
@@ -442,7 +451,7 @@ The central container, running the Next.js dashboard + orchestration API.
   prevent concurrent requests spending the same capacity and are released on all exits. This is a
   measured candidate policy, not a universal memory guarantee or a new global default.
 
-- **CPU limit** (`lib/agent-cpu-limit.js`, `lib/agent-cpu-limit-server.ts`): optional decimal cores stored by Docker as `HostConfig.NanoCpus`. Create and the shared recreate builder emit `--cpus` for a NanoCpus cap. The recreate builder also carries `CpuQuota` and `CpuPeriod` when NanoCpus is absent, plus `CpusetCpus` and `CpuShares`. Before removing a container, it checks Docker's current core count. It reduces oversized bandwidth caps and drops affinity lists that name unavailable CPU indices, warning about each change. Its retry reuses the normalized arguments. Restore and startup recovery start the existing container with its HostConfig. Live settings use `docker update --cpus` or update the quota on containers configured with CFS flags. Live CPU and memory writes are excluded during lifecycle preflight, before a rebuild can capture the settings. Removing either cap starts an edit job that checks whether recovery left the container stopped for review before rebuilding it. The defaults in `agent-defaults.json` only prefill Create.
+- **CPU limit** (`lib/agent-cpu-limit.js`, `lib/agent-cpu-limit-server.ts`): optional decimal cores stored by Docker as `HostConfig.NanoCpus`. Create and the shared recreate builder emit `--cpus` for a NanoCpus cap. The recreate builder also carries `CpuQuota` and `CpuPeriod` when NanoCpus is absent, plus `CpusetCpus` and `CpuShares`. Before removing a container, it checks Docker's current core count. `dockerCoreCount()` (`lib/agent-images.ts`) asks the docker CLI and keeps the answer for 30 seconds; a rebuild always asks again. Create, the live limit and the saved default validate against it and answer `503` when Docker does not say. Reads show an unknown count as `null` after 3 seconds. Nothing falls back to the computer's own count. It reduces oversized bandwidth caps and drops affinity lists that name unavailable CPU indices, warning about each change. Its retry reuses the normalized arguments. Restore and startup recovery start the existing container with its HostConfig. Live settings use `docker update --cpus` or update the quota on containers configured with CFS flags. Live CPU and memory writes are excluded during lifecycle preflight, before a rebuild can capture the settings. Removing either cap starts an edit job that checks whether recovery left the container stopped for review before rebuilding it. The defaults in `agent-defaults.json` only prefill Create.
 - **Agent edits** are `lib/agent-edit.ts`, with their state in the `agent_edits` table
   (`lib/agent-edit-state.ts`). Changing the display name (`AGENT_NAME`), changing the port
   range, removing the memory limit or applying a CPU change that requires a recreate rebuilds the container on its current image build.
@@ -455,10 +464,14 @@ The central container, running the Next.js dashboard + orchestration API.
   listing does not show is looked up by ID: kept by ID when it exists, the Recreate resolver only
   when Docker confirms it is gone, and the Edit is refused before anything is removed when Docker
   cannot tell. A newer downloaded build therefore reaches an agent only through Update or
-  Recreate, which take a cold backup first. Edit keeps the data volume
+  Recreate, which take a cold backup first. A stopped agent stays stopped (`docker create` instead of
+  `docker run`, `was_running` in the row for the startup recovery). Edit keeps the data volume
   and skips the cold backup. Like Restore, it returns 202 and runs in the background. The parameters
   live in the row, so recovery can tell what was being applied. The panel shows a banner
   and the agent card an `EDITING` chip.
+- **Agent rollbacks** (`runRollback` in `lib/agent-update.ts`) replace the volume before the container, so
+  `prepareAgentRebuild()` (`lib/agent-recreate.ts`) runs every check that can refuse the rebuild before the stop.
+  Its plan goes to `recreateAgentContainer()`, which asks again only for ports and addresses.
 - **Agent restores** are `lib/agent-restore.ts`, with additive preflight/phase/recovery fields in
   `agent_restores`. The 202 response claims the job; expensive checks run in the background before
   stopping the agent. The source is copied to a private directory on the backups filesystem and
@@ -530,8 +543,8 @@ probe. A conflict is an explicit refusal before either job can mutate the agent.
 **Agent summary read cache** (`lib/agent-read-cache.ts`):
 
 - The dashboard's Next.js routes share a process-local store on
-  `globalThis.__rev4aReadCache`. The fleet summaries share successful discovery
-  for 3 seconds. Crons and System Health revalidate through the same discovery
+  `globalThis.__rev4aReadCache`. The fleet summaries find their agents in the shared
+  Docker lists below. Crons and System Health revalidate through the same discovery
   helper on every request so they can report a Docker outage immediately.
   Discovery errors expire immediately, and mutation and validation callers
   discover containers live. Model config and Telegram summaries use a 30-second
@@ -558,6 +571,29 @@ probe. A conflict is an explicit refusal before either job can mutate the agent.
   bounded history of the last cron results and can answer from that history
   while a new read is pending, including after invalidation. A dashboard restart
   clears all cache state.
+
+**Shared Docker lists** (`lib/docker-snapshot.ts`):
+
+- Docker can take seconds to list containers and images on a busy host. The routes
+  that only display them share one copy in the store above, so one refresh of the Agents
+  page normally costs one container list and at most one image list (a second container list
+  only when the agents take more than 3 seconds to inspect): `GET /api/agents`,
+  `/api/containers`, and the gateway, models, channels, devices, activity and
+  image-status reads.
+- Containers are reused for 3 seconds, images for 30. An expired copy is never served
+  while it refreshes. A failure is never stored and never becomes an empty list: each
+  route decides what it can show without it (`GET /api/agents` works without the image
+  list, not without the containers). A list has a 30-second deadline.
+- `runDocker` forgets the containers when a command that changes them ends (`run`,
+  `start`, `stop`, `rm`, …) and the images after `pull`, `tag`, `rmi` and the like, also when
+  the command failed or timed out. Start, stop, restart and delete also forget the containers
+  through `invalidateAgentReads`. A change made outside Rev4a, or by a detached backup
+  helper, shows when the copy expires.
+- **Only display reads may use it.** Anything that decides or changes something keeps
+  asking Docker: create, ports, image choice and pruning (`listLocalAgentImages`), power,
+  limits, recreate, edit, update, restore, delete, volumes, backups and Caddy. Crons and System
+  Health verify Docker on every poll. Per-container inspects are never shared. The session
+  daemon is another process and has no copy.
 
 **Running commands inside containers** (`lib/docker-exec.ts`):
 
@@ -1104,19 +1140,19 @@ the secret store entries and managed GitHub identity from the agent volume. Prot
 **One write queue per agent for `openclaw.json`.** Several things write that file:
 `openclaw config patch` (runtime config in `lib/agent-setup.ts`, the Rev4a provider block in
 `app/api/gateway/sync.ts`, the model changes in `lib/subscriptions.ts`, credentials in
-`lib/credentials/delivery.ts`) and whole-file rewrites (agent create, `PUT /api/gateway/agent`,
+`lib/credentials/delivery.ts`) and whole-file rewrites (agent create, which includes the runtime config and the provider block, `PUT /api/gateway/agent`,
 the Telegram channel in `lib/channelManager.ts`, and `syncAllAgents`). All of them run through
 `withAgentConfigLock(container, fn)` in `lib/agent-config-lock.ts`: one promise chain per
 container on `globalThis` (every route bundle shares it), a failure never blocks the next
 writer, a holder past 2 minutes is logged. A rewrite reads and writes inside the same hold.
 The lock is not re-entrant: code inside it must not take it again for the same container.
 Different agents have independent queues. Fleet sync awaits each read and write
-while holding that agent's lock. It skips an agent while an update, recreate or edit of it
+while holding that agent's lock. It skips an agent while an update or recreate of it
 runs (each writes the Rev4a provider block itself when it ends) or a cold backup runs. It also
-skips an agent during a restore (which writes the block only once the restored Gateway is ready) or a subscription sign-in (whose
+skips an agent during an edit (which writes the block only when the agent is on), a restore (which writes the block only once the restored Gateway is ready) or a subscription sign-in (whose
 CLI rewrites `openclaw.json` outside the config lock), and runs one more fleet sync once that ends:
 a shared timer checks every 15 s and gives up after 2 hours with a log line. Each check is made
-again before reading, cleaning up legacy files, and writing. A power action or a limit change does
+again before reading and before writing. A power action or a limit change does
 not write `openclaw.json` and does not skip the agent. The config
 lock coordinates config writers. A backup can still be admitted after the final
 check while Docker is completing the write. Test: `npm run test:agent-config-lock`.

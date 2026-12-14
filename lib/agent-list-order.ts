@@ -19,7 +19,7 @@ function compareNames(a: AgentIdentity, b: AgentIdentity): number {
 
 function statusRank(state: string): number {
   if (state === 'running') return 0;
-  if (state === 'exited' || state === 'dead') return 2;
+  if (state === 'exited' || state === 'created' || state === 'dead') return 2;
   return 1;
 }
 
@@ -86,6 +86,7 @@ interface AttentionInput {
   gatewayState?: string;
   pendingBrowsers?: number;
   portsDiffer?: boolean;
+  versionRetired?: boolean;
 }
 
 export function attentionReasons(input: AttentionInput): { key: string; tab: AgentPanelTab; label: string }[] {
@@ -100,6 +101,7 @@ export function attentionReasons(input: AttentionInput): { key: string; tab: Age
   const pending = input.pendingBrowsers ?? 0;
   if (pending > 0) reasons.push({ key: 'browsers', tab: 'access', label: pending === 1 ? '1 browser waiting' : `${pending} browsers waiting` });
   if (input.portsDiffer === true) reasons.push({ key: 'ports', tab: 'maintenance', label: 'Ports differ · Recreate' });
+  if (input.versionRetired === true) reasons.push({ key: 'version', tab: 'maintenance', label: 'OpenClaw version no longer supported' });
   return reasons;
 }
 

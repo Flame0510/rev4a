@@ -245,7 +245,7 @@ export async function dockerExecShellNoFail(
 export async function dockerExecWithInput(
   container: string,
   argv: string[],
-  input: string,
+  input: string | Buffer,
   opts?: DockerExecOptions,
 ): Promise<string> {
   if (!resolveDockerSocket()) throw new Error('Docker is not available');
@@ -256,7 +256,7 @@ export async function dockerExecWithInput(
 function spawnOnce(
   container: string,
   argv: string[],
-  input: string,
+  input: string | Buffer,
   opts: DockerExecOptions | undefined,
   wrap: boolean,
 ): Promise<string> {

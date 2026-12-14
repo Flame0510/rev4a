@@ -29,6 +29,8 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
       }));
     // Containers that exist (running or stopped), so the page can tell a stopped agent from a missing one.
     // `agents` adds the display name, the running flag and the job (if any) that owns the agent.
+    // `agentsRead` is false when Docker did not answer: the empty lists then say nothing about the agents.
+    let agentsRead = false;
     let knownAgents: string[] = [];
     let agents: { container: string; displayName: string | null; running: boolean; busy: string | null }[] = [];
     try {
@@ -40,8 +42,9 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
         running: a.running,
         busy: await agentBusyReason(a.agentId).catch(() => null),
       })));
+      agentsRead = true;
     } catch { /* docker unavailable: the page treats every row as unknown */ }
-    return NextResponse.json({ assignments: items, knownAgents, agents });
+    return NextResponse.json({ assignments: items, agentsRead, knownAgents, agents });
   } catch (e: unknown) {
     return NextResponse.json({ error: (e as Error).message }, { status: 500 });
   }

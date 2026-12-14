@@ -34,6 +34,7 @@ function load(script, dependencies, capturedConsole = console, globals = {}) {
 const setup = compile('lib/agent-setup.ts');
 const configLock = compile('lib/agent-config-lock.ts');
 const redactor = load(compile('lib/redact-secret.ts'), { './update-state.js': {} });
+const configValues = load(compile('lib/config-values.ts'));
 const name = 'agent_fixture';
 const configPath = '/root/.openclaw/openclaw.json';
 const rules = { hooks: { internal: { entries: { 'bootstrap-extra-files': { enabled: true, paths: ['.rev4a/*.md'] } } } } };
@@ -132,6 +133,7 @@ function harness({
       },
     },
     '@/lib/redact-secret': redactor,
+    '@/lib/config-values': configValues,
     get ['@/lib/agent-readiness']() {
       loadReadiness();
       return {
@@ -248,7 +250,7 @@ test('a timeout is reported on the first pass and retried after readiness in the
   ready.resolve(true);
   await flush();
   assert.deepEqual(h.waits, [[name, 120_000]]);
-  assert.deepEqual(h.reads, [name, name, name]);
+  assert.deepEqual(h.reads, [name, name, name, name]);
   assert.deepEqual(h.patches, [rules, rules]);
   assert.deepEqual(h.logs, [['warn', firstWarning], ['log', successLog]]);
 });
@@ -281,7 +283,7 @@ test('an unreadable retry snapshot cannot cause a blind patch', async () => {
   const h = harness({
     config, patchErrors: [timeout()],
     onPatch: () => Object.assign(config, rules),
-    read: (count) => count === 2 ? '{' : JSON.stringify(config),
+    read: (count) => count === 2 || count === 3 ? '{' : JSON.stringify(config),
   });
   assert.deepEqual(await h.apply(), ['system-rules']);
   await flush();
@@ -305,11 +307,11 @@ test('an unreadable final read preserves the known result after three timeout wr
   const config = rulesMissing();
   const h = harness({
     config, patchErrors: Array.from({ length: 4 }, timeout),
-    read: (count) => count === 5 ? '{' : JSON.stringify(config),
+    read: (count) => count === 6 ? '{' : JSON.stringify(config),
   });
   assert.deepEqual(await h.apply(), ['system-rules']);
   await flush();
-  assert.equal(h.reads.length, 5);
+  assert.equal(h.reads.length, 6);
   assert.deepEqual(h.patches, [rules, rules, rules, rules]);
   assert.deepEqual(h.logs, [['warn', firstWarning], ['warn', failureLog]]);
   t.diagnostic(`Unreadable final read: ${h.patches.length - 1} writes; ${h.logs.at(-1)[1]}`);
@@ -323,7 +325,7 @@ test('a stopped agent is left alone before a retry', async () => {
   ready.resolve(true);
   await flush();
   assert.deepEqual(h.patches, [rules]);
-  assert.deepEqual(h.reads, [name]);
+  assert.deepEqual(h.reads, [name, name]);
   assert.deepEqual(h.logs, [['warn', firstWarning]]);
 });
 
@@ -334,7 +336,7 @@ test('an agent that stays busy exhausts the ten-minute waiting budget without us
   await flush();
   assert.deepEqual(h.delays, Array(40).fill(15_000));
   assert.deepEqual(h.patches, [rules]);
-  assert.deepEqual(h.reads, [name]);
+  assert.deepEqual(h.reads, [name, name]);
   const busyLog = '[agent-setup] runtime config retry gave up on agent_fixture: busy (system-rules)';
   assert.deepEqual(h.logs, [['warn', firstWarning], ['warn', busyLog]]);
   t.diagnostic(`${h.delays.reduce((total, ms) => total + ms, 0)} ms of busy waiting; ${busyLog}`);
@@ -363,7 +365,7 @@ test('a recreate claiming the agent during the config read delays the first retr
   const h = harness({
     config, patchErrors: [timeout()],
     read: (count) => {
-      if (count === 2) h.setBusy('Recreate is running');
+      if (count === 3) h.setBusy('Recreate is running');
       return JSON.stringify(config);
     },
     sleep: async () => {
@@ -385,7 +387,7 @@ test('a lifecycle claim between the read hold and the write hold is checked befo
   const h = harness({
     config, patchErrors: [timeout()],
     read: (count) => {
-      if (count === 2) void h.withLock(async () => h.setBusy('Update is running'));
+      if (count === 3) void h.withLock(async () => h.setBusy('Update is running'));
       return JSON.stringify(config);
     },
     sleep: async () => {
@@ -565,8 +567,33 @@ test('each retry rereads the file and skips a step another writer has applied', 
   await flush();
   assert.deepEqual(h.delays, [30_000]);
   assert.deepEqual(h.checks, ['running', 'busy', 'busy after cat', 'running', 'busy', 'busy after cat', 'running']);
-  assert.deepEqual(h.reads, [name, name, name]);
+  assert.deepEqual(h.reads, [name, name, name, name]);
   assert.deepEqual(h.patches, [rules, rules]);
+  assert.deepEqual(h.logs, [['warn', firstWarning], ['log', successLog]]);
+});
+
+// BUG-54: on a busy host the CLI can be killed after the Gateway has written its patch.
+test('a patch that landed although its CLI timed out is neither a failure nor retried', async () => {
+  const config = rulesMissing();
+  const h = harness({ config, patchErrors: [timeout()], onPatch: () => Object.assign(config, rules) });
+  assert.deepEqual(await h.apply(), []);
+  await flush();
+  assert.deepEqual(h.patches, [rules]);
+  assert.deepEqual(h.reads, [name, name]);
+  assert.deepEqual(h.waits, []);
+  assert.deepEqual(h.logs, []);
+});
+
+test('with two timeouts only the one still missing is reported', async () => {
+  const config = rulesMissing();
+  delete config.skills;
+  const h = harness({
+    config, patchErrors: [timeout(), timeout()],
+    onPatch: (count) => { if (count === 1) Object.assign(config, rules); },
+  });
+  assert.deepEqual(await h.apply(), ['shared-skills']);
+  await flush();
+  assert.deepEqual(h.patches, [rules, skills, skills]);
   assert.deepEqual(h.logs, [['warn', firstWarning], ['log', successLog]]);
 });
 

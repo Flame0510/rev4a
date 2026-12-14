@@ -8,6 +8,7 @@ import vm from 'node:vm';
 import ts from 'typescript';
 import { ContainerConfigError } from '../lib/container-file-write.ts';
 import { configErrorSummary } from '../lib/redact-secret.ts';
+import * as configValues from '../lib/config-values.ts';
 
 const syncFile = 'app/api/gateway/sync.ts';
 const configPath = '/root/.openclaw/openclaw.json';
@@ -111,7 +112,7 @@ function archive(body, mode) {
 }
 
 function syncFixture({
-  execFile, dockerExec, write, withLock, readKeys, busyReason = () => null, loginActive = () => false,
+  execFile, dockerExec, write, withLock, readKeys, busyReason = () => null, loginActive = () => false, editing = () => [],
   backupClaimed = () => false, backupRunning = async () => false, fs = {}, globals = {},
 }) {
   const lock = load('lib/agent-config-lock.ts', {});
@@ -127,11 +128,11 @@ function syncFixture({
       ContainerConfigError, writeContainerFileAtomicAsync: write ?? (() => assert.fail('Unexpected atomic write')),
     },
     '@/lib/docker-utils': { detectProviderGatewayUrl: () => 'http://fixture.test/api/provider/v1' },
-    '@/lib/agent-versions': { parseOpenClawVersion: () => '2026.11.2', isSupportedVersion: () => true },
+    '@/lib/agent-versions': { parseOpenClawVersion: () => '2026.11.2', isSupportedVersion: () => true, isKnownVersion: () => true },
     '@/lib/agent-update-state': { activeUpdateAgentIds: () => [], isUpdateActive: (id) => /update/i.test(busyReason(id) ?? '') },
     '@/lib/agent-recreate-state': { activeRecreateAgentIds: () => [], isRecreateActive: (id) => /recreate/i.test(busyReason(id) ?? '') },
     '@/lib/agent-restore-state': { activeRestoreAgentIds: () => [], isRestoreActive: (id) => /restore/i.test(busyReason(id) ?? '') },
-    '@/lib/agent-edit-state': { activeEditAgentIds: () => [], isEditActive: (id) => /edit/i.test(busyReason(id) ?? '') },
+    '@/lib/agent-edit-state': { activeEditAgentIds: () => new Set(editing()), isEditActive: (id) => /edit/i.test(busyReason(id) ?? '') },
     '@/lib/subscription-login': { isLoginActive: loginActive },
     '@/lib/agent-busy': { currentBusyReason: () => assert.fail('The sync must not use the general busy check') },
     '@/lib/cold-backup': { isColdBackupClaimed: backupClaimed, isColdBackupRunning: backupRunning },
@@ -140,7 +141,9 @@ function syncFixture({
     '@/lib/proxy-usage': { AGENT_HEADER: 'X-Rev4a-Agent' },
     '@/lib/agent-proxy-token': { deriveAgentProxyToken: (key, id) => `${key}:${id}` },
     '@/lib/agent-rev4a-profile': { removeCopiedRev4aProfilesLocked: async () => 'absent' },
+    '@/lib/agent-legacy-auth': { setAsideLegacyAuthFile: async () => 'absent' },
     '@/lib/redact-secret': { configErrorSummary },
+    '@/lib/config-values': configValues,
   }, globals);
 }
 
@@ -263,7 +266,7 @@ test('jobs and cold backups admitted during a fleet sync prevent writes', async 
   helpers.add('backup-helper');
   releaseReads.resolve();
   const outcome = await sync;
-  const operation = 'an update, recreate or edit of this agent is running; it applies Rev4a config itself when it ends';
+  const operation = 'an update or recreate of this agent is running; it applies Rev4a config itself when it ends';
   const backup = 'a cold backup of this agent is running, or Docker could not tell whether it ended; sync again once it finishes';
   assert.equal(outcome.ok, false);
   assert.deepEqual(reads, names.slice(0, 3));
@@ -303,7 +306,7 @@ test('power actions and limit changes are synced; a sign-in or restore is synced
       clearInterval(timer) { timer.cleared = true; },
     },
   });
-  const waiting = 'a restore or subscription sign-in of this agent is running; Rev4a syncs it again when that ends';
+  const waiting = 'an edit, restore or subscription sign-in of this agent is running; Rev4a syncs it again when that ends';
   const first = await syncAllAgents();
   assert.deepEqual(Array.from(first.synced).sort(), ['limit-change', 'restarting']);
   assert.deepEqual(Array.from(first.failed, ({ container, error }) => [container, error]).sort(),
@@ -333,6 +336,58 @@ test('power actions and limit changes are synced; a sign-in or restore is synced
   await delay(0);
   assert.ok(writes.slice(before).includes('restoring'));
   assert.ok(intervals.every((timer) => timer.cleared), 'no timer left running');
+});
+
+test('an edited agent is synced again when the edit ends, also when Docker did not list it', async () => {
+  // An edit of a stopped agent does not write the provider block, and its container is absent for a moment.
+  const editing = new Set(['edited']);
+  let listed = false;
+  const intervals = [];
+  const writes = [];
+  const { syncAllAgents } = syncFixture({
+    editing: () => editing,
+    busyReason: (id) => editing.has(id) ? 'An edit of this agent is running' : null,
+    async execFile(args) {
+      if (args[0] === 'ps') return args[1] === '-a' ? ['other', ...(listed ? ['edited'] : [])].map((name) => `${name}\trunning\t${name}`).join('\n') : '';
+      if (args[0] === 'inspect') return 'fixture:2026.11.2';
+      if (args[0] === 'exec') return '';
+      return assert.fail(`Unexpected docker ${args[0]}`);
+    },
+    dockerExec: async () => original.toString(),
+    async write(name) { writes.push(name); },
+    globals: {
+      setInterval(fn) { const timer = { fn, cleared: false }; intervals.push(timer); return timer; },
+      clearInterval(timer) { timer.cleared = true; },
+    },
+  });
+  const first = await syncAllAgents();
+  assert.deepEqual(Array.from(first.synced), ['other']);
+  assert.equal(intervals.length, 1);
+  intervals[0].fn();
+  await delay(0);
+  assert.equal(writes.length, 1, 'waits while the edit runs');
+  listed = true;
+  editing.clear();
+  intervals[0].fn();
+  await delay(0);
+  await delay(0);
+  assert.ok(writes.includes('edited'));
+  assert.equal(intervals[0].cleared, true);
+});
+
+test('an edit that starts while Docker lists the agents is synced when it ends', async () => {
+  const editing = new Set();
+  const intervals = [];
+  const { syncAllAgents } = syncFixture({
+    editing: () => editing,
+    async execFile(args) {
+      if (args[0] === 'ps' && args[1] === '-a') editing.add('edited');
+      return '';
+    },
+    globals: { setInterval(fn) { intervals.push(fn); return fn; }, clearInterval() {} },
+  });
+  await syncAllAgents();
+  assert.equal(intervals.length, 1);
 });
 
 function loadModelToggleRoute(modelId, toggleModelOverride, sync) {
@@ -471,8 +526,7 @@ test('sync yields to timers, limits concurrency, and reports results in fleet or
         return 'fixture:2026.11.2';
       }
       if (args[0] === 'exec') {
-        assert.equal(args[2], 'rm');
-        record(args[1], 'cleanup');
+        record(args[1], `exec ${args.slice(2).join(' ')}`);
         return '';
       }
       assert.equal(args[0], 'cp');
@@ -528,7 +582,7 @@ test('sync yields to timers, limits concurrency, and reports results in fleet or
   assert.deepEqual(Array.from(outcome.failed, ({ container, error }) => [container, error]),
     [['a', 'Error (timed out)'], ['e', 'Error (timed out)']]);
   assert.deepEqual(events.get('a'), ['lock', 'read', 'unlock']);
-  assert.deepEqual(events.get('c'), ['lock', 'read', 'cleanup', 'write', 'unlock']);
+  assert.deepEqual(events.get('c'), ['lock', 'read', 'write', 'unlock']);
   assert.deepEqual(events.get('b'), ['lock', 'copy out', 'copy in', 'copy out', 'unlock']);
   assert.equal(staged.size, 0);
 });

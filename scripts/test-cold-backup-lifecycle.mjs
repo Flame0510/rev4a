@@ -381,7 +381,7 @@ function rollback(latestUpdate, helperState, extra = {}) {
   return load('lib/agent-update.ts', {
     latestUpdate, INTERRUPTED_ROLLBACK: interruptedRollback,
     backupFileExists: async () => true,
-    localVersionExists: async () => true, backupMountSource: async () => '/backups',
+    localVersionExists: async () => true, backupMountSource: async () => '/backups', prepareAgentRebuild: async () => ({}),
     shortError: error => error.message, RESTORE_TIMEOUT_MS: minute,
     runDocker: async (args, opts) => {
       if (args[0] === 'ps') {
@@ -725,6 +725,7 @@ function rebuild(h, operation, overrides = {}) {
     inspectAgentContainer: async () => h.inspectAgent(), waitForGatewayReady: async () => true,
     async recreateAgentContainer() { h.events.push(['rebuild']); return h.startAgent(); },
     applyRuntimeConfig: async () => {}, patchRev4aProvider: async () => {}, prunePrerecreateBackups: async () => [],
+    pruneBackups: async () => [], KEEP_LIFECYCLE_BACKUPS: 2, forgetBackupAvailability: () => {},
     cronJobIdentities: async () => [], cronNames: () => [], countTranscripts: async () => ({}),
     localImageRef: version => version, finishAfterRecreate: async () => {}, DEFAULT_FINISH_TIMINGS: {},
     adoptCronInferenceAccount: async () => null, pruneAgentImages: async () => [],
@@ -736,6 +737,107 @@ function rebuild(h, operation, overrides = {}) {
     ? () => load('lib/agent-update.ts', deps, ['runUpdate']).runUpdate(1, agentId, agentName, 'old', 'new')
     : () => load('lib/agent-recreate.ts', deps, ['runRecreate']).runRecreate(1, agentId, 'image', true, containerId);
   return { rows, run };
+}
+
+if (!base) {
+  for (const outcome of ['done', 'failed', 'prune error']) {
+    await test(`BACKUP-3: Update archive retention on ${outcome}`, async () => {
+      const h = fixture({ running: true });
+      h.clock.setTimeout(() => h.complete(), 1_000);
+      const calls = [];
+      const job = rebuild(h, 'Update', {
+        finishAfterRecreate: async () => { if (outcome === 'failed') throw new Error('Verification failed'); },
+        pruneBackups: async (...args) => {
+          calls.push(['prune', job.rows.at(-1).status, ...args]);
+          if (outcome === 'prune error') throw new Error('Could not prune');
+          return ['older.tar.gz'];
+        },
+        forgetBackupAvailability: id => calls.push(['forget', id]),
+        console: { log: message => calls.push(['log', message]), warn: message => calls.push(['warn', message]) },
+      });
+      await h.drive(job.run());
+      assert.equal(job.rows.at(-1).status, outcome === 'failed' ? 'failed' : 'done');
+      if (outcome === 'failed') {
+        assert.deepEqual(calls, []);
+      } else {
+        assert.deepEqual(calls[0], ['prune', 'done', agentId, 'preupdate', 2]);
+        assert.match(calls[1][1], outcome === 'prune error' ? /cleanup failed/ : /older\.tar\.gz/);
+        assert.deepEqual(calls[2], ['forget', agentId]);
+      }
+    });
+  }
+
+  await test('BACKUP-3: interrupted Update is marked interrupted without pruning', async () => {
+    let status = 'migrating';
+    const calls = [];
+    const api = load('lib/agent-update.ts', {
+      activeUpdateRows: () => [{ id: 1, agentId, status }], latestUpdate: () => ({ status, backup_file: archive }),
+      markInterruptedUpdates: () => { status = 'interrupted'; return 1; },
+      inspectAgentContainer: async () => ({ Name: agentName, State: { Running: true } }),
+      pruneBackups: (...args) => calls.push(args),
+    }, ['recoverInterruptedUpdates']);
+    assert.equal(await api.recoverInterruptedUpdates(), 1);
+    assert.equal(status, 'interrupted');
+    assert.deepEqual(calls, []);
+  });
+
+  await test('BACKUP-3: Rollback finishes without pruning archives', async () => {
+    const rows = [], calls = [];
+    const api = load('lib/agent-update.ts', {
+      localVersionExists: async () => true, backupMountSource: async () => '/backups',
+      removeRollbackHelpers: async () => {}, updateRow: (_id, row) => rows.push(row),
+      runDocker: async (args, opts) => { if (args[0] === 'inspect') opts.onStdout('{"Running":false,"ExitCode":0}'); },
+      localImageRef: version => version, prepareAgentRebuild: async () => ({}), recreateAgentContainer: async () => {}, waitForGatewayReady: async () => true,
+      dockerExecNoFail: async () => 'old', parseOpenClawVersion: text => text, reapplyWhenReady: async () => {},
+      ROLLBACK_READY_TIMEOUT_MS: minute, RESTORE_TIMEOUT_MS: minute, shortError: error => error.message,
+      pruneBackups: (...args) => calls.push(args),
+    }, ['runRollback']);
+    await api.runRollback({ id: 1, agent_id: agentId, from_version: 'old', backup_file: archive, status: 'done' },
+      { Name: agentName, State: { Running: false } }, rollbackHelperName, 'pending');
+    assert.equal(rows.at(-1).status, 'rolled_back');
+    assert.deepEqual(calls, []);
+  });
+
+  for (const outcome of ['done', 'rebuild failed', 'backup failed', 'cancel unconfirmed', 'helper unconfirmed', 'late unconfirmed', 'prune error']) {
+    await test(`BACKUP-3: Recreate archive retention on ${outcome}`, async () => {
+      const h = fixture({ running: true });
+      const file = `agent-${agentId}-prerecreate-2026-12-13_000000000.tar.gz`;
+      const calls = [];
+      let helperReads = 0;
+      const job = rebuild(h, 'Recreate', {
+        startColdBackup: async () => ({ file, helperId: original }),
+        waitForColdBackup: async () => {
+          if (outcome === 'cancel unconfirmed') throw new Error('Backup timed out');
+          return { status: outcome === 'backup failed' ? 'failed' : 'succeeded' };
+        },
+        cancelColdBackup: async () => { throw new Error('Could not confirm cancellation'); },
+        isColdBackupRunning: async () => outcome === 'helper unconfirmed' || (outcome === 'late unconfirmed' && ++helperReads > 2),
+        recreateAgentContainer: async () => {
+          h.running = false;
+          if (outcome === 'rebuild failed' || outcome === 'late unconfirmed') throw new Error('Could not rebuild');
+          h.running = true;
+        },
+        startAndVerifyContainer: async () => { calls.push(['recover']); h.running = true; return { ok: true }; },
+        releaseColdBackup: (_id, _helperId, recoverPower) => { if (recoverPower) calls.push(['release']); },
+        prunePrerecreateBackups: async (...args) => {
+          calls.push(['prune', job.rows.at(-1).status, ...args]);
+          if (outcome === 'prune error') throw new Error('Could not prune');
+          return [];
+        },
+        console: { warn: () => {} },
+      });
+      await job.run();
+      const success = outcome === 'done' || outcome === 'prune error';
+      assert.equal(job.rows.at(-1).status, success ? 'done' : 'failed');
+      if (success || outcome === 'rebuild failed') {
+        assert.deepEqual(calls.at(-1), ['prune', success ? 'done' : 'failed', agentId, success ? undefined : file]);
+        assert.deepEqual(calls.at(-2), ['release']);
+        if (!success) assert.deepEqual(calls[0], ['recover']);
+      } else {
+        assert.deepEqual(calls, outcome === 'late unconfirmed' ? [['recover'], ['release']] : [['release']]);
+      }
+    });
+  }
 }
 
 function loadOperation(busy) {
@@ -828,7 +930,7 @@ for (const outcome of ['absent', 'unknown', 'present', 'retry run']) await test(
       checkedAt = h.now();
     },
   };
-  const api = load('lib/agent-recreate.ts', deps, ['recreateAgentContainer']);
+  const api = load('lib/agent-recreate.ts', deps, ['rebuildPortArgs', 'planRebuild', 'checkRebuildPorts', 'recreateAgentContainer']);
   const result = h.drive(api.recreateAgentContainer(agentId, h.inspectAgent(), 'image', { backupHelperId: original }));
   if (outcome === 'present') {
     await assert.rejects(result, /confirm the backup helper is gone/i);
@@ -1476,8 +1578,8 @@ await test('R3.4: interrupted Edit cannot restart while a cold backup owns the a
   h.setHelper();
   const edit = load('lib/agent-edit.ts', {
     console: { warn: warning => h.warnings.push(warning) },
-    activeEditAgentIds: () => new Set([agentId]), markInterruptedEdits: () => 1,
-    inspectAgentContainer: async () => h.inspectAgent(),
+    activeEditAgentIds: () => new Set([agentId]), markInterruptedEdits: () => 1, latestEdit: () => ({ was_running: null }),
+    inspectAgentContainer: async () => h.inspectAgent(), isAgentPoweredOn: container => container.State?.Running === true,
     require: name => name === '@/lib/agent-operation' ? loadOperation(loadBusy(h)) : { editRecoveryBlockReason: async () => null },
     startAndVerifyContainer: () => h.startAgent(),
   }, ['recoverInterruptedEdits']);

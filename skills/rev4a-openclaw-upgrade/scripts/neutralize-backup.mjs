@@ -74,7 +74,7 @@ const CLIENT_DB = '.openclaw/client/credentials.sqlite';
 const CLIENT_SECRET_TABLES = ['device_identities', 'device_auth_tokens', 'gateway_origin_device_tokens',
   'native_exec_socket_credentials'];
 const DROP = [
-  /^\.agent-token$/, /^\.openclaw\/credentials(\/|$)/, /^\.openclaw\/agents\/[^/]+\/agent\/auth-profiles\.json$/, /^\.codex(\/|$)/,
+  /^\.agent-token$/, /^\.openclaw\/credentials(\/|$)/, /^\.openclaw\/agents\/[^/]+\/agent\/auth-profiles\.json(\.[^/]*)?$/, /^\.codex(\/|$)/,
   // Per-agent copies of the provider settings (apiKey and the Rev4a proxy key included), and the
   // agent's own environment file: OpenClaw writes models.json again from openclaw.json.
   /^\.openclaw\/agents\/[^/]+\/agent\/models\.json$/, /^\.openclaw\/\.env$/,

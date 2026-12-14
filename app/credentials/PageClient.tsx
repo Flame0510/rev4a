@@ -10,6 +10,7 @@ import { CODEX_NOTE } from '@/lib/credentials/native';
 import {
   CLOUDFLARE_PROVIDER_ID, CLOUDFLARE_REMOVED_NOTICE, CLOUDFLARE_REVOKE_WARNING, type CloudflareProfile,
 } from '@/lib/credentials/cloudflare-profile';
+import { useVisiblePolling } from '@/lib/hooks/useVisiblePolling';
 import { CloudflareProfileControls } from './CloudflareProfileControls';
 
 interface ApiData {
@@ -17,7 +18,24 @@ interface ApiData {
   providers: CredentialProviderDef[];
 }
 
+interface AgentInfo { container: string; displayName: string | null; running: boolean; busy: string | null }
+
+interface AssignmentsResponse {
+  assignments?: CredentialAssignment[];
+  /** False when Docker did not answer: the lists of agents are then empty and mean nothing. */
+  agentsRead?: boolean;
+  knownAgents?: string[];
+  agents?: AgentInfo[];
+}
+
 type FieldValues = Record<string, string>;
+
+/** Gap between two reads of the assignments while an agent is busy. */
+const BUSY_POLL_MS = 5_000;
+/** Answers in a row (about two minutes) that may miss a busy agent before it counts as gone. */
+const MAX_MISSING_READS = 24;
+
+const busyNote = (reason: string) => `Busy: ${reason} — updates by itself when it finishes`;
 
 const CATEGORY_LABEL: Record<string, string> = {
   vcs: 'Version Control',
@@ -72,7 +90,7 @@ export default function CredentialsPageClient() {
   // Containers that exist (running or stopped): tells a stopped agent from a missing one.
   const [knownAgents, setKnownAgents] = useState<string[]>([]);
   // Per agent container: display name, running flag and the job (if any) that owns it.
-  const [agentInfo, setAgentInfo] = useState<Record<string, { displayName: string | null; running: boolean; busy: string | null }>>({});
+  const [agentInfo, setAgentInfo] = useState<Record<string, AgentInfo>>({});
 
   const [detectData, setDetectData] = useState<{
     container: string;
@@ -229,23 +247,51 @@ export default function CredentialsPageClient() {
    * the mutation paths refresh the cheap one and let the expensive one catch up
    * behind, instead of making the user wait on work their change did not need.
    */
+  /**
+   * Show one answer. Returns whether an agent is still busy.
+   *
+   * When Docker did not answer, what is known about the agents stays. A busy agent
+   * missing from the answer is usually being replaced (Recreate and Update remove the container
+   * before they start the new one), so it stays busy until it is back or stays away too long.
+   */
+  const agentsRef = useRef<AgentInfo[]>([]);
+  const missingReads = useRef(0);
+  const applyAssignments = useCallback((json: AssignmentsResponse): boolean => {
+    setAssignments(json.assignments ?? []);
+    setAssignmentsFailed(false);
+    if (json.agentsRead !== false) {
+      const listed = json.agents ?? [];
+      const missing = agentsRef.current.filter((a) => a.busy && !listed.some((x) => x.container === a.container));
+      missingReads.current = missing.length ? missingReads.current + 1 : 0;
+      const agents = missingReads.current > MAX_MISSING_READS ? listed : [...listed, ...missing];
+      agentsRef.current = agents;
+      setKnownAgents([...new Set([...(json.knownAgents ?? []), ...agents.map((a) => a.container)])]);
+      setAgentInfo(Object.fromEntries(agents.map((a) => [a.container, a])));
+    }
+    return agentsRef.current.some((a) => a.busy);
+  }, []);
+
   // Assignments are secondary: the cards render without them, but a failed read is said out loud
   // (`assignmentsFailed`) and the switches are withheld instead of reading as off.
+  // Only the most recently started read may apply its answer, and a busy poll never
+  // applies one when a read started after it.
+  const assignmentsSeq = useRef(0);
+  const assignmentsPending = useRef(false); // the newest read has not settled
   const loadAssignments = useCallback(async (signal?: AbortSignal) => {
+    const seq = ++assignmentsSeq.current;
+    assignmentsPending.current = true;
     try {
       const a = await fetch('/api/credentials/assignments', { signal });
       if (!a.ok) throw new Error(`HTTP ${a.status}`);
-      const json = await a.json() as { assignments?: CredentialAssignment[]; knownAgents?: string[];
-        agents?: { container: string; displayName: string | null; running: boolean; busy: string | null }[] };
-      setAssignments(json.assignments ?? []);
-      setKnownAgents(json.knownAgents ?? []);
-      setAgentInfo(Object.fromEntries((json.agents ?? []).map((x) => [x.container, x])));
-      setAssignmentsFailed(false);
+      const json = await a.json() as AssignmentsResponse;
+      if (seq === assignmentsSeq.current && !signal?.aborted) applyAssignments(json);
     } catch (e: unknown) {
       if ((e as Error)?.name === 'AbortError') throw e;
-      setAssignmentsFailed(true);
+      if (seq === assignmentsSeq.current) setAssignmentsFailed(true);
+    } finally {
+      if (seq === assignmentsSeq.current) assignmentsPending.current = false;
     }
-  }, []);
+  }, [applyAssignments]);
 
   const retryAssignments = async () => {
     setAssignmentsRetrying(true);
@@ -312,6 +358,42 @@ export default function CredentialsPageClient() {
     }
   }, []);
 
+  /**
+   * The busy flag is a snapshot, so while a job owns an agent the assignments are read again
+   * until it ends: without this its switches stayed disabled until a page reload.
+   *
+   * This read is quiet: a failure changes nothing. It leaves the field to an ordinary read, in flight or started later.
+   * Returns whether the answer was applied and no agent is busy.
+   */
+  const busyReadRef = useRef<AbortController | null>(null);
+  useEffect(() => () => busyReadRef.current?.abort(), []);
+  const refreshBusy = useCallback(async (): Promise<boolean> => {
+    if (assignmentsPending.current) return false;
+    busyReadRef.current?.abort();
+    const controller = new AbortController();
+    busyReadRef.current = controller;
+    const seq = assignmentsSeq.current;
+    try {
+      const res = await fetch('/api/credentials/assignments', { signal: controller.signal });
+      if (!res.ok) return false;
+      const json = await res.json() as AssignmentsResponse;
+      if (controller.signal.aborted || seq !== assignmentsSeq.current) return false;
+      return !applyAssignments(json);
+    } catch {
+      return false;
+    }
+  }, [applyAssignments]);
+
+  /**
+   * Detect runs once, when no agent is busy any more, and not each time one of
+   * them becomes free: the backup check reports an agent as busy when Docker is slow, and a
+   * probe of every container on each flap would keep a loaded host loaded.
+   */
+  const anyBusy = Object.values(agentInfo).some((a) => a.busy);
+  useVisiblePolling(async () => {
+    if (await refreshBusy()) void loadDetect();
+  }, BUSY_POLL_MS, { enabled: anyBusy, immediate: false, gapAfterSettle: true });
+
   const refreshCloudflareAgents = useCallback(async (signal: AbortSignal) => {
     await loadAssignments(signal);
     if (!signal.aborted) void loadDetect(signal);
@@ -373,6 +455,7 @@ export default function CredentialsPageClient() {
     toggleAbortRef.current?.abort();
     const controller = new AbortController();
     toggleAbortRef.current = controller;
+    let refused = false;
     try {
       const res = await fetch(`/api/credentials/${profile.id}/assignments`, {
         method: 'PUT',
@@ -404,10 +487,16 @@ export default function CredentialsPageClient() {
         showToast(result?.error ?? 'Failed');
       }
     } catch (e: unknown) {
-      if ((e as Error)?.name !== 'AbortError') showToast((e as Error).message);
+      if ((e as Error)?.name !== 'AbortError') {
+        showToast((e as Error).message);
+        refused = !controller.signal.aborted;
+      }
     } finally {
       releaseBusy();
     }
+    // A job that started after the last read refuses the change: show its reason on the row.
+    // Before detect, so what detect finds is never older than the busy state shown with it.
+    if (refused) await refreshBusy();
     // Outside the busy window, as before: detect takes seconds.
     if (!controller.signal.aborted) void loadDetect();
   };
@@ -763,7 +852,7 @@ export default function CredentialsPageClient() {
                                         title={isCloudflare && intentOn
                                           ? 'Switch off to stop Cloudflare access immediately'
                                           : connectFirst ? 'Connect the profile first' : jobBusy
-                                          ? `Busy: ${jobBusy} — try again when it finishes`
+                                          ? busyNote(jobBusy)
                                           : heldByOther
                                           ? isCloudflare ? 'Switch off the other Cloudflare profile first.'
                                             : `Replaces the credential from “${heldByOther.label}” on this agent`
@@ -773,6 +862,9 @@ export default function CredentialsPageClient() {
                                       )}
                                     </div>
                                   </div>
+                                  {jobBusy && (
+                                    <div style={{ marginLeft: 18, color: 'var(--text-dim)', fontSize: 10 }}>{busyNote(jobBusy)}</div>
+                                  )}
                                   {connectFirst && !intentOn && !pending && (
                                     <div style={{ marginLeft: 18, color: 'var(--text-dim)' }}>Connect the profile first</div>
                                   )}
@@ -827,7 +919,7 @@ export default function CredentialsPageClient() {
                           const stopped = exists && !(info?.running ?? false);
                           const jobBusy = info?.busy ?? null;
                           const why = jobBusy
-                            ? `Busy: ${jobBusy} — try again when it finishes`
+                            ? busyNote(jobBusy)
                             : stopped ? 'Not running — start the agent to change its credentials' : undefined;
                           const locked = !!why;
                           const cloudflareCanSwitchOff = isCloudflare && a.enabled && !a.pendingRemoval;

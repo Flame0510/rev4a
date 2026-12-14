@@ -4,6 +4,8 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import vm from 'node:vm';
+import { createRequire } from 'node:module';
+import { renderToStaticMarkup } from 'react-dom/server';
 import ts from 'typescript';
 
 const file = 'app/agents/PageClient.tsx';
@@ -51,7 +53,7 @@ function harness() {
   let fetcher = defaultFetch;
   const context = {
     module, AbortController, encodeURIComponent, agentName: 'fixture-container', agentId: 'agent_fixture', restoreConfirm: null,
-    active: true, showToast: (msg, type) => events.push({ kind: 'GlobalToast', value: { msg, type } }),
+    active: true, agentBusy: false, showToast: (msg, type) => events.push({ kind: 'GlobalToast', value: { msg, type } }),
     backup: { status: 'running', helperId: 'selected-helper' },
     useRef: current => ({ current }), useCallback: fn => fn, useEffect: fn => effects.push(fn),
     fetch: (...args) => { calls.push(args); return fetcher(...args); },
@@ -85,6 +87,43 @@ const noLateWork = h => {
   assert.equal(h.intervals.size, 0, 'A stale completion started polling');
   assert.equal(h.timeouts.size, 0, 'A stale completion scheduled a toast');
 };
+
+if (!base) await test('backup list renders totals, retention and kind labels with an older response mixed in', async () => {
+  const file = (name, fields = {}) => ({ name: `agent-agent_fixture-${name}-2026-12-13_000000000.tar.gz`,
+    size: '3.10 GB', sizeBytes: Math.round(3.1 * 1024 ** 3), date: '13/12/2026 00:00', ...fields });
+  const responseFiles = [
+    file('preupdate-2026.12.3', { kind: 'before-update', version: '2026.12.3' }),
+    file('prerecreate', { kind: 'before-recreate' }),
+    file('cold', { kind: 'before-restore' }),
+    file('cold', { name: 'agent-agent_fixture-cold-2026-12-12_000000000.tar.gz' }), // Legacy response without kind.
+  ];
+  const h = harness();
+  h.fetch = async url => response(url.endsWith('/backup') ? { backups: responseFiles } : {});
+  await h.mount();
+  const label = parsed.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'backupKindLabel');
+  const compilerOptions = { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX };
+  const details = { exports: {} };
+  const metadata = fs.readFileSync(new URL('../lib/backups-names.ts', import.meta.url), 'utf8');
+  vm.runInNewContext(ts.transpileModule(metadata, { compilerOptions }).outputText, { exports: details.exports });
+  const render = ts.transpileModule(`${label.getText(parsed)}\n${section.getText(parsed)}\nexports.render = BackupSection;`, { compilerOptions }).outputText;
+  const component = {};
+  let stateCall = 0;
+  vm.runInNewContext(render, {
+    exports: component, require: createRequire(import.meta.url), ...details.exports,
+    useState: initial => [stateCall++ === 0 ? h.state.Backups : initial, () => {}],
+    useRef: current => ({ current }), useEffect: () => {}, useLayoutEffect: () => {}, useCallback: fn => fn,
+    SectionHeader: () => null, ArchiveIcon: () => null, ConfirmModal: () => null, Button: ({ children }) => children,
+  });
+  const html = renderToStaticMarkup(component.render({ active: true, agentId: 'agent_fixture', agentName: 'fixture' }));
+  assert.match(html, /4 archives · 12\.40 GB/);
+  for (const label of ['Before update from 2026.12.3', 'Before recreate', 'Before restore', 'Manual']) {
+    assert.ok(html.includes(`>${label}</div>`), html);
+  }
+  assert.match(html, /newest two archives made before an update and the newest two made before a recreate/);
+  assert.match(html, /Manual backups stay until you delete them/);
+  assert.match(html, /flex-wrap:wrap/);
+  h.unmount();
+});
 
 await test('R3.5: an initial backup status 502 retries on the two-second interval and discovers Cancel', async () => {
   const h = harness();

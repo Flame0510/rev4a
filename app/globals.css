@@ -2107,7 +2107,7 @@ body > .error-panel { height: 100%; }
 .agent-panel__actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
 .agent-panel__bullet { width: 10px; height: 10px; border-radius: 50%; flex-shrink: 0; background: var(--text-dim); }
 .agent-panel__bullet[data-state='running'] { background: var(--green); }
-.agent-panel__bullet:is([data-state='exited'], [data-state='dead']) { background: var(--red); }
+.agent-panel__bullet:is([data-state='exited'], [data-state='created'], [data-state='dead']) { background: var(--red); }
 .agent-panel__bullet[data-state='paused'] { background: var(--yellow); }
 .agent-panel__bullet[data-state='restarting'] { background: var(--blue); }
 .agent-panel__content,

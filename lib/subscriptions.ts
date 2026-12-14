@@ -28,7 +28,7 @@ import { isValidAgentId } from '@/lib/container';
 import { withAgentConfigLock } from '@/lib/agent-config-lock';
 import { gatewayCliArgv } from '@/lib/gateway-cli';
 import { OPENCLAW_RELOAD_TIMEOUT_MS } from '@/lib/credentials/native';
-import { SUPPORTED_VERSIONS, parseOpenClawVersion } from '@/lib/agent-versions';
+import { KNOWN_VERSIONS, SUPPORTED_VERSIONS, parseOpenClawVersion } from '@/lib/agent-versions';
 import { listLocalAgentImages } from '@/lib/agent-images';
 import { dockerRequestJson } from '@/lib/docker-socket-path';
 import {
@@ -268,7 +268,7 @@ export async function runsSupportedVersion(container: string): Promise<'supporte
       version = parseOpenClawVersion(image?.Config?.Labels?.['org.opencontainers.image.version']);
     }
     if (!version) return 'unknown';
-    return isSupportedLine(version, SUPPORTED_VERSIONS.map((v) => v.version)) ? 'supported' : 'unsupported';
+    return isSupportedLine(version, KNOWN_VERSIONS.map((v) => v.version)) ? 'supported' : 'unsupported';
   } catch {
     return 'unknown';
   }

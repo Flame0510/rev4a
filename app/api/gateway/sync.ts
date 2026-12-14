@@ -8,11 +8,12 @@
  *   await syncAllAgents()    — sync all containers with AGENT_ID label
  *
  * A single-container `syncAgent()` used to be exported too. Nothing called it —
- * the create route builds the block with `buildRev4aProviderConfig()` and writes
- * it with `openclaw config patch` itself — so it was removed.
+ * the create route asks for the block with `rev4aProviderBlock()` and puts it in its
+ * own write of openclaw.json — so it was removed.
  */
 import { execFile } from 'child_process';
 import { removeCopiedRev4aProfilesLocked } from '@/lib/agent-rev4a-profile';
+import { setAsideLegacyAuthFile } from '@/lib/agent-legacy-auth';
 import { promisify } from 'util';
 import { withAgentConfigLock } from '@/lib/agent-config-lock';
 import { dockerExec, dockerExecWithInput, mapWithConcurrency } from '@/lib/docker-exec';
@@ -25,7 +26,7 @@ import { bundledCatalogueStatus, loadOfferedModels, type ModelConfigEntry } from
 import { singleFileFromTar } from '@/lib/container-file';
 import { ContainerConfigError, writeContainerFileAtomicAsync } from '@/lib/container-file-write';
 import { detectProviderGatewayUrl } from '@/lib/docker-utils';
-import { isSupportedVersion, modelInputFor, parseOpenClawVersion } from '@/lib/agent-versions';
+import { isKnownVersion, modelInputFor, parseOpenClawVersion } from '@/lib/agent-versions';
 import { activeUpdateAgentIds, isUpdateActive } from '@/lib/agent-update-state';
 import { activeRecreateAgentIds, isRecreateActive } from '@/lib/agent-recreate-state';
 import { activeRestoreAgentIds, isRestoreActive } from '@/lib/agent-restore-state';
@@ -37,6 +38,7 @@ import { priceAt, type ModelCost } from '@/lib/model-pricing';
 import { AGENT_HEADER } from '@/lib/proxy-usage';
 import { deriveAgentProxyToken } from '@/lib/agent-proxy-token';
 import { configErrorSummary } from '@/lib/redact-secret';
+import { configHasValues } from '@/lib/config-values';
 
 const PROVIDER_GATEWAY_BASE_URL = detectProviderGatewayUrl();
 const execFileAsync = promisify(execFile);
@@ -103,21 +105,21 @@ const LAST_VERSION_PATH = '/root/.openclaw/.last-version';
  * The OpenClaw version a container runs, for its model `input` list. Best-effort:
  * the image tag when it names a version, else the `.last-version` file the
  * entrypoint writes (through `docker exec` when running, `docker cp` when stopped).
- * Null when no supported version can be resolved. The caller uses the model inputs
- * common to all supported versions and skips legacy-file cleanup.
+ * Null when no known version can be resolved. The caller uses the model inputs
+ * common to all known versions.
  */
 async function containerVersion(name: string): Promise<string | null> {
   try {
     const stdout = await runDockerCli(['inspect', '--format', '{{.Config.Image}}', name], { timeout: 5000 });
     const fromTag = parseOpenClawVersion(stdout.trim());
-    if (fromTag && isSupportedVersion(fromTag)) return fromTag;
+    if (fromTag && isKnownVersion(fromTag)) return fromTag;
   } catch { /* no such container or no image: fall through */ }
   try {
     const raw = await dockerExec(name, ['cat', LAST_VERSION_PATH], {
       timeoutMs: 5000, maxBuffer: 64 * 1024, rejectOnHostTimeout: true,
     });
     const running = parseOpenClawVersion(raw);
-    if (running && isSupportedVersion(running)) return running;
+    if (running && isKnownVersion(running)) return running;
   } catch { /* not running or no file: try the stopped path */ }
   try {
     const stdout = await runDockerCli(['cp', `${name}:${LAST_VERSION_PATH}`, '-'], {
@@ -125,7 +127,7 @@ async function containerVersion(name: string): Promise<string | null> {
     });
     const file = singleFileFromTar(stdout);
     const stopped = parseOpenClawVersion(file.body.toString('utf-8'));
-    if (stopped && isSupportedVersion(stopped)) return stopped;
+    if (stopped && isKnownVersion(stopped)) return stopped;
   } catch { /* nothing to read */ }
   return null;
 }
@@ -409,11 +411,61 @@ async function containerAgentId(name: string): Promise<string> {
 }
 
 /**
- * Write `models.providers.rev4a` into one running container.
+ * The `models.providers.rev4a` block for one container, with its OpenClaw version. Null without a
+ * Gateway key (a subscription-only install): there is no block to write, and the derived per-agent
+ * key cannot be made.
  *
- * Throws instead of writing when the catalogue could not be read: an unreadable
+ * Throws instead of building when the catalogue could not be read: an unreadable
  * catalogue is not an empty one, and patching it in would strip every model from
  * the agent. `syncAllAgents()` refuses for the same reason.
+ *
+ * Call it inside the config lock hold that writes the block: built earlier, it could replace a
+ * newer key or catalogue that a fleet sync wrote while the caller waited for the lock.
+ */
+export async function rev4aProviderBlock(
+  container: string,
+): Promise<{ rev4a: Rev4aProviderConfig; version: string | null } | null> {
+  // Read the catalogue, then check: the status reports the LAST read, and in a module instance
+  // that has not read it yet it still says 'ok' (BUG-46). Read before the Docker lookups below,
+  // so an unreadable catalogue is refused at once instead of after their timeouts.
+  loadOfferedModels();
+  const unreadable = () => new Error('models.config.json could not be read; models.providers.rev4a left unchanged');
+  if (bundledCatalogueStatus() === 'unavailable') throw unreadable();
+  if (!readProviderKeys()['rev4a']) return null;
+  // The agent's own version: an older release rejects `input` values it does not know.
+  const version = await containerVersion(container);
+  const agentId = await containerAgentId(container);
+  const rev4a = buildRev4aProviderConfig(version, agentId);
+  // The build reads the catalogue again; check that read too.
+  if (bundledCatalogueStatus() === 'unavailable') throw unreadable();
+  return { rev4a, version };
+}
+
+/**
+ * A patch that timed out can still land some seconds later: the CLI hands it to the Gateway, which
+ * finishes it after the CLI has been killed (seen on a loaded host).
+ */
+const LANDED_RECHECK_MS = 2_000;
+const LANDED_READS = 5;
+
+/** Whether openclaw.json carries `patch`. The caller holds the agent's config lock; an unreadable file is a no. */
+async function configPatchLandedLocked(container: string, patch: object): Promise<boolean> {
+  const sent: unknown = JSON.parse(JSON.stringify(patch)); // as it went in: without undefined fields
+  for (let attempt = 0; attempt < LANDED_READS; attempt++) {
+    if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, LANDED_RECHECK_MS));
+    try {
+      const raw = await dockerExec(container, ['cat', '/root/.openclaw/openclaw.json'], {
+        timeoutMs: 15_000, rejectOnHostTimeout: true,
+      });
+      if (configHasValues(JSON.parse(raw), sent)) return true;
+    } catch { /* unreadable: not known to have landed */ }
+  }
+  return false;
+}
+
+/**
+ * Write `models.providers.rev4a` into one running container; see {@link rev4aProviderBlock} for
+ * when there is nothing to write or it refuses.
  *
  * Async, and queued behind every other writer of this agent's openclaw.json
  * (lib/agent-config-lock.ts): `config patch` is a read-modify-write of the file.
@@ -423,35 +475,24 @@ async function containerAgentId(name: string): Promise<string> {
  * gateway.reload defaulting to hybrid.
  */
 export async function patchRev4aProvider(container: string): Promise<void> {
-  // Read the catalogue, then check: the status reports the LAST read, and in a module instance
-  // that has not read it yet it still says 'ok' (BUG-46). Read before the Docker lookups below,
-  // so an unreadable catalogue is refused at once instead of after their timeouts.
-  loadOfferedModels();
-  const unreadable = () => new Error('models.config.json could not be read; models.providers.rev4a left unchanged');
-  if (bundledCatalogueStatus() === 'unavailable') throw unreadable();
-  // No Gateway key (a subscription-only install): there is no block to write, and the derived
-  // per-agent key cannot be made. Nothing to do, and nothing worth a warning.
-  if (!readProviderKeys()['rev4a']) return;
-  // The agent's own version: an older release rejects `input` values it does not know.
-  const version = await containerVersion(container);
-  const agentId = await containerAgentId(container);
-  const rev4a = buildRev4aProviderConfig(version, agentId);
-  // The build reads the catalogue again; check that read too.
-  if (bundledCatalogueStatus() === 'unavailable') throw unreadable();
-  const input = JSON.stringify({ models: { providers: { rev4a } } });
-  // Through dockerExecWithInput: the patch goes in on stdin, and the in-container timeout
-  // wrapper kills `config patch` at its deadline, so a slow patch cannot keep writing after
-  // the lock has moved on to the next writer.
   await withAgentConfigLock(container, async () => {
+    const block = await rev4aProviderBlock(container);
+    if (!block) return;
+    const patch = { models: { providers: { rev4a: block.rev4a } } };
+    // Through dockerExecWithInput: the patch goes in on stdin, and the in-container timeout
+    // wrapper kills `config patch` at its deadline, so a slow patch cannot keep writing after
+    // the lock has moved on to the next writer.
     try {
-      await dockerExecWithInput(container, gatewayCliArgv(['config', 'patch', '--stdin']), input, { timeoutMs: 15000 });
-      globalThis.__rev4aInvalidateAgentRead?.('model-config', container);
+      await dockerExecWithInput(container, gatewayCliArgv(['config', 'patch', '--stdin']), JSON.stringify(patch), { timeoutMs: 15000 });
     } catch (e) {
-      throw new Error(String((e as Error).message || e).split('\n')[0]);
+      // On a busy host the CLI can time out after its write: only a block that is not there is a failure.
+      const landed = configErrorSummary(e) === 'Error (timed out)' && await configPatchLandedLocked(container, patch);
+      if (!landed) throw new Error(String((e as Error).message || e).split('\n')[0]);
     }
+    globalThis.__rev4aInvalidateAgentRead?.('model-config', container);
     // `auth: 'api-key'` already makes the key just written win; also drop the stale copy
     // OpenClaw's Doctor may keep in an auth profile (logged, never fatal).
-    await removeCopiedRev4aProfilesLocked(container, version);
+    await removeCopiedRev4aProfilesLocked(container, block.version);
   });
 }
 
@@ -483,19 +524,19 @@ function stoppedNote(outcome: SyncOutcome): string {
   return outcome.stopped.length ? `, ${outcome.stopped.length} of them not running` : '';
 }
 
-const AGENT_OPERATION_RUNNING = 'an update, recreate or edit of this agent is running; it applies Rev4a config itself when it ends';
-const AGENT_WAITING_FOR_SYNC = 'a restore or subscription sign-in of this agent is running; Rev4a syncs it again when that ends';
+const AGENT_OPERATION_RUNNING = 'an update or recreate of this agent is running; it applies Rev4a config itself when it ends';
+const AGENT_WAITING_FOR_SYNC = 'an edit, restore or subscription sign-in of this agent is running; Rev4a syncs it again when that ends';
 const AGENT_BACKUP_RUNNING = 'a cold backup of this agent is running, or Docker could not tell whether it ended; sync again once it finishes';
 
 /**
- * An update, recreate or edit replaces the container or rewrites its config and writes the Rev4a
- * provider block itself when it ends: the sync skips that agent. A restore writes the block only
- * once the restored Gateway is ready, and a subscription sign-in runs OpenClaw's own CLI, which rewrites openclaw.json outside
+ * An update or recreate replaces the container and writes the Rev4a provider block itself when it
+ * ends: the sync skips that agent. An edit writes the block only when the agent is on, and a restore writes the block only
+ * once the restored Gateway is ready; a subscription sign-in runs OpenClaw's own CLI, which rewrites openclaw.json outside
  * the per-agent config lock: the sync skips those agents too and runs again once they end
  * (`syncWhenFree`). A power action or a limit change does not write openclaw.json and is not skipped.
  */
 function selfApplyingJob(agentId: string): boolean {
-  return isUpdateActive(agentId) || isRecreateActive(agentId) || isEditActive(agentId);
+  return isUpdateActive(agentId) || isRecreateActive(agentId);
 }
 
 /** A running Claude sign-in is registered by lib/subscription-claude.ts on globalThis (as in lib/agent-busy.ts). */
@@ -506,7 +547,7 @@ function claudeLoginActive(agentId: string): boolean {
 
 function waitsForSync(agentId: string): boolean {
   try {
-    return isRestoreActive(agentId) || isLoginActive(agentId) || claudeLoginActive(agentId);
+    return isEditActive(agentId) || isRestoreActive(agentId) || isLoginActive(agentId) || claudeLoginActive(agentId);
   } catch {
     return true;
   }
@@ -527,7 +568,7 @@ const syncRetry = (): SyncRetryState => {
   return (g.__rev4aSyncWhenFree ??= { agents: new Map() });
 };
 
-/** Run one fleet sync once a skipped restore or sign-in ends, checked every 15 s. */
+/** Run one fleet sync once a skipped edit, restore or sign-in ends, checked every 15 s. */
 function syncWhenFree(agentId: string): void {
   const retry = syncRetry();
   if (!retry.agents.has(agentId)) retry.agents.set(agentId, Date.now());
@@ -541,7 +582,7 @@ function syncWhenFree(agentId: string): void {
         due = true;
       } else if (now - since > SYNC_RETRY_MAX_MS) {
         retry.agents.delete(id);
-        console.warn(`[rev4a] Provider sync for ${id} stopped waiting after 2 hours; run Sync All Agents once its restore or sign-in ends`);
+        console.warn(`[rev4a] Provider sync for ${id} stopped waiting after 2 hours; run Sync All Agents once its edit, restore or sign-in ends`);
       }
     }
     if (retry.agents.size === 0 && retry.timer) {
@@ -551,6 +592,12 @@ function syncWhenFree(agentId: string): void {
     if (due) void syncAllAgents().catch(() => { /* reported by the next sync */ });
   }, SYNC_RETRY_POLL_MS);
   (retry.timer as { unref?: () => void }).unref?.();
+}
+
+function queueActiveEdits(): void {
+  try {
+    for (const agentId of activeEditAgentIds()) syncWhenFree(agentId);
+  } catch { /* no operation state readable: nothing to queue on that account */ }
 }
 
 function assertAgentAvailable(agentId: string, underBackup: boolean): void {
@@ -650,17 +697,19 @@ async function runFleetSync(): Promise<SyncOutcome> {
   // Capture job state before yielding to Docker, while startup recoveries have yet
   // to clear interrupted jobs. Any active job can replace the container or config.
   let busyAgents = new Set<string>();
-  let restoringAgents = new Set<string>();
+  let waitingAgents = new Set<string>();
   try {
     busyAgents = new Set([
       ...activeUpdateAgentIds(),
       ...activeRecreateAgentIds(),
-      ...activeEditAgentIds(),
     ]);
-    restoringAgents = new Set(activeRestoreAgentIds());
+    waitingAgents = new Set([...activeRestoreAgentIds(), ...activeEditAgentIds()]);
   } catch {
     // No operation state readable: nothing to skip on that account.
   }
+  // An edit removes its container before the new one exists, so the list below can miss the agent:
+  // queue the edits by id, now and once more for one that started while Docker answered.
+  queueActiveEdits();
   let containers: AgentContainer[];
   try {
     containers = await getAgentContainers();
@@ -671,11 +720,12 @@ async function runFleetSync(): Promise<SyncOutcome> {
   }
 
   outcome.total = containers.length;
+  queueActiveEdits();
   const underBackup = await agentsUnderBackup();
   const errors = await mapWithConcurrency(containers, 3, async (container) => {
     const agentId = container.agentId || container.name;
     if (busyAgents.has(agentId)) return AGENT_OPERATION_RUNNING;
-    if (restoringAgents.has(agentId)) {
+    if (waitingAgents.has(agentId)) {
       syncWhenFree(agentId);
       return AGENT_WAITING_FOR_SYNC;
     }
@@ -737,19 +787,6 @@ async function syncContainer(
   const snapshot = await readContainerJson(container, remotePath);
   const { config } = snapshot;
 
-  // Supported versions keep credentials in SQLite. Clean up legacy files only on
-  // those versions, on the first sync after a stopped container starts.
-  if (container.running && version !== null) {
-    assertAgentAvailable(agentId, await hasColdBackup(agentId));
-    try {
-      await runDockerCli(['exec', container.name, 'rm', '-f',
-        '/root/.openclaw/agents/main/agent/models.json',
-        '/root/.openclaw/agents/main/agent/auth-profiles.json'], { timeout: 5000 });
-    } catch {
-      // non-fatal
-    }
-  }
-
   // Write/overwrite models.providers.rev4a — do NOT touch agents.*
   const models = (config.models as Record<string, unknown>) || {};
   if (!models.providers) models.providers = {};
@@ -764,4 +801,6 @@ async function syncContainer(
   // Drop the stale copy of the key OpenClaw's Doctor may keep in an auth profile: `auth: 'api-key'`
   // above already makes the written key win. Repairs agents that carry one; logged, never fatal.
   if (container.running) await removeCopiedRev4aProfilesLocked(container.name, version);
+  // Only the versions Rev4a knows (supported or retired) keep logins in SQLite: on any other the file may be the live store.
+  if (container.running && version !== null) await setAsideLegacyAuthFile(container.name);
 }

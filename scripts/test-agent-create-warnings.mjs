@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 /** Exercise the real Create route and runtime setup with Docker fully mocked. */
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -36,6 +37,7 @@ const { CREATE_WARNING_MESSAGES } = warningModule;
 const modelSetup = load('lib/agent-model-setup.ts', {});
 const redactor = load('lib/redact-secret.ts', { './update-state.js': {} });
 const agentId = 'agent_00000001';
+const providerBlock = { baseUrl: 'http://fixture.test/v1', models: [{ id: 'deepseek/deepseek-flash' }] };
 const volume = `agent-${agentId}-data`;
 const tokenFile = '/fixture/agents-token.json';
 const templateDir = '/fixture/templates/custom';
@@ -45,14 +47,32 @@ const failure = Object.assign(new Error(`Invalid OpenClaw config: {"apiKey":"${f
   status: 2,
   stderr: fixtureSecret,
 });
-const configLock = { withAgentConfigLock: (_container, run) => run() };
+let lockHeld = false;
+const configLock = { async withAgentConfigLock(_container, run) {
+  lockHeld = true;
+  try { return await run(); } finally { lockHeld = false; }
+} };
 
-function loadAgentSetup({ calls, logs, failedPatches = [] }) {
+const ports = load('lib/agent-ports.ts', {});
+class PortAllocationPausedError extends Error {}
+const loadBusy = () => load('lib/agent-busy.ts', {
+  '@/lib/cold-backup': { isColdBackupClaimed: () => false, isColdBackupRunning: async () => false },
+  '@/lib/agent-update-state': { isUpdateActive: () => false },
+  '@/lib/agent-recreate-state': { isRecreateActive: () => false },
+  '@/lib/agent-restore-state': { isRestoreActive: () => false },
+  '@/lib/agent-edit-state': { isEditActive: () => false },
+  '@/lib/subscription-login': { isLoginActive: () => false },
+  '@/lib/subscription-actions': { actionBusyReason: () => null },
+});
+
+const configValues = load('lib/config-values.ts', {});
+
+function loadAgentSetup({ calls, logs, saved, failedPatches = [] }) {
   return load('lib/agent-setup.ts', {
     fs: {},
     '@/lib/rev4a-paths': {},
     '@/lib/docker-exec': {
-      dockerExec: async () => '{}',
+      dockerExec: async () => saved.config,
       async dockerExecWithInput(_container, _args, patch) {
         const [key] = Object.keys(JSON.parse(patch));
         calls.push(key);
@@ -63,6 +83,7 @@ function loadAgentSetup({ calls, logs, failedPatches = [] }) {
     '@/lib/credentials/delivery': { async reapplyWhenReady() { calls.push('credentials'); } },
     '@/lib/agent-config-lock': configLock,
     '@/lib/redact-secret': redactor,
+    '@/lib/config-values': configValues,
   }, logs);
 }
 
@@ -70,14 +91,18 @@ const fixtureDirs = [];
 process.on('exit', () => { for (const d of fixtureDirs) fs.rmSync(d, { recursive: true, force: true }); });
 
 function createRoute({
-  failConfig, failedPatches, throwRuntime, failProvider, hasKey = true,
+  failConfig, failedPatches, throwRuntime, failProvider, failBlock, hasKey = true, initialConfig = {},
   outcome = 'ready', restartCount = 0, emulated = false, volumeExisted = false,
   containerMissing = false, removeFails = false, authorized = true,
+  networks = [], networkMissing = false, nameTaken = false, templates = [], volumeRemoveFails = false,
+  savedDuring, tokenWriteFails = false, shared = {}, portReads, atReadiness, atRollback, duringBlock,
 } = {}) {
   const calls = [];
   const dockerCalls = [];
+  const seeded = [];
   const logs = [];
-  const setup = loadAgentSetup({ calls, logs, failedPatches });
+  const saved = { config: JSON.stringify(initialConfig) };
+  const setup = loadAgentSetup({ calls, logs, saved, failedPatches });
   if (throwRuntime) setup.applyRuntimeConfig = async () => { throw failure; };
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bug47-route-'));
   fixtureDirs.push(dataDir);
@@ -107,32 +132,51 @@ function createRoute({
     '@/lib/redact-secret': redactor,
   }, logs);
   let tokenReads = 0;
+  let ran = false;
+  const id = shared.id ?? agentId;
+  const busy = shared.busy ?? loadBusy();
+  const lock = shared.lock ?? load('lib/agent-token-lock.ts', {});
 
   const route = load('app/api/agents/create/route.ts', {
     'next/server': { NextResponse: { json: (body, options = {}) => ({ body, status: options.status ?? 200 }) } },
-    child_process: {
-      execSync(cmd) {
-        dockerCalls.push(cmd);
-        return cmd.endsWith('cat /root/.openclaw/openclaw.json') ? '{}' : '';
+    // No child_process here on purpose: the route must reach Docker only through async helpers (PERF-3f).
+    '@/lib/docker-exec': {
+      async dockerExec(container, argv, opts) {
+        assert.equal(container, id);
+        assert.equal(opts.rejectOnHostTimeout, true);
+        dockerCalls.push(['docker exec', ...argv].join(' '));
+        await new Promise((resolve) => setImmediate(resolve));
+        if (argv[0] === 'cat') return saved.config;
+        return '';
       },
-      execFileSync(bin, args) {
-        dockerCalls.push([bin, ...args].join(' '));
-        if (containerMissing && args[0] === 'rm') throw Object.assign(new Error('Command failed'), { stderr: Buffer.from(`Error response from daemon: No such container: ${agentId}\n`) });
-        if (removeFails && args[0] === 'rm') throw Object.assign(new Error('Command failed'), { stderr: Buffer.from('Error response from daemon: cannot remove container: device busy\n') });
+      async dockerExecWithInput(container, argv, input) {
+        assert.equal(container, id);
+        seeded.push({ argv, input });
+        return '';
       },
     },
-    crypto: { randomBytes: () => Buffer.from('00000001', 'hex') },
+    crypto: { randomBytes: () => Buffer.from(id.slice('agent_'.length), 'hex') },
     fs: {
-      existsSync: (file) => file === templateDir,
-      statSync: () => ({ isDirectory: () => true }),
+      existsSync: (file) => file === templateDir || templates.includes(path.basename(file)),
+      statSync: () => ({ isDirectory: () => true, isFile: () => true }),
       readFileSync(file) {
+        if (file.startsWith(templateDir)) return Buffer.from([0x61, 0xe9, 0x0d, 0x0a, 0xc3, 0xa8, 0x62]); // not valid UTF-8 on purpose
         assert.equal(file, tokenFile);
+        if (ran && savedDuring) return savedDuring === 'unreadable' ? '' : JSON.stringify({ token: savedDuring });
         return JSON.stringify({ token: tokenReads++ ? 'fixture-later-"token"' : 'fixture-agents-token' });
       },
     },
     path,
     'better-sqlite3': {},
+    '@/lib/config-values': configValues,
     '../../gateway/sync': {
+      async rev4aProviderBlock(container) {
+        assert.equal(container, id);
+        assert.ok(lockHeld, 'built in the hold that writes it');
+        duringBlock?.(saved);
+        if (failBlock) throw failure;
+        return hasKey === true ? { rev4a: providerBlock, version: '2026.12.3' } : null;
+      },
       async patchRev4aProvider() {
         calls.push('provider');
         if (failProvider) throw failure;
@@ -147,9 +191,12 @@ function createRoute({
     '@/lib/agent-create-warnings': warningModule,
     '@/lib/agent-config-lock': configLock,
     '@/lib/container-file-write': {
-      writeContainerFileAtomic() {
+      async writeContainerFileAtomicAsync(_container, file, content) {
+        assert.equal(file, '/root/.openclaw/openclaw.json');
+        await new Promise((resolve) => setImmediate(resolve));
         calls.push('config');
         if (failConfig) throw failure;
+        saved.config = content;
       },
     },
     '@/app/api/provider/upstream': { extractProviderAndModel: () => ({ provider: 'deepseek', model: 'deepseek-flash' }) },
@@ -158,25 +205,57 @@ function createRoute({
     '@/lib/agent-images': {
       listLocalAgentImages: async () => [],
       newestLocalSupportedVersion: () => '2026.10.10',
-      async runDocker(_args, { onLine }) {
-        dockerCalls.push('docker run');
-        onLine(containerId);
+      async runDocker(args, { onLine, onStdout, timeoutMs }) {
+        assert.ok(timeoutMs > 0);
+        // buildCreateRunArgs is mocked to []: no arguments means `docker run`.
+        dockerCalls.push(args.length ? ['docker', ...args].join(' ') : 'docker run');
+        if (args.length === 0) { ran = true; shared.onRun?.(id); }
+        if (args[0] === 'rm') await atRollback?.(busy);
+        await new Promise((resolve) => setImmediate(resolve));
+        if (args.length === 0) onLine(containerId);
+        if (args[0] === 'ps' && nameTaken) onStdout('taken-container');
+        if (args[0] === 'network' && args[1] === 'ls') networks.forEach((name) => onStdout(name));
+        if (args[0] === 'network' && args[1] === 'inspect' && networkMissing) throw new Error('network not found');
+        // runDocker rejects with Docker's own stderr line.
+        if (args[0] === 'rm' && containerMissing) {
+          // The cause between two warnings: the rejection keeps only the first and the last line.
+          for (const line of ['WARNING: one', `Error response from daemon: No such container: ${agentId}`, 'WARNING: two']) onLine?.(line);
+          throw new Error('WARNING: one (WARNING: two)');
+        }
+        if (args[0] === 'rm' && removeFails) throw new Error('Error response from daemon: cannot remove container: device busy');
       },
     },
     '@/lib/agent-versions': { localImageRef: (version) => `test:${version}` },
     '@/lib/model-catalogue': { isModelOffered: () => true },
-    '@/lib/agent-ports': { findAvailablePortBlock: () => 4500, DEFAULT_BLOCK_SIZE: 10, portMappingArgs: () => [] },
-    '@/lib/agent-ports-server': { getUsedHostPorts: async () => new Set(), agentPortsHostIp: () => '127.0.0.1' },
+    '@/lib/agent-ports': ports,
+    '@/lib/agent-ports-server': {
+      agentPortsHostIp: () => '127.0.0.1',
+      PortAllocationPausedError,
+      getUsedHostPorts: async (opts) => {
+        await new Promise((resolve) => setImmediate(resolve));
+        return portReads ? portReads(opts) : new Set();
+      },
+    },
+    '@/lib/agent-busy': busy,
+    '@/lib/agent-token': {
+      restartArgv: (container) => ['restart', container],
+      async writeTokenToContainer(container, token) {
+        assert.equal(container, id);
+        dockerCalls.push(`token ${token}`);
+        if (tokenWriteFails) throw new Error(`docker exec ${container}: exit 1 — ${token}`);
+      },
+    },
     '@/lib/rev4a-auth': { requireAuthJWT: async () => authorized ? null : { status: 401 } },
     '@/lib/agent-readiness': { async waitForCreatedGateway(container, timeoutMs) {
-      assert.equal(container, agentId);
+      assert.equal(container, id);
+      await atReadiness?.(busy);
       assert.equal(timeoutMs, 300_000);
       calls.push('readiness');
       return { outcome, restartCount };
     } },
     '@/lib/agent-create-wait': diagnostics,
     '@/lib/redact-secret': redactor,
-    '@/lib/agent-token-lock': { acquireTokenLock: async () => () => {} },
+    '@/lib/agent-token-lock': lock,
     '@/lib/agent-create-args': { buildCreateRunArgs: () => [] },
     '@/lib/agent-memory-limit': memory,
     '@/lib/agent-volumes': {
@@ -189,9 +268,9 @@ function createRoute({
       return { Architecture: emulated && apiPath.startsWith('/images/') ? 'amd64' : 'arm64' };
     } },
     '@/lib/agent-volumes-server': {
-      volumeExists: () => volumeExisted,
-      invalidateVolumesCache() {},
-      removeVolume(name) { dockerCalls.push(`docker volume rm ${name}`); return true; },
+      volumeExists: async () => volumeExisted,
+      invalidateVolumesCache() { dockerCalls.push('invalidate'); },
+      async removeVolume(name) { dockerCalls.push(`docker volume rm ${name}`); return !volumeRemoveFails; },
     },
     '@/lib/agent-resource-preflight': {
       acquireAgentResourcePreflight: async () => () => {},
@@ -199,7 +278,7 @@ function createRoute({
     },
   }, logs);
 
-  return { route, calls, dockerCalls, logs, dataDir };
+  return { route, calls, dockerCalls, seeded, logs, dataDir, busy, saved };
 }
 
 const request = { json: async () => ({ name: 'Warnings test agent', template: 'custom' }) };
@@ -208,10 +287,13 @@ const rollbacks = (dockerCalls) => dockerCalls.filter((call) => /^docker (?:volu
 for (const [name, options, steps] of [
   ['clean create', {}, []],
   ['config write fails', { failConfig: true }, ['config']],
-  ['a runtime patch fails', { failedPatches: ['hooks'] }, ['runtime']],
-  ['provider patch fails', { failProvider: true }, ['provider']],
-  ['runtime and provider fail together', { failedPatches: ['skills', 'gateway'], failProvider: true }, ['runtime', 'provider']],
-  ['a runtime rejection still allows a provider attempt', { throwRuntime: true, failProvider: true }, ['runtime', 'provider']],
+  ['a runtime patch fails after a failed write', { failConfig: true, failedPatches: ['hooks'] }, ['config', 'runtime']],
+  ['everything fails', { failConfig: true, failedPatches: ['skills', 'gateway'], failProvider: true }, ['config', 'runtime', 'provider']],
+  ['a runtime rejection still allows a provider attempt', { failConfig: true, throwRuntime: true, failProvider: true }, ['config', 'runtime', 'provider']],
+  // BUG-54: patches that would fail are never sent, because the single write carries their values.
+  ['a busy host whose CLI patches would all fail', { failedPatches: ['hooks', 'skills', 'gateway'], failProvider: true }, []],
+  ['a block that cannot be built is tried once more', { failBlock: true }, []],
+  ['a block that cannot be built twice is reported', { failBlock: true, failProvider: true }, ['provider']],
   ['no Gateway key skips the provider patch', { hasKey: false, failProvider: true }, []],
   // Checker finding: an unreadable keys file must not pass as "no key yet".
   ['unreadable provider-keys.json reports the provider step', { hasKey: 'unreadable' }, ['provider']],
@@ -226,14 +308,58 @@ for (const [name, options, steps] of [
     assert.deepEqual(structuredClone(body.warnings), steps.map((step) => ({ step, message: CREATE_WARNING_MESSAGES[step] })));
     assert.deepEqual(calls, [
       'readiness', 'config',
-      ...(options.throwRuntime ? [] : ['hooks', 'skills', 'gateway', 'credentials']),
-      ...(options.hasKey === false || options.hasKey === 'unreadable' ? [] : ['provider']),
+      ...(options.failConfig && !options.throwRuntime ? ['hooks', 'skills', 'gateway'] : []),
+      ...(options.throwRuntime ? [] : ['credentials']),
+      ...(options.failConfig || options.failBlock ? ['provider'] : []),
     ]);
     assert.deepEqual(rollbacks(dockerCalls), []);
     assert.ok(!JSON.stringify(body).includes(fixtureSecret));
     assert.ok(!logs.join('\n').includes(fixtureSecret));
   });
 }
+
+await test('the single write carries the model, the guaranteed settings and the provider, and keeps the rest', async () => {
+  const initialConfig = {
+    gateway: { auth: { mode: 'token' }, controlUi: { allowedOrigins: ['*'], basePath: '/ui' } },
+    hooks: { internal: { entries: { other: { enabled: true } } } },
+    skills: { load: { extraDirs: ['/data/.openclaw/shared-skills', '/operator/skills'], watch: true } },
+    models: { mode: 'merge', providers: { other: { baseUrl: 'http://other.test' }, rev4a: { stale: true } } },
+  };
+  const { route, calls, saved } = createRoute({ initialConfig });
+  assert.equal((await route.POST(request)).body.success, true);
+  assert.equal(calls.filter((call) => call === 'config').length, 1);
+  const config = JSON.parse(saved.config);
+  assert.deepEqual(config.gateway, { auth: { mode: 'token' }, controlUi: { basePath: '/ui', dangerouslyAllowHostHeaderOriginFallback: true } });
+  assert.deepEqual(config.hooks.internal.entries, {
+    other: { enabled: true }, 'bootstrap-extra-files': { enabled: true, paths: ['.rev4a/*.md'] },
+  });
+  assert.deepEqual(config.skills, initialConfig.skills);
+  assert.equal(config.models.mode, 'merge');
+  assert.deepEqual(config.models.providers.other, { baseUrl: 'http://other.test' });
+  assert.deepEqual(config.models.providers.rev4a, { stale: true, ...providerBlock });
+  assert.ok(config.agents.defaults.model.primary.startsWith('rev4a/'));
+  assert.equal(config.update.checkOnStart, false);
+});
+
+await test('a change OpenClaw saves while the provider block is built is kept', async () => {
+  const { route, saved } = createRoute({
+    duringBlock(current) { current.config = JSON.stringify({ ...JSON.parse(current.config), channels: { telegram: { enabled: true } } }); },
+  });
+  assert.equal((await route.POST(request)).body.success, true);
+  const config = JSON.parse(saved.config);
+  assert.deepEqual(config.channels, { telegram: { enabled: true } });
+  assert.ok(config.models.providers.rev4a);
+});
+
+await test('a config that is not an object is reported, not replaced', async () => {
+  for (const initialConfig of [null, [], 'text', -1]) {
+    const { route, calls, saved } = createRoute({ initialConfig, failedPatches: ['hooks', 'skills', 'gateway'] });
+    const { body } = await route.POST(request);
+    assert.ok(body.warnings.some(({ step }) => step === 'config'));
+    assert.ok(!calls.includes('config'));
+    assert.equal(saved.config, JSON.stringify(initialConfig));
+  }
+});
 
 for (const outcome of ['timeout', 'crashed']) {
   await test(`${outcome}: diagnostics run before rollback and before configuration`, async () => {
@@ -293,6 +419,186 @@ await test('rollback keeps an existing volume, cleans up after an already missin
   assert.match(r.logs.at(-1), /left in place/);
 });
 
+await test('rollback forgets the cached volume list after the container and again after the volume', async () => {
+  for (const volumeRemoveFails of [false, true]) {
+    const r = createRoute({ outcome: 'crashed', volumeRemoveFails });
+    const res = await r.route.POST(request);
+    assert.deepEqual(r.dockerCalls.slice(-4), [`docker rm -f ${agentId}`, 'invalidate', `docker volume rm ${volume}`, 'invalidate']);
+    // A volume that could not be removed must be reported, not taken for removed.
+    assert.match(res.body.error, volumeRemoveFails ? /its data volume could not be/ : /The agent and its data were removed/);
+  }
+});
+
+await test('the name check runs first and stops a create whose name is taken', async () => {
+  const { route, dockerCalls } = createRoute({ nameTaken: true });
+  const { body, status } = await route.POST(request);
+  assert.equal(status, 409);
+  assert.match(body.error, /already exists \(container: taken-container\)/);
+  assert.deepEqual(dockerCalls, [`docker ps -a --filter label=AGENT_ID=${agentId} --format {{.Names}}`]);
+});
+
+await test('network: the first openclaw* name wins, else the default; a missing one is created before docker run', async () => {
+  for (const [networks, expected] of [
+    [['bridge', 'my-openclaw', 'openclaw-net', 'openclaw-two'], 'openclaw-net'],
+    [['bridge', 'my-openclaw'], 'rev4a-network'],
+  ]) {
+    const { route, dockerCalls } = createRoute({ networks, networkMissing: true });
+    assert.equal((await route.POST(request)).body.network, expected);
+    const create = dockerCalls.indexOf(`docker network create ${expected}`);
+    assert.ok(create > 0 && create < dockerCalls.indexOf('docker run'));
+  }
+});
+
+await test('templates: a file is written whole and never over one that exists, even one saved meanwhile', async () => {
+  const { route, seeded } = createRoute({ templates: ['AGENTS.md', 'SOUL.md'] });
+  assert.equal((await route.POST(request)).status, 200);
+  assert.deepEqual(seeded.map(({ argv }) => argv[4]), ['AGENTS.md', 'SOUL.md'].map((f) => `/root/.openclaw/workspace/${f}`));
+  // Run the real script on the host shell.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'perf3f-seed-'));
+  fixtureDirs.push(dir);
+  const { argv, input } = seeded[0];
+  const script = argv[2];
+  const target = path.join(dir, 'AGENTS.md');
+  const run = (text, stdin, size) => spawnSync('sh', ['-c', text, 'sh', target, String(size)], { input: stdin }).status;
+  assert.notEqual(run(script, input.slice(0, 5), argv[5]), 0);
+  assert.deepEqual(fs.readdirSync(dir), [], 'a stream cut short installs nothing and leaves nothing');
+  assert.equal(run(script, input, argv[5]), 0);
+  assert.equal(fs.readFileSync(target).equals(input), true);
+  fs.writeFileSync(target, 'operator edit');
+  assert.equal(run(script, input, argv[5]), 0);
+  assert.equal(fs.readFileSync(target, 'utf8'), 'operator edit');
+  // Saved between the first check and the install: the same script with the save injected before `ln`.
+  fs.rmSync(target);
+  const racing = script.replace('\nln ', '\nprintf "operator edit" > "$1"\nln ');
+  assert.notEqual(racing, script);
+  assert.equal(run(racing, input, argv[5]), 0);
+  assert.equal(fs.readFileSync(target, 'utf8'), 'operator edit');
+  assert.deepEqual(fs.readdirSync(dir), ['AGENTS.md']);
+});
+
+await test('volume helpers: an unanswered check reads as "existed", removal reports its result', async () => {
+  const seen = [];
+  let answer = async () => {};
+  const helpers = load('lib/agent-volumes-server.ts', Object.fromEntries([
+    '@/lib/docker-socket-path', '@/lib/agent-busy', '@/lib/agent-recreate-state', '@/lib/agent-update-state',
+    '@/lib/agent-edit-state', '@/lib/container', '@/lib/container-metrics', '@/lib/docker-stats', '@/lib/metrics-db', '@/lib/agent-volumes',
+  ].map((id) => [id, {}]).concat([['@/lib/agent-images', { runDocker: (args, opts) => { seen.push(args.join(' ')); return answer(opts); } }]])));
+  assert.equal(await helpers.volumeExists(volume), false);
+  answer = async ({ onStdout }) => onStdout(`${volume}-other`);
+  assert.equal(await helpers.volumeExists(volume), false);
+  answer = async ({ onStdout }) => onStdout?.(volume);
+  assert.equal(await helpers.volumeExists(volume), true);
+  assert.equal(await helpers.removeVolume(volume), true);
+  answer = async () => { throw new Error('docker volume timed out'); };
+  assert.equal(await helpers.volumeExists(volume), true);
+  assert.equal(await helpers.removeVolume(volume), false);
+  assert.equal(seen[0], `volume ls -q --filter name=^${volume}$`);
+  assert.equal(seen[3], `volume rm -f ${volume}`);
+});
+
+await test('no synchronous child process in the create route or its volume helpers', () => {
+  for (const file of ['app/api/agents/create/route.ts', 'lib/agent-volumes-server.ts']) {
+    const source = fs.readFileSync(new URL(`../${file}`, import.meta.url), 'utf8');
+    assert.doesNotMatch(source, /child_process|execSync|execFileSync|spawnSync|writeContainerFileAtomic\(/, file);
+  }
+});
+
+const BUSY = /still being created/;
+await test('the agent is busy from docker run to the end of a create, and free afterwards', async () => {
+  let during;
+  const r = createRoute({ atReadiness: async (busy) => { during = await busy.agentBusyReason(agentId); } });
+  assert.equal(await r.busy.agentBusyReason(agentId), null);
+  assert.equal((await r.route.POST(request)).status, 200);
+  assert.match(during, BUSY);
+  assert.equal(await r.busy.agentBusyReason(agentId), null);
+  // A live limit change takes its claim synchronously.
+  const release = r.busy.holdAgentCreate(agentId);
+  assert.match(r.busy.claimCpuLimit(agentId), BUSY);
+  assert.equal(r.busy.claimMemoryLimit(agentId), false);
+  release();
+  assert.equal(r.busy.claimCpuLimit(agentId), null);
+});
+
+await test('a failed create keeps the agent busy through its rollback, then frees it', async () => {
+  for (const options of [{ outcome: 'crashed' }, { atReadiness: () => { throw new Error('readiness broke'); } }]) {
+    let during;
+    const r = createRoute({ ...options, atRollback: async (busy) => { during = await busy.agentBusyReason(agentId); } });
+    assert.equal((await r.route.POST(request)).status, 500);
+    assert.match(during, BUSY);
+    assert.equal(await r.busy.agentBusyReason(agentId), null);
+  }
+});
+
+await test('two creates at once get different port blocks; the same typed range goes to one of them', async () => {
+  for (const portRange of [undefined, '4500-4509']) {
+    const used = new Set();
+    const shared = { busy: loadBusy(), lock: load('lib/agent-token-lock.ts', {}) };
+    const results = [];
+    const make = (id) => {
+      const r = createRoute({ portReads: () => new Set(used), shared: { ...shared, id, onRun: () => {
+        // Docker holds the block of the create that runs; the test reads it from what the route answers.
+        for (let p = 0; p < 10; p++) used.add((portRange ? 4500 : 3700) + used.size);
+      } } });
+      return r.route.POST({ json: async () => ({ name: id, template: 'custom', ...(portRange ? { portRange } : {}) }) });
+    };
+    results.push(...await Promise.all([make('agent_00000001'), make('agent_00000002')]));
+    if (portRange) {
+      assert.deepEqual(results.map((r) => r.status).sort(), [200, 400]);
+      assert.match(results.find((r) => r.status === 400).body.error, /already in use/);
+    } else {
+      assert.deepEqual(results.map((r) => [r.status, r.body.portDisplay]), [[200, '3700-3709'], [200, '3710-3719']]);
+      assert.deepEqual(results.map((r) => r.body.warnings.length), [0, 0]);
+    }
+  }
+});
+
+await test('the read that settles the ports is strict: without an answer from Docker nothing is created', async () => {
+  const strict = [];
+  const r = createRoute({ portReads: (opts) => { strict.push(opts?.strict); throw new Error('raw docker text'); } });
+  const { body, status } = await r.route.POST(request);
+  assert.equal(status, 500);
+  assert.match(body.error, /Docker did not say which ports are in use\. Nothing was created/);
+  assert.ok(!r.dockerCalls.includes('docker run'));
+  assert.deepEqual(strict, ['list']);
+  const paused = createRoute({ portReads: () => { throw new PortAllocationPausedError('Cannot read the managed Caddy file'); } });
+  assert.match((await paused.route.POST(request)).body.error, /managed Caddy file/);
+});
+
+await test('the ports read of a create: bounded, needs the container list, skips one broken container', async () => {
+  const lib = (dockerFetch) => load('lib/agent-ports-server.ts', new Proxy({}, {
+    has: () => true, getOwnPropertyDescriptor: () => ({ configurable: true, enumerable: true, value: {} }),
+    get: (_t, id) => (/docker-socket$/.test(String(id)) ? { dockerFetch } : String(id).includes('domain') || String(id).includes('caddy')
+      ? { domainConfig: () => null } : { readFileSync: () => { throw new Error('ENOENT'); } }),
+  }));
+  const info = { Name: '/a', Config: {}, HostConfig: { PortBindings: { '3000/tcp': [{ HostPort: '3700' }] } } };
+  const one = lib(async (_m, p) => { if (p.includes('all=true')) return [{ Id: 'a' }, { Id: 'b' }]; if (p.includes('/b/')) throw new Error('Docker error 503: broken'); return info; });
+  assert.deepEqual(Array.from(await one.getUsedHostPorts({ strict: 'list' })), [3700]);
+  await assert.rejects(one.getUsedHostPorts({ strict: true }), /503/);
+  let signal;
+  const down = lib(async (_m, _p, _t, s) => { signal = s; throw new Error('down'); });
+  await assert.rejects(down.getUsedHostPorts({ strict: 'list' }), /down/);
+  assert.ok(signal instanceof AbortSignal);
+});
+
+await test('a token saved during a create reaches the new agent before it is freed', async () => {
+  const r = createRoute({ savedDuring: 'token-saved-meanwhile' });
+  const res = await r.route.POST(request);
+  assert.equal(res.status, 200);
+  assert.equal(res.body.warnings.length, 0);
+  assert.deepEqual(r.dockerCalls.slice(-2), ['token token-saved-meanwhile', `docker restart ${agentId}`]);
+  assert.equal(await r.busy.agentBusyReason(agentId), null);
+  const failed = createRoute({ savedDuring: 'token-saved-meanwhile', tokenWriteFails: true });
+  const { body } = await failed.route.POST(request);
+  assert.deepEqual(structuredClone(body.warnings), [{ step: 'token', message: CREATE_WARNING_MESSAGES.token }]);
+  assert.ok(!failed.logs.join('\n').includes('token-saved-meanwhile'));
+  const unreadable = await createRoute({ savedDuring: 'unreadable' }).route.POST(request);
+  assert.equal(unreadable.body.warnings.map((w) => w.step).join(), 'token');
+  // Unchanged token: no write, no restart.
+  const plain = createRoute();
+  await plain.route.POST(request);
+  assert.ok(!plain.dockerCalls.some((c) => /^token |restart/.test(c)));
+});
+
 await test('unauthorized Create returns 401 without Docker calls', async () => {
   const { route, dockerCalls } = createRoute({ authorized: false });
   assert.equal((await route.POST(request)).status, 401);
@@ -309,7 +615,7 @@ await test('an emulated image keeps the timeout hint and the same startup window
 await test('runtime reports failed steps and continues with the remaining patches', async () => {
   for (const [patch, step] of [['hooks', 'system-rules'], ['skills', 'shared-skills'], ['gateway', 'control-ui']]) {
     const calls = [];
-    const { applyRuntimeConfig } = loadAgentSetup({ calls, logs: [], failedPatches: [patch] });
+    const { applyRuntimeConfig } = loadAgentSetup({ calls, logs: [], saved: { config: '{}' }, failedPatches: [patch] });
     const { failed } = await applyRuntimeConfig(agentId);
     assert.deepEqual(Array.from(failed), [step]);
     assert.deepEqual(calls, ['hooks', 'skills', 'gateway', 'credentials']);

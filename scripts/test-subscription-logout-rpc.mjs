@@ -79,7 +79,7 @@ function harness({ profiles = [...oauthProfiles, ...unrelatedProfiles], after = 
     } },
     util: { promisify },
     '@/lib/agent-names': { getAgentDisplayNames: async () => new Map() },
-    '@/lib/agent-versions': { SUPPORTED_VERSIONS: [{ version: '2026.9.9' }, { version: '2026.10.10' }] },
+    '@/lib/agent-versions': { SUPPORTED_VERSIONS: [{ version: '2026.9.9' }, { version: '2026.10.10' }], KNOWN_VERSIONS: [{ version: '2026.9.9' }, { version: '2026.10.10' }] },
     '@/lib/agent-images': {},
     '@/lib/docker-socket-path': {},
     '@/lib/container': { isValidAgentId: (id) => id === agentId },

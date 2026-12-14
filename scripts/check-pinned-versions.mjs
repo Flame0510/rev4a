@@ -8,9 +8,9 @@
 import { readFileSync } from 'node:fs';
 
 const table = JSON.parse(readFileSync(new URL('../lib/agent-versions.json', import.meta.url), 'utf8'));
-const unpinned = table.supported.filter((entry) => !/^[0-9a-f]{7,40}$/.test(entry.imageRevision ?? '')).map((entry) => entry.version);
+const unpinned = [...table.supported, ...table.retired].filter((entry) => !/^[0-9a-f]{7,40}$/.test(entry.imageRevision ?? '')).map((entry) => entry.version);
 if (unpinned.length) {
   console.error(`✗ Not pinned to a published image build: ${unpinned.join(', ')}. Publish the image, then set imageRevision.`);
   process.exit(1);
 }
-console.log(`✓ All ${table.supported.length} supported OpenClaw versions are pinned to a published image build.`);
+console.log(`✓ All ${table.supported.length} supported and ${table.retired.length} retired OpenClaw versions are pinned to a published image build.`);

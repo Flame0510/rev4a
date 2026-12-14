@@ -1,23 +1,26 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import fs, { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import vm from 'node:vm';
 import ts from 'typescript';
 import { ContainerConfigError } from '../lib/container-file-write.ts';
 import { configErrorSummary } from '../lib/redact-secret.ts';
+import * as configValues from '../lib/config-values.ts';
 
 const require = createRequire(import.meta.url);
 
-function load(file, dependencies) {
+function load(file, dependencies, console = globalThis.console) {
   const source = readFileSync(new URL(`../${file}`, import.meta.url), 'utf8');
   const { outputText } = ts.transpileModule(source, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
   });
   const module = { exports: {} };
   vm.runInNewContext(outputText, {
-    module, exports: module.exports, Buffer, setTimeout, clearTimeout,
+    module, exports: module.exports, console, Buffer, setTimeout, clearTimeout,
     require(name) {
       assert.ok(Object.hasOwn(dependencies, name), `Unmocked dependency: ${name}`);
       return dependencies[name];
@@ -49,6 +52,7 @@ const syncDefaults = {
   '@/lib/container-file': load('lib/container-file.ts', {}),
   '@/lib/container-file-write': { ContainerConfigError, writeContainerFileAtomicAsync: async () => assert.fail('Unexpected atomic write') },
   '@/lib/redact-secret': { configErrorSummary },
+  '@/lib/config-values': configValues,
   '@/lib/docker-utils': { detectProviderGatewayUrl: () => 'http://fixture.test/api/provider/v1' },
   '@/lib/agent-versions': versions,
   '@/lib/agent-update-state': { activeUpdateAgentIds: () => [], isUpdateActive: () => false },
@@ -62,6 +66,7 @@ const syncDefaults = {
   '@/lib/proxy-usage': { AGENT_HEADER: 'X-Rev4a-Agent' },
   '@/lib/agent-proxy-token': { deriveAgentProxyToken: () => 'fixture-agent-token' },
   '@/lib/agent-rev4a-profile': { removeCopiedRev4aProfilesLocked: async () => 'absent' },
+  '@/lib/agent-legacy-auth': { setAsideLegacyAuthFile: async () => 'absent' },
 };
 const cases = [
   ['supported image tag', supportedImage, '', true],
@@ -73,13 +78,15 @@ const cases = [
 for (const failure of ['stderr property', 'atomic script message']) {
   test(`running sync hides foreign keys in a failed write's ${failure}`, async () => {
     const otherKey = 'sk-other-fixture';
+    const otherCalls = [];
     const { syncAllAgents } = load('app/api/gateway/sync.ts', {
       ...syncDefaults,
       child_process: {
         async execFile(_command, args) {
           if (args[0] === 'ps') return args[1] === '-a' ? `${container}\trunning\tatlas` : '';
           if (args[0] === 'inspect') return supportedImage;
-          assert.equal(args[2], 'rm');
+          // Recorded, not thrown: a best-effort caller would swallow the error.
+          otherCalls.push(Array.from(args));
           return '';
         },
       },
@@ -100,18 +107,25 @@ for (const failure of ['stderr property', 'atomic script message']) {
     assert.equal(outcome.failed[0].error.includes(otherKey), false);
     assert.equal(outcome.summary.includes(otherKey), false);
     assert.equal(outcome.failed[0].error, 'Error (exit 1)');
+    assert.deepEqual(otherCalls, []);
   });
 }
 
-for (const [name, image, lastVersion, shouldClean] of cases) {
-  test(`sync ${shouldClean ? 'removes' : 'preserves'} legacy files for ${name}`, async () => {
-    const removals = [];
+// BUG-33: auth-profiles.json can hold a login OpenClaw has not imported yet. The sync deletes nothing;
+// the leftover file is handed to lib/agent-legacy-auth.ts, after the write and on supported versions only.
+for (const [name, image, lastVersion, supported] of cases) {
+  test(`sync deletes nothing for ${name}`, async () => {
+    const legacyChecks = [];
     const writes = [];
     const profileChecks = [];
+    const otherCalls = [];
     const { syncAllAgents } = load('app/api/gateway/sync.ts', {
       ...syncDefaults,
       '@/lib/agent-rev4a-profile': {
         async removeCopiedRev4aProfilesLocked(name) { profileChecks.push(name); return 'absent'; },
+      },
+      '@/lib/agent-legacy-auth': {
+        async setAsideLegacyAuthFile(name) { legacyChecks.push([name, writes.length]); return 'absent'; },
       },
       child_process: {
         async execFile(command, args) {
@@ -123,8 +137,7 @@ for (const [name, image, lastVersion, shouldClean] of cases) {
           }
           if (args[0] === 'inspect') return image;
           if (args[0] === 'cp') throw new Error('No saved version marker');
-          assert.equal(args[2], 'rm');
-          removals.push(Array.from(args));
+          otherCalls.push(Array.from(args));
           return '';
         },
       },
@@ -155,16 +168,91 @@ for (const [name, image, lastVersion, shouldClean] of cases) {
     assert.equal(writes.length, 1);
     assert.deepEqual(writes[0].agents, config.agents);
     assert.ok(writes[0].models.providers.rev4a);
-    assert.deepEqual(removals, shouldClean ? [['exec', container, 'rm', '-f',
-      '/root/.openclaw/agents/main/agent/models.json',
-      '/root/.openclaw/agents/main/agent/auth-profiles.json',
-    ]] : []);
+    assert.deepEqual(otherCalls, []);
+    assert.deepEqual(legacyChecks, supported ? [[container, 1]] : []);
     // OC-12: a running agent, whatever its version, is checked for a copied Gateway key after the write,
     // and the block written makes the config key win over a stored profile.
     assert.deepEqual(profileChecks, [container]);
     assert.equal(writes[0].models.providers.rev4a.auth, 'api-key');
   });
 }
+
+function legacyAuth(answer) {
+  const calls = [];
+  const logs = [];
+  const { setAsideLegacyAuthFile, LEGACY_AUTH_FILE } = load('lib/agent-legacy-auth.ts', {
+    '@/lib/docker-exec': {
+      async dockerExec(name, argv, options) {
+        assert.equal(name, container);
+        // Without it a Docker client stopped at the deadline reads as an empty answer.
+        assert.equal(options.rejectOnHostTimeout, true);
+        calls.push(Array.from(argv));
+        if (answer instanceof Error) throw answer;
+        return answer;
+      },
+    },
+  }, { log: (line) => logs.push(line), warn: (line) => logs.push(line) });
+  return { calls, logs, LEGACY_AUTH_FILE, run: () => setAsideLegacyAuthFile(container, 1234) };
+}
+
+for (const [answer, outcome, logged] of [
+  ['absent\n', 'absent', 0], ['starting\n', 'deferred', 1], ['moved\n', 'set-aside', 1],
+  ['kept\n', 'failed', 1], ['', 'failed', 1], [new Error('fixture-secret'), 'failed', 1],
+]) {
+  test(`a leftover auth-profiles.json: "${String(answer.message ?? answer).trim()}" is reported as ${outcome}`, async () => {
+    const { calls, logs, LEGACY_AUTH_FILE, run } = legacyAuth(answer);
+    assert.equal(await run(), outcome);
+    assert.equal(calls.length, 1);
+    assert.deepEqual(calls[0].slice(3), ['sh', LEGACY_AUTH_FILE, `${LEGACY_AUTH_FILE}.rev4a-1234`, '/proc']);
+    assert.equal(logs.length, logged);
+    assert.ok(!logs.join().includes('fixture-secret'));
+  });
+}
+
+test('the script renames only after the entrypoint and doctor have ended, and never overwrites', async () => {
+  const { calls, run } = legacyAuth('absent');
+  await run();
+  const script = calls[0][2];
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rev4a-legacy-auth-'));
+  try {
+    const [from, to, proc] = ['auth-profiles.json', 'kept', 'proc'].map((name) => path.join(dir, name));
+    const init = ['/sbin/docker-init', '--', '/agent-entrypoint.sh', 'openclaw', 'gateway', '--bind', 'lan'];
+    const gateway = ['node', '/usr/local/bin/openclaw', 'gateway', '--bind', 'lan'];
+    const entrypoint = ['/bin/bash', '/agent-entrypoint.sh', 'openclaw', 'gateway'];
+    // This script's own process names both, inside one argument.
+    const self = ['sh', '-c', script, 'sh', from, to, proc];
+    const sh = (processes) => {
+      fs.rmSync(proc, { recursive: true, force: true });
+      processes.forEach((argv, i) => {
+        fs.mkdirSync(path.join(proc, String(i + 1)), { recursive: true });
+        fs.writeFileSync(path.join(proc, String(i + 1), 'cmdline'), argv.map((arg) => `${arg}\0`).join(''));
+      });
+      fs.mkdirSync(path.join(proc, '99'), { recursive: true }); // a process that ended meanwhile
+      const { stdout, status } = spawnSync('sh', ['-c', script, 'sh', from, to, proc], { encoding: 'utf8' });
+      assert.equal(status, 0);
+      return stdout.trim();
+    };
+    assert.equal(sh([init, gateway]), 'absent');
+    fs.writeFileSync(from, 'login');
+    assert.equal(sh([init, entrypoint, self]), 'starting');
+    assert.equal(sh([init, ['/bin/bash', '/agent-entrypoint.sh']]), 'starting');
+    assert.equal(sh([init, entrypoint, ['node', '/usr/local/bin/openclaw', 'doctor', '--fix']]), 'starting');
+    assert.equal(sh([init, gateway, ['node', '/usr/local/bin/openclaw', 'doctor', '--fix']]), 'starting');
+    assert.equal(fs.readFileSync(from, 'utf8'), 'login');
+    assert.equal(sh([init, gateway, self, []]), 'moved');
+    assert.equal(fs.readFileSync(to, 'utf8'), 'login');
+    fs.writeFileSync(from, 'second');
+    assert.equal(sh([init, gateway]), 'kept');
+    assert.equal(fs.readFileSync(to, 'utf8'), 'login');
+    assert.equal(fs.readFileSync(from, 'utf8'), 'second');
+    const missing = path.join(dir, 'no-such-folder', 'kept');
+    const failed = spawnSync('sh', ['-c', script, 'sh', from, missing, proc], { encoding: 'utf8' });
+    assert.equal(failed.stdout.trim(), 'kept');
+    assert.equal(fs.readFileSync(from, 'utf8'), 'second');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 function archive(body, mode) {
   const header = Buffer.alloc(512);

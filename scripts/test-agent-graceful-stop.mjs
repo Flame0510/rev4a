@@ -104,7 +104,7 @@ for (const phase of ['before', 'after']) await test(`hung ${phase}-stop inspecti
   });
   const operation = replace(h);
   const settled = operation.then(() => null, error => error);
-  for (let i = 0; i < 15; i++) await Promise.resolve();
+  for (let i = 0; i < 30; i++) await Promise.resolve();
   assert.equal(pending.size, 1); const [timer] = pending.values(); assert.equal(timer.ms, 5000); timer.fn();
   const error = await settled;
   if (phase === 'before') { assert.match(error.message, /timed out/); assert.deepEqual(h.events, []); }
@@ -129,7 +129,7 @@ await test('Update/Rollback callers keep immediate removal; failed-run cleanup k
 for (const failed of [false, true]) await test(`edit job opts in and retains warning on ${failed ? 'failure' : 'success'}`, async () => {
   const rows = [];
   const { runEdit } = load('lib/agent-edit.ts', {
-    resolveRecreateImage: async () => 'image', resolveEditImage: async () => 'image', recreateAgentContainer: async (_id, _container, _image, opts) => { assert.equal(opts.gracefulStop, true); opts.onWarning('Graceful stop timed out; owner lease may remain'); },
+    resolveRecreateImage: async () => 'image', resolveEditImage: async () => 'image', recreateAgentContainer: async (_id, _container, _image, opts) => { assert.equal(opts.gracefulStop, true); opts.onWarning('Graceful stop timed out; owner lease may remain'); return { started: true }; },
     updateEditRow: (_id, fields) => rows.push(plain(fields)), waitForGatewayReady: async () => !failed,
     applyRuntimeConfig: async () => {}, patchRev4aProvider: async () => {}, EDIT_READY_TIMEOUT_MS: 300000,
   }, ['runEdit']);

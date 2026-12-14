@@ -62,6 +62,7 @@ interface HistoryEntry {
 
 interface UpdateInfo {
   currentVersion: string | null;
+  retired?: boolean;
   candidate: { fromVersion: string; toVersion: string } | null;
   update: UpdateView | null;
   history?: HistoryEntry[];
@@ -314,6 +315,13 @@ export default function UpdateSection({
         OpenClaw {info?.currentVersion ?? 'version unknown'}
       </div>
 
+      {info?.retired && !active && (
+        <div style={{ ...metaStyle, margin: '0 0 6px' }}>
+          This Rev4a no longer supports OpenClaw {info.currentVersion}. The agent keeps working, but new features are not checked on it.
+          {candidate ? ' Update it when you can.' : ' Download a newer version from the Agents page, then update it here.'}
+        </div>
+      )}
+
       {update && active && update.status !== 'rolling_back' && (
         <div style={{ margin: '6px 0 10px' }}>
           <div style={metaStyle}>Updating OpenClaw {update.fromVersion} → {update.toVersion}. The agent is offline until it finishes.</div>
@@ -483,7 +491,7 @@ export default function UpdateSection({
         message={
           'The agent goes offline, its volume is backed up while stopped, and it starts again on the new version, ' +
           'which migrates its data. The migration cannot be undone in place: going back restores this backup, ' +
-          'and anything the agent does after the update is lost.' +
+          'and anything the agent does after the update is lost. After a successful update, Rev4a removes older pre-update archives beyond the newest two.' +
           (needsInferenceAccountAdoptionNotice(candidate?.fromVersion, candidate?.toVersion)
             ? '\n\nWith exactly one connected ChatGPT/Codex account, Rev4a associates affected cron jobs with it and preserves model inheritance. ' +
               'With zero or several accounts, or if adoption fails, legacy LLM automations can require explicit account adoption. ' +

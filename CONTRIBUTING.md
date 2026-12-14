@@ -285,7 +285,10 @@ recreated or updated. A version without `imageRevision` is addressed by `:<versi
 Rev4a's Update, its memory limits or a feature users rely on (2026.10.10 did all three). Once its
 blockers are fixed, the change itself is small: bump `ARG OPENCLAW_VERSION` in the Dockerfile and add
 the version at the top of `lib/agent-versions.json`, with the model `input` values that release
-accepts. Keep the previous versions listed while agents still run them. A change that adds, moves or
+accepts. **Support two or three versions at a time:** when one is added, move the oldest from `supported` to
+`retired` in the same change, and say so in the release notes. Never delete an entry: agents on a retired version
+still run, update, recreate and roll back with it, so its image pin, memory policy, backup schema limits and
+update rules stay. A change that adds, moves or
 removes a place where Rev4a depends on OpenClaw updates the skill's `references/inventory.md`.
 
 ```bash
@@ -296,7 +299,7 @@ A manual run can also publish a version other than the Dockerfile's `ARG`, to ba
 tag an older release never published (a rollback pulls that tag):
 
 ```bash
-gh workflow run build-agent-image.yml -f version=2026.9.4
+gh workflow run build-agent-image.yml -f version=2026.10.10
 ```
 
 The input, when set, is used both as the build argument and as the tag; empty keeps the

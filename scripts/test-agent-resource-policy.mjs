@@ -248,16 +248,20 @@ function createRoute(admit) {
   const next = { NextResponse: { json: (body, options = {}) => ({ status: options.status ?? 200, body }) } };
   const mocks = {
     'next/server': next,
-    'child_process': { execSync: (cmd) => { calls.push(cmd); return ''; }, execFileSync: () => { throw new Error('Unexpected Docker mutation'); } },
+    '@/lib/agent-busy': {}, '@/lib/agent-token': {},
+    '@/lib/docker-exec': { dockerExec: async () => { throw new Error('Unexpected Docker mutation'); } },
     crypto: { randomBytes: () => Buffer.from('00000001', 'hex') }, fs, path,
     '../../gateway/sync': {}, '../../gateway/provider/keys': { loadProviderKeys: () => ({ keys: {}, state: 'missing' }) },
-    '@/lib/agent-config-lock': {}, '@/lib/container-file-write': {},
+    '@/lib/agent-config-lock': {}, '@/lib/container-file-write': {}, '@/lib/config-values': {},
     '@/lib/agent-model-setup': load('lib/agent-model-setup.ts', {}),
     '@/lib/agent-create-warnings': load('lib/agent-create-warnings.ts', {}),
     '@/app/api/provider/upstream': { extractProviderAndModel: () => ({ provider: 'deepseek', model: 'deepseek-flash' }) },
     '@/lib/rev4a-paths': { AGENTS_TOKEN_FILE: path.join(root, 'does-not-exist-resource-test'), templatesDir: () => path.join(root, 'agent-templates') },
     '@/lib/agent-setup': { getMountFlags: () => [] },
-    '@/lib/agent-images': { listLocalAgentImages: async () => [], newestLocalSupportedVersion: () => '2026.10.10', runDocker: () => { calls.push('MUTATION docker run'); } },
+    '@/lib/agent-images': { listLocalAgentImages: async () => [], newestLocalSupportedVersion: () => '2026.10.10', runDocker: async (args) => {
+      const cmd = ['docker', ...args].join(' ');
+      calls.push(args[0] === 'ps' ? cmd : `MUTATION ${cmd}`);
+    } },
     '@/lib/agent-versions': { localImageRef: (v) => `test:${v}` }, '@/lib/model-catalogue': { isModelOffered: () => true },
     '@/lib/agent-ports': { findAvailablePortBlock: () => 4500, DEFAULT_BLOCK_SIZE: 10 }, '@/lib/agent-ports-server': { getUsedHostPorts: async () => new Set() },
     '@/lib/rev4a-auth': { requireAuthJWT: async () => null }, '@/lib/agent-readiness': {},
@@ -311,7 +315,7 @@ function updateModule(limitMb, dockerTotalMb, throwAfterAdmission = false) {
   const mocks = new Proxy({
     '@/lib/docker-exec': { dockerExec: () => { calls.push('count'); throw new Error('Unexpected count'); }, dockerExecNoFail: () => { calls.push('cron'); throw new Error('Unexpected cron'); } },
     '@/lib/container': { isValidAgentId: () => true }, '@/lib/gateway-cli': { gatewayCliArgv: (args) => args },
-    '@/lib/agent-versions': { isSupportedVersion: () => true, compareVersions: () => 1 },
+    '@/lib/agent-versions': { isSupportedVersion: () => true, isKnownVersion: () => true, compareVersions: () => 1 },
     '@/lib/agent-images': { listLocalAgentImages: async () => [], containerOpenClawVersion: async () => '2026.9.9', newestLocalSupportedVersion: () => '2026.10.10', localVersionExists: async () => true },
     '@/lib/agent-recreate': { inspectAgentContainer: async () => container },
     '@/lib/agent-busy': { agentBusyReason: async () => null },

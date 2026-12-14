@@ -25,6 +25,7 @@ function runImageCheck({ listing = '', registry, pin = null, failTag, failPull =
   const context = vm.createContext({
     AGENT_VERSIONS: {
       supported: [{ version: '2026.9.9' }, { version: '2026.9.3' }, { version: '2026.8.1' }],
+      retired: [{ version: '2026.7.1' }],
       localRepository: 'local/agent', registryRepository: 'registry/agent',
     },
     IMAGE_REVISION: {
@@ -77,6 +78,12 @@ test('older supported images skip pulling and name the newest local version', ()
   const { argv, logs } = runImageCheck({ listing: '2026.8.1\n\n2026.9.9-abc123\n2026.9.3\n' });
   assert.deepEqual(argv, [imageList]);
   assert.deepEqual(logs, [['IMAGE', 'OpenClaw 2026.9.9 is available: download it from the Agents page (keeping 2026.9.3 meanwhile)']]);
+});
+
+test('a host that only has a retired version starts without waiting for a download', () => {
+  const { argv, logs } = runImageCheck({ listing: '2026.7.1\n' });
+  assert.deepEqual(argv, [imageList]);
+  assert.deepEqual(logs, [['IMAGE', 'OpenClaw 2026.7.1 is no longer supported: download 2026.9.9 from the Agents page, then update your agents']]);
 });
 
 test('a failed image listing skips the download', () => {

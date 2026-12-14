@@ -40,13 +40,13 @@ Each tab mounts on its first visit and keeps its drafts and results until the pa
 
 The card shows today's estimated USD spend for calls metered through the Rev4a provider proxy, from midnight in the dashboard time zone. The total includes proxy calls metered under the agent ID and the container name. Estimates use the Rev4a price catalogue. Unpriced models and calls with no usage data contribute zero. Subscription calls and the `assistant` and `unknown` buckets are excluded. The tooltip gives the snapshot age, and the line dims after 60 seconds. The daemon can take a few minutes to observe a session. A running agent shows how many sessions are running and how many of those are sub-agents, or **idle** when a fresh reading shows zero. A missing session reading, including agents with no session rows, or one older than ten minutes appears as a dash. A stopped agent shows only positive spend.
 
-**Search agents** finds a display name, container name, agent ID, primary model ID or the model label shown on the card. Press `/` to focus search and Escape in the field to clear it. Filter by **All**, **Running**, **Stopped** (every non-running state), or **Needs attention**. The counts cover all agents regardless of the search. **Needs attention** includes a missing or failing model, running agents with a **NOT READY** Gateway chip, pending browser approvals, port settings waiting for a recreate, and a dead or restarting container. Update and new-build notices, missing fallbacks and an ordinary stopped agent alone do not count.
+**Search agents** finds a display name, container name, agent ID, primary model ID or the model label shown on the card. Press `/` to focus search and Escape in the field to clear it. Filter by **All**, **Running**, **Stopped** (every non-running state), or **Needs attention**. The counts cover all agents regardless of the search. **Needs attention** includes a missing or failing model, running agents with a **NOT READY** Gateway chip, pending browser approvals, an OpenClaw version that is no longer supported, port settings waiting for a recreate, and a dead or restarting container. Update and new-build notices, missing fallbacks and an ordinary stopped agent alone do not count.
 
-The default sort is **Name**. **Status** puts running agents first, then intermediate states, then exited or dead agents, with names in order inside each state group. Click the pin button on an agent's row (between its name and Open) to keep it in the top **Pinned** group across recreates and renames; pinned agents stay in the order they were pinned, in every sort mode. The server remembers sort and pins across devices. The browser remembers the filter, and the search clears on a new visit.
+The default sort is **Name**. **Status** puts running agents first, then intermediate states, then stopped agents (created, exited or dead), with names in order inside each state group. Click the pin button on an agent's row (between its name and Open) to keep it in the top **Pinned** group across recreates and renames; pinned agents stay in the order they were pinned, in every sort mode. The server remembers sort and pins across devices. The browser remembers the filter, and the search clears on a new visit.
 
-**Resources → Resources** in an agent's panel starts with its **memory limit**: the limit, the memory in use against it and an Edit button. A size is applied live without a restart; removing the limit rebuilds the container (the agent restarts, its data is kept). An "Out of memory" note shows when a process in that agent was killed for lack of memory in the last 24 hours.
+**Resources → Resources** in an agent's panel starts with its **memory limit**: the limit, the memory in use against it and an Edit button. A size is applied live without a restart; removing the limit rebuilds the container (a running agent restarts, a stopped one stays stopped, its data is kept). An "Out of memory" note shows when a process in that agent was killed for lack of memory in the last 24 hours.
 
-**CPU limit** is next to memory under **Resources → Resources** and in the create wizard. The default is **No limit**. Enter 0.1 to the server's available core count, with up to two decimal places. A cap applies live. To clear it, leave the field blank and select **Apply and rebuild**. Update, Rollback, Recreate, Edit and Move and start keep the cap. Restore keeps the existing container. Set the wizard prefill in **Configuration → Agent defaults**.
+**CPU limit** is next to memory under **Resources → Resources** and in the create wizard. The default is **No limit**. Enter 0.1 to the number of cores Docker can use, with up to two decimal places (Docker Desktop can have fewer than the computer). A cap applies live. To clear it, leave the field blank and select **Apply and rebuild** (a running agent restarts, a stopped one stays stopped). Update, Rollback, Recreate, Edit and Move and start keep the cap. Restore keeps the existing container. Set the wizard prefill in **Configuration → Agent defaults**.
 
 **Agent Creation Wizard** (`/agents/create`) — two-step flow:
 1. Select **Custom Agent** under **Start from scratch**, then click **Next**. Additional installed templates appear under **Pre-built templates**.
@@ -76,7 +76,7 @@ Dismiss.
 The Agents page includes a banner for the **agent base image**, which is kept per
 OpenClaw version. It is hidden when a supported version is downloaded and nothing newer
 is published and every downloaded version's image is the newest build. When no image is downloaded it offers **Download Image**; when a newer
-supported OpenClaw version is published it says so and offers **Download <version>**; when the image of a downloaded version is an older
+supported OpenClaw version is published (the oldest supported is 2026.10.10; agents on an older one keep working and are listed under Needs attention) it says so and offers **Download <version>**; when the image of a downloaded version is an older
 build than the one this Rev4a release expects it says "A newer build of the agent image
 <version> is available" and offers **Download new build of <version>**. Agents keep their
 current image until they are recreated (a new build of the same version reaches an agent only by a recreate; an update to a newer OpenClaw version moves it too).
@@ -125,6 +125,13 @@ still listed. An incomplete extraction stays held even if the backup is deleted.
 is gone, restore another compatible backup once the helper has finished writing, or delete the
 agent. A successful Restore resolves the hold.
 
+**Maintenance → Backup** shows the archive count, total size, and the reason each archive was made.
+Rev4a keeps the newest two pre-update archives per agent across source versions after a successful update,
+and the newest two pre-recreate archives after a successful recreate or a failed recreate with a verified
+backup and confirmed cleanup. The latest update's rollback archive is protected. Manual, legacy dated,
+and Restore recovery archives stay until you delete them. Copy pre-update archives you want to keep
+permanently to a location outside Rev4a's backups folder.
+
 **Restore** under **Maintenance → Backup** puts back the selected archive's data on the agent's current
 OpenClaw version. Compatible data from older OpenClaw versions migrates on start, and Rev4a refuses archives
 written by newer versions.
@@ -154,7 +161,8 @@ shows **No model** and **Connect subscription**, and Channel Manager blocks addi
 **Agent created with warnings** means the agent was kept after a setup failure.
 For a config warning, use **Check the model** (it opens model setup, or the Model section when a model is set; OpenClaw may then show its own update notice, which can be ignored). For a runtime warning, use
 **Open the agent** and choose **Recreate**. For a provider warning, use
-**Open Gateway** and choose **Sync All Agents**.
+**Open Gateway** and choose **Sync All Agents**. For a token warning, use **Open Agents**, then
+**Gateway token** and **Save & Sync**.
 
 ### Lineage (`/lineage`)
 Interactive graph showing session family trees from each agent's container. Filter by period (5m, 10m, 15m, 1h, 6h, 1d by default, 7d, 30d or all), agent, **Active only** or **Show cron**. The browser remembers the period. Select an agent from Running, Stopped or Removed, or activate its graph node to filter to it. Click a session node to inspect it. The live feed follows the filters. Cost totals cover all agents and display that label when an agent is selected. ChatGPT subscription sessions show `subscription` in place of a price.

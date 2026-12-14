@@ -151,7 +151,7 @@ export function cachedRead<T>(
     pending = existing.next as Promise<T>;
   } else if (existing) {
     pending = existing.promise as Promise<T>;
-  } else if (cache.flights.size >= MAX_ENTRIES && key !== 'containers:all') {
+  } else if (cache.flights.size >= MAX_ENTRIES && key !== 'containers:all' && !key.startsWith('docker:')) {
     // Discovery is never refused for capacity: a full per-agent queue must not look like Docker being down.
     return previous ? reply(previous) : Promise.reject(new Error('Agent read capacity exceeded'));
   } else {
@@ -305,6 +305,7 @@ async function acquireReadSlot(kind: AgentReadKind): Promise<() => void> {
 
 export function invalidateAgentReads(container: string): void {
   invalidate('containers:all');
+  invalidate('docker:containers');
   for (const kind of Object.keys(AGENT_READS)) {
     invalidatePrefix(`${kind}:${container}:`);
   }

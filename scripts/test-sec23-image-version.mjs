@@ -92,7 +92,7 @@ function harness(localImages = [legacy], extraImages = [], options = {}) {
     '@/lib/agent-versions': versions,
   }, { Date: class extends Date { static now() { return now; } } });
   return { ...api, answers, execCalls, commands, requests, imageReads,
-    images: () => api.listLocalAgentImages(), advance: (ms) => { now += ms; },
+    localImages, images: () => api.listLocalAgentImages(), advance: (ms) => { now += ms; },
     imageAt: (reference) => byRef.get(reference)?.Id };
 }
 
@@ -107,12 +107,12 @@ async function agentsWith(h, containers) {
     '@/lib/docker-socket': {
       dockerAvailable: () => true,
       dockerFetch: async (_method, path) => {
-        if (path.startsWith('/containers/json?')) return containers;
         const target = containers.find(c => path === `/containers/${c.Id}/json`);
         assert.ok(target, `Unexpected agents request: ${path}`);
         return { Config: { Env: [] } };
       },
     },
+    '@/lib/docker-snapshot': { snapshotAgentContainers: async () => containers, snapshotImages: async () => h.localImages },
     '@/lib/agent-images': h,
     '@/lib/agent-versions': versions,
   });
@@ -155,11 +155,13 @@ async function editProbe(h, inspected, { realRecreate = false } = {}) {
     '@/lib/agent-ports': {}, '@/lib/agent-ports-server': {},
     '@/lib/agent-images': h,
     '@/lib/agent-recreate': {
+      isAgentPoweredOn: () => true,
       inspectAgentContainer: async () => inspected,
       recreateAgentContainer: async (agentId, original, image, opts) => {
         assert.equal(original, inspected); assert.equal(opts.env.AGENT_NAME, 'Renamed');
         replacements.push({ agentId, image });
         if (recreation) await recreation.recreateAgentContainer(agentId, original, image, opts);
+        return { started: true };
       },
     },
     '@/lib/agent-busy': { agentBusyReason: async () => null },
@@ -202,6 +204,7 @@ async function rollbackProbe(h, running = false) {
     '@/lib/agent-power': { stopAgentContainer: async (_agentId, name) => h.stopContainer(name) },
     '@/lib/agent-recreate': {
       inspectAgentContainer: async () => inspection('victim', legacyId, running),
+      prepareAgentRebuild: async () => ({}),
       recreateAgentContainer: async () => assert.fail('No container replacement expected'),
     },
     '@/lib/agent-setup': {}, '@/lib/agent-readiness': {}, '@/app/api/gateway/sync': {},
@@ -563,8 +566,10 @@ await test('the existing download consumer also refuses unknown instead of pulli
       '@/lib/agent-images': { ...h, listLocalAgentImages: async () => { throw new Error('Docker request timed out'); } },
       '@/lib/docker-socket': { dockerAvailable: () => true },
     }, { process: { cwd: () => '/unused' }, AbortController });
-    await assert.rejects(download.downloadAgentImage({ version: oldVersion }), {
-      message: `Could not check the local image for ${oldVersion}; try again.`,
+    const version = versions.newestSupportedVersion();
+    await assert.rejects(download.downloadAgentImage({ version: oldVersion }), { message: `OpenClaw ${oldVersion} is not supported by this Rev4a` });
+    await assert.rejects(download.downloadAgentImage({ version }), {
+      message: `Could not check the local image for ${version}; try again.`,
     });
     assert.deepEqual(h.commands, []);
     assert.equal(download.getLastDownloadResult().result, 'failed');
@@ -623,7 +628,7 @@ await test('resolver preserves all three tag and image states for supported and 
             throw new Error('Docker request timed out');
           },
         });
-        const refused = tag === 'missing' && image === 'missing' && !versions.isSupportedVersion(version);
+        const refused = tag === 'missing' && image === 'missing' && !versions.isKnownVersion(version);
         let selected = 'refused';
         if (refused) await assert.rejects(h.resolveRecreateImage(inspection('victim')), /not available locally/);
         else selected = await h.resolveRecreateImage(inspection('victim'));

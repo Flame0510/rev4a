@@ -725,6 +725,7 @@ for (const killReply of ['success', 'timed out']) {
         inspectImageId: async () => 'fixture-image',
         runDocker: async args => {
           const cmd = args[0];
+          if (cmd === 'network') return;
           events.push({ cmd, at: h.clock.now() });
           if (cmd === 'rm') currentId = null;
           if (cmd === 'run') { currentId = 'replacement-id'; running = true; }
@@ -749,7 +750,7 @@ for (const killReply of ['success', 'timed out']) {
       '@/lib/docker-exec': { dockerExecNoFail: async () => version },
       '@/lib/container': { isValidAgentId: () => true },
       '@/lib/gateway-cli': {},
-      '@/lib/agent-versions': { isSupportedVersion: () => true, localImageRef: () => 'fixture-image', parseOpenClawVersion: text => text },
+      '@/lib/agent-versions': { isSupportedVersion: () => true, isKnownVersion: () => true, localImageRef: () => 'fixture-image', parseOpenClawVersion: text => text },
       '@/lib/agent-images': {
         localVersionExists: async () => true,
         runDocker: async (args, opts) => {

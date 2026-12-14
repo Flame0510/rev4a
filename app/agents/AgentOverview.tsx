@@ -106,7 +106,7 @@ interface AgentOverviewProps {
   active: boolean;
   agent: {
     agentId: string; state: string; status: string; template: string | null; openclawVersion?: string | null;
-    portsDiffer?: boolean; updateAvailable?: boolean; newBuildAvailable?: boolean;
+    portsDiffer?: boolean; versionRetired?: boolean; updateAvailable?: boolean; newBuildAvailable?: boolean;
   };
   model?: AgentModelSummaryRow;
   modelSummaryLoaded: boolean;
@@ -127,7 +127,7 @@ export default function AgentOverview({
   const missing = needsModelSetup(model);
   const issues = attentionReasons({
     state: agent.state, modelMissing: missing, modelHealth: cardModelHealth(model),
-    gatewayState, pendingBrowsers, portsDiffer: agent.portsDiffer,
+    gatewayState, pendingBrowsers, portsDiffer: agent.portsDiffer, versionRetired: agent.versionRetired,
   });
 
   function tabLink(tab: AgentPanelTab, label: string) {

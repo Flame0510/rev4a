@@ -372,7 +372,7 @@ errors omit command output in both the list and the summary.
 
 **Side effects:**
 - Writes `models.providers.rev4a` to each agent container's `openclaw.json`
-- Cleans up stale `models.json` and `auth-profiles.json` on running agents with a supported OpenClaw version
+- On running agents with a supported OpenClaw version that have finished starting, renames an `auth-profiles.json` OpenClaw has not imported to `auth-profiles.json.rev4a-<ms>` (never deleted)
 - Writes `"auth": "api-key"` in the block and, on running agents from 2026.9.9 whose Gateway is ready, removes the copy of the key OpenClaw's Doctor keeps in a `rev4a` auth profile (see GATEWAY.md, "The Gateway key copied into an auth profile")
 - **Does NOT touch `agents.defaults.model` or `agents.list[].model`** — model references are managed per-container from the agent detail panel (`PUT /api/gateway/agent`)
 - Does NOT restart the gateway (config is written live to the file)
@@ -1027,6 +1027,10 @@ Use `EventSource` in the browser or `curl -N` for testing.
 ### `GET /api/agents`
 List running and stopped agent containers (Docker containers with `AGENT_ID` label) with full metadata.
 
+The container list can be up to 3 seconds old and the image list, used for versions and update badges, up to
+30 seconds; a change made through Rev4a shows at the next read. Each container is inspected live. Without the
+image list the agents are still listed; without the container list the route answers `500`.
+
 **Auth:** browser cookie
 
 **Response:**
@@ -1051,7 +1055,8 @@ List running and stopped agent containers (Docker containers with `AGENT_ID` lab
     "domainConfigured": false,
     "portBindings": null,
     "portsDiffer": false,
-    "openclawVersion": "2026.9.3",
+    "openclawVersion": "2026.10.10",
+    "versionRetired": false,
     "updateAvailable": false,
     "newBuildAvailable": false
   }
@@ -1073,6 +1078,8 @@ List running and stopped agent containers (Docker containers with `AGENT_ID` lab
   remain available for display and update planning, but never select recreate/edit images.
   Malformed image tag arrays (including any non-string element) are treated as
   unknown metadata; they do not fail the agent listing.
+- `versionRetired` is `true` when the agent's OpenClaw is older than every version this Rev4a supports; `false`
+  also when its version cannot be read.
 - `updateAvailable` is `true` when a newer supported OpenClaw version is downloaded.
 - `newBuildAvailable` is `true` when the image this release pins for the agent's version is
   downloaded and the agent's container runs a different image id (a recreate moves it).
@@ -1313,7 +1320,7 @@ no key) or `missing` (no longer in the catalogue). `null` when no primary is set
 has it — so `offered` with `resolvable: false` means the container is out of sync.
 
 ### `POST /api/agents/create`
-Create a new agent container from a template. `docker run` is spawned without a shell and the gateway token is handed to docker through its environment (`-e OPENCLAW_GATEWAY_TOKEN`), so it never appears in argv; error messages returned or logged have the token replaced with `***`. Since 1.30.0 the success response no longer returns the gateway token (`controlToken`); Open builds the Control UI link server-side.
+Create a new agent container from a template. `docker run` is spawned without a shell and the gateway token is handed to docker through its environment (`-e OPENCLAW_GATEWAY_TOKEN`), so it never appears in argv; error messages returned or logged have the token replaced with `***`. Since 1.30.0 the success response no longer returns the gateway token (`controlToken`); Open builds the Control UI link server-side. Every Docker call in the route and in its rollback is asynchronous, so other requests are served while an agent is being created or cleaned up.
 
 **Auth:** `requireAuthJWT` accepts a session cookie or the configured `REV4A_TOKEN` as a bearer token.
 
@@ -1337,9 +1344,13 @@ Create a new agent container from a template. `docker run` is spawned without a 
 | `noModel` | no | Boolean. Set to `true` to create without a primary or fallbacks. Omit `model` or send an empty string, and omit `fallbacks`. Invalid values or conflicting fields return `400` |
 | `fallbacks` | no | Array of fallback model IDs. Allowed when `noModel` is absent or false |
 | `memoryLimitMb` | no | Memory limit in MB, an integer from 256 to 1048576 (1 TiB). Absent, `null`, `0` or `''` mean no memory limit. Validated before anything is created (`400` on a bad value). Adds `--memory <bytes> --memory-swap <bytes>` when set (swap equals the limit). |
-| `cpuLimitCores` | no | Number or decimal string from 0.1 through the server's available core count, with up to two decimal places. Absent, `null` or empty means no CPU limit. Invalid values return `400` before Docker mutation. When set, adds `--cpus <cores>` to `docker run`. |
+| `cpuLimitCores` | no | Number or decimal string from 0.1 through Docker's core count, with up to two decimal places. Absent, `null` or empty means no CPU limit. Invalid values return `400` before Docker mutation, and `503` means Docker did not report its core count. When set, adds `--cpus <cores>` to `docker run`. |
 
 **Gateway readiness.** Create waits up to 300 s for `/startupz` on native and emulated images. During the wait it reads the container state with the Docker CLI (`docker inspect`, the same client and engine as `docker run`, never the API socket, which can point at another engine) and fails at once when the container has exited, is restarting, or the CLI says it does not exist. A Gateway that answers ready on a running container is kept even after an earlier restart; the server logs the restart count. A failed state read without a confirmed exit or removal lets the wait continue. The route declares `maxDuration` 600 s (enforced only by platforms that apply it; a self-hosted `rev4a serve` does not cut requests).
+
+**Reservation.** From just before `docker run` until the response, rollback included, the agent counts as busy: Start, Stop, Restart, Delete, Recreate, Edit, Update, Restore, backups and limit changes on it answer `409` ("This agent is still being created…"). Workspace, channel and provider writes are not refused: they share the config lock or replace single files. A create that hangs cannot be cancelled with Delete; it ends by itself at the readiness deadline and cleans up. The reservation is in memory, so a Rev4a restart ends it.
+
+**Ports.** `portRange` is checked at the start (`400`). The Create page sends it only when the user typed one; a suggestion left untouched means automatic. The ports are settled just before `docker run`, one create at a time, with a fresh read of the ports in use: two creates sent together get different automatic blocks, and the second of two with the same typed range gets `400`. If Docker cannot say which ports are in use, nothing is created (`500`).
 
 **Rollback.** After `docker run` is attempted, a failed run or readiness check triggers cleanup of the container and the data volume `agent-<container>-data`. Cleanup keeps a volume if it existed before the request or Docker could not confirm its prior state. The response describes what was removed, for example "The agent and its data were removed." The server logs the removal (`[agent:create] rollback: …`). Container removal uses immediate force removal with a 30 s deadline; when Docker answers "No such container" (the container already went away) it counts as removed, so the volume this request created is still removed. Before cleanup on a readiness failure, Create tries for up to 10 s to read the last 50 container log lines and saves them to `<REV4A_DATA>/create-failures/<container>-<time>.log` (directory 0700, file 0600; the 5 newest files are kept). Gateway output can quote configuration and credentials, so it never goes to the server log, which gets one line with the file path; the file sits next to `data/provider-keys.json` and adds no reader. Known Gateway tokens and provider keys (raw and JSON-escaped) and common credential shapes are also masked, and each line is capped at 500 characters before any pattern runs.
 
@@ -1379,7 +1390,7 @@ Create a new agent container from a template. `docker run` is spawned without a 
 
 A successful response always includes `warnings`, an array of entries with a
 `step` and a fixed, credential-free `message`. An empty array means none of the
-three steps below reported a failure. If one fails after readiness, the response keeps
+four steps below reported a failure. If one fails after readiness, the response keeps
 `success: true` and the container and volume stay in place.
 
 | `step` | Failed operation | Recovery action |
@@ -1387,6 +1398,7 @@ three steps below reported a failure. If one fails after readiness, the response
 | `config` | Create-specific configuration write | Set the model again from the agent's Model section |
 | `runtime` | At least one Rev4a runtime patch | Recreate the agent |
 | `provider` | Write of the Rev4a provider block | Run **Sync All Agents** on the Gateway page |
+| `token` | Write of a gateway token saved while the create was running | Save the token again (**Gateway token**, **Save & Sync**) |
 
 **Post-creation pipeline:**
 1. OpenClaw gateway starts with `--allow-unconfigured` and uses the default config seeded by the image.
@@ -1395,6 +1407,7 @@ three steps below reported a failure. If one fails after readiness, the response
    If the Gateway is ready after an earlier restart and the container is running, Create
    continues and records the restart count in the server log.
 3. Once ready, atomically replaces `openclaw.json` in one write — `gateway.controlUi`,
+   the system rules hook, the shared skills directory, `models.providers.rev4a`,
    `agents.defaults.model` (primary and fallbacks, always as `rev4a/<provider>/<model>`)
    and `update`. With `noModel: true` the config has no `agents.defaults.model` and the
    response reports `noModel: true`. A config failure is logged with the shared
@@ -1405,21 +1418,24 @@ three steps below reported a failure. If one fails after readiness, the response
    or `Docker not available`. It omits raw messages, command output and configuration
    contents. Update resolution notes also use this summary. The Gateway reloads
    the file by itself after a successful write.
-4. Applies the runtime config (hooks, shared skills, Control UI access) with
-   `openclaw config patch --stdin`. The remaining patches still run when a patch fails.
-5. Writes `models.providers.rev4a` independently of runtime patch outcomes.
-   These patches need no restart. `gateway.reload`
+4. Reads the file back and applies only the runtime settings that are missing (hooks, shared
+   skills, Control UI access) with `openclaw config patch --stdin`: none after a successful
+   write. The remaining patches still run when a patch fails. After a timeout the file is read
+   again, and it is a failure only if the setting is still missing or the file cannot be read.
+5. Patches `models.providers.rev4a` the same way, only when step 3 did not write it,
+   independently of runtime patch outcomes.
+   None of these writes needs a restart. `gateway.reload`
    defaults to `hybrid`, which hot-applies changes under `agents`, `models` and
    `routing`. `rev4a serve` generates the shared Gateway key at startup when it is
    missing, so the provider block can be written at create. A missing key skips
-   the patch without a warning; an unreadable `provider-keys.json` skips it with the
+   the block without a warning; an unreadable `provider-keys.json` skips it with the
    `provider` warning (Sync All Agents can write the block only once the file is
    readable again). With a key present, an unreadable catalogue or a
    failed write produces a provider warning. A successful sync writes the block
    once the key and catalogue are available.
 
 **Side effects:**
-- Template files (`AGENTS.md`, `SOUL.md`, etc.) are copied into the container workspace via `docker cp`
+- Template files (`AGENTS.md`, `SOUL.md`, etc.) that the workspace does not have yet are written into it through `docker exec`
 - An `agent_created` event is logged to `data/events.db` if available. An explicit
   no-model create records `model: null` and `noModel: true`. A model create records its
   selected or default model.
@@ -1500,8 +1516,13 @@ Edit an agent's display name, its port range, or both. The job runs in the backg
 exact current image build (never a newer downloaded build of the same version). When Docker
 confirms that image is gone it uses the Recreate image resolver; when Docker cannot tell, the
 edit fails before anything is removed. The rebuild keeps the persistent
-volume and skips the cold backup. Rev4a then waits up to 5 minutes for the gateway
-and re-applies the runtime config.
+volume and skips the cold backup. For an agent that is on, Rev4a then waits up to
+5 minutes for the gateway and re-applies the runtime config. A stopped agent stays stopped: its new container is
+created and not started, so a port or network Docker cannot set up shows at the next Start.
+An agent in a restart loop counts as running. `edit.wasRunning` in `GET` below is the state
+when the edit was accepted (`null` for edits by older releases). A slow Start or Stop that
+ends before the rebuild decides instead. If Docker cannot say whether the agent is on, the
+edit fails before it changes anything.
 
 Only Edit (including removal of a memory limit) and Recreate opt into graceful removal
 in the shared rebuild. The original inspected container ID is verified against its
@@ -1576,7 +1597,7 @@ banner polls to resume after a reload. `status`: `rebuilding` → `done` | `fail
   "edit": {
     "id": 4, "agentId": "agent_2a3c3a07", "status": "rebuilding",
     "displayName": "test 2 async", "portRange": null,
-    "memoryLimitRemoved": false,
+    "memoryLimitRemoved": false, "wasRunning": true,
     "error": null, "startedAtMs": 1790007512520, "finishedAtMs": null
   }
 }
@@ -1626,11 +1647,15 @@ exists but cannot be listed, never as an empty list.
 
 **Response:**
 ```json
-{ "backups": [ { "name": "agent-prometheus-2026-07-12_043512345.tar.gz", "size": "227.4 MB", "sizeBytes": 238442455, "date": "12/07/2026 04:35", "epoch": 1752292512 } ] }
+{ "backups": [ { "name": "agent-prometheus-preupdate-2026.12.3-2026-12-13_043512345.tar.gz", "size": "227.4 MB", "sizeBytes": 238442455, "date": "13/12/2026 04:35", "epoch": 1797136512, "kind": "before-update", "version": "2026.12.3" } ] }
 ```
 
-Archives are created by the cold backup (`POST /api/agents/[id]/cold-backup`) and
-excluded the npm package cache (`~/.npm/_cacache/`). Sorted most-recent-first.
+Archives use the cold backup flow and exclude the npm package cache (`~/.npm/_cacache/`).
+They are sorted by modification time, newest first. `kind` is `manual`, `before-update`,
+`before-recreate`, `before-restore` or `other` (including legacy dated archives).
+Only `before-update` includes `version`, the source OpenClaw version or `null` if unknown.
+A cold archive referenced by `agent_restores.recovery_file` is `before-restore`. If restore
+history cannot be read, cold archives are listed as `manual`.
 
 
 ---
@@ -1832,8 +1857,9 @@ Flow (each step recorded in `agent_recreates`):
 3. The gateway is waited for (`/startupz`, up to 5 minutes), then `applyRuntimeConfig()`
    (`lib/agent-setup.ts`) guarantees the hooks, shared skills, provider proxy and
    Control UI origin policy.
-4. On success, older `prerecreate` archives are pruned to the newest two per agent
-   (manual `cold` and `preupdate` archives are never touched).
+4. After success, or after failure handling finishes with a verified backup and confirmed backup
+   cleanup, Rev4a prunes older `prerecreate` archives to the newest two per agent. A failed job's
+   own archive is protected. Pruning skips if the backup failed or its cleanup is unconfirmed.
 
 On failure, Rev4a tries to restart the original container only if it still exists,
 was running when the job was admitted and was stopped by the backup. If the rebuild
@@ -1894,17 +1920,18 @@ The agent's OpenClaw version, the update it could take, and its latest update
 ```json
 {
   "currentVersion": "2026.9.3",
-  "candidate": { "fromVersion": "2026.9.3", "toVersion": "2026.9.4" },
+  "retired": true,
+  "candidate": { "fromVersion": "2026.9.3", "toVersion": "2026.12.3" },
   "update": {
     "id": 3, "agentId": "agent_9253eee3", "status": "backing_up",
-    "fromVersion": "2026.9.3", "toVersion": "2026.9.4",
+    "fromVersion": "2026.9.3", "toVersion": "2026.12.3",
     "backupFile": "agent-agent_9253eee3-preupdate-2026.9.3-2026-09-16_003512345.tar.gz",
     "backupPercent": 40, "verification": null, "error": null,
     "startedAtMs": 1789524912000, "finishedAtMs": null,
     "laterJob": null, "resolvedAtMs": null, "resolution": null
   },
   "history": [
-    { "id": 3, "status": "backing_up", "fromVersion": "2026.9.3", "toVersion": "2026.9.4",
+    { "id": 3, "status": "backing_up", "fromVersion": "2026.9.3", "toVersion": "2026.12.3",
       "error": null, "resolution": null, "resolvedAtMs": null,
       "backupFile": "agent-agent_9253eee3-preupdate-2026.9.3-2026-09-16_003512345.tar.gz",
       "startedAtMs": 1789524912000, "finishedAtMs": null }
@@ -1912,6 +1939,7 @@ The agent's OpenClaw version, the update it could take, and its latest update
 }
 ```
 
+- `retired`: `currentVersion` is older than every OpenClaw version this Rev4a supports. The agent keeps working and can be updated.
 - `candidate` is `null` when no newer supported version is downloaded.
 - `update.status`: `pending` → `backing_up` → `migrating` → `verifying` → `done` |
   `failed`; `interrupted` after a Rev4a restart cut it off; `rolling_back` →
@@ -1951,7 +1979,7 @@ The agent's OpenClaw version, the update it could take, and its latest update
 `503` when Docker cannot be reached.
 
 ### `POST /api/agents/[id]/update`
-Start an update. **Body (optional):** `{ "version": "2026.9.3" }`; by default the newest
+Start an update. **Body (optional):** `{ "version": "2026.12.3" }`; by default the newest
 supported version downloaded. Returns `202` with the new `update`; the steps continue in
 the background.
 
@@ -1977,7 +2005,11 @@ the background.
    minutes for `/startupz` to report `started` with the target version, then re-applies
    its config and provider block.
 5. **`verifying`**: every session has at least as many events as before and every cron
-   job is still there → `done`, then unused agent images are removed (`pruneAgentImages`).
+   job is still there → `done`. Rev4a then removes unused agent images (`pruneAgentImages`)
+   and older `preupdate` archives, keeping the newest two per agent across source versions.
+   The latest update's rollback archive is protected even if its modification time is older.
+   The rollback archive availability cache is cleared after pruning. Failed or interrupted updates
+   and rollback never prune archives. Cleanup is best-effort and leaves the job result intact.
 
 A failure between the cold backup stopping the old container and the recreate restarting it
 starts the old container again once backup cleanup is confirmed. A failure after the recreate
@@ -1998,15 +2030,20 @@ interrupted rollback is red again with Roll back.
 
 1. Rev4a attempts to remove inactive labelled rollback helpers before checking archive availability.
    The previous version's image is made local (pulled only when its version tag is
-   confirmed missing and the version is supported). An inconclusive lookup fails the
+   confirmed missing and the version is supported or retired). An inconclusive lookup fails the
    job with `Could not check the local image for <version>; try again.` before any
    pull, retag, stop or volume restore.
-2. The agent is stopped. Rev4a removes any leftover labelled rollback helpers, then records
+2. Every check that can refuse the rollback runs while the agent is still untouched: Docker's
+   core count (for CPU settings), that the agent's network still exists, the ports and their addresses (a port read Docker does
+   not answer counts as a failure, not as a free port), the backup file and
+   leftover rollback helpers, which are removed. A failure here ends as `rollback_failed` with the
+   agent as it was. Then the agent is stopped. Rev4a records
    `extracting` with the reserved name before creating the network-isolated helper that extracts
    the pre-update backup. Rev4a removes confirmed exited helpers and records successful extraction
    after confirming a zero exit code and helper removal. If the archive vanished before the wipe,
    it restores the phase that applied before extraction.
-3. The container is recreated on `openclaw-agent-base:<from>` and must report that version.
+3. Ports and addresses are checked once more, then the container is recreated on
+   `openclaw-agent-base:<from>` and must report that version.
 
 The restored `openclaw.json` stays in place; credential assignments are re-applied in the background after the previous version starts and its Gateway is ready. Everything the agent did after the backup is lost. `409` when there is nothing
 to roll back, the backup is gone, or an update or backup is running.
@@ -2533,7 +2570,8 @@ The long operation each agent is in the middle of, if any — the chip on the ag
   client renders `BACKUP…` then). `version` is on `recreate`/`update`.
 - Idle agents are not listed: an idle system answers `{ "agents": [] }`.
 - Read from the state modules (`agent_restores`, `agent_recreates`, `agent_upgrades`,
-  `agent_edits`) and one Docker list call for the running backup helpers.
+  `agent_edits`) and the shared container list (up to 3 seconds old) for the running backup helpers,
+  whose progress is read live.
 
 ---
 
@@ -2555,8 +2593,8 @@ Lightweight channel status for all running agents (used for TG chips on the agen
 - The per-agent status has a 30-second freshness TTL. Telegram configuration
   and pairing changes invalidate that agent's entry.
 
-Model, channel and device summaries share successful Docker discovery for
-3 seconds. Crons and System Health verify Docker on each poll. Successful start,
+Model, channel and device summaries find their agents in the container list that
+`GET /api/agents` also uses, up to 3 seconds old. Crons and System Health verify Docker on each poll. Successful start,
 stop, restart and delete invalidate discovery and the affected agent's entries.
 When a replacement container is discovered, its new ID starts with empty
 per-agent caches. Restoring volume data in the same container becomes eligible
@@ -2630,7 +2668,7 @@ The token is stored in `data/agents-token.json`.
 Update the shared agents gateway token and push it to every agent container: running ones are
 restarted with it, stopped ones get it on their volume and use it at their next start (since 1.30.1;
 before, stopped agents kept the old token, even across Recreate, because the token file on the volume
-wins over the container environment). Agents with a long operation in flight (update, recreate,
+wins over the container environment). Agents with a long operation in flight (create, update, recreate,
 restore, edit, backup) and paused agents are skipped and listed, and a container that could not be updated is reported instead of
 being swallowed.
 
@@ -2648,7 +2686,7 @@ being swallowed.
 
 **Side effects:**
 - Writes the new token to `data/agents-token.json` (mode 0600, also on a file written by an older release)
-- Saves and agent creates are serialized by one process-wide lock (`lib/agent-token-lock.ts`): two saves end with the file and every container on the last token, and a save during a create waits for the new container to exist
+- Saves and agent creates are serialized by one process-wide lock (`lib/agent-token-lock.ts`): two saves end with the file and every container on the last token, and a save during a create waits for the new container to exist. That agent is then listed in `skipped`, because it is still being created; the create gives it the new token and restarts it before it ends
 - If Docker cannot be reached the file is still written and the answer is `502 { success: false, error: "Docker is not reachable: …" }`; when some containers failed, `success` is `false` and `error` summarizes them (the page shows it)
 - Writes the token file (`/root/.agent-token`, mode 0600, replaced atomically) into every running container with `AGENT_ID` label. The token is sent on stdin to a constant script, so the write never puts it in host or container argv (the gateway process itself receives it in `OPENCLAW_GATEWAY_TOKEN` from the image entrypoint, `agent-templates/base-image/entrypoint.sh`, not as `--token`; images built before SEC-13 and agents whose `openclaw.json` sets `gateway.auth` still use `--token`); every `error` returned (per container and the outer one) has the token replaced with `***`
 - Checks the running agent's temporary token file against the expected UTF-8 byte count, including the final newline. A mismatch leaves the previous token file in place and reports the agent as failed.
@@ -2667,7 +2705,8 @@ publishes a newer supported one.
 
 The registry tag list is read over the registry HTTP API (anonymous token for ghcr,
 plain HTTP for a `localhost` registry), cached for 10 minutes and de-duplicated while
-in flight, so polling this endpoint does not re-query the registry every time.
+in flight, so polling this endpoint does not re-query the registry every time. The local image list can be
+up to 30 seconds old; it is read again after Rev4a pulls, tags or removes an image.
 
 **Response:**
 ```json
@@ -2678,21 +2717,21 @@ in flight, so polling this endpoint does not re-query the registry every time.
   "downloadMessage": null,
   "canceled": false,
   "lastResult": {
-    "version": "2026.9.3",
+    "version": "2026.12.3",
     "result": "succeeded",
     "source": "registry",
-    "message": "OpenClaw 2026.9.3 image downloaded",
+    "message": "OpenClaw 2026.12.3 image downloaded",
     "at": 1758700000000
   },
   "serverTime": 1758700004000,
   "exists": true,
   "needsUpdate": false,
-  "localVersions": ["2026.9.3"],
-  "newestLocal": "2026.9.3",
+  "localVersions": ["2026.12.3"],
+  "newestLocal": "2026.12.3",
   "available": null,
   "registryReachable": true,
   "revisions": [
-    { "version": "2026.9.3", "status": "current", "expected": "28cf675", "local": "28cf675" }
+    { "version": "2026.12.3", "status": "current", "expected": "7209169", "local": "7209169" }
   ],
   "outdatedVersions": []
 }
@@ -2721,12 +2760,12 @@ immediately; the frontend polls `GET /api/agents/image-status` for completion.
 
 **Auth:** browser cookie or bearer token
 
-**Body (optional):** `{ "version": "2026.9.3" }` — a supported version. Without it, the
+**Body (optional):** `{ "version": "2026.12.3" }` — a supported version. Without it, the
 newest supported version the registry publishes.
 
 **Response (202):**
 ```json
-{ "started": true, "version": "2026.9.3" }
+{ "started": true, "version": "2026.12.3" }
 ```
 
 **Errors:** `400` unsupported version; `409` a download is already in progress; `503`
@@ -2916,29 +2955,29 @@ The agent's memory limit, read from the container inspect.
 ### `PUT /api/agents/[id]/memory-limit`
 `{ "limitMb": 2048 }` sets the limit **live** with `docker update --memory <b> --memory-swap <b>` (both flags together, swap equal; no restart; it also works on a stopped container) and answers `200` with the new GET body. If the re-read after the update fails or times out, the answer carries the applied value (`limitMb`, usage and total `null`), never the old one. While the update runs the agent is claimed: an edit, recreate, update or restore that starts meanwhile answers `409`.
 
-`{ "limitMb": null }` removes it. `docker update` cannot (0 means "unchanged"), so an edit job (`startAgentEdit` with `removeMemoryLimit`) rebuilds the container without the flags — no backup, the data volume is kept — and the answer is `202 { "started": true, "id": 4 }`, followed through `GET /api/agents/[id]` like any edit. Answers `200` with the current body when there is nothing to remove. The edit is recorded in `agent_edits.memory_limit_removed`.
+`{ "limitMb": null }` removes it. `docker update` cannot (0 means "unchanged"), so an edit job (`startAgentEdit` with `removeMemoryLimit`) rebuilds the container without the flags — no backup, the data volume is kept, a stopped agent stays stopped — and the answer is `202 { "started": true, "id": 4 }`, followed through `GET /api/agents/[id]` like any edit. Answers `200` with the current body when there is nothing to remove. The edit is recorded in `agent_edits.memory_limit_removed`.
 
-**Auth:** browser cookie or Bearer `REV4A_TOKEN`. **Errors:** `400` invalid id, missing `limitMb`, or a value outside 256–1048576 MB or not a whole number (`0`, `''` and `"0"` included: only a literal JSON `null` removes the limit); `404` no container; `409` another long operation is running, or recovery has put the stopped agent on hold and removal would start it.
+**Auth:** browser cookie or Bearer `REV4A_TOKEN`. **Errors:** `400` invalid id, missing `limitMb`, or a value outside 256–1048576 MB or not a whole number (`0`, `''` and `"0"` included: only a literal JSON `null` removes the limit); `404` no container; `409` another long operation is running, or recovery has put the stopped agent on hold.
 
 ### `GET /api/agent-defaults` / `PUT /api/agent-defaults`
 
 **Auth:** browser cookie or Bearer `REV4A_TOKEN`.
 
-`GET` returns `{ "memoryLimitMb": 2048, "cpuLimitCores": null, "hostCores": 16 }`. `PUT` accepts either or both default fields, validates them like Create, and returns the same shape. Send `null` or an empty string to clear a default. The memory field also accepts zero to clear its default. An omitted field keeps its saved value. Defaults in `agent-defaults.json` only prefill the wizard. An older file without `cpuLimitCores` reads as `null`. Invalid request values return `400`. If an existing defaults file cannot be read (permissions, I/O), `PUT` returns `500` without writing it; a file that is not valid JSON, or a saved value that is no longer valid, reads as `null` and the save replaces it.
+`GET` returns `{ "memoryLimitMb": 2048, "cpuLimitCores": null, "hostCores": 16 }`. `PUT` accepts either or both default fields, validates them like Create, and returns the same shape. Send `null` or an empty string to clear a default. The memory field also accepts zero to clear its default. An omitted field keeps its saved value. Defaults in `agent-defaults.json` only prefill the wizard. An older file without `cpuLimitCores` reads as `null`. `hostCores` is Docker's core count, or `null` when Docker does not say within 3 seconds. Setting a CPU value waits up to 10 seconds for that count, then returns `503` and writes nothing; other saves do not depend on it. Invalid request values return `400`. If an existing defaults file cannot be read (permissions, I/O), `PUT` returns `500` without writing it; a file that is not valid JSON, or a saved value that is no longer valid, reads as `null` and the save replaces it.
 
 ### `GET /api/agents/[id]/cpu-limit`
 
 **Auth:** browser cookie or Bearer `REV4A_TOKEN`.
 
-`{ "limitCores": 0.5, "hostCores": 16, "cpusetCpus": null }`. Reads the bandwidth cap from Docker inspect. An uncapped container returns `limitCores: null`. A hand-set CFS quota is reported as quota divided by period. `hostCores` is the available core count on the Rev4a server. `cpusetCpus` reports a Docker CPU affinity list when one is set. An unknown agent returns `404`.
+`{ "limitCores": 0.5, "hostCores": 16, "cpusetCpus": null }`. Reads the bandwidth cap from Docker inspect. An uncapped container returns `limitCores: null`. A hand-set CFS quota is reported as quota divided by period. `hostCores` is the core count Docker reports (on Docker Desktop, its virtual machine's), or `null` when Docker does not say within 3 seconds. `cpusetCpus` reports a Docker CPU affinity list when one is set. An unknown agent returns `404`.
 
 ### `PUT /api/agents/[id]/cpu-limit`
 
 **Auth:** browser cookie or Bearer `REV4A_TOKEN`. Browser writes use the API's same-origin checks.
 
-Send `{ "limitCores": 0.5 }` to apply a cap live with `docker update --cpus`. Containers configured with CFS flags use `docker update --cpu-quota` and adjust the period only when necessary to express the requested cap. A live change returns `200` with the GET shape. Use `{ "limitCores": null }` or an empty field value to remove a cap. This starts an edit job that keeps the existing data volume, valid CPU pins and CPU shares and returns `202 { "started": true, "id": 123 }`. Follow that edit through `GET /api/agents/[id]`. A request for the current value returns `200` without a write.
+Send `{ "limitCores": 0.5 }` to apply a cap live with `docker update --cpus`. Containers configured with CFS flags use `docker update --cpu-quota` and adjust the period only when necessary to express the requested cap. A live change returns `200` with the GET shape. Use `{ "limitCores": null }` or an empty field value to remove a cap. This starts an edit job that keeps the existing data volume, valid CPU pins and CPU shares, leaves a stopped agent stopped, and returns `202 { "started": true, "id": 123 }`. Follow that edit through `GET /api/agents/[id]`. A request for the current value returns `200` without a write.
 
-Missing or invalid values return `400`. The allowed range is 0.1 through `hostCores`, with up to two decimal places. Busy agents and rebuilds refused by stopped-agent recovery checks return `409`. The same recovery checks apply to memory-limit removal.
+Missing or invalid values return `400`. The allowed range is 0.1 through Docker's core count, with up to two decimal places. `503` means Docker did not report that count, and nothing was changed; removing a cap does not need it. Busy agents and rebuilds refused by stopped-agent recovery checks return `409`. The same recovery checks apply to memory-limit removal.
 
 ### `GET /api/settings` / `PUT /api/settings`
 `{ "timezone": "Europe/Rome", "source": "saved" }`: the time zone every dashboard page shows times in. `source` is `"saved"` when one was saved; otherwise `"env"` when `REV4A_TIMEZONE` holds a valid zone, else `"server"` (the server's own zone, `"UTC"` if it cannot tell). `PUT { "timezone": "Europe/Rome" }` accepts only an IANA name the runtime knows (the `Intl.supportedValuesOf("timeZone")` list, `UTC`, or an alias it resolves, such as `Asia/Kolkata`); anything else is `400`. The name is stored and returned in canonical spelling (`europe/rome` becomes `Europe/Rome`, `utc` becomes `UTC`). `PUT { "timezone": null }` forgets the saved zone and answers with the default now in effect. Stored in `settings.json` (see DATABASE.md). **Auth:** browser cookie or Bearer `REV4A_TOKEN`.
@@ -3348,7 +3387,8 @@ Full key management documentation at [PROVIDERS.md](PROVIDERS.md).
 
 ### `GET /api/containers`
 Every Docker container, running or stopped, with its identity and network details. What a
-running container consumes lives in `GET /api/metrics/containers`.
+running container consumes lives in `GET /api/metrics/containers`. The list can be up to 3 seconds old; the
+network details are read live.
 
 **Auth:** browser cookie or Bearer
 
@@ -3852,7 +3892,7 @@ Revoke Rev4a's grant, clear the local OAuth tokens and pending sign-in, and swit
 Streamable HTTP proxy for the fixed Cloudflare MCP endpoint. The assignment bearer gates access. For defense in depth, the proxy requires a loopback or private socket peer, a client key equal to the peer's key, and `Host: host.docker.internal` when `server.js` supplies the peer header. A network check failure returns **403**. If the peer header is absent (without `server.js`, as in `next dev`), authentication uses the bearer alone. A LAN client that knows a valid bearer can pass the check. Disconnect and Delete close the profile to the proxy before they wait for its lock. An invalid bearer or a bearer revoked by switch-off returns **401**. Only a recognized bearer can receive the disabled assignment **403** or disconnected profile **409**. An upstream **401** after one refresh and retry also returns **409**. Request bodies larger than 4 MB return **413**. Cloudflare's **403** passes through unchanged. Rev4a forwards MCP session and protocol headers and streams the response.
 
 ### `GET /api/credentials/assignments?agent=<container>`
-Every assignment (enabled, switched off, removal pending, failed; optionally of one agent) with the credential `label` and `providerId`, plus `knownAgents`: the containers that exist, running or stopped, and `agents`: per known agent `{ container, displayName, running, busy }` (`displayName` is the `AGENT_NAME` env or null; `busy` is the reason from `agentBusyReason` while an update, recreate, restore, edit, backup or memory-limit change owns the agent, else null). Reads the vault database and one `docker ps`/`inspect`; never execs into an agent.
+Every assignment (enabled, switched off, removal pending, failed; optionally of one agent) with the credential `label` and `providerId`, plus `agentsRead` (false when Docker did not answer: the two lists below are then empty and say nothing about the agents), `knownAgents`: the containers that exist, running or stopped, and `agents`: per known agent `{ container, displayName, running, busy }` (`displayName` is the `AGENT_NAME` env or null; `busy` is the reason from `agentBusyReason` while an update, recreate, restore, edit, backup or memory-limit change owns the agent, else null). Reads the vault database and one `docker ps`/`inspect`; never execs into an agent.
 
 **Auth:** browser cookie or bearer token
 
@@ -4041,7 +4081,7 @@ of `GET /api/subscriptions` announces both providers, in display order (`openai`
 Every status, model and login answer of the subscription routes carries `Cache-Control: no-store`:
 a status can change between two reads, and the login answers carry a link and an account email.
 
-Status is read with **one `docker exec <container> node -e <script>`** inside the agent (about 0.5 s): the script opens `~/.openclaw/state/openclaw.sqlite` read-only, reads the profile store selected by OpenClaw’s `auth.sharedStore` marker and reads `agents.defaults.model` from `openclaw.json`, and prints one JSON line with only `id, type, provider, email, expiresAt, plan` per profile and the model. `access`, `refresh` and `accountId` are never copied: the tokens do not leave the container. Missing `node:sqlite`, the state database or its `config_machine_state` table produces "This agent is not on a supported OpenClaw version (2026.12.x or 2026.10.x or 2026.9.x). Update it first." for a confirmed unsupported image (the list of supported lines comes from `lib/agent-versions.json`). If the image is supported or its version cannot be determined, the reason is `the agent is still starting`. A read that fails gets "Could not read this agent's subscription status: <reason>". `<reason>` is one fixed phrase, never the agent's own text: `state database locked`, `state database unreadable`, `auth store location unreadable`, `profile store unreadable`, `timed out`, `the read was cut off (timed out)`, `the container is not running`, `the agent answered in an unexpected format`, `the agent is still starting` or `the read failed`. There is no CLI fallback. A failed read is retried by the server up to twice (after 1 s, then 2 s), never an answer that was read; a timeout (12 s per read) is retried once at most and a stopped container not at all, so the worst case is about 27 s and a non-timeout failure costs at most 3 s. How each route answers: `GET /api/subscriptions?agentId=` is **200** with the message in `agent.error`; `POST /api/subscriptions/openai/login` answers **409** (unsupported) or **503** (failed read); a login that ended while the agent could not be read finishes as `failed` with "The login may have succeeded but the agent could not be read: <reason>. Reload to check."; `PUT /api/gateway/agent` with a subscription model answers **409** or **503**; the disconnect job (`POST /api/subscriptions/openai/logout`, then `GET`) ends `failed` with that message when its first read fails, and with "Could not read the subscription status from this agent." when a later check fails. The lookup of accounts behind the models and usage reads reads each agent once, without retries (a failing agent is skipped). The page shows a Retry button next to such a row error. The page therefore loads in steps: the agent list, then one status per row in parallel, then the models. The container list behind these routes is cached 5 s, and the email-to-agent lookup used by the models and usage reads 60 s (dropped by a connect or disconnect).
+Status is read with **one `docker exec <container> node -e <script>`** inside the agent (about 0.5 s): the script opens `~/.openclaw/state/openclaw.sqlite` read-only, reads the profile store selected by OpenClaw’s `auth.sharedStore` marker and reads `agents.defaults.model` from `openclaw.json`, and prints one JSON line with only `id, type, provider, email, expiresAt, plan` per profile and the model. `access`, `refresh` and `accountId` are never copied: the tokens do not leave the container. Missing `node:sqlite`, the state database or its `config_machine_state` table produces "This agent is not on a supported OpenClaw version (2026.12.x or 2026.10.x). Update it first." for a confirmed unsupported image (the list of supported lines comes from `lib/agent-versions.json`). If the image is supported or its version cannot be determined, the reason is `the agent is still starting`. A read that fails gets "Could not read this agent's subscription status: <reason>". `<reason>` is one fixed phrase, never the agent's own text: `state database locked`, `state database unreadable`, `auth store location unreadable`, `profile store unreadable`, `timed out`, `the read was cut off (timed out)`, `the container is not running`, `the agent answered in an unexpected format`, `the agent is still starting` or `the read failed`. There is no CLI fallback. A failed read is retried by the server up to twice (after 1 s, then 2 s), never an answer that was read; a timeout (12 s per read) is retried once at most and a stopped container not at all, so the worst case is about 27 s and a non-timeout failure costs at most 3 s. How each route answers: `GET /api/subscriptions?agentId=` is **200** with the message in `agent.error`; `POST /api/subscriptions/openai/login` answers **409** (unsupported) or **503** (failed read); a login that ended while the agent could not be read finishes as `failed` with "The login may have succeeded but the agent could not be read: <reason>. Reload to check."; `PUT /api/gateway/agent` with a subscription model answers **409** or **503**; the disconnect job (`POST /api/subscriptions/openai/logout`, then `GET`) ends `failed` with that message when its first read fails, and with "Could not read the subscription status from this agent." when a later check fails. The lookup of accounts behind the models and usage reads reads each agent once, without retries (a failing agent is skipped). The page shows a Retry button next to such a row error. The page therefore loads in steps: the agent list, then one status per row in parallel, then the models. The container list behind these routes is cached 5 s, and the email-to-agent lookup used by the models and usage reads 60 s (dropped by a connect or disconnect).
 
 ### `GET /api/subscriptions`
 The agent list, at once, from docker ps and inspect only (no exec into any agent). **Query:** optional `provider=<id>` (default `openai`; unknown → **400** `{ "error": "Unknown subscription provider" }`), and `agentId=<id>` for one agent. **Response:** `{ providers: [{ id: "openai", name: "ChatGPT (Codex)", agents: [{ agentId, name, container, running }] }, { id: "anthropic", name: "Claude (via Claude Code)", agents: [...] }] }`. One entry per registry provider that has a server implementation, in registry order (`openai` first, then `anthropic`), so the page renders both accordions. `name` is the agent's display name (its `AGENT_NAME`); `container` is the container name.
@@ -4166,7 +4206,7 @@ Rev4a does not accept terms for the user or drive the interactive notice, becaus
 Consumer Terms §3.7 forbid automated access and Claude Code requires account flows to complete through Anthropic's own flow.
 
 ### `POST /api/subscriptions/openai/login`
-**Body:** `{ "agentId": "atlas" }`. Starts the device-code login (waits for the agent's Gateway to be ready, then runs `openclaw models auth login --provider openai --device-code` inside the container). **Response:** `{ login }` with `state` `starting`. 409 when the agent is stopped, busy, already connected, or not on a supported OpenClaw version ("This agent is not on a supported OpenClaw version (2026.12.x or 2026.10.x or 2026.9.x). Update it first."); 503 when its subscription status cannot be read ("Could not read this agent's subscription status: <reason>"). Every login answer carries `Cache-Control: no-store` (the body holds the device code). When a login is already running for the agent, the same `{ login }` is returned with 200 (a second tab or a reopened dialog resumes it), also for a login that has just connected and whose CLI is still finishing. `expiresAt` in the login is epoch milliseconds. A busy login lasts at most 60 s readiness + 900 s + 60 s tail; after 1020 s the job counts as expired.
+**Body:** `{ "agentId": "atlas" }`. Starts the device-code login (waits for the agent's Gateway to be ready, then runs `openclaw models auth login --provider openai --device-code` inside the container). **Response:** `{ login }` with `state` `starting`. 409 when the agent is stopped, busy, already connected, or not on a supported OpenClaw version ("This agent is not on a supported OpenClaw version (2026.12.x or 2026.10.x). Update it first."); 503 when its subscription status cannot be read ("Could not read this agent's subscription status: <reason>"). Every login answer carries `Cache-Control: no-store` (the body holds the device code). When a login is already running for the agent, the same `{ login }` is returned with 200 (a second tab or a reopened dialog resumes it), also for a login that has just connected and whose CLI is still finishing. `expiresAt` in the login is epoch milliseconds. A busy login lasts at most 60 s readiness + 900 s + 60 s tail; after 1020 s the job counts as expired.
 
 On OpenClaw 2026.10.x the command talks to the Gateway. The login shell exports the
 token from `/root/.agent-token` when present and otherwise inherits the container's
@@ -4203,7 +4243,7 @@ one JSON line with only `loggedIn`, `authMethod`, `email`, `orgName`, the plan (
 `planTier`, capitalised) and `loginExpiresAt` — plus the installed version and the model runtime ids.
 `claude auth status --json` holds no token; only those keys are copied out regardless. An agent whose
 image is not on a supported OpenClaw line gets a row with `error` set to the same message as ChatGPT,
-"This agent is not on a supported OpenClaw version (2026.12.x or 2026.10.x or 2026.9.x). Update it first." (**200**, not an HTTP
+"This agent is not on a supported OpenClaw version (2026.12.x or 2026.10.x). Update it first." (**200**, not an HTTP
 error: the read is `GET /api/subscriptions?agentId=<id>&provider=anthropic`); a failed read puts "Could not read this agent's
 subscription status: <reason>" in the row's `error` (same fixed reasons as ChatGPT). When
 `claude auth status` itself fails (a timeout, a non-JSON answer), the row's `error` is

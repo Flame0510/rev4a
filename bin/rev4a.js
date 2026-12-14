@@ -328,7 +328,14 @@ function ensureAgentImage() {
     return;
   }
 
-  // This path runs only when the listing found no supported version tag.
+  // Agents still on a version this release retired: never hold their dashboard for a download.
+  const retired = (AGENT_VERSIONS.retired || []).find((entry) => localTags.has(entry.version))?.version;
+  if (retired) {
+    log('IMAGE', `OpenClaw ${retired} is no longer supported: download ${version} from the Agents page, then update your agents`);
+    return;
+  }
+
+  // This path runs only when the listing found no known version tag.
   // There is no existing version tag to preserve with an identity tag.
   const registry = (process.env.REV4A_AGENT_IMAGE_REGISTRY || '').trim() || AGENT_VERSIONS.registryRepository;
   // A pinned image revision is pulled by its immutable tag and recorded locally, like

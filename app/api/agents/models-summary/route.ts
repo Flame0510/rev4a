@@ -21,7 +21,7 @@ import { loadModelsConfig, loadOfferedModels } from '@/lib/model-catalogue';
 import { singleFileFromTar } from '@/lib/container-file';
 import { requireAuthJWT } from '@/lib/rev4a-auth';
 import { effectiveAgentPrimary } from '@/lib/agent-model-setup';
-import { listAgentContainersCached } from '@/lib/agent-containers';
+import { snapshotAgents } from '@/lib/docker-snapshot';
 import { cachedAgentRead } from '@/lib/agent-read-cache';
 
 const execFileAsync = promisify(execFile);
@@ -95,11 +95,11 @@ export async function GET(request: Request): Promise<NextResponse> {
   const denied = await requireAuthJWT(request);
   if (denied) return denied as any;
 
-  let agents: Awaited<ReturnType<typeof listAgentContainersCached>>;
+  let agents: Awaited<ReturnType<typeof snapshotAgents>>;
   try {
-    agents = await listAgentContainersCached();
+    agents = await snapshotAgents();
   } catch (e) {
-    const reason = ((e as Error).cause ?? e) as Error;
+    const reason = e as Error;
     // Not an empty list: that reads as "every agent is fine".
     return NextResponse.json(
       { agents: [], error: `Docker is unreachable: ${reason.message.split('\n')[0]}` },

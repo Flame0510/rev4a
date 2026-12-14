@@ -1,25 +1,28 @@
 import { NextResponse, type NextRequest } from 'next/server';
-import { execSync, execFileSync } from 'child_process';
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
-import { patchRev4aProvider } from '../../gateway/sync';
+import { patchRev4aProvider, rev4aProviderBlock } from '../../gateway/sync';
 import { loadProviderKeys } from '../../gateway/provider/keys';
+import { mergeConfigValues } from '@/lib/config-values';
 import { resolveCreateModel } from '@/lib/agent-model-setup';
 import { withAgentConfigLock } from '@/lib/agent-config-lock';
-import { writeContainerFileAtomic } from '@/lib/container-file-write';
+import { writeContainerFileAtomicAsync } from '@/lib/container-file-write';
+import { dockerExec, dockerExecWithInput } from '@/lib/docker-exec';
 import { extractProviderAndModel } from '@/app/api/provider/upstream';
 import { DB_FILE, AGENTS_TOKEN_FILE, PROVIDER_KEYS_FILE, templatesDir } from '@/lib/rev4a-paths';
-import { getMountFlags, applyRuntimeConfig, withControlUiPolicy } from '@/lib/agent-setup';
+import { getMountFlags, applyRuntimeConfig, withGuaranteedConfig } from '@/lib/agent-setup';
 import { listLocalAgentImages, runDocker, newestLocalSupportedVersion } from '@/lib/agent-images';
 import { localImageRef } from '@/lib/agent-versions';
 import { isModelOffered } from '@/lib/model-catalogue';
-import { findAvailablePortBlock, portMappingArgs, validatePortInput, DEFAULT_BLOCK_SIZE } from '@/lib/agent-ports';
-import { agentPortsHostIp, getUsedHostPorts } from '@/lib/agent-ports-server';
+import { findAvailablePortBlock, portMappingArgs, validatePortInput, DEFAULT_BLOCK_SIZE, type PortInputResult } from '@/lib/agent-ports';
+import { agentPortsHostIp, getUsedHostPorts, PortAllocationPausedError } from '@/lib/agent-ports-server';
 import { requireAuthJWT } from '@/lib/rev4a-auth';
 import { waitForCreatedGateway } from '@/lib/agent-readiness';
 import { configErrorSummary, redactSecret, redactedMessage } from '@/lib/redact-secret';
 import { acquireTokenLock } from '@/lib/agent-token-lock';
+import { holdAgentCreate } from '@/lib/agent-busy';
+import { restartArgv, writeTokenToContainer } from '@/lib/agent-token';
 import { buildCreateRunArgs } from '@/lib/agent-create-args';
 import { parseLimitMb, mbToBytes } from '@/lib/agent-memory-limit';
 import { agentVolumeName, isEmulated, NATIVE_READY_TIMEOUT_MS } from '@/lib/agent-volumes';
@@ -31,6 +34,18 @@ import { CREATE_WARNING_MESSAGES, type CreateWarning } from '@/lib/agent-create-
 
 // Port block discovery and validation are shared with the edit (rename/ports) flow, so
 // both offer the same ranges and the same error messages (lib/agent-ports.ts).
+
+/**
+ * Writes stdin to "$1" only when nothing is there yet. `ln` fails on an existing name, so a file saved
+ * from the Workspace page while Create runs is never replaced; "$2" is the byte count, so a stream cut
+ * short is never installed.
+ */
+const SEED_FILE_SCRIPT = `[ -e "$1" ] && exit 0
+t="$1.rev4a-seed-$$"
+trap 'rm -f "$t"' EXIT
+trap 'exit 1' HUP INT TERM
+cat > "$t" && [ "$(wc -c < "$t")" -eq "$2" ] || exit 1
+ln "$t" "$1" 2>/dev/null || [ -e "$1" ]`;
 
 export const dynamic = 'force-dynamic';
 // docker run (60 s) + startup (300 s) + seeding and runtime patches (up to ~170 s) or diagnostics (10 s) and rollback.
@@ -68,10 +83,6 @@ interface CreateBody {
   cpuLimitCores?: number | string | null;
 }
 
-function shellQuote(value: string): string {
-  return `'${value.replace(/'/g, `'\\''`)}'`;
-}
-
 function readAgentsToken(): string {
   try {
     const tokenRaw = fs.readFileSync(AGENTS_TOKEN_PATH, 'utf-8');
@@ -90,6 +101,9 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
   // container (lib/agent-token-lock.ts). Released on every exit.
   let releaseTokenLock: () => void = () => {};
   let releaseResources: () => void = () => {};
+  // Held from just before `docker run` to the end, rollback included: the container is visible to every
+  // page meanwhile, and a delete or a recreate would pull it from under this request (lib/agent-busy.ts).
+  let releaseAgent: () => void = () => {};
   // The token read under the lock (can differ from createToken if it was saved meanwhile).
   let laterToken = '';
   // Set once `docker run` is attempted. From then on any failure removes the container and, when this
@@ -120,15 +134,19 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     // Validate optional limits before anything is created. Flags use the parsed values.
     let memoryLimitMb: number | null;
     let cpuLimitCores: number | null = null;
+    let limitErrorStatus = 400;
     try {
       memoryLimitMb = parseLimitMb(body.memoryLimitMb);
       if (body.cpuLimitCores !== undefined) {
         const { parseCpuLimitCores } = await import('@/lib/agent-cpu-limit');
-        const { hostCpuCores } = await import('@/lib/agent-cpu-limit-server');
-        cpuLimitCores = parseCpuLimitCores(body.cpuLimitCores, hostCpuCores());
+        cpuLimitCores = parseCpuLimitCores(body.cpuLimitCores);
+        if (cpuLimitCores !== null) {
+          const { checkCpuLimitCores, cpuLimitErrorStatus } = await import('@/lib/agent-cpu-limit-server');
+          await checkCpuLimitCores(cpuLimitCores).catch((e) => { limitErrorStatus = cpuLimitErrorStatus(e); throw e; });
+        }
       }
     } catch (e) {
-      return NextResponse.json({ success: false, error: (e as Error).message }, { status: 400 });
+      return NextResponse.json({ success: false, error: (e as Error).message }, { status: limitErrorStatus });
     }
 
     // Generate a unique container name (stable, never changes)
@@ -171,10 +189,10 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
 
     // Check if name is already in use by a container, running or not: a stopped agent
     // keeps its name and its port block, so both would clash on start.
-    const existing = execSync(
-      `docker ps -a --filter "label=AGENT_ID=${containerName}" --format '{{.Names}}'`,
-      { encoding: 'utf-8', timeout: 5000 },
-    ).trim();
+    const existing = (await dockerLines(
+      ['ps', '-a', '--filter', `label=AGENT_ID=${containerName}`, '--format', '{{.Names}}'],
+      5000,
+    )).join('\n');
     if (existing) {
       return NextResponse.json(
         { success: false, error: `Agent '${displayName}' already exists (container: ${existing})` },
@@ -182,27 +200,12 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       );
     }
 
-    // Resolve port range. One lookup, shared by both paths below.
-    const usedPorts = await getUsedHostPorts();
-    let isBlock = false;
-    let portStart: number = 0;
-    let portEnd: number = 0;
-
+    // Refuse a bad or taken range before anything else runs. The ports are settled later, under the lock.
     if (portInput) {
-      const v = validatePortInput(portInput, usedPorts);
-      if (!v.valid) {
-        return NextResponse.json(
-          { success: false, error: v.error },
-          { status: 400 },
-        );
+      const early = resolvePorts(portInput, await readUsedPorts());
+      if (!early.valid) {
+        return NextResponse.json({ success: false, error: early.error }, { status: 400 });
       }
-      isBlock = v.isBlock;
-      portStart = v.start;
-      portEnd = v.end;
-    } else {
-      portStart = findAvailablePortBlock(usedPorts);
-      portEnd = portStart + DEFAULT_BLOCK_SIZE - 1;
-      isBlock = true;
     }
 
     // Ensure shared volumes exist (created by rev4a serve preflight, defensive guard here)
@@ -226,7 +229,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     releaseResources = await acquireAgentResourcePreflight({
       version: newestLocal, operation: 'create', targetAgentId: containerName, limitMb: memoryLimitMb,
     });
-    const network = getNetwork();
+    const network = await getNetwork();
 
     // Read agents token for new containers
     releaseTokenLock = await acquireTokenLock();
@@ -241,7 +244,15 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
 
     // `rev4a serve` creates this network at start-up, but skips it when Docker was
     // not ready yet; without it `docker run --network` fails. Idempotent.
-    ensureNetworkExists(network);
+    await ensureNetworkExists(network);
+
+    // Chosen while the token lock is held: it is released only after `docker run`, so a create that
+    // waited for it sees the ports of the one before it.
+    const ports = resolvePorts(portInput, await readUsedPorts());
+    if (!ports.valid) {
+      return NextResponse.json({ success: false, error: ports.error }, { status: 400 });
+    }
+    const { isBlock, start: portStart, end: portEnd } = ports;
 
     // Every agent gets a host port range for direct access. The Control UI link
     // is built per click by /api/agents/[id]/open-control-ui, from the host the
@@ -287,7 +298,8 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       image,
     });
     const volumeName = agentVolumeName(containerName);
-    rollbackTarget = { container: containerName, volume: volumeName, volumeExisted: volumeExists(volumeName) };
+    releaseAgent = holdAgentCreate(containerName);
+    rollbackTarget = { container: containerName, volume: volumeName, volumeExisted: await volumeExists(volumeName) };
     let runOutput = '';
     await runDocker(runArgs, {
       env: { OPENCLAW_GATEWAY_TOKEN: agentsToken },
@@ -345,7 +357,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
         outcome === 'timeout' ? measureCreateCpu(containerName, containerId) : null,
         emulation,
       ]);
-      const removed = rollbackCreate(rollbackTarget);
+      const removed = await rollbackCreate(rollbackTarget);
       rollbackTarget = null;
       return NextResponse.json(
         {
@@ -361,12 +373,12 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
 
     // ── Container is up, now seed the workspace and config ──
     const warnings: CreateWarning[] = [];
+    let providerWritten = false;
     try {
       // Create workspace dir
-      execSync(
-        `docker exec ${containerName} mkdir -p /root/.openclaw/workspace`,
-        { timeout: 10000, stdio: 'pipe' },
-      );
+      await dockerExec(containerName, ['mkdir', '-p', '/root/.openclaw/workspace'], {
+        timeoutMs: 10000, rejectOnHostTimeout: true,
+      });
 
       // Copy template files into the container workspace.
       // Skip files that already exist (user may have edited them on a prior
@@ -374,21 +386,13 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       for (const tf of templateFiles) {
         const src = path.join(templateDir, tf);
         if (!fs.existsSync(src) || !fs.statSync(src).isFile()) continue;
-        // Check if the file already exists in the container workspace
         try {
-          execSync(
-            `docker exec ${containerName} test -f /root/.openclaw/workspace/${tf}`,
-            { timeout: 5000, stdio: 'pipe' },
-          );
-          // File exists — skip to preserve user edits
-          continue;
-        } catch {
-          // File does not exist — copy it
-        }
-        try {
-          execSync(
-            `docker cp ${shellQuote(src)} ${containerName}:/root/.openclaw/workspace/`,
-            { timeout: 10000, stdio: 'pipe' },
+          const content = fs.readFileSync(src); // raw bytes: a template need not be UTF-8
+          await dockerExecWithInput(
+            containerName,
+            ['sh', '-c', SEED_FILE_SCRIPT, 'sh', `/root/.openclaw/workspace/${tf}`, String(content.length)],
+            content,
+            { timeoutMs: 10000 },
           );
         } catch (cpErr) {
           console.warn(`[create] Failed to copy ${tf} to ${containerName}:`, redactedMessage(cpErr, agentsToken));
@@ -398,21 +402,26 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       // Read, change and write openclaw.json under the agent's config lock, so no patch
       // (credentials, subscriptions) can land between the read and the write and be lost.
       await withAgentConfigLock(containerName, async () => {
+        // Built inside the lock, so it cannot replace a newer block from a fleet sync, and before the
+        // read: its Docker lookups must not widen the time in which OpenClaw's own write could be
+        // lost. Null without a Gateway key. A block that cannot be built is left to the provider step
+        // below, which tries once more and reports it: the rest of the config is written anyway.
+        const provider = await rev4aProviderBlock(containerName).catch(() => null);
+
         // Read the config OpenClaw generated on first boot
-        const raw = execSync(
-          `docker exec ${containerName} cat /root/.openclaw/openclaw.json`,
-          { timeout: 8000, encoding: 'utf-8', stdio: 'pipe' },
-        ).trim();
-        const config = JSON.parse(raw);
+        const raw = (await dockerExec(containerName, ['cat', '/root/.openclaw/openclaw.json'], {
+          timeoutMs: 8000, rejectOnHostTimeout: true,
+        })).trim();
+        let config = JSON.parse(raw);
+        if (config === null || typeof config !== 'object' || Array.isArray(config)) throw new TypeError('openclaw.json is not an object');
 
         // Merge all required sections in one pass (one write; the Gateway reloads the file by itself)
 
-        // controlUi — keep what the image and OpenClaw wrote, and apply the browser-origin
-        // policy so the Control UI opens on whatever host the agent is reached on.
-        // Recreate re-applies the same policy through applyRuntimeConfig.
-        const gatewaySection = (config.gateway || {}) as Record<string, unknown>;
-        gatewaySection.controlUi = withControlUiPolicy(gatewaySection.controlUi);
-        config.gateway = gatewaySection;
+        // System rules, shared skills and the browser-origin policy (the Control UI opens on
+        // whatever host the agent is reached on). Keeps what the image and OpenClaw wrote.
+        // Recreate applies the same settings through applyRuntimeConfig.
+        config = withGuaranteedConfig(config);
+        if (provider) config = mergeConfigValues(config, { models: { providers: { rev4a: provider.rev4a } } });
 
         const agents = (config.agents || {}) as Record<string, unknown>;
         const defaults = (agents.defaults || {}) as Record<string, unknown>;
@@ -438,10 +447,10 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
           auto: { enabled: false },
         };
 
-        // Merge model + update + gateway settings (create-specific, not in applyRuntimeConfig)
-
         // Single write
-        writeContainerFileAtomic(containerName, '/root/.openclaw/openclaw.json', JSON.stringify(config, null, 2), { timeoutMs: 15000 });
+        await writeContainerFileAtomicAsync(containerName, '/root/.openclaw/openclaw.json', JSON.stringify(config, null, 2), { timeoutMs: 15000 });
+        providerWritten = provider !== null;
+        globalThis.__rev4aInvalidateAgentRead?.('model-config', containerName);
       });
 
       // No restart: the Gateway watches openclaw.json and reloads it by itself
@@ -454,7 +463,8 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       console.error(`[agent:create] post-creation config failed: ${configErrorSummary(e)}; openclaw.json may not have been updated.`);
     }
 
-    // Apply the runtime patches after the create-specific config.
+    // The write above already carries these settings: this reads the file once, patches only what is
+    // missing (the write failed), and starts the credential delivery.
     let runtimeFailed: boolean;
     try {
       runtimeFailed = (await applyRuntimeConfig(containerName)).failed.length > 0;
@@ -466,9 +476,8 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       warnings.push({ step: 'runtime', message: CREATE_WARNING_MESSAGES.runtime });
     }
 
-    // The host-dependent provider patch runs independently of the runtime patches.
-    // The Gateway reloads openclaw.json by itself.
-    try {
+    // Only when the write above did not carry the provider block.
+    if (!providerWritten) try {
       // An unreadable provider-keys.json is not "no Gateway key yet": the agent would keep its
       // rev4a/ primary with no provider block, so it is reported like a failed patch.
       const providerKeys = loadProviderKeys();
@@ -483,6 +492,27 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     } catch (e: unknown) {
       warnings.push({ step: 'provider', message: CREATE_WARNING_MESSAGES.provider });
       console.error('[agent:create] Rev4a provider patch failed:', configErrorSummary(e));
+    }
+
+    // A token saved during this create skipped the agent, which was busy: give it the new one. The claim
+    // ends before the lock does, so a save that is waiting for the lock finds the agent free.
+    const releaseSave = await acquireTokenLock();
+    try {
+      const savedToken = readAgentsToken();
+      // It was there when this create started: empty now means unreadable, and the agent may hold an old one.
+      if (!savedToken) throw new Error('agents-token.json could not be read');
+      if (savedToken !== agentsToken) {
+        laterToken = savedToken;
+        await writeTokenToContainer(containerName, savedToken);
+        await runDocker(restartArgv(containerName), { timeoutMs: 60000 });
+        console.log(`[agent:create] ${containerName}: restarted with the gateway token saved during the create`);
+      }
+    } catch (e: unknown) {
+      warnings.push({ step: 'token', message: CREATE_WARNING_MESSAGES.token });
+      console.error('[agent:create] gateway token update failed:', configErrorSummary(e));
+    } finally {
+      releaseAgent();
+      releaseSave();
     }
 
     finished = true;
@@ -507,7 +537,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
   } catch (e: unknown) {
     let removed = '';
     if (rollbackTarget && !finished) {
-      removed = ' ' + rollbackCreate(rollbackTarget);
+      removed = ' ' + await rollbackCreate(rollbackTarget);
       rollbackTarget = null;
     }
     const error = redactSecret(redactSecret((e as Error).message || 'Unknown error', createToken), laterToken) + removed;
@@ -516,6 +546,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     }
     return NextResponse.json({ success: false, error }, { status: 500 });
   } finally {
+    releaseAgent();
     releaseTokenLock();
     releaseResources();
   }
@@ -526,16 +557,20 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
  * request created it (it did not exist before the run), its data volume. Returns the sentence for the
  * error message. Best effort and logged; a volume that existed before is never touched.
  */
-function rollbackCreate(t: { container: string; volume: string; volumeExisted: boolean }): string {
+async function rollbackCreate(t: { container: string; volume: string; volumeExisted: boolean }): Promise<string> {
   let containerGone = false;
+  let missing = false;
   try {
-    execFileSync('docker', ['rm', '-f', t.container], { stdio: ['ignore', 'ignore', 'pipe'], timeout: 30000 });
+    // Every line is checked: the rejection of runDocker carries only the first and the last one.
+    await runDocker(['rm', '-f', t.container], {
+      timeoutMs: 30000,
+      onLine: (line) => { if (/no such container/i.test(line)) missing = true; },
+    });
     containerGone = true;
-  } catch (e) {
+  } catch {
     // The container is already gone (it exited and was removed, or never stayed): nothing left to remove,
     // so the volume this request created is still cleaned up below.
-    const stderr = String((e as { stderr?: unknown }).stderr ?? '');
-    if (/no such container/i.test(stderr)) containerGone = true;
+    containerGone = missing;
   }
   // Whatever happens next, the cached volume list (5 minutes) is out of date: the System page must see a kept volume at its next poll.
   invalidateVolumesCache();
@@ -547,7 +582,10 @@ function rollbackCreate(t: { container: string; volume: string; volumeExisted: b
     console.log(`[agent:create] rollback: removed container ${t.container}; volume ${t.volume} existed before this request and was kept`);
     return 'The container was removed.';
   }
-  if (removeVolume(t.volume)) {
+  const volumeRemoved = await removeVolume(t.volume);
+  // Again: a System page read during the removal may have cached the list with this volume still in it.
+  invalidateVolumesCache();
+  if (volumeRemoved) {
     console.log(`[agent:create] rollback: removed container ${t.container} and volume ${t.volume}`);
     return 'The agent and its data were removed.';
   }
@@ -594,23 +632,45 @@ function isValidModel(modelId: string): boolean {
   return isModelOffered(provider, model);
 }
 
-function ensureNetworkExists(name: string): void {
+/** The range the request asked for, or the first free block. */
+function resolvePorts(portInput: string | undefined, usedPorts: ReadonlySet<number>): PortInputResult {
+  if (portInput) return validatePortInput(portInput, usedPorts);
+  const start = findAvailablePortBlock(usedPorts);
+  return { valid: true, isBlock: true, start, end: start + DEFAULT_BLOCK_SIZE - 1 };
+}
+
+/** Bounded, because the token lock can be held; and an unread Docker never counts as free ports. */
+async function readUsedPorts(): Promise<Set<number>> {
   try {
-    execFileSync('docker', ['network', 'inspect', name], { stdio: 'ignore', timeout: 5000 });
+    return await getUsedHostPorts({ strict: 'list' });
+  } catch (e) {
+    if (e instanceof PortAllocationPausedError) throw e;
+    throw new Error('Docker did not say which ports are in use. Nothing was created; try again.');
+  }
+}
+
+/** Run `docker <args>` and return its non-empty stdout lines, trimmed. Rejects when docker fails. */
+async function dockerLines(args: string[], timeoutMs: number): Promise<string[]> {
+  const lines: string[] = [];
+  await runDocker(args, { timeoutMs, onStdout: (line) => lines.push(line.trim()) });
+  return lines;
+}
+
+async function ensureNetworkExists(name: string): Promise<void> {
+  try {
+    await runDocker(['network', 'inspect', name], { timeoutMs: 5000 });
   } catch {
     try {
-      execFileSync('docker', ['network', 'create', name], { stdio: 'ignore', timeout: 10000 });
+      await runDocker(['network', 'create', name], { timeoutMs: 10000 });
     } catch { /* let docker run report it */ }
   }
 }
 
-function getNetwork(): string {
+/** The first Docker network whose name starts with `openclaw` (older installs), else the default one. */
+async function getNetwork(): Promise<string> {
   try {
-    const networks = execSync(
-      `docker network ls --format '{{.Name}}' | grep -E '^openclaw.*'`,
-      { encoding: 'utf-8', timeout: 3000 },
-    ).trim().split('\n').filter(Boolean);
-    return networks[0] || DEFAULT_NETWORK;
+    const networks = await dockerLines(['network', 'ls', '--format', '{{.Name}}'], 3000);
+    return networks.find((name) => /^openclaw/.test(name)) ?? DEFAULT_NETWORK;
   } catch {
     return DEFAULT_NETWORK;
   }

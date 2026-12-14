@@ -38,6 +38,7 @@ const WARNING_ACTIONS: Record<CreateWarning['step'], { label: string; href: (age
   config: { label: 'Check the model', href: (agentPath) => `${agentPath}&setup=1#model-section` },
   runtime: { label: 'Open the agent', href: (agentPath) => agentPath },
   provider: { label: 'Open Gateway', href: () => '/gateway' },
+  token: { label: 'Open Agents', href: () => '/agents' },
 };
 
 const REV4A_PORT = 3740;
@@ -84,7 +85,7 @@ export default function CreatePageClient({ templates, models, usedNames, usedPor
   // null means no limit. The picker opens on the global default, which is none unless set.
   const [memoryLimitMb, setMemoryLimitMb] = useState<number | null>(defaultMemoryLimitMb ?? null);
   const [memoryError, setMemoryError] = useState('');
-  const [cpuDefaults, setCpuDefaults] = useState<{ cpuLimitCores: number | null; hostCores: number } | null>();
+  const [cpuDefaults, setCpuDefaults] = useState<{ cpuLimitCores: number | null; hostCores: number | null } | null>();
   const [cpuOverride, setCpuOverride] = useState<string | null>(null);
   const cpuValue = cpuOverride ?? cpuDefaults?.cpuLimitCores?.toString() ?? '';
   const hostCores = cpuDefaults?.hostCores ?? null;
@@ -224,7 +225,9 @@ export default function CreatePageClient({ templates, models, usedNames, usedPor
         name: agentName,
         template: selectedTemplate,
       };
-      if (portRange.trim()) body.portRange = portRange.trim();
+      // Only a range the user typed: the suggestion may be taken by another create meanwhile, and the server
+      // then picks the next free block instead of refusing.
+      if (portRangeOverride?.trim()) body.portRange = portRangeOverride.trim();
       if (noModel || models.length === 0) {
         body.noModel = true;
       } else {
@@ -435,7 +438,7 @@ export default function CreatePageClient({ templates, models, usedNames, usedPor
               error={portError}
             />
             <div style={{ fontSize: 10, color: 'var(--text-dim)', marginTop: 4 }}>
-              Port range (e.g. 3700-3709) or single port (e.g. 3700). Default: 10-port block. Port 3740 is reserved.
+              Port range (e.g. 3700-3709) or single port (e.g. 3700). Default: 10-port block; left as suggested, the next free block is used if this one is taken meanwhile. Port 3740 is reserved.
             </div>
           </div>
 

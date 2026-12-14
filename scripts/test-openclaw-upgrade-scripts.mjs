@@ -837,7 +837,7 @@ await test('neutralize-backup.mjs: channels, cron, tokens, credentials and sign-
   const input = path.join(TMP, 'agent-x-cold-1.tar.gz');
   fs.writeFileSync(input, makeTar([
     ['./', null], ['./.agent-token', 'tok'], ['./.openclaw/', null], ['./.openclaw/openclaw.json', JSON.stringify(cfg)],
-    ['./.openclaw/credentials/github/hosts.yml', 'oauth_token: x'], ['./.openclaw/agents/main/agent/auth-profiles.json', '{}'],
+    ['./.openclaw/credentials/github/hosts.yml', 'oauth_token: x'], ['./.openclaw/agents/main/agent/auth-profiles.json', '{}'], ['./.openclaw/agents/main/agent/auth-profiles.json.rev4a-1', '{}'],
     ['./.openclaw/agents/main/agent/models.json', '{"providers":{"rev4a":{"apiKey":"sk-models-json-key"}}}'], ['./.openclaw/.env', 'REV4A_PROXY_KEY=PROXYKEY'],
     ['./.openclaw/agents/main/sessions/s.jsonl', 'transcript'], ['./.codex/auth.json', '{}'],
     // OpenClaw's own copies of the config and databases (seen in a real 2026.10.10 backup, OC-11).
@@ -861,7 +861,7 @@ await test('neutralize-backup.mjs: channels, cron, tokens, credentials and sign-
   for (const [name, bytes] of files) {
     for (const token of tokens) assert.ok(!bytes.includes(token), `fixture secret survived in ${name}`);
   }
-  for (const gone of ['./.agent-token', './.openclaw/credentials/github/hosts.yml', './.openclaw/agents/main/agent/auth-profiles.json', './.codex/auth.json',
+  for (const gone of ['./.agent-token', './.openclaw/credentials/github/hosts.yml', './.openclaw/agents/main/agent/auth-profiles.json', './.openclaw/agents/main/agent/auth-profiles.json.rev4a-1', './.codex/auth.json',
     './.openclaw/agents/main/agent/models.json', './.openclaw/.env', './.openclaw/openclaw.json.bak', './.openclaw/openclaw.json.bak.2',
     './.openclaw/openclaw.json.last-good', './.openclaw.update-captures/doctor-1/payload/1',
     './.openclaw/state/openclaw.sqlite.pre-startup-migration-abc.bak', './.openclaw/agents/main/agent/codex-home/logs_2.sqlite',
