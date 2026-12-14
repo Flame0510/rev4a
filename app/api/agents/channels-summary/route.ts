@@ -2,7 +2,7 @@ import { NextResponse, type NextRequest } from 'next/server';
 import { parseTelegramChannel } from '@/lib/channelManager';
 import { dockerExecNoFail } from '@/lib/docker-exec';
 import { requireAuthJWT } from '@/lib/rev4a-auth';
-import { listAgentContainersCached } from '@/lib/agent-containers';
+import { snapshotAgents } from '@/lib/docker-snapshot';
 import { cachedAgentRead } from '@/lib/agent-read-cache';
 
 export const dynamic = 'force-dynamic';
@@ -29,7 +29,7 @@ async function readTelegramStatus(container: string): Promise<boolean> {
 export async function GET(request: NextRequest): Promise<NextResponse> {
   const denied = await requireAuthJWT(request); if (denied) return denied as any;
   try {
-    const agents = (await listAgentContainersCached()).filter((agent) => agent.active && agent.agentId);
+    const agents = (await snapshotAgents()).filter((agent) => agent.active && agent.agentId);
     const results = await Promise.all(agents.map(async (agent) => {
       const telegram = await cachedAgentRead('channels', agent, () => readTelegramStatus(agent.containerId)).catch(() => false);
       return { agentId: agent.agentId, telegram };

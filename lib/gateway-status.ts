@@ -1,8 +1,8 @@
 /**
  * Gateway readiness of every agent, for `GET /api/agents/gateway`.
  *
- * Reads the AGENT_ID containers like the list route does (list + inspect for
- * `State.StartedAt`), probes the running ones in parallel through `probeGateway`
+ * Reads the AGENT_ID containers like the list route does (the shared list of lib/docker-snapshot.ts, then a
+ * live inspect for `State.StartedAt`), probes the running ones in parallel through `probeGateway`
  * (the one `/startupz` rule) and decides each state with `gatewayState`.
  *
  * **Cache.** Module-level, keyed by container id *and* `StartedAt`, so a restart
@@ -19,6 +19,7 @@
  * it counts as running with `no_answer`, so it shows `starting`, then `not_ready`.
  */
 import { dockerAvailable, dockerFetch } from '@/lib/docker-socket';
+import { snapshotAgentContainers } from '@/lib/docker-snapshot';
 import { probeGateway, type GatewayProbe } from '@/lib/agent-readiness';
 import { mapWithConcurrency } from '@/lib/docker-exec';
 import { gatewayState, blocksOpen, nextStartAnchor, type GatewayState, type StartAnchor } from '@/lib/gateway-state';
@@ -67,11 +68,7 @@ function cachedProbe(containerId: string, startedAt: string, name: string): Prom
 /** Gateway state per agent id. `{}` when Docker is unavailable. Never throws on one agent's failure. */
 export async function readAgentGatewayStatus(): Promise<Record<string, AgentGatewayStatus>> {
   if (!dockerAvailable()) return {};
-  const containers: any[] = await dockerFetch(
-    'GET',
-    '/containers/json?all=true&filters={"label":["AGENT_ID"]}',
-  );
-  const list: any[] = Array.isArray(containers) ? containers : [];
+  const list = await snapshotAgentContainers();
   const listedIds = new Set<string>(list.map((c) => c.Id));
   const rows = await mapWithConcurrency(
     list,

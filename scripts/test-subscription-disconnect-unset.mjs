@@ -165,7 +165,7 @@ function harness(provider, { defaults = {}, list = [], blockWrite, keepNull = fa
   });
   const summary = load('app/api/agents/models-summary/route.ts', {
     '@/lib/agent-model-setup': agentModelSetup,
-    '@/lib/agent-containers': containerStates,
+    '@/lib/docker-snapshot': { snapshotAgents: async () => (await containerStates.listAgentContainersCached()) },
     '@/lib/agent-read-cache': readCache,
     child_process: childProcess, util: { promisify },
     'next/server': { NextResponse: { json: (body) => body } },

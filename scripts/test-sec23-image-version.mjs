@@ -92,7 +92,7 @@ function harness(localImages = [legacy], extraImages = [], options = {}) {
     '@/lib/agent-versions': versions,
   }, { Date: class extends Date { static now() { return now; } } });
   return { ...api, answers, execCalls, commands, requests, imageReads,
-    images: () => api.listLocalAgentImages(), advance: (ms) => { now += ms; },
+    localImages, images: () => api.listLocalAgentImages(), advance: (ms) => { now += ms; },
     imageAt: (reference) => byRef.get(reference)?.Id };
 }
 
@@ -107,12 +107,12 @@ async function agentsWith(h, containers) {
     '@/lib/docker-socket': {
       dockerAvailable: () => true,
       dockerFetch: async (_method, path) => {
-        if (path.startsWith('/containers/json?')) return containers;
         const target = containers.find(c => path === `/containers/${c.Id}/json`);
         assert.ok(target, `Unexpected agents request: ${path}`);
         return { Config: { Env: [] } };
       },
     },
+    '@/lib/docker-snapshot': { snapshotAgentContainers: async () => containers, snapshotImages: async () => h.localImages },
     '@/lib/agent-images': h,
     '@/lib/agent-versions': versions,
   });

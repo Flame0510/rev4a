@@ -1051,8 +1051,8 @@ export async function waitForColdBackup(
   }
 }
 
-async function listHelpers(running = false, timeoutMs = HELPER_INSPECT_MS): Promise<{ agentId: string; helperId: string }[]> {
-  const filters = encodeURIComponent(JSON.stringify({ label: [LABEL_AGENT], ...(running ? { status: ['running'] } : {}) }));
+async function listHelpers(timeoutMs = HELPER_INSPECT_MS): Promise<{ agentId: string; helperId: string }[]> {
+  const filters = encodeURIComponent(JSON.stringify({ label: [LABEL_AGENT] }));
   const list = await dockerRead<{ Id?: string; Labels?: Record<string, string> }[]>(`/containers/json?all=true&filters=${filters}`, timeoutMs);
   if (!Array.isArray(list)) throw new Error('Docker did not return the backup helper list');
   return list.flatMap(({ Id, Labels }) => {
@@ -1066,9 +1066,12 @@ export async function listColdBackupHelpers(): Promise<string[]> {
   return (await listHelpers()).map(({ agentId }) => agentId);
 }
 
-/** Agent ids with a cold backup currently running (helper container still running). */
-export async function listRunningColdBackups(): Promise<string[]> {
-  return (await listHelpers(true)).map(({ agentId }) => agentId);
+/** Agent ids with a running backup helper in a container list the caller already has. For display only. */
+export function runningColdBackupsIn(containers: readonly { State?: string; Labels?: Record<string, string> | null }[]): string[] {
+  return containers.flatMap(({ State, Labels }) => {
+    const agentId = State === 'running' ? Labels?.[LABEL_AGENT] : undefined;
+    return agentId && isValidAgentId(agentId) ? [agentId] : [];
+  });
 }
 
 /** At startup, schedule independent recovery for every exact Docker helper and pending restart. */

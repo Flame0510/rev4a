@@ -242,6 +242,8 @@ for (const status of [404, 500]) {
 
 test('a removal whose client the deadline killed is a failure even with exit 0', async () => {
   const f = fixture();
+  const forgotten = [];
+  f.globals.__rev4aForgetDockerSnapshot = what => forgotten.push(what);
   const { DELETE } = (() => {
     const container = { resolveAgentedContainer: async () => containerName, isValidAgentId: () => true };
     return load(routeFile, {
@@ -258,6 +260,8 @@ test('a removal whose client the deadline killed is a failure even with exit 0',
   const response = await DELETE({}, { params: Promise.resolve({ id: agentId }) });
   assert.equal(response.status, 500);
   assert.match((await response.json()).error, /timed out: docker rm -f legacy-fixture/);
+  // Docker may have removed it anyway, so the display list is read again.
+  assert.deepEqual(forgotten, ['containers']);
 });
 
 for (const [label, inspect, list] of [

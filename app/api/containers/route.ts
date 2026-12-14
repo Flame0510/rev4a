@@ -2,6 +2,7 @@ import { type NextRequest } from "next/server";
 import { NextResponse } from 'next/server';
 import { requireAuthJWT } from '@/lib/rev4a-auth';
 import { dockerAvailable, dockerFetch } from '@/lib/docker-socket';
+import { snapshotContainers } from '@/lib/docker-snapshot';
 import { primaryName } from '@/lib/docker-stats';
 
 export const dynamic = 'force-dynamic';
@@ -14,7 +15,7 @@ export async function GET(request: NextRequest) {
   }
 
   try {
-    const containers: any[] = await dockerFetch('GET', '/containers/json?all=true');
+    const containers = await snapshotContainers();
 
     const enriched = await Promise.all(containers.map(async (c: any) => {
       try {

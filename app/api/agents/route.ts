@@ -1,7 +1,8 @@
 import { NextResponse, type NextRequest } from 'next/server';
 import { requireAuthJWT } from '@/lib/rev4a-auth';
 import { dockerAvailable, dockerFetch } from '@/lib/docker-socket';
-import { containerOpenClawVersion, imageOpenClawVersion, listLocalAgentImages, newestLocalSupportedVersion, type LocalAgentImage } from '@/lib/agent-images';
+import { snapshotAgentContainers, snapshotImages } from '@/lib/docker-snapshot';
+import { containerOpenClawVersion, describeAgentImages, imageOpenClawVersion, newestLocalSupportedVersion, type LocalAgentImage } from '@/lib/agent-images';
 import { LOCAL_IMAGE_REPOSITORY, compareVersions, newBuildAvailableFor } from '@/lib/agent-versions';
 import { currentAgentPortsListen } from '@/lib/agent-ports-server';
 import { publishesDifferently } from '@/lib/agent-ports';
@@ -21,19 +22,19 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
     const portsSetting = currentAgentPortsListen();
     const domainConfigured = domainIsConfigured();
     const publicRoutes = await readAgentPublicRoutes();
-    // List all containers (including stopped) with AGENT_ID label via Docker API
-    const containers: any[] = await dockerFetch(
-      'GET',
-      '/containers/json?all=true&filters={"label":["AGENT_ID"]}',
-    );
+    // Every agent container, running or not, and the images: shared with the other display routes.
+    const [containers, dockerImages] = await Promise.all([
+      snapshotAgentContainers(),
+      snapshotImages().catch(() => []),
+    ]);
 
     // Local agent images: each container's OpenClaw version, and the newest supported
     // version downloaded, which decides `updateAvailable`.
     let images: LocalAgentImage[] = [];
     try {
-      images = await listLocalAgentImages();
+      images = describeAgentImages(dockerImages, containers);
     } catch {
-      // No image list: versions come from inside running containers only.
+      // No usable image list: versions come from inside running containers only.
     }
     const newestLocal = newestLocalSupportedVersion(images);
 
