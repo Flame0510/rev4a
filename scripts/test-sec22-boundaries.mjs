@@ -309,7 +309,7 @@ try {
   await test('PP-01 Config save creates 0600 and repairs existing 0644 without changing other content', async () => {
     const route = load('app/api/config/env/route.ts', {
       'next/server': next, fs,
-      child_process: { execSync: () => {} },
+      child_process: { execFile: (_command, _args, _opts, done) => done(null) },
       '@/lib/rev4a-paths': { ENV_FILE }, '@/lib/rev4a-auth': { requireAuthJWT: async () => null },
       '@/lib/env-file': envFile, '@/lib/file-lock': (await import('node:module')).createRequire(import.meta.url)('../lib/file-lock.js'), '@/lib/listen-addresses': (await import('node:module')).createRequire(import.meta.url)('../lib/listen-addresses.js'),
     }, { process: { env: {} } });

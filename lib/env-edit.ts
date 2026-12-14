@@ -1,7 +1,7 @@
 /** Server-only shared Config/preset writes: identical validation, preservation and 0600 rules. */
 import { NextResponse } from 'next/server';
 import * as fs from 'fs';
-import { execSync } from 'child_process';
+import { execFile } from 'child_process';
 import { ENV_FILE } from '@/lib/rev4a-paths';
 import { parseSetting } from '@/lib/listen-addresses';
 import { applyEnvEdits, assertEnvKey, assertEnvValue, parseEnvValues, RUNTIME_ONLY_ENV_KEYS } from '@/lib/env-file';
@@ -61,11 +61,12 @@ export async function saveEnvironment(input: unknown, explicit = false): Promise
     const result = await (process.platform === 'linux' ? withFileDirectoryLock(ENV_FILE, save, { allowMissingFlock: true }) : save());
     if (result.updated) {
       // The service already uses EnvironmentFile=. Reload outside the file lock.
-      try {
-        execSync('sudo systemctl daemon-reload', { timeout: 5000 });
-      } catch (syncErr) {
-        console.warn('Failed to reload systemd:', syncErr);
-      }
+      await new Promise<void>((resolve) => {
+        execFile('sudo', ['-n', 'systemctl', 'daemon-reload'], { timeout: 5000, killSignal: 'SIGKILL' }, (error) => {
+          if (error) console.warn('Failed to reload systemd:', error);
+          resolve();
+        });
+      });
     }
     return result.response;
   } catch (e: unknown) {

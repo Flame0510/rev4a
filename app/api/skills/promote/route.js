@@ -1,8 +1,8 @@
 import { NextResponse } from 'next/server';
 import fs from 'fs';
 import path from 'path';
-import { execFileSync } from 'child_process';
 import { requireAuthJWT } from '@/lib/rev4a-auth';
+import { dockerRead, dockerReadBytes, isOutputTooLarge } from '@/lib/docker-cli';
 import { describeAgent } from '@/lib/agent-names';
 import { SHARED_SKILLS_DIR } from '@/lib/rev4a-paths';
 import { isRev4aOwnedSkill } from '@/lib/rev4a-skills';
@@ -82,7 +82,10 @@ function writeDestination(destDir, name, content) {
   return destination;
 }
 
-const readOptions = { timeout: 5000, maxBuffer: SKILL_PROMOTE_MAX_FILE_BYTES + 1 };
+/** Skills being promoted: two at once would mix the files of two agents in one folder. */
+const promoting = new Set();
+
+const readOptions = { timeoutMs: 5000, maxBuffer: SKILL_PROMOTE_MAX_FILE_BYTES + 1 };
 
 /**
  * POST /api/skills/promote
@@ -99,6 +102,7 @@ export async function POST(request) {
   const denied = await requireAuthJWT(request);
   if (denied) return denied;
 
+  let claimed = null;
   try {
     const { containerName, skillName } = await request.json();
 
@@ -127,13 +131,19 @@ export async function POST(request) {
       );
     }
 
+    if (promoting.has(skillName)) {
+      return NextResponse.json({ error: `"${skillName}" is already being promoted` }, { status: 409 });
+    }
+    claimed = skillName;
+    promoting.add(claimed);
+
     // Verify the container exists and has an AGENT_ID label
     let agentId;
     try {
-      agentId = execFileSync('docker', [
+      agentId = (await dockerRead([
         'inspect', containerName,
         '--format', '{{index .Config.Labels "AGENT_ID"}}'
-      ], { encoding: 'utf8', timeout: 5000 }).trim();
+      ], { timeoutMs: 5000 })).trim();
       if (!agentId) {
         return NextResponse.json(
           { error: `Container ${containerName} has no AGENT_ID label` },
@@ -151,9 +161,9 @@ export async function POST(request) {
     const srcPath = `/root/.openclaw/workspace/skills/${skillName}/SKILL.md`;
     let content;
     try {
-      content = execFileSync('docker', ['exec', containerName, 'cat', srcPath], readOptions);
+      content = await dockerReadBytes(['exec', containerName, 'cat', srcPath], readOptions);
     } catch (err) {
-      if (err.code === 'ENOBUFS') {
+      if (isOutputTooLarge(err)) {
         return NextResponse.json({ error: 'SKILL.md exceeds the 1 MiB limit' }, { status: 413 });
       }
       return NextResponse.json(
@@ -176,12 +186,12 @@ export async function POST(request) {
     }
     let listRaw = '';
     try {
-      listRaw = execFileSync('docker', ['exec', containerName, 'ls', '-1p', `/root/.openclaw/workspace/skills/${skillName}/`], {
-        encoding: 'utf8', timeout: 5000, maxBuffer: 1024 * 1024
+      listRaw = await dockerRead(['exec', containerName, 'ls', '-1p', `/root/.openclaw/workspace/skills/${skillName}/`], {
+        timeoutMs: 5000, maxBuffer: 1024 * 1024
       });
     } catch (err) {
       // SKILL.md was just read, so the folder exists: a failed listing is an error, never "no extra files".
-      if (err && err.code === 'ENOBUFS') {
+      if (isOutputTooLarge(err)) {
         return NextResponse.json({ error: "The skill folder's file list exceeds 1 MiB; nothing was promoted" }, { status: 413 });
       }
       return NextResponse.json({ error: "Could not list the skill's files; nothing was promoted" }, { status: 502 });
@@ -216,7 +226,7 @@ export async function POST(request) {
     let extraCopied = 0;
     for (const file of extraFiles) {
       try {
-        const fileContent = execFileSync('docker', ['exec', containerName, 'cat', `/root/.openclaw/workspace/skills/${skillName}/${file}`], readOptions);
+        const fileContent = await dockerReadBytes(['exec', containerName, 'cat', `/root/.openclaw/workspace/skills/${skillName}/${file}`], readOptions);
         if (fileContent.length > SKILL_PROMOTE_MAX_FILE_BYTES) {
           skip(file);
           continue;
@@ -243,5 +253,7 @@ export async function POST(request) {
     // Only return message for known Error objects, never raw unknown throws
     const msg = err instanceof Error ? err.message : 'Internal error';
     return NextResponse.json({ error: msg }, { status: err instanceof UnsafeDestinationError ? 403 : 500 });
+  } finally {
+    if (claimed !== null) promoting.delete(claimed);
   }
 }

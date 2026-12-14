@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { ATOMIC_WRITE_SCRIPT, atomicWriteArgv, writeContainerFileAtomic } from '../lib/container-file-write.ts';
+import { ATOMIC_WRITE_SCRIPT, atomicWriteArgv, writeContainerFileAtomicAsync } from '../lib/container-file-write.ts';
 
 function withTempDir(fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'container-file-write-'));
@@ -110,10 +110,10 @@ test('argv passes the path, byte count and mkdir flag separately from the script
   assert.deepEqual(atomicWriteArgv(target, 42, { mkdir: true }), ['sh', '-c', ATOMIC_WRITE_SCRIPT, 'sh', target, '42', '1']);
 });
 
-test('an invalid container name is refused before Docker is called', () => {
-  assert.throws(() => writeContainerFileAtomic('--help', '/openclaw.json', 'fixture'), /^Error: Invalid container name$/);
+test('an invalid container name is refused before Docker is called', async () => {
+  await assert.rejects(writeContainerFileAtomicAsync('--help', '/openclaw.json', 'fixture'), /^Error: Invalid container name$/);
 });
 
-test('empty content is refused before Docker is called', () => {
-  assert.throws(() => writeContainerFileAtomic('agent_fixture', '/openclaw.json', ''), /^Error: Refusing to write an empty file$/);
+test('empty content is refused before Docker is called', async () => {
+  await assert.rejects(writeContainerFileAtomicAsync('agent_fixture', '/openclaw.json', ''), /^Error: Refusing to write an empty file$/);
 });

@@ -607,7 +607,9 @@ the rules for anything you touch, not as a description of the whole tree:
   the Docker CLI child, and rejects once with
   `docker exec output exceeded <n> bytes`. Late output/close/error events cannot
   change the outcome or trigger the missing-wrapper fallback.
-- **Never `execSync`/`execFileSync` in a request path.** They block Node's single
+- **Short host reads** (`docker ps`, `docker inspect`, raw bytes of a container file) can use `lib/docker-cli.ts`:
+  argv, asynchronous, and a read cut off by its deadline is always a failure.
+- **Never `execSync`/`execFileSync` in a request path** (`scripts/test-async-host-commands.mjs` checks `app/`). They block Node's single
   thread: while one runs, no other request is served and no agent's stream
   advances. A `docker exec` costs ~90 ms warm and the OpenClaw CLI costs
   seconds, so a route that walks the fleet freezes the event loop for the sum of

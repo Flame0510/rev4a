@@ -1,11 +1,10 @@
 import { NextResponse } from 'next/server';
 import fs from 'fs';
 import path from 'path';
-import { execFileSync } from 'child_process';
 import { requireAuthJWT } from '@/lib/rev4a-auth';
 import { describeAgent } from '@/lib/agent-names';
 import { SHARED_SKILLS_DIR } from '@/lib/rev4a-paths';
-import { dockerExecWithInput } from '@/lib/docker-exec';
+import { dockerExec, dockerExecWithInput } from '@/lib/docker-exec';
 import { containerSkillWriteArgv, CONTAINER_NAME_RE } from '@/lib/skill-files';
 import { isRev4aOwnedSkill } from '@/lib/rev4a-skills';
 
@@ -31,13 +30,11 @@ function httpStatus(err, fallback) {
  * - Host path (shared / bundled)
  * - Container path (via docker exec)
  */
-function readSkillContent(skillPath, containerName) {
+async function readSkillContent(skillPath, containerName) {
   if (containerName) {
     // Container skill — read via docker exec
     try {
-      return execFileSync('docker', ['exec', containerName, 'cat', skillPath], {
-        encoding: 'utf8', timeout: 5000
-      });
+      return await dockerExec(containerName, ['cat', skillPath], { timeoutMs: 5000, rejectOnHostTimeout: true });
     } catch {
       throw Object.assign(new Error(`Skill not found in ${describeAgent(containerName)}`), { status: 404 });
     }
@@ -145,7 +142,7 @@ export async function GET(request) {
   try {
     if (containerName) {
       // Read from container via docker exec
-      const content = readSkillContent(skillPath, containerName);
+      const content = await readSkillContent(skillPath, containerName);
       return NextResponse.json({ content });
     }
 
@@ -161,7 +158,7 @@ export async function GET(request) {
       return NextResponse.json({ error: 'Host path not in allowed skill roots' }, { status: 403 });
     }
 
-    const content = readSkillContent(absPath, null);
+    const content = await readSkillContent(absPath, null);
     return NextResponse.json({ content });
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Internal error';
