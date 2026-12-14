@@ -524,19 +524,19 @@ function stoppedNote(outcome: SyncOutcome): string {
   return outcome.stopped.length ? `, ${outcome.stopped.length} of them not running` : '';
 }
 
-const AGENT_OPERATION_RUNNING = 'an update, recreate or edit of this agent is running; it applies Rev4a config itself when it ends';
-const AGENT_WAITING_FOR_SYNC = 'a restore or subscription sign-in of this agent is running; Rev4a syncs it again when that ends';
+const AGENT_OPERATION_RUNNING = 'an update or recreate of this agent is running; it applies Rev4a config itself when it ends';
+const AGENT_WAITING_FOR_SYNC = 'an edit, restore or subscription sign-in of this agent is running; Rev4a syncs it again when that ends';
 const AGENT_BACKUP_RUNNING = 'a cold backup of this agent is running, or Docker could not tell whether it ended; sync again once it finishes';
 
 /**
- * An update, recreate or edit replaces the container or rewrites its config and writes the Rev4a
- * provider block itself when it ends: the sync skips that agent. A restore writes the block only
- * once the restored Gateway is ready, and a subscription sign-in runs OpenClaw's own CLI, which rewrites openclaw.json outside
+ * An update or recreate replaces the container and writes the Rev4a provider block itself when it
+ * ends: the sync skips that agent. An edit writes the block only when the agent is on, and a restore writes the block only
+ * once the restored Gateway is ready; a subscription sign-in runs OpenClaw's own CLI, which rewrites openclaw.json outside
  * the per-agent config lock: the sync skips those agents too and runs again once they end
  * (`syncWhenFree`). A power action or a limit change does not write openclaw.json and is not skipped.
  */
 function selfApplyingJob(agentId: string): boolean {
-  return isUpdateActive(agentId) || isRecreateActive(agentId) || isEditActive(agentId);
+  return isUpdateActive(agentId) || isRecreateActive(agentId);
 }
 
 /** A running Claude sign-in is registered by lib/subscription-claude.ts on globalThis (as in lib/agent-busy.ts). */
@@ -547,7 +547,7 @@ function claudeLoginActive(agentId: string): boolean {
 
 function waitsForSync(agentId: string): boolean {
   try {
-    return isRestoreActive(agentId) || isLoginActive(agentId) || claudeLoginActive(agentId);
+    return isEditActive(agentId) || isRestoreActive(agentId) || isLoginActive(agentId) || claudeLoginActive(agentId);
   } catch {
     return true;
   }
@@ -568,7 +568,7 @@ const syncRetry = (): SyncRetryState => {
   return (g.__rev4aSyncWhenFree ??= { agents: new Map() });
 };
 
-/** Run one fleet sync once a skipped restore or sign-in ends, checked every 15 s. */
+/** Run one fleet sync once a skipped edit, restore or sign-in ends, checked every 15 s. */
 function syncWhenFree(agentId: string): void {
   const retry = syncRetry();
   if (!retry.agents.has(agentId)) retry.agents.set(agentId, Date.now());
@@ -582,7 +582,7 @@ function syncWhenFree(agentId: string): void {
         due = true;
       } else if (now - since > SYNC_RETRY_MAX_MS) {
         retry.agents.delete(id);
-        console.warn(`[rev4a] Provider sync for ${id} stopped waiting after 2 hours; run Sync All Agents once its restore or sign-in ends`);
+        console.warn(`[rev4a] Provider sync for ${id} stopped waiting after 2 hours; run Sync All Agents once its edit, restore or sign-in ends`);
       }
     }
     if (retry.agents.size === 0 && retry.timer) {
@@ -592,6 +592,12 @@ function syncWhenFree(agentId: string): void {
     if (due) void syncAllAgents().catch(() => { /* reported by the next sync */ });
   }, SYNC_RETRY_POLL_MS);
   (retry.timer as { unref?: () => void }).unref?.();
+}
+
+function queueActiveEdits(): void {
+  try {
+    for (const agentId of activeEditAgentIds()) syncWhenFree(agentId);
+  } catch { /* no operation state readable: nothing to queue on that account */ }
 }
 
 function assertAgentAvailable(agentId: string, underBackup: boolean): void {
@@ -691,17 +697,19 @@ async function runFleetSync(): Promise<SyncOutcome> {
   // Capture job state before yielding to Docker, while startup recoveries have yet
   // to clear interrupted jobs. Any active job can replace the container or config.
   let busyAgents = new Set<string>();
-  let restoringAgents = new Set<string>();
+  let waitingAgents = new Set<string>();
   try {
     busyAgents = new Set([
       ...activeUpdateAgentIds(),
       ...activeRecreateAgentIds(),
-      ...activeEditAgentIds(),
     ]);
-    restoringAgents = new Set(activeRestoreAgentIds());
+    waitingAgents = new Set([...activeRestoreAgentIds(), ...activeEditAgentIds()]);
   } catch {
     // No operation state readable: nothing to skip on that account.
   }
+  // An edit removes its container before the new one exists, so the list below can miss the agent:
+  // queue the edits by id, now and once more for one that started while Docker answered.
+  queueActiveEdits();
   let containers: AgentContainer[];
   try {
     containers = await getAgentContainers();
@@ -712,11 +720,12 @@ async function runFleetSync(): Promise<SyncOutcome> {
   }
 
   outcome.total = containers.length;
+  queueActiveEdits();
   const underBackup = await agentsUnderBackup();
   const errors = await mapWithConcurrency(containers, 3, async (container) => {
     const agentId = container.agentId || container.name;
     if (busyAgents.has(agentId)) return AGENT_OPERATION_RUNNING;
-    if (restoringAgents.has(agentId)) {
+    if (waitingAgents.has(agentId)) {
       syncWhenFree(agentId);
       return AGENT_WAITING_FOR_SYNC;
     }
@@ -792,6 +801,6 @@ async function syncContainer(
   // Drop the stale copy of the key OpenClaw's Doctor may keep in an auth profile: `auth: 'api-key'`
   // above already makes the written key win. Repairs agents that carry one; logged, never fatal.
   if (container.running) await removeCopiedRev4aProfilesLocked(container.name, version);
-  // Only supported versions keep logins in SQLite: on any other the file may be the live store.
+  // Only the versions Rev4a knows (supported or retired) keep logins in SQLite: on any other the file may be the live store.
   if (container.running && version !== null) await setAsideLegacyAuthFile(container.name);
 }

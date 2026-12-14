@@ -579,7 +579,7 @@ test('an idle page never polls', async () => {
 
 test('a failed poll or an answer without agents keeps the state and is retried', async () => {
   const page = await busyPage(BUSY);
-  for (const [data, ok] of [[{ error: 'down' }, false], [{ assignments: [], knownAgents: [], agents: [] }, true]]) {
+  for (const [data, ok] of [[{ error: 'down' }, false], [{ assignments: [], agentsRead: false, knownAgents: [], agents: [] }, true]]) {
     page.advance(5000);
     await page.answer(page.reads.length - 1, data, ok);
     assert.equal(page.toggle().disabled, true, 'the switch is still shown, still locked');
@@ -640,7 +640,7 @@ test('a switch refused by a job started later locks the row, then unlocks it', a
 });
 
 test('a refused switch never hides the switches or drops a busy flag when the re-read fails', async () => {
-  for (const [data, ok] of [[{ error: 'down' }, false], [{ assignments: [], knownAgents: [], agents: [] }, true]]) {
+  for (const [data, ok] of [[{ error: 'down' }, false], [{ assignments: [], agentsRead: false, knownAgents: [], agents: [] }, true]]) {
     const other = [{ container: 'agent_b', displayName: null, running: true, busy: REASON }];
     const page = await busyPage(agentsWith(null, other), () => response({ error: 'Refused' }, false));
     const refused = page.toggle().onChange(true);
@@ -670,6 +670,13 @@ test('a busy agent missing while its container is replaced stays busy, but not f
   for (let i = 0; i < 25; i++) { gone.advance(5000); await gone.answer(gone.reads.length - 1, onlyB); }
   gone.advance(60_000);
   assert.equal(gone.reads.length, 26, 'a removed agent does not keep the page polling');
+
+  const last = await busyPage(BUSY);
+  for (let i = 0; i < 30 && last.reads.length === i + 1; i++) {
+    last.advance(5000);
+    if (last.reads.length === i + 2) await last.answer(i + 1, { assignments: [], agentsRead: true, knownAgents: [], agents: [] });
+  }
+  assert.equal(last.reads.length, 26, 'nor does the only agent of the host');
 });
 
 test('an ordinary read without agents keeps the known busy agents', async () => {
@@ -677,7 +684,7 @@ test('an ordinary read without agents keeps the known busy agents', async () => 
   const page = await busyPage(agentsWith(null, other), () => response({ results: [{ status: 'ok' }] }));
   const click = page.toggle().onChange(true);
   await flush();
-  await page.answer(1, { assignments: [], knownAgents: [], agents: [] });
+  await page.answer(1, { assignments: [], agentsRead: false, knownAgents: [], agents: [] });
   await click;
   page.advance(5000);
   assert.equal(page.reads.length, 3);

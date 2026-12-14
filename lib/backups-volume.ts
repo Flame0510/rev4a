@@ -33,6 +33,9 @@ export { BACKUP_VOLUME };
 
 export const KEEP_LIFECYCLE_BACKUPS = 2;
 
+/** An Update or Recreate waits for its cleanup, so a Docker that never answers must not hold its claim. */
+const VOLUME_LOOKUP_MS = 30_000;
+
 /** Whether an error from dockerFetch is Docker's "no such volume" (the request helper rejects on status >= 400). */
 export function isDockerNotFound(e: unknown): boolean {
   return /^Docker error 404\b/.test(String((e as Error)?.message ?? ''));
@@ -45,7 +48,7 @@ export function isDockerNotFound(e: unknown): boolean {
 export async function legacyVolumeExists(): Promise<boolean | null> {
   if (!LEGACY_VOLUME_ENABLED) return false;
   try {
-    const info = await dockerFetch<{ Name?: string }>('GET', `/volumes/${BACKUP_VOLUME}`);
+    const info = await dockerFetch<{ Name?: string }>('GET', `/volumes/${BACKUP_VOLUME}`, undefined, AbortSignal.timeout(VOLUME_LOOKUP_MS));
     return info?.Name === BACKUP_VOLUME;
   } catch (e) {
     return isDockerNotFound(e) ? false : null;
@@ -202,6 +205,9 @@ export async function pruneBackups(
 ): Promise<string[]> {
   // While the migration copies, a pruned file could be copied back: skip, the next prune catches up.
   if (migrationRunning()) return [];
+  // Every delete below asks Docker about the volume first. When it does not answer, stop after this one
+  // deadline instead of waiting it out for each file: the job that called holds the agent meanwhile.
+  try { await legacyVolumeExistsOrThrow(); } catch { return []; }
   let entries: BackupEntry[];
   try {
     entries = await listAgentBackups(agentId, dir);

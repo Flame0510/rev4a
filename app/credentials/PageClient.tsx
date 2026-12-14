@@ -22,6 +22,8 @@ interface AgentInfo { container: string; displayName: string | null; running: bo
 
 interface AssignmentsResponse {
   assignments?: CredentialAssignment[];
+  /** False when Docker did not answer: the lists of agents are then empty and mean nothing. */
+  agentsRead?: boolean;
   knownAgents?: string[];
   agents?: AgentInfo[];
 }
@@ -248,7 +250,7 @@ export default function CredentialsPageClient() {
   /**
    * Show one answer. Returns whether an agent is still busy.
    *
-   * No agents at all means Docker did not answer: what is known about them stays. A busy agent
+   * When Docker did not answer, what is known about the agents stays. A busy agent
    * missing from the answer is usually being replaced (Recreate and Update remove the container
    * before they start the new one), so it stays busy until it is back or stays away too long.
    */
@@ -257,8 +259,8 @@ export default function CredentialsPageClient() {
   const applyAssignments = useCallback((json: AssignmentsResponse): boolean => {
     setAssignments(json.assignments ?? []);
     setAssignmentsFailed(false);
-    if (json.agents?.length) {
-      const listed = json.agents;
+    if (json.agentsRead !== false) {
+      const listed = json.agents ?? [];
       const missing = agentsRef.current.filter((a) => a.busy && !listed.some((x) => x.container === a.container));
       missingReads.current = missing.length ? missingReads.current + 1 : 0;
       const agents = missingReads.current > MAX_MISSING_READS ? listed : [...listed, ...missing];

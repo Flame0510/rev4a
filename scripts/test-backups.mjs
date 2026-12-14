@@ -23,9 +23,12 @@ process.on('exit', () => fs.rmSync(testData, { recursive: true, force: true }));
 
 // Exercise backup behavior at the Docker API boundary without opening a socket.
 let dockerMode = 404;
-globalThis.rev4aTestBackupDockerFetch = async (method, url) => {
+let volumeLookups = 0;
+globalThis.rev4aTestBackupDockerFetch = async (method, url, _timeoutMs, signal) => {
   assert.equal(method, 'GET');
+  assert.ok(signal instanceof AbortSignal, 'the lookup has a deadline: jobs wait for it');
   assert.equal(url, '/volumes/rev4a-backups');
+  volumeLookups++;
   if (dockerMode === 200) return { Name: 'rev4a-backups' };
   throw new Error(`Docker error ${dockerMode}: {"message":"x"}`);
 };
@@ -498,6 +501,20 @@ await test('an invalid REV4A_LEGACY_BACKUP_VOLUME disables the volume side (chil
 });
 
 const vol = await import('../lib/backups-volume.ts');
+
+await test('pruning stops after one lookup when Docker does not answer, and deletes nothing', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rev4a-prune-'));
+  const names = [1, 2, 3, 4, 5].map((day) => `agent-atlas-preupdate-2026.10.10-2026-12-0${day}_101112131.tar.gz`);
+  for (const name of names) fs.writeFileSync(path.join(dir, name), 'x');
+  dockerMode = 500;
+  volumeLookups = 0;
+  assert.deepEqual(await vol.pruneBackups('atlas', 'preupdate', 2, dir), []);
+  assert.equal(volumeLookups, 1);
+  assert.deepEqual(fs.readdirSync(dir).sort(), names);
+  dockerMode = 404;
+  assert.equal((await vol.pruneBackups('atlas', 'preupdate', 2, dir)).length, 3);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
 
 await test('legacyVolumeExists: 404 is false, 200 is true, a real failure is null', async () => {
   dockerMode = 404; assert.equal(await vol.legacyVolumeExists(), false);

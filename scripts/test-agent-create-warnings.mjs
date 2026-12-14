@@ -95,7 +95,7 @@ function createRoute({
   outcome = 'ready', restartCount = 0, emulated = false, volumeExisted = false,
   containerMissing = false, removeFails = false, authorized = true,
   networks = [], networkMissing = false, nameTaken = false, templates = [], volumeRemoveFails = false,
-  savedDuring, tokenWriteFails = false, shared = {}, portReads, atReadiness, atRollback,
+  savedDuring, tokenWriteFails = false, shared = {}, portReads, atReadiness, atRollback, duringBlock,
 } = {}) {
   const calls = [];
   const dockerCalls = [];
@@ -173,6 +173,7 @@ function createRoute({
       async rev4aProviderBlock(container) {
         assert.equal(container, id);
         assert.ok(lockHeld, 'built in the hold that writes it');
+        duringBlock?.(saved);
         if (failBlock) throw failure;
         return hasKey === true ? { rev4a: providerBlock, version: '2026.12.3' } : null;
       },
@@ -338,6 +339,16 @@ await test('the single write carries the model, the guaranteed settings and the 
   assert.deepEqual(config.models.providers.rev4a, { stale: true, ...providerBlock });
   assert.ok(config.agents.defaults.model.primary.startsWith('rev4a/'));
   assert.equal(config.update.checkOnStart, false);
+});
+
+await test('a change OpenClaw saves while the provider block is built is kept', async () => {
+  const { route, saved } = createRoute({
+    duringBlock(current) { current.config = JSON.stringify({ ...JSON.parse(current.config), channels: { telegram: { enabled: true } } }); },
+  });
+  assert.equal((await route.POST(request)).body.success, true);
+  const config = JSON.parse(saved.config);
+  assert.deepEqual(config.channels, { telegram: { enabled: true } });
+  assert.ok(config.models.providers.rev4a);
 });
 
 await test('a config that is not an object is reported, not replaced', async () => {
