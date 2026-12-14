@@ -381,7 +381,7 @@ function rollback(latestUpdate, helperState, extra = {}) {
   return load('lib/agent-update.ts', {
     latestUpdate, INTERRUPTED_ROLLBACK: interruptedRollback,
     backupFileExists: async () => true,
-    localVersionExists: async () => true, backupMountSource: async () => '/backups', prepareAgentRebuild: async () => ({}),
+    localVersionExists: async () => true, backupMountSource: async () => '/backups', assertRollbackArchiveReadable: async () => {}, prepareAgentRebuild: async () => ({}),
     shortError: error => error.message, RESTORE_TIMEOUT_MS: minute,
     runDocker: async (args, opts) => {
       if (args[0] === 'ps') {
@@ -404,7 +404,7 @@ if (!base) {
       const row = { id: 1, agent_id: agentId, status: 'interrupted', backup_file: archive, from_version: '2026.9.9' };
       let state;
       h.rollback = rollback(() => row, () => state, {
-        globals: { updateRow: (_id, fields) => Object.assign(row, fields) },
+        globals: { updateRow: (_id, fields) => Object.assign(row, fields), inspectAgentContainer: async () => h.inspectAgent() },
         async command(args, opts) {
           if (args[0] === 'create') state = 'created';
           else if (args[0] === 'start') {
@@ -784,7 +784,8 @@ if (!base) {
   await test('BACKUP-3: Rollback finishes without pruning archives', async () => {
     const rows = [], calls = [];
     const api = load('lib/agent-update.ts', {
-      localVersionExists: async () => true, backupMountSource: async () => '/backups',
+      localVersionExists: async () => true, backupMountSource: async () => '/backups', assertRollbackArchiveReadable: async () => {},
+      inspectAgentContainer: async () => ({ Name: agentName, State: { Running: false } }),
       removeRollbackHelpers: async () => {}, updateRow: (_id, row) => rows.push(row),
       runDocker: async (args, opts) => { if (args[0] === 'inspect') opts.onStdout('{"Running":false,"ExitCode":0}'); },
       localImageRef: version => version, prepareAgentRebuild: async () => ({}), recreateAgentContainer: async () => {}, waitForGatewayReady: async () => true,

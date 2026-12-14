@@ -2033,11 +2033,14 @@ interrupted rollback is red again with Roll back.
    confirmed missing and the version is supported or retired). An inconclusive lookup fails the
    job with `Could not check the local image for <version>; try again.` before any
    pull, retag, stop or volume restore.
-2. Every check that can refuse the rollback runs while the agent is still untouched: Docker's
+2. Every check that can refuse the rollback runs while the agent is still untouched. First a read-only
+   helper reads the whole pre-update archive (the agent keeps running meanwhile; a large archive can take
+   minutes). A damaged one ends with `The pre-update backup '<file>' is damaged or cannot be read (<reason>)…`.
+   Then Docker's
    core count (for CPU settings), that the agent's network still exists, the ports and their addresses (a port read Docker does
    not answer counts as a failure, not as a free port), the backup file and
    leftover rollback helpers, which are removed. A failure here ends as `rollback_failed` with the
-   agent as it was. Then the agent is stopped. Rev4a records
+   agent as it was. The agent's power state is read again and, if it runs, it is stopped. Rev4a records
    `extracting` with the reserved name before creating the network-isolated helper that extracts
    the pre-update backup. Rev4a removes confirmed exited helpers and records successful extraction
    after confirming a zero exit code and helper removal. If the archive vanished before the wipe,

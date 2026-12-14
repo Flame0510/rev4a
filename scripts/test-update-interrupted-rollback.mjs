@@ -32,7 +32,7 @@ const recovery = ['recoverInterruptedUpdates', 'isUnfinishedRollback', 'rollback
   assert.ok(method, name);
   return method.getText(source);
 }).join('\n');
-const holdMessage = "A rollback that did not finish may have left this agent's data half restored, so it stays stopped. Use Roll back in its OpenClaw Version section to restore the pre-update backup.";
+const holdMessage = "A rollback that did not finish may have left this agent's data half restored, so it stays stopped. Use Roll back in its OpenClaw Version section to restore the pre-update backup, or restore another backup if that one is damaged.";
 
 try {
   initializeRev4aDb(dbFile);

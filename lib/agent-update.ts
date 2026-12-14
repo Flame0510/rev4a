@@ -440,7 +440,7 @@ export async function recoverInterruptedUpdates(): Promise<number> {
   return interrupted;
 }
 
-const ROLLBACK_HOLD = "A rollback that did not finish may have left this agent's data half restored, so it stays stopped. Use Roll back in its OpenClaw Version section to restore the pre-update backup.";
+const ROLLBACK_HOLD = "A rollback that did not finish may have left this agent's data half restored, so it stays stopped. Use Roll back in its OpenClaw Version section to restore the pre-update backup, or restore another backup if that one is damaged.";
 type RollbackContainerInspect = Pick<AgentContainerInspect, 'Id' | 'Image' | 'Name' | 'State'>;
 
 async function rollbackBackupExists(update: AgentUpdateRow): Promise<boolean> {
@@ -713,6 +713,34 @@ async function runRollbackStart(agentId: string): Promise<number> {
 }
 
 /**
+ * Read the whole pre-update archive in a read-only helper that never mounts the agent's volume. `tar t`
+ * reads what the extraction will read: it also catches a tar cut short inside a valid gzip stream, which
+ * `gzip -t` accepts. Throws when the archive is gone, damaged, or Docker cannot tell.
+ */
+async function assertRollbackArchiveReadable(source: string, file: string): Promise<void> {
+  const name = `rev4a-archive-check-${randomUUID()}`;
+  let answer = '';
+  try {
+    await runDocker(
+      [
+        'run', '--rm', '--name', name, '--network', 'none', '-v', `${source}:/backup:ro`, 'alpine', 'sh', '-c',
+        'test -f "/backup/$FILE" || { echo missing; exit 0; }; if tar tzf "/backup/$FILE" 2>/tmp/error >/dev/null; then echo readable; else echo "damaged $(tail -n 1 /tmp/error)"; fi',
+      ],
+      { timeoutMs: RESTORE_TIMEOUT_MS, env: { FILE: file }, onStdout: (line) => { answer ||= line.trim(); } },
+    );
+  } catch (error) {
+    // A timed-out CLI leaves the container reading.
+    await runDocker(['rm', '-f', name], { timeoutMs: 20_000 }).catch(() => {});
+    throw new Error(`Could not check the pre-update backup, so nothing was changed: ${shortError(error)}`);
+  }
+  if (answer === 'readable') return;
+  if (answer === 'missing') throw new Error(`The pre-update backup '${file}' no longer exists`);
+  if (!answer.startsWith('damaged')) throw new Error('The check of the pre-update backup gave no answer, so nothing was changed. Try again');
+  const detail = answer.slice('damaged'.length).trim();
+  throw new Error(`The pre-update backup '${file}' is damaged or cannot be read${detail ? ` (${detail})` : ''}. This rollback did not change the agent's data. If the agent does not work, restore another backup of it`);
+}
+
+/**
  * Restore exactly the pre-update state: the volume from the backup, the container on the
  * previous image. Rev4a's config patches are not re-applied — the restored `openclaw.json` is the
  * one that version accepted; only the agent's enabled credentials are, in the background.
@@ -732,11 +760,17 @@ async function runRollback(
       await pullAgentImage(fromVersion);
     }
 
+    // Reading a large archive takes minutes, so it comes before the checks that can go stale.
+    const checkedSource = await backupMountSource(file);
+    if (!checkedSource) throw new Error(`The pre-update backup '${file}' no longer exists`);
+    await assertRollbackArchiveReadable(checkedSource, file);
+
     // Every check that can refuse the rollback runs before the stop, so a slow Docker or a taken port
     // leaves the agent as it is. After the extraction the old version's data sits under the new container.
     const plan = await prepareAgentRebuild(agentId, container);
 
-    // Where the archive is now: the backups folder, or the legacy volume until it is migrated.
+    // Where the archive is now: the backups folder, or the legacy volume until it is migrated. Asked
+    // again because the migration can have moved it during the check above.
     const backupSource = await backupMountSource(file);
     if (!backupSource) throw new Error(`The pre-update backup '${file}' no longer exists`);
     await removeRollbackHelpers(agentId);
@@ -747,7 +781,10 @@ async function runRollback(
     }
 
     const name = (container.Name ?? '').replace(/^\//, '');
-    if (container.State?.Running || container.State?.Restarting) {
+    // Read the power state again: minutes can have passed, and a start from outside Rev4a is not blocked.
+    const current = await inspectAgentContainer(agentId, AbortSignal.timeout(10_000));
+    if (!current || current.Id !== container.Id) throw new Error('The agent container changed during the checks, so nothing was restored. Try again');
+    if (current.State?.Running || current.State?.Restarting) {
       if (!container.Id) throw new Error('Docker did not return the container ID for Rollback');
       await stopAgentContainer(agentId, container.Id);
     }

@@ -19,7 +19,7 @@ const portsRules = load('lib/agent-ports.ts');
 const recreateSource = fs.readFileSync('lib/agent-recreate.ts', 'utf8');
 const recreateErrors = load('lib/agent-recreate.ts', {}, recreateSource.slice(recreateSource.indexOf('export class RecreateRefusedError'), recreateSource.indexOf('const running =')));
 const json = (body, options) => ({ body: JSON.parse(JSON.stringify(body)), status: options?.status ?? 200 });
-const holdMessage = "A rollback that did not finish may have left this agent's data half restored, so it stays stopped. Use Roll back in its OpenClaw Version section to restore the pre-update backup.";
+const holdMessage = "A rollback that did not finish may have left this agent's data half restored, so it stays stopped. Use Roll back in its OpenClaw Version section to restore the pre-update backup, or restore another backup if that one is damaged.";
 let setting, ip, state, calls, recreates, busy, denied, cooling, marks, reads, recreateError, held;
 function reset() {
   setting = { mode: 'local', hostIp: '127.0.0.1' }; ip = '0.0.0.0'; state = 'exited';
