@@ -14,7 +14,8 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 import ts from 'typescript';
 import { format } from 'node:util';
-import { atomicWriteArgv } from '../lib/container-file-write.ts';
+import { promisify } from 'node:util';
+import { atomicWriteArgv, CONTAINER_NAME_RE } from '../lib/container-file-write.ts';
 
 let passed = 0;
 async function test(name, fn) { await fn(); passed++; console.log(`ok   ${name}`); }
@@ -68,9 +69,10 @@ function loadRoute(deps = {}, routeConsole) {
         static json(body, init) { return new NextResponse(body, init); }
       },
     },
-    '@/lib/agent-busy': { agentBusyReason: async () => null },
-    'child_process': { execSync: () => '' },
-    '@/lib/container-file-write': { writeContainerFileAtomic: () => assert.fail('Unexpected file write') },
+    '@/lib/agent-busy': { agentBusyReason: async () => null, currentBusyReason: () => null },
+    '@/lib/docker-cli': { dockerRead: async () => '' },
+    '@/lib/docker-exec': { dockerExec: async () => '' },
+    '@/lib/container-file-write': { CONTAINER_NAME_RE, writeContainerFileAtomicAsync: () => assert.fail('Unexpected file write') },
     '@/lib/agent-config-lock': configLock,
     '@/lib/rev4a-auth': { requireAuthJWT: async () => null },
     '@/lib/subscriptions': {
@@ -100,38 +102,47 @@ const config = () => ({
 function harness({
   claudeState = 'connected', claudeError = null, claudeThrows = false, claudeFailure = null,
   profiles = [{ id: 'openai:fixture' }], agentId = 'agent_fixture', initialConfig = config(),
-  initialRaw, verifyRaw, writeError,
+  initialRaw, verifyRaw, writeError, claimedDuringRead = null,
 } = {}) {
   let stored = initialConfig;
   const calls = { openai: 0, claude: 0, writes: 0 };
   const logs = [];
-  const execSync = (command, options = {}) => {
-    if (command.includes('docker inspect')) return agentId;
-    if (command.includes('cat /root/.openclaw/openclaw.json')) {
-      assert.equal(options.stdio, 'pipe');
-      return (calls.writes ? verifyRaw : initialRaw) ?? JSON.stringify(stored);
-    }
-    return '';
+  let busy = null;
+  const dockerRead = async (args) => { assert.equal(args[0], 'inspect'); return `${agentId}\n`; };
+  const dockerExec = async (container, args, options) => {
+    assert.equal(container, 'agent_fixture');
+    assert.deepEqual(Array.from(args), ['cat', '/root/.openclaw/openclaw.json']);
+    assert.equal(options.rejectOnHostTimeout, true, 'a cut-off read is never parsed or verified');
+    busy = claimedDuringRead;
+    return (calls.writes ? verifyRaw : initialRaw) ?? JSON.stringify(stored);
   };
   const writer = loadModule('lib/container-file-write.ts', {
-    // This path writes synchronously; the async writer is built at load time and must stay unused.
-    util: { promisify: () => () => assert.fail('Unexpected async file write') },
-    child_process: { execFileSync(command, args, options) {
+    util: { promisify },
+    child_process: { execFile: Object.assign(() => {}, { [promisify.custom](command, args, options) {
       assert.equal(command, 'docker');
-      assert.deepEqual(Array.from(args), [
-        'exec', '-i', 'agent_fixture',
-        ...atomicWriteArgv('/root/.openclaw/openclaw.json', Buffer.byteLength(options.input, 'utf8')),
-      ]);
-      assert.deepEqual(Array.from(options.stdio), ['pipe', 'pipe', 'pipe']);
       assert.equal(options.timeout, 15000);
-      calls.writes++;
-      if (writeError) throw writeError;
-      stored = JSON.parse(options.input);
-      return Buffer.alloc(0);
-    } },
+      const { promise, resolve, reject } = Promise.withResolvers();
+      const child = { exitCode: 0, signalCode: null, killed: false, stdin: { on() {}, end(input) {
+        assert.deepEqual(Array.from(args), [
+          'exec', '-i', 'agent_fixture',
+          ...atomicWriteArgv('/root/.openclaw/openclaw.json', Buffer.byteLength(input, 'utf8')),
+        ]);
+        calls.writes++;
+        if (writeError) { reject(writeError); return; }
+        stored = JSON.parse(input);
+        resolve({ stdout: '', stderr: '' });
+      } } };
+      return Object.assign(promise, { child });
+    } }) },
   });
   const route = loadRoute({
-    'child_process': { execSync },
+    '@/lib/docker-cli': { dockerRead },
+    '@/lib/docker-exec': { dockerExec },
+    '@/lib/agent-busy': { agentBusyReason: async () => busy, currentBusyReason: (id, options) => {
+      assert.equal(id, agentId);
+      assert.equal(options?.includePreparing, true, 'the same claims as the first check');
+      return busy;
+    } },
     '@/lib/container-file-write': writer,
     '@/lib/subscriptions': {
       readFastStatus: async () => {
@@ -193,13 +204,29 @@ await test('invalid initial config returns a fixed 500 and a log without file co
 });
 
 await test('a write failure returns a fixed 500 and logs only the error kind and exit code', async () => {
-  const writeError = Object.assign(new Error(malformedConfig), { status: 2, stderr: malformedConfig });
+  const writeError = Object.assign(new Error(malformedConfig), { code: 2, stderr: malformedConfig });
   const h = harness({ writeError });
   const res = await put(h.route, modelRequest);
   assert.equal(res.status, 500);
   assert.equal(JSON.stringify(res.body), JSON.stringify({ status: 'error', error: 'Could not set the model.' }));
   assert.deepEqual(h.logs, ['[gateway:agent] PUT failed: Error (exit 2)']);
   assert.equal(h.calls.writes, 1);
+});
+
+await test('a long operation that claims the agent during the read stops the write', async () => {
+  const h = harness({ claimedDuringRead: 'A recreate of this agent is running' });
+  const res = await put(h.route, modelRequest);
+  assert.equal(res.status, 409);
+  assert.equal(res.body.error, 'A recreate of this agent is running');
+  assert.equal(h.calls.writes, 0);
+});
+
+await test('container names that Docker could read as an option are refused', async () => {
+  for (const containerName of ['--help', '.x', 'a b', ['agent_fixture']]) {
+    const h = harness();
+    assert.equal((await put(h.route, { ...modelRequest, containerName })).status, 400);
+    assert.equal(h.calls.writes, 0);
+  }
 });
 
 await test('an unrelated primary, a different main primary or an invalid read-back preserves HTTP 200 with verify false', async () => {

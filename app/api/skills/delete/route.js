@@ -1,8 +1,9 @@
 import { NextResponse } from 'next/server';
 import fs from 'fs';
 import path from 'path';
-import { execFileSync } from 'child_process';
 import { requireAuthJWT } from '@/lib/rev4a-auth';
+import { dockerRead } from '@/lib/docker-cli';
+import { dockerExec } from '@/lib/docker-exec';
 import { describeAgent } from '@/lib/agent-names';
 import { SHARED_SKILLS_DIR } from '@/lib/rev4a-paths';
 import { isRev4aOwnedSkill } from '@/lib/rev4a-skills';
@@ -49,7 +50,7 @@ export async function DELETE(request) {
 
       // Verify container exists
       try {
-        execFileSync('docker', ['inspect', containerName], { encoding: 'utf8', timeout: 5000 });
+        await dockerRead(['inspect', '--format', '{{.Id}}', containerName], { timeoutMs: 5000 });
       } catch {
         return NextResponse.json(
           { error: `Container ${containerName} not found` },
@@ -59,7 +60,7 @@ export async function DELETE(request) {
 
       // Check if skill exists in container
       try {
-        execFileSync('docker', ['exec', containerName, 'test', '-d', skillDir], { encoding: 'utf8', timeout: 5000 });
+        await dockerExec(containerName, ['test', '-d', skillDir], { timeoutMs: 5000, rejectOnHostTimeout: true });
       } catch {
         return NextResponse.json(
           { error: `Skill "${skillName}" not found in ${describeAgent(containerName)}` },
@@ -67,7 +68,7 @@ export async function DELETE(request) {
         );
       }
 
-      execFileSync('docker', ['exec', containerName, 'rm', '-rf', skillDir], { encoding: 'utf8', timeout: 10000 });
+      await dockerExec(containerName, ['rm', '-rf', skillDir], { timeoutMs: 10000, rejectOnHostTimeout: true });
 
       return NextResponse.json({
         ok: true,

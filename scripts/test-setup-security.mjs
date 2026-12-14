@@ -82,7 +82,7 @@ function harness(env = { REV4A_SETUP_CODE: CODE }, content = '', readError = nul
       // Fixed issued credential: changing the effective password must invalidate this cookie.
       return { payload: { role: 'admin', pwf: fingerprint.passwordFingerprint('owner-pass', 'test-secret') } };
     } },
-    child_process: { execSync: () => effects.push(['exec']) },
+    child_process: { execFile: (command, args, _opts, done) => { assert.deepEqual([command, ...args], ['sudo', '-n', 'systemctl', 'daemon-reload']); effects.push(['exec']); done(null); } },
     '@/lib/buildAgentImage': {
       getIsDownloading: () => { effects.push(['download-check']); return false; },
       downloadAgentImage: async () => effects.push(['download']),

@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { execSync, spawn } from 'child_process';
+import { execFile, spawn } from 'child_process';
 import { randomBytes } from 'crypto';
 import { appendFileSync, closeSync, mkdirSync, openSync, readFileSync } from 'fs';
 import { join } from 'path';
@@ -44,20 +44,35 @@ interface CachedResult {
 let cache: CachedResult | null = null;
 const CACHE_TTL_MS = 15 * 60 * 1000;
 const PUBLISHING_TTL_MS = 60_000;
+const FAILURE_RETRY_MS = 60_000;
 let refreshing: Promise<CachedResult | null> | null = null;
+/** Set while `npm view` keeps failing: every page load asks, and an offline host must not start npm each time. */
+let failure: { count: number; retryAt: number } | null = null;
+
+/** The latest published version. Rejects on a failure or an empty answer. */
+function npmLatest(pkgName: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    execFile('npm', ['view', pkgName, 'version', '--registry', REGISTRY], { timeout: 10_000, killSignal: 'SIGKILL' }, (error, stdout) => {
+      const version = stdout?.trim();
+      if (error || !version) reject(error ?? new Error('npm view printed no version'));
+      else resolve(version);
+    });
+  });
+}
 
 /** Ask npm for the latest version and, when it differs, whether its tarball downloads. Null when npm failed. */
 async function refresh(pkgName: string, installed: string, now: number): Promise<CachedResult | null> {
   let latest: string;
   try {
-    latest = execSync(
-      `npm view ${pkgName} version --registry ${REGISTRY} 2>/dev/null`,
-      { stdio: 'pipe', timeout: 10_000 },
-    ).toString().trim();
+    latest = await npmLatest(pkgName);
   } catch {
+    const count = (failure?.count ?? 0) + 1;
+    // 1, 2, 4, 8, then 15 minutes.
+    failure = { count, retryAt: Date.now() + Math.min(FAILURE_RETRY_MS * 2 ** (count - 1), CACHE_TTL_MS) };
     return null;
   }
-  const tarball: TarballStatus = latest && latest !== installed ? await checkTarball(pkgName, latest) : 'unknown';
+  failure = null;
+  const tarball: TarballStatus = latest !== installed ? await checkTarball(pkgName, latest) : 'unknown';
   cache = { latest, tarball, checkedAt: now, ttlMs: tarball === 'missing' ? PUBLISHING_TTL_MS : CACHE_TTL_MS };
   return cache;
 }
@@ -86,7 +101,10 @@ export async function GET(request: Request): Promise<NextResponse> {
     } else {
       // Requests that arrive while a refresh runs share it: one `npm view` and one tarball
       // check, and every caller gets the same answer.
-      refreshing ??= refresh(pkg.name || FALLBACK_PKG_NAME, installed, now).finally(() => { refreshing = null; });
+      // After a failure the last known version is served until the next try is due.
+      if (!failure || now >= failure.retryAt) {
+        refreshing ??= refresh(pkg.name || FALLBACK_PKG_NAME, installed, now).finally(() => { refreshing = null; });
+      }
       const fresh = await refreshing;
       if (fresh) {
         latest = fresh.latest;

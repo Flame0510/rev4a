@@ -410,6 +410,8 @@ A model id sent as `subscription:openai/<id>` is a ChatGPT subscription model an
 `<provider>/<id>`. See [`PUT /api/gateway/agent` and subscription models](#put-apigatewayagent-and-subscription-models)
 for the marks, their checks (409 when the agent has no sign-in for that provider) and what happens to stored fallbacks.
 
+The busy check (409 while a long operation runs on the agent) is repeated just before the write.
+
 `containerName` is used verbatim as the `docker exec` target, not resolved from the
 `AGENT_ID` label. Every container's name currently equals its label, so an agent id
 works.
@@ -3594,6 +3596,7 @@ Copy a skill from an agent's workspace to the shared skills directory, making it
 - Every host write checks that its resolved path is inside the skill directory and that the directory's current real path is inside the shared skills root's real path. Symlink directories (including nested skill-name components), regular files in place of directories, and symlink or non-regular file destinations are refused: **403** for the skill directory or `SKILL.md`, or `skipped` for an extra. Dangling symlinks are refused too. Files are opened with `O_NOFOLLOW` before writing through the descriptor, so a final-file symlink introduced after the checks is also refused without truncating its target. Existing regular files can still be overwritten.
 - The skill name is validated against `^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\/[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$`
 - Container must have an `AGENT_ID` Docker label
+- While the same skill is being promoted, a second request answers **409** `"<skill>" is already being promoted`: two at once would mix the files of two agents
 - A `skillName` starting with `rev4a-` is refused with **403** `"rev4a-…" is reserved for Rev4a's own skills: rename the skill first`
 - `containerName` must match `^[a-zA-Z0-9][a-zA-Z0-9_.-]*$` (promote, and delete when given), else **400** `Invalid containerName`
 
@@ -4446,7 +4449,7 @@ A manifest `404` or a tarball `404` or `403` sets `publishing: true` and
 `updateAvailable: false`. `publishing` is `false` otherwise. If the check is inconclusive,
 the different version is still offered.
 
-The cache keeps a missing tarball result for 60 seconds and other results for 15 minutes. Requests that arrive during a refresh share it. When `npm view` fails, an expired missing result no longer hides the update.
+The cache keeps a missing tarball result for 60 seconds and other results for 15 minutes. Requests that arrive during a refresh share it. When `npm view` fails or prints nothing, the last known version is served and the next try waits 1, 2, 4, 8, then 15 minutes, until one succeeds; an expired missing result no longer hides the update.
 Both flags are recomputed against the installed version on each request, including a
 cache hit.
 

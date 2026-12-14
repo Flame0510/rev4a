@@ -30,6 +30,15 @@ async function test(label, fn) {
   console.log(`EXECUTED: ${label} — PASS`);
 }
 
+/** lib/docker-cli.ts with `run` in place of the process: the route must only use these async reads. */
+function dockerCli(run) {
+  return {
+    dockerRead: async (argv, options) => run(argv, options, false),
+    dockerReadBytes: async (argv, options) => run(argv, options, true),
+    isOutputTooLarge: (error) => error?.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER',
+  };
+}
+
 async function fixture(fn, { skillName = 'demo', listing = '', listingError = null, files = {}, skill = '# From the agent\n' } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'skill-promote-'));
   const shared = path.join(root, 'data', 'shared', 'shared-skills');
@@ -78,14 +87,13 @@ async function fixture(fn, { skillName = 'demo', listing = '', listingError = nu
       },
     },
     path,
-    child_process: { execFileSync(command, argv, options) {
-      assert.equal(command, 'docker');
+    '@/lib/docker-cli': dockerCli((argv, options, bytes) => {
       if (argv[0] === 'inspect') return 'agent-test\n';
       assert.equal(argv[0], 'exec');
       assert.equal(argv[1], 'agent-test');
       if (argv[2] === 'ls') {
         if (state.listingError) throw Object.assign(new Error('ls failed'), { code: state.listingError });
-        if (Buffer.byteLength(state.listing) > options.maxBuffer) throw Object.assign(new Error('Output buffer exceeded'), { code: 'ENOBUFS' });
+        if (Buffer.byteLength(state.listing) > options.maxBuffer) throw Object.assign(new Error('Output buffer exceeded'), { code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' });
         return state.listing;
       }
       assert.equal(argv[2], 'cat');
@@ -95,14 +103,14 @@ async function fixture(fn, { skillName = 'demo', listing = '', listingError = nu
       reads.push(name);
       state.beforeRead?.(name);
       assert.equal(options.maxBuffer, MAX_BYTES + 1, 'container output must be bounded');
-      assert.equal(options.encoding, undefined, 'measure raw bytes, including binary and UTF-8');
+      assert.ok(bytes, 'measure raw bytes, including binary and UTF-8');
       const value = state.files[name];
       if (value instanceof Error) throw value;
       if (value === undefined) throw new Error('Missing source file');
-      const bytes = Buffer.isBuffer(value) ? value : Buffer.from(value);
-      if (bytes.length > options.maxBuffer) throw Object.assign(new Error('Output buffer exceeded'), { code: 'ENOBUFS' });
-      return bytes;
-    } },
+      const content = Buffer.isBuffer(value) ? value : Buffer.from(value);
+      if (content.length > options.maxBuffer) throw Object.assign(new Error('Output buffer exceeded'), { code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' });
+      return content;
+    }),
     '@/lib/rev4a-auth': { requireAuthJWT: async () => state.denied },
     '@/lib/agent-names': { describeAgent: name => name },
     '@/lib/rev4a-paths': { SHARED_SKILLS_DIR: shared },
@@ -419,6 +427,19 @@ await test('destination directory is checked again after reading an extra', asyn
     assert.equal(s.writes.length, 1, 'only SKILL.md was written before the directory changed');
     assert.deepEqual(fs.readdirSync(target), []);
   }, { listing: 'helper.sh\n', files: { 'helper.sh': 'bad' } });
+});
+
+await test('the same skill promoted twice at once: the second is refused, and the claim ends with the first', async () => {
+  await fixture(async s => {
+    const [first, second] = await Promise.all([s.promote(), s.promote()]);
+    assert.equal(first.status, 200);
+    assert.equal(second.status, 409);
+    assert.deepEqual(s.reads, ['SKILL.md'], 'the refused one reads nothing');
+    delete s.state.files['SKILL.md'];
+    assert.equal((await s.promote()).status, 404);
+    s.state.files['SKILL.md'] = 'again';
+    assert.equal((await s.promote()).status, 200, 'a failed promote releases its claim too');
+  });
 });
 
 await test('nested skill names and repeated promotion still work with an empty skipped array', async () => {
