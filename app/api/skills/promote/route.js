@@ -6,7 +6,7 @@ import { dockerRead, dockerReadBytes, isOutputTooLarge } from '@/lib/docker-cli'
 import { describeAgent } from '@/lib/agent-names';
 import { SHARED_SKILLS_DIR } from '@/lib/rev4a-paths';
 import { isRev4aOwnedSkill } from '@/lib/rev4a-skills';
-import { claimSkillPromotion } from '@/lib/skill-promote-claims';
+import { claimSkillPromotion, skillPromotionBusy } from '@/lib/skill-promote-claims';
 import { CONTAINER_NAME_RE } from '@/lib/skill-files';
 import { isSafeSkillPromoteName, SKILL_PROMOTE_MAX_FILE_BYTES, SKILL_PROMOTE_MAX_EXTRA_FILES } from '@/lib/skill-promote-names';
 
@@ -133,7 +133,9 @@ export async function POST(request) {
 
     release = claimSkillPromotion(skillName);
     if (!release) {
-      return NextResponse.json({ error: `"${skillName}" is already being promoted` }, { status: 409 });
+      const busy = skillPromotionBusy(skillName);
+      const error = busy === `"${skillName}" is being promoted; try again when it has finished` ? `"${skillName}" is already being promoted` : busy;
+      return NextResponse.json({ error }, { status: 409 });
     }
 
     // Verify the container exists and has an AGENT_ID label

@@ -3606,7 +3606,7 @@ Copy a skill from an agent's workspace to the shared skills directory, making it
 - Every host write checks that its resolved path is inside the skill directory and that the directory's current real path is inside the shared skills root's real path. Symlink directories (including nested skill-name components), regular files in place of directories, and symlink or non-regular file destinations are refused: **403** for the skill directory or `SKILL.md`, or `skipped` for an extra. Dangling symlinks are refused too. Files are opened with `O_NOFOLLOW` before writing through the descriptor, so a final-file symlink introduced after the checks is also refused without truncating its target. Existing regular files can still be overwritten.
 - The skill name is validated against `^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\/[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$`
 - Container must have an `AGENT_ID` Docker label
-- While the same skill is being promoted, a second request answers **409** `"<skill>" is already being promoted`: two at once would mix the files of two agents. A delete of that skill name (from any agent or from the shared skills) and a save of its shared `SKILL.md` answer **409** `"<skill>" is being promoted; try again when it has finished` until the promotion ends (in memory, `lib/skill-promote-claims.ts`)
+- While the same skill is being promoted, a second request answers **409** `"<skill>" is already being promoted`: two at once would mix the files of two agents. A delete of that skill (from any agent or from the shared skills) and a save of its shared `SKILL.md` answer **409** `"<skill>" is being promoted; try again when it has finished` until the promotion ends. A promotion started while the same skill is being deleted answers **409** `"<skill>" is being deleted; try again when it has finished`. Nested names count as the same folder both ways (`team` and `team/tool`). The claims are in memory (`lib/skill-promote-claims.ts`)
 - A `skillName` starting with `rev4a-` is refused with **403** `"rev4a-…" is reserved for Rev4a's own skills: rename the skill first`
 - `containerName` must match `^[a-zA-Z0-9][a-zA-Z0-9_.-]*$` (promote, and delete when given), else **400** `Invalid containerName`
 
@@ -3644,7 +3644,7 @@ Delete a skill from shared skills directory or from an agent's workspace.
 - Bundled skills cannot be deleted (read-only)
 - The skill name is validated against the same regex as promote
 - A shared `rev4a-*` skill (Rev4a's own) is refused with **403** `Rev4a's own skills are managed by Rev4a and cannot be deleted`; workspace skills are not affected
-- While a skill of the same name is being promoted, answers **409** and deletes nothing (see promote)
+- While the same skill, or one inside or around it (`team` and `team/tool`), is being promoted, answers **409** and deletes nothing. The delete holds the same claim until it ends, so a promotion of that skill waits for it (see promote)
 
 ---
 

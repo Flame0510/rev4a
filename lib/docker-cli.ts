@@ -14,7 +14,11 @@ function run(args: string[], opts: DockerCliOptions): Promise<Buffer> {
       maxBuffer: opts.maxBuffer ?? 1024 * 1024,
       // The Docker client can answer SIGTERM with exit 0, which would pass a cut-off read as complete.
       killSignal: 'SIGKILL',
-    }, (error, stdout) => (error ? reject(error) : resolve(stdout)));
+    }, (error, stdout, stderr) => (error
+      // The callback form leaves the output off the error: keep it there for callers that read stderr
+      // ("No such object") or partial stdout.
+      ? reject(Object.assign(error, { stdout, stderr: Buffer.isBuffer(stderr) ? stderr.toString('utf8') : stderr }))
+      : resolve(stdout)));
   });
 }
 

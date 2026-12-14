@@ -109,8 +109,12 @@ export async function POST(request) {
       if (isRev4aOwnedSkill(first)) {
         return NextResponse.json({ error: "Rev4a's own skills are managed by Rev4a and cannot be edited" }, { status: 403 });
       }
-      // The shared copy of a skill being promoted is still being written (lib/skill-promote-claims.ts).
-      const promoting = skillPromotionBusy(path.relative(absShared, path.dirname(absPath)).split(path.sep).join('/'));
+      // The shared copy of a skill being promoted or deleted is still changing (lib/skill-promote-claims.ts).
+      // Both spellings are checked: the path as sent and, when it exists, where it really leads.
+      const skillKey = (root, dir) => path.relative(root, dir).split(path.sep).join('/');
+      const keys = [skillKey(absShared, path.dirname(absPath))];
+      try { keys.push(skillKey(fs.realpathSync(absShared), fs.realpathSync(path.dirname(absPath)))); } catch { /* not there yet */ }
+      const promoting = keys.map(skillPromotionBusy).find(Boolean);
       if (promoting) return NextResponse.json({ error: promoting }, { status: 409 });
     }
 

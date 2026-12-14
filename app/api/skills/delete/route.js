@@ -7,7 +7,7 @@ import { dockerExec } from '@/lib/docker-exec';
 import { describeAgent } from '@/lib/agent-names';
 import { SHARED_SKILLS_DIR } from '@/lib/rev4a-paths';
 import { isRev4aOwnedSkill } from '@/lib/rev4a-skills';
-import { skillPromotionBusy } from '@/lib/skill-promote-claims';
+import { claimSkill, skillPromotionBusy } from '@/lib/skill-promote-claims';
 import { CONTAINER_NAME_RE } from '@/lib/skill-files';
 
 
@@ -24,6 +24,7 @@ export async function DELETE(request) {
   const denied = await requireAuthJWT(request);
   if (denied) return denied;
 
+  let release = null;
   try {
     const { skillName, containerName } = await request.json();
 
@@ -46,9 +47,10 @@ export async function DELETE(request) {
       return NextResponse.json({ error: 'Invalid containerName' }, { status: 400 });
     }
     // A promotion of this skill reads the agent's copy and writes the shared one between awaits:
-    // deleting either meanwhile would leave a half copy reported as promoted.
-    const promoting = skillPromotionBusy(skillName);
-    if (promoting) return NextResponse.json({ error: promoting }, { status: 409 });
+    // deleting either meanwhile would leave a half copy reported as promoted. The delete holds the
+    // same claim until it ends, so a promotion cannot start between its checks and its `rm`.
+    release = claimSkill(skillName, 'delete');
+    if (!release) return NextResponse.json({ error: skillPromotionBusy(skillName) }, { status: 409 });
     if (containerName) {
       // Delete from agent container workspace
       const skillDir = `/root/.openclaw/workspace/skills/${skillName}`;
@@ -119,5 +121,7 @@ export async function DELETE(request) {
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Internal error';
     return NextResponse.json({ error: msg }, { status: 500 });
+  } finally {
+    release?.();
   }
 }

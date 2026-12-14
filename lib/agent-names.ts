@@ -77,7 +77,8 @@ export async function getAgentDisplayNames(containers: string[], opts: { fresh?:
       ({ stdout: out } = await execFileAsync(
         'docker',
         ['inspect', '--format', AGENT_NAME_INSPECT_FORMAT, ...stale],
-        { encoding: 'utf8', timeout: INSPECT_TIMEOUT_MS },
+        // SIGKILL: a client answering SIGTERM with exit 0 would pass a cut-off list as complete.
+        { encoding: 'utf8', timeout: INSPECT_TIMEOUT_MS, killSignal: 'SIGKILL' },
       ));
     } catch (e) {
       // `docker inspect` still prints the containers it found when one is missing (exit 1). A client

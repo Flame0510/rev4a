@@ -54,6 +54,8 @@ test('docker reads keep text and raw bytes, and name the too-large failure', asy
   await assert.rejects(large.dockerRead([], { timeoutMs: 10_000, maxBuffer: 100 }), (e) => large.isOutputTooLarge(e));
   const failed = dockerCli('process.exit(3)');
   await assert.rejects(failed.dockerRead([], { timeoutMs: 10_000 }), (e) => e.code === 3 && !failed.isOutputTooLarge(e));
+  const missing = dockerCli('process.stderr.write("Error: No such object: x\\n"); process.exit(1)');
+  await assert.rejects(missing.dockerRead([], { timeoutMs: 10_000 }), (e) => e.code === 1 && /No such object/.test(e.stderr), 'stderr stays on the error');
 });
 
 test('a client that answers the deadline with exit 0 is still a failure', async () => {
@@ -206,6 +208,35 @@ test('a container skill is read asynchronously; a failed read is 404', async () 
   assert.deepEqual(ok.calls, ['cat /a b/SKILL.md']);
   const failed = skills('app/api/skills/save/route.js', { exec: async () => { throw new Error('exit 1'); } });
   assert.equal((await failed.route.GET(request)).status, 404);
+});
+
+test('a delete holds its claim: a promotion cannot start between its checks and its rm', async () => {
+  let resume;
+  const paused = new Promise((resolve) => { resume = resolve; });
+  const del = skills('app/api/skills/delete/route.js', { exec: async (argv) => { if (argv[0] === 'test') await paused; return ''; } });
+  const pending = del.route.DELETE({ json: async () => ({ skillName: 'held', containerName: 'agent_x' }) });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(promoteClaims.claimSkillPromotion('held'), null, 'the promotion is refused while the delete runs');
+  assert.match(promoteClaims.skillPromotionBusy('held'), /being deleted/);
+  resume();
+  assert.equal((await pending).body.deleted, true);
+  const release = promoteClaims.claimSkillPromotion('held');
+  assert.ok(release, 'released when the delete ends');
+  release();
+});
+
+test('nested names conflict both ways: a parent delete waits for a nested promotion', async () => {
+  const release = promoteClaims.claimSkillPromotion('team/tool');
+  try {
+    for (const skillName of ['team', 'team/tool', 'team/tool/x']) {
+      const res = await skills('app/api/skills/delete/route.js').route.DELETE({ json: async () => ({ skillName }) });
+      assert.equal(res.status, 409, skillName);
+    }
+    const sibling = await skills('app/api/skills/delete/route.js').route.DELETE({ json: async () => ({ skillName: 'team/other', containerName: 'agent_x' }) });
+    assert.equal(sibling.body.deleted, true, 'a sibling is free');
+    assert.equal(promoteClaims.skillPromotionBusy('tea'), null, 'no prefix match without a slash');
+    assert.equal(promoteClaims.skillPromotionBusy('team-x'), null);
+  } finally { release(); }
 });
 
 test('while a skill is promoted, deleting it (agent or shared copy) or saving its shared copy answers 409', async () => {
