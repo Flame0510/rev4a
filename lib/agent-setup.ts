@@ -15,6 +15,7 @@ import { gatewayCliArgv } from '@/lib/gateway-cli';
 import { reapplyWhenReady } from '@/lib/credentials/delivery';
 import { withAgentConfigLock } from '@/lib/agent-config-lock';
 import { configErrorSummary } from '@/lib/redact-secret';
+import { mergeConfigValues } from '@/lib/config-values';
 
 const SHARED_SKILLS_TARGET = '/data/.openclaw/shared-skills';
 const SYSTEM_RULES_GLOB = '.rev4a/*.md';
@@ -82,8 +83,9 @@ export function ensureHostDirs(): void {
 
 /**
  * JSON patch payloads that MUST be present in every agent's openclaw.json.
- * Each entry is a deep-merge patch applied via `openclaw config patch --stdin`.
- * OpenClaw replaces the arrays in these patches.
+ * Each entry is a deep-merge patch. Create merges them into its one write of the file
+ * (withGuaranteedConfig); elsewhere a missing one is applied via `openclaw config patch --stdin`.
+ * Arrays are replaced either way.
  */
 const GUARANTEED_CONFIG_PATCHES = {
   // Rev4a system rules hook — loads .rev4a/*.md into every session
@@ -188,6 +190,20 @@ export function withControlUiPolicy(current: unknown): Record<string, unknown> {
   delete next.dangerouslyDisableDeviceAuth;
   if (isWildcardOnly(next.allowedOrigins)) delete next.allowedOrigins;
   return next;
+}
+
+/**
+ * `config` with every runtime setting Rev4a guarantees. Create puts them in its single write of
+ * openclaw.json, so applyRuntimeConfig finds nothing missing and starts no `config patch`: each is
+ * a full OpenClaw CLI start, which takes many seconds on a busy host. Settings already there are kept.
+ */
+export function withGuaranteedConfig(config: Record<string, unknown>): Record<string, unknown> {
+  let next = { ...config };
+  for (const step of missingRuntimeSteps(config)) {
+    if (step !== 'control-ui') next = mergeConfigValues(next, GUARANTEED_CONFIG_PATCHES[step]);
+  }
+  const gateway = next.gateway as Record<string, unknown> | undefined;
+  return { ...next, gateway: { ...gateway, controlUi: withControlUiPolicy(gateway?.controlUi) } };
 }
 
 /** One `config patch`. Callers hold the agent's config lock (see lib/agent-config-lock.ts). */
@@ -373,23 +389,35 @@ async function retryRuntimeConfig(
   }
 }
 
-/** Apply only missing settings and return the first-pass failures. Retries and credential delivery run in the background. */
+/**
+ * Apply only missing settings and return the first-pass failures. A patch that timed out may have
+ * landed: the file is read again, and only a setting still missing (or an unreadable file) is a
+ * failure. Retries and credential delivery run in the background.
+ */
 export async function applyRuntimeConfig(containerName: string): Promise<{ failed: string[] }> {
   // Missing or unreadable config falls back to the original first-pass patch sequence.
   const missing = await readMissingRuntimeSteps(containerName);
-  const failed: RuntimeStep[] = [];
-  const timedOut: RuntimeStep[] = [];
+  const errors = new Map<RuntimeStep, string>();
   for (const step of missing ?? RUNTIME_STEPS) {
     try {
       await patchRuntimeStep(containerName, step);
     } catch (e) {
-      const summary = configErrorSummary(e);
-      const warning = step === 'control-ui' ? 'Control UI origin policy not applied' : 'config patch failed';
-      console.warn(`[agent-setup] ${warning} on ${containerName}:`, summary);
-      failed.push(step);
-      if (summary === TIMEOUT_SUMMARY) timedOut.push(step);
+      errors.set(step, configErrorSummary(e));
     }
   }
+  const isTimeout = (step: RuntimeStep) => errors.get(step) === TIMEOUT_SUMMARY;
+  if ([...errors.keys()].some(isTimeout)) {
+    const stillMissing = await readMissingRuntimeSteps(containerName);
+    for (const step of [...errors.keys()].filter(isTimeout)) {
+      if (stillMissing && !stillMissing.includes(step)) errors.delete(step);
+    }
+  }
+  for (const [step, summary] of errors) {
+    const warning = step === 'control-ui' ? 'Control UI origin policy not applied' : 'config patch failed';
+    console.warn(`[agent-setup] ${warning} on ${containerName}:`, summary);
+  }
+  const failed = [...errors.keys()];
+  const timedOut = failed.filter(isTimeout);
   // What is still missing as far as this pass knows: the steps it could not patch.
   void retryRuntimeConfig(containerName, timedOut, [...failed]);
   // Credentials switched on for this agent (secret store + skill config). Not awaited: the

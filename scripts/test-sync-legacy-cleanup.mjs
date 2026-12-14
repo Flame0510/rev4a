@@ -9,6 +9,7 @@ import vm from 'node:vm';
 import ts from 'typescript';
 import { ContainerConfigError } from '../lib/container-file-write.ts';
 import { configErrorSummary } from '../lib/redact-secret.ts';
+import * as configValues from '../lib/config-values.ts';
 
 const require = createRequire(import.meta.url);
 
@@ -51,6 +52,7 @@ const syncDefaults = {
   '@/lib/container-file': load('lib/container-file.ts', {}),
   '@/lib/container-file-write': { ContainerConfigError, writeContainerFileAtomicAsync: async () => assert.fail('Unexpected atomic write') },
   '@/lib/redact-secret': { configErrorSummary },
+  '@/lib/config-values': configValues,
   '@/lib/docker-utils': { detectProviderGatewayUrl: () => 'http://fixture.test/api/provider/v1' },
   '@/lib/agent-versions': versions,
   '@/lib/agent-update-state': { activeUpdateAgentIds: () => [], isUpdateActive: () => false },

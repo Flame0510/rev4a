@@ -23,6 +23,7 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 - **PERF-3d** — The Agents page asks Docker for its container and image lists once per refresh instead of up to eight times in total, so it loads faster when Docker is slow. Changes made through Rev4a show right away. Changes made outside it, for example with the `docker` command, can take about 3 more seconds to show for containers and 30 for images.
 - **OC-13** — The oldest supported OpenClaw is now **2026.10.10**. Agents on 2026.9.3 and 2026.9.9 keep working and can still be updated and rolled back, but those versions are no longer offered: no new agents, downloads or new image builds for them, and new features are not checked on them. The Agents page lists these agents under **Needs attention**: open **Maintenance** and update them. Agents on 2026.10.10 or later need nothing.
 - **BUG-88** — On the Credentials page, the switches of a busy agent (for example during an update, or while its Claude context limit is being saved) now unlock by themselves a few seconds after the job ends. Before, they stayed disabled until you reloaded the page. The reason is now written under the agent's row.
+- **BUG-54** — Creating an agent on a busy computer is quicker and no longer warns about settings that were in fact applied. Rev4a now writes the system rules, shared skills and Gateway provider together with the model, instead of starting the OpenClaw command line once for each. Recreate, edit, update and restore check the agent's configuration after a timeout and report a problem only when the setting is really missing.
 
 ## 1.46.0 — Safer rollbacks and host backups, a context limit for long Claude chats, a sturdier agent image
 
@@ -1109,7 +1110,8 @@ latest breakdown. Update refusals also show the numbers and suggested actions.
 4. Once ready, the route writes:
    - `gateway.controlUi` with the browser-origin policy (`withControlUiPolicy()` in `lib/agent-setup.ts`): the Host-header fallback on, so the Control UI is accepted from the host the browser connected to — a public IP is refused without it — while pages from other origins are refused; an `allowedOrigins: ["*"]` list and the retired `dangerouslyDisableDeviceAuth` are dropped, any other allowlist is kept. Recreate re-applies the policy. Each new browser still needs a one-time device approval
    - `agents.defaults.model` with the selected primary and fallbacks, when a model was requested.
-5. `rev4a serve` generates the shared Gateway key at startup when it is missing. At create, the route builds `models.providers.rev4a` with `buildRev4aProviderConfig()` and writes it with `openclaw config patch --stdin`. If the key is unavailable at create, the next successful sync after it becomes available writes the block.
+   - the system rules hook and the shared skills directory (`withGuaranteedConfig()`).
+5. `rev4a serve` generates the shared Gateway key at startup when it is missing. At create, `models.providers.rev4a` goes into the same single write of `openclaw.json` as the settings above. If the key is unavailable at create, the next successful sync after it becomes available writes the block.
 6. The agent's Control UI is reachable at `http://<host>:<port>#token=<gateway-token>` in direct mode. [Domain mode](#1300--caddy-domain-mode) manages a separate HTTPS hostname per agent. You can also configure your own reverse proxy to the published port.
 
 ---

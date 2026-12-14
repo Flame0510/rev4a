@@ -8,6 +8,7 @@ import vm from 'node:vm';
 import ts from 'typescript';
 import { ContainerConfigError } from '../lib/container-file-write.ts';
 import { configErrorSummary } from '../lib/redact-secret.ts';
+import * as configValues from '../lib/config-values.ts';
 
 const syncFile = 'app/api/gateway/sync.ts';
 const configPath = '/root/.openclaw/openclaw.json';
@@ -142,6 +143,7 @@ function syncFixture({
     '@/lib/agent-rev4a-profile': { removeCopiedRev4aProfilesLocked: async () => 'absent' },
     '@/lib/agent-legacy-auth': { setAsideLegacyAuthFile: async () => 'absent' },
     '@/lib/redact-secret': { configErrorSummary },
+    '@/lib/config-values': configValues,
   }, globals);
 }
 
