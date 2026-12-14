@@ -14,6 +14,7 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 ## Unreleased
 
 - **PERF-3e** — The dashboard stays responsive while the Create agent page loads, while it checks npm for a new version, and while you save a model or read, delete or promote an agent's skill, also when Docker or npm is slow. If the version check fails, Rev4a keeps the last known version and tries again after 1 minute, then at longer intervals up to 15 minutes, so the update banner can appear a little later. While a skill is being promoted, promoting it again, deleting it (from the agent or from the shared skills) or saving its shared copy is refused until the promotion ends. A model save that cannot get an answer from Docker about the agent now changes nothing and asks you to try again.
+- **Credentials in the agent panel** — **Access → Credentials** now shows the service of each credential (GitHub, Trello, Supabase…) on the left and its name on the right, sorted by service. A credential name no longer needs to repeat the service: “Redazio” is enough. The switch-off notice that names a credential already delivered to the agent names its service too.
 
 ## 1.47.0 — Safer rollbacks, edits and creates, a faster Agents page, OpenClaw 2026.10.10 or later
 

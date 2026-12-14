@@ -2,7 +2,9 @@
 
 /**
  * Credentials section of the agent detail panel, read-only: what the Credentials page has
- * switched on for this agent (GET /api/credentials/assignments?agent=, a database read).
+ * switched on for this agent, one row per credential: the service (GitHub, Trello…) on the left,
+ * the credential label on the right, so a label need not repeat the service name
+ * (GET /api/credentials/assignments?agent=, a database read).
  * Switching happens on the Credentials page.
  */
 import { useEffect, useRef, useState } from 'react';
@@ -12,6 +14,8 @@ import { PanelRow } from './PanelRow';
 interface Item {
   profileId: string;
   providerId: string;
+  /** The service name (GitHub, Trello…): the credential label is the user's own and may not say it. */
+  providerLabel: string;
   label: string;
   enabled: boolean;
   pendingRemoval: boolean;
@@ -40,7 +44,9 @@ export default function CredentialsSection({ active, agentName }: { active: bool
         const json = await res.json() as { assignments?: Item[] };
         if (controller.signal.aborted) return;
         setError('');
-        setItems((json.assignments ?? []).filter((a) => a.enabled || a.pendingRemoval));
+        setItems((json.assignments ?? [])
+          .filter((a) => a.enabled || a.pendingRemoval)
+          .sort((x, y) => x.providerLabel.localeCompare(y.providerLabel) || x.label.localeCompare(y.label)));
       } catch (e: unknown) {
         if (controller.signal.aborted || (e as Error)?.name === 'AbortError') return;
         setError((e as Error).message);
@@ -59,10 +65,10 @@ export default function CredentialsSection({ active, agentName }: { active: bool
       {items?.map((a) => (
         <PanelRow
           key={a.profileId}
-          label={a.label}
+          label={a.providerLabel}
           value={a.pendingRemoval
-            ? `Removal failed — retry on the Credentials page. ${a.lastError ?? ''}`.trim()
-            : a.lastError ? `Error: ${a.lastError}` : 'Switched on'}
+            ? `${a.label} — removal failed, retry on the Credentials page. ${a.lastError ?? ''}`.trim()
+            : a.lastError ? `${a.label} — error: ${a.lastError}` : a.label}
         />
       ))}
       <div style={{ padding: '8px 14px' }}>

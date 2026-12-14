@@ -569,7 +569,8 @@ export async function disableAssignment(
         try { recordAssignment(profileId, name, { enabled: false, ok: true }, { updateOnly: true }); }
         catch (e) { return { container: name, status: 'error', error: (e as Error).message }; }
       }
-      const label = sibling.label ? `“${sibling.label}”` : 'another credential of this service';
+      const service = getProvider(profile.providerId)?.label ?? profile.providerId;
+      const label = sibling.label ? `${service} credential “${sibling.label}”` : `Another ${service} credential`;
       return { container: name, status: 'ok', keptOther: true, warning: `${label} is recorded as delivered to this agent, so nothing was removed; only Rev4a’s setting was cleared` };
     }
     if (existing && !needsNativeRemoval(existing) && !opts.held) return { container: name, status: 'ok' };
