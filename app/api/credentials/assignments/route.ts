@@ -1,6 +1,7 @@
 import { NextResponse, type NextRequest } from 'next/server';
 import { listAllAssignments } from '@/lib/credentials/assignments';
 import { listProfiles } from '@/lib/credentials/vault';
+import { getProvider } from '@/lib/credentials/providers';
 import { listAgentContainers } from '@/lib/subscriptions';
 import { agentBusyReason } from '@/lib/agent-busy';
 import { requireAuthJWT } from '@/lib/rev4a-auth';
@@ -9,7 +10,7 @@ export const dynamic = 'force-dynamic';
 
 /**
  * GET /api/credentials/assignments?agent=<container>
- * Every assignment (enabled, switched off, removal pending or failed), with the credential's label and provider. Also lists the
+ * Every assignment (enabled, switched off, removal pending or failed), with the credential's label, provider id and provider name. Also lists the
  * agents (container, displayName, running, busy). Reads the
  * vault database only (no exec into any agent), so the agent panel can call it freely.
  * No secret, not even a masked one, is returned.
@@ -26,6 +27,7 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
         ...a,
         label: profiles.get(a.profileId)!.label,
         providerId: profiles.get(a.profileId)!.providerId,
+        providerLabel: getProvider(profiles.get(a.profileId)!.providerId)?.label ?? profiles.get(a.profileId)!.providerId,
       }));
     // Containers that exist (running or stopped), so the page can tell a stopped agent from a missing one.
     // `agents` adds the display name, the running flag and the job (if any) that owns the agent.

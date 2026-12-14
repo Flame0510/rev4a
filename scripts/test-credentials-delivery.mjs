@@ -90,7 +90,7 @@ const stubs = {
       }
     }
   `,
-  './providers': 'export function getProvider() { return {}; }',
+  './providers': 'export function getProvider(id) { return { label: ({ supabase: "Supabase", "github-pat": "GitHub" })[id] }; }',
   './detect': 'export async function listAgentContainers() { return []; }',
 };
 const vaultStubs = {
@@ -185,7 +185,7 @@ const refusedMismatch = '[rev4a] Credentials not repaired on agent-test: agent i
 const repairedMismatch = '[rev4a] Credentials repaired after a token mismatch: agent-test';
 const supabaseRemoval = (call) => call.argv.includes('rm') && call.argv.includes('SUPABASE_ACCESS_TOKEN');
 const deliveredAssignment = (id) => assignment(id, { syncedAt: 1, lastError: null });
-const replacementWarning = '“New Supabase credential” is recorded as delivered to this agent, so nothing was removed; only Rev4a’s setting was cleared';
+const replacementWarning = 'Supabase credential “New Supabase credential” is recorded as delivered to this agent, so nothing was removed; only Rev4a’s setting was cleared';
 
 function assertAgentFilesUntouched(calls) {
   const paths = [
@@ -575,7 +575,7 @@ try {
       assert.equal(rows.has('old'), false);
       assert.deepEqual(result, {
         container: 'agent-test', status: 'ok', keptOther: true,
-        warning: 'another credential of this service is recorded as delivered to this agent, so nothing was removed; only Rev4a’s setting was cleared',
+        warning: 'Another Supabase credential is recorded as delivered to this agent, so nothing was removed; only Rev4a’s setting was cleared',
       });
     }
   });
