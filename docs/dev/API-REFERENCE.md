@@ -3644,7 +3644,7 @@ Delete a skill from shared skills directory or from an agent's workspace.
 - Bundled skills cannot be deleted (read-only)
 - The skill name is validated against the same regex as promote
 - A shared `rev4a-*` skill (Rev4a's own) is refused with **403** `Rev4a's own skills are managed by Rev4a and cannot be deleted`; workspace skills are not affected
-- While the same skill, or one inside or around it (`team` and `team/tool`), is being promoted, answers **409** and deletes nothing. The delete holds the same claim until it ends, so a promotion of that skill waits for it (see promote)
+- While the same skill, or one inside or around it (`team` and `team/tool`), is being promoted, answers **409** and deletes nothing. The delete holds the same claim until it ends: a promotion, another delete or a shared save of that skill meanwhile answers **409** `"<skill>" is being deleted; try again when it has finished` (see promote)
 
 ---
 

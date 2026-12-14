@@ -106,7 +106,8 @@ export async function POST(request) {
   try {
     const { containerName, skillName } = await request.json();
 
-    if (!containerName || !skillName) {
+    // A string only: the regex below would accept an array, and the claims compare strings.
+    if (!containerName || !skillName || typeof skillName !== 'string') {
       return NextResponse.json(
         { error: 'containerName and skillName are required' },
         { status: 400 }

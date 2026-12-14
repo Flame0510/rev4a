@@ -113,7 +113,17 @@ export async function POST(request) {
       // Both spellings are checked: the path as sent and, when it exists, where it really leads.
       const skillKey = (root, dir) => path.relative(root, dir).split(path.sep).join('/');
       const keys = [skillKey(absShared, path.dirname(absPath))];
-      try { keys.push(skillKey(fs.realpathSync(absShared), fs.realpathSync(path.dirname(absPath)))); } catch { /* not there yet */ }
+      // A folder that does not exist yet is resolved through its nearest existing ancestor, which the
+      // write's mkdir would follow too.
+      try {
+        let existing = path.dirname(absPath);
+        const rest = [];
+        while (!fs.existsSync(existing) && existing !== path.dirname(existing)) {
+          rest.unshift(path.basename(existing));
+          existing = path.dirname(existing);
+        }
+        keys.push(skillKey(fs.realpathSync(absShared), path.join(fs.realpathSync(existing), ...rest)));
+      } catch { /* the path as sent is still checked */ }
       const promoting = keys.map(skillPromotionBusy).find(Boolean);
       if (promoting) return NextResponse.json({ error: promoting }, { status: 409 });
     }

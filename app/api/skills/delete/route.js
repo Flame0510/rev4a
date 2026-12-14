@@ -28,7 +28,8 @@ export async function DELETE(request) {
   try {
     const { skillName, containerName } = await request.json();
 
-    if (!skillName) {
+    // A string only: the regex below would accept an array, and the claims compare strings.
+    if (!skillName || typeof skillName !== 'string') {
       return NextResponse.json(
         { error: 'skillName is required' },
         { status: 400 }

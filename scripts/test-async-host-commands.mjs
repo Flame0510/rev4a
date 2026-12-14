@@ -239,6 +239,25 @@ test('nested names conflict both ways: a parent delete waits for a nested promot
   } finally { release(); }
 });
 
+test('a skill name that is not a string is refused before any claim', async () => {
+  const del = skills('app/api/skills/delete/route.js');
+  const res = await del.route.DELETE({ json: async () => ({ skillName: ['demo'], containerName: 'agent_x' }) });
+  assert.equal(res.status, 400);
+  assert.equal(promoteClaims.skillPromotionBusy('demo'), null, 'no claim left behind');
+});
+
+test('a shared save through a symlinked folder that does not exist yet still meets the claim', async () => {
+  const save = skills('app/api/skills/save/route.js');
+  fs.mkdirSync(path.join(save.shared, 'real'), { recursive: true });
+  fs.symlinkSync(path.join(save.shared, 'real'), path.join(save.shared, 'alias'));
+  const release = promoteClaims.claimSkillPromotion('real/child');
+  try {
+    const res = await save.route.POST({ json: async () => ({ skillPath: path.join(save.shared, 'alias', 'child', 'SKILL.md'), content: '# x\n' }) });
+    assert.equal(res.status, 409);
+    assert.equal(fs.existsSync(path.join(save.shared, 'real', 'child')), false, 'nothing was written');
+  } finally { release(); fs.rmSync(save.shared, { recursive: true, force: true }); }
+});
+
 test('while a skill is promoted, deleting it (agent or shared copy) or saving its shared copy answers 409', async () => {
   const release = promoteClaims.claimSkillPromotion('demo');
   assert.ok(release);
