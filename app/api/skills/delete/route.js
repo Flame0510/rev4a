@@ -1,11 +1,13 @@
 import { NextResponse } from 'next/server';
 import fs from 'fs';
 import path from 'path';
-import { execFileSync } from 'child_process';
 import { requireAuthJWT } from '@/lib/rev4a-auth';
+import { dockerRead } from '@/lib/docker-cli';
+import { dockerExec } from '@/lib/docker-exec';
 import { describeAgent } from '@/lib/agent-names';
 import { SHARED_SKILLS_DIR } from '@/lib/rev4a-paths';
 import { isRev4aOwnedSkill } from '@/lib/rev4a-skills';
+import { claimSkill, skillPromotionBusy } from '@/lib/skill-promote-claims';
 import { CONTAINER_NAME_RE } from '@/lib/skill-files';
 
 
@@ -22,10 +24,12 @@ export async function DELETE(request) {
   const denied = await requireAuthJWT(request);
   if (denied) return denied;
 
+  let release = null;
   try {
     const { skillName, containerName } = await request.json();
 
-    if (!skillName) {
+    // A string only: the regex below would accept an array, and the claims compare strings.
+    if (!skillName || typeof skillName !== 'string') {
       return NextResponse.json(
         { error: 'skillName is required' },
         { status: 400 }
@@ -43,13 +47,18 @@ export async function DELETE(request) {
     if (containerName && (typeof containerName !== 'string' || !CONTAINER_NAME_RE.test(containerName))) {
       return NextResponse.json({ error: 'Invalid containerName' }, { status: 400 });
     }
+    // A promotion of this skill reads the agent's copy and writes the shared one between awaits:
+    // deleting either meanwhile would leave a half copy reported as promoted. The delete holds the
+    // same claim until it ends, so a promotion cannot start between its checks and its `rm`.
+    release = claimSkill(skillName, 'delete');
+    if (!release) return NextResponse.json({ error: skillPromotionBusy(skillName) }, { status: 409 });
     if (containerName) {
       // Delete from agent container workspace
       const skillDir = `/root/.openclaw/workspace/skills/${skillName}`;
 
       // Verify container exists
       try {
-        execFileSync('docker', ['inspect', containerName], { encoding: 'utf8', timeout: 5000 });
+        await dockerRead(['inspect', '--format', '{{.Id}}', containerName], { timeoutMs: 5000 });
       } catch {
         return NextResponse.json(
           { error: `Container ${containerName} not found` },
@@ -59,7 +68,7 @@ export async function DELETE(request) {
 
       // Check if skill exists in container
       try {
-        execFileSync('docker', ['exec', containerName, 'test', '-d', skillDir], { encoding: 'utf8', timeout: 5000 });
+        await dockerExec(containerName, ['test', '-d', skillDir], { timeoutMs: 5000, rejectOnHostTimeout: true });
       } catch {
         return NextResponse.json(
           { error: `Skill "${skillName}" not found in ${describeAgent(containerName)}` },
@@ -67,7 +76,7 @@ export async function DELETE(request) {
         );
       }
 
-      execFileSync('docker', ['exec', containerName, 'rm', '-rf', skillDir], { encoding: 'utf8', timeout: 10000 });
+      await dockerExec(containerName, ['rm', '-rf', skillDir], { timeoutMs: 10000, rejectOnHostTimeout: true });
 
       return NextResponse.json({
         ok: true,
@@ -113,5 +122,7 @@ export async function DELETE(request) {
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Internal error';
     return NextResponse.json({ error: msg }, { status: 500 });
+  } finally {
+    release?.();
   }
 }

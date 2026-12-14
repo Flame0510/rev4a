@@ -1,13 +1,13 @@
 import { NextResponse } from 'next/server';
 import fs from 'fs';
 import path from 'path';
-import { execFileSync } from 'child_process';
 import { requireAuthJWT } from '@/lib/rev4a-auth';
 import { describeAgent } from '@/lib/agent-names';
 import { SHARED_SKILLS_DIR } from '@/lib/rev4a-paths';
-import { dockerExecWithInput } from '@/lib/docker-exec';
+import { dockerExec, dockerExecWithInput } from '@/lib/docker-exec';
 import { containerSkillWriteArgv, CONTAINER_NAME_RE } from '@/lib/skill-files';
 import { isRev4aOwnedSkill } from '@/lib/rev4a-skills';
+import { skillPromotionBusy } from '@/lib/skill-promote-claims';
 
 const BUNDLED_SKILLS_DIR = '/usr/lib/node_modules/openclaw/skills';
 
@@ -31,13 +31,11 @@ function httpStatus(err, fallback) {
  * - Host path (shared / bundled)
  * - Container path (via docker exec)
  */
-function readSkillContent(skillPath, containerName) {
+async function readSkillContent(skillPath, containerName) {
   if (containerName) {
     // Container skill — read via docker exec
     try {
-      return execFileSync('docker', ['exec', containerName, 'cat', skillPath], {
-        encoding: 'utf8', timeout: 5000
-      });
+      return await dockerExec(containerName, ['cat', skillPath], { timeoutMs: 5000, rejectOnHostTimeout: true });
     } catch {
       throw Object.assign(new Error(`Skill not found in ${describeAgent(containerName)}`), { status: 404 });
     }
@@ -111,6 +109,23 @@ export async function POST(request) {
       if (isRev4aOwnedSkill(first)) {
         return NextResponse.json({ error: "Rev4a's own skills are managed by Rev4a and cannot be edited" }, { status: 403 });
       }
+      // The shared copy of a skill being promoted or deleted is still changing (lib/skill-promote-claims.ts).
+      // Both spellings are checked: the path as sent and, when it exists, where it really leads.
+      const skillKey = (root, dir) => path.relative(root, dir).split(path.sep).join('/');
+      const keys = [skillKey(absShared, path.dirname(absPath))];
+      // A folder that does not exist yet is resolved through its nearest existing ancestor, which the
+      // write's mkdir would follow too.
+      try {
+        let existing = path.dirname(absPath);
+        const rest = [];
+        while (!fs.existsSync(existing) && existing !== path.dirname(existing)) {
+          rest.unshift(path.basename(existing));
+          existing = path.dirname(existing);
+        }
+        keys.push(skillKey(fs.realpathSync(absShared), path.join(fs.realpathSync(existing), ...rest)));
+      } catch { /* the path as sent is still checked */ }
+      const promoting = keys.map(skillPromotionBusy).find(Boolean);
+      if (promoting) return NextResponse.json({ error: promoting }, { status: 409 });
     }
 
     if (isBundled) {
@@ -145,7 +160,7 @@ export async function GET(request) {
   try {
     if (containerName) {
       // Read from container via docker exec
-      const content = readSkillContent(skillPath, containerName);
+      const content = await readSkillContent(skillPath, containerName);
       return NextResponse.json({ content });
     }
 
@@ -161,7 +176,7 @@ export async function GET(request) {
       return NextResponse.json({ error: 'Host path not in allowed skill roots' }, { status: 403 });
     }
 
-    const content = readSkillContent(absPath, null);
+    const content = await readSkillContent(absPath, null);
     return NextResponse.json({ content });
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Internal error';

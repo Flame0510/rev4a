@@ -57,7 +57,7 @@ function harness(initial, inherited = {}, readError = null, lock) {
       chmodSync: (file, nextMode) => { assert.equal(file, ENV_FILE); assert.equal(nextMode, 0o600); mode = nextMode; },
       statSync: () => ({ mode }),
     },
-    child_process: { execSync: () => effects.push('reload') },
+    child_process: { execFile: (command, args, _opts, done) => { assert.deepEqual([command, ...args], ['sudo', '-n', 'systemctl', 'daemon-reload']); effects.push('reload'); done(null); } },
     '@/lib/rev4a-paths': { ENV_FILE },
     '@/lib/rev4a-auth': { requireAuthJWT: async () => authenticated ? null : denied },
     '@/lib/env-file': envFile,

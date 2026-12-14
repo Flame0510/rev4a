@@ -1830,7 +1830,7 @@ test('failed setup preserves a concurrent Config save and operator Caddyfile edi
       writeFileSync: (file, text) => { m.files.get(file).text = text; },
       chmodSync: () => {},
     },
-    'child_process': { execSync: () => {} },
+    child_process: { execFile: (_command, _args, _opts, done) => done(null) },
     '@/lib/rev4a-paths': { ENV_FILE: envFile },
     '@/lib/env-file': envEditor,
     '@/lib/file-lock': { withFileDirectoryLock: m.options.withLock },

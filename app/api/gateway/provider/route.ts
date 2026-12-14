@@ -6,7 +6,6 @@
  * PUT  /api/gateway/provider   — toggle individual model on/off + sync
  */
 import { NextRequest, NextResponse } from 'next/server';
-import { execSync } from 'child_process';
 import { loadProviderKeys, ProviderKeysChangedError, ProviderKeysUnreadableError, readProviderKeys, saveProviderKeys } from './keys';
 import { dockerUnreachableReason, syncAllAgents, type SyncOutcome } from '../sync';
 import { detectProviderGatewayUrl } from '@/lib/docker-utils';
@@ -125,16 +124,6 @@ function setProviderApiKey(providerName: string, value: string | null): void {
     keys[providerName] = value;
   }
   saveProviderKeys(snapshot);
-}
-
-function restartService(): { stdout: string; stderr: string } {
-  try {
-    const stdout = execSync('sudo systemctl restart rev4a.service 2>&1', { timeout: 15000, maxBuffer: 64 * 1024 }).toString();
-    return { stdout, stderr: '' };
-  } catch (e: unknown) {
-    const err = e as { stdout?: string; stderr?: string; message?: string };
-    return { stdout: err.stdout?.toString() || '', stderr: err.stderr?.toString() || err.message || 'Unknown error' };
-  }
 }
 
 /* ------------------------------------------------------------------ */

@@ -23,9 +23,10 @@ export const AGENT_NAME_INSPECT_FORMAT =
 export function parseAgentNames(stdout: string): Map<string, string> {
   const names = new Map<string, string>();
   for (const line of stdout.trim().split('\n')) {
-    const [cname, ...vars] = line.split('\t');
-    const v = vars.find((e) => e.startsWith('AGENT_NAME='));
-    const display = v ? v.slice('AGENT_NAME='.length).trim() : '';
+    // The template prints AGENT_NAME last, so everything after it is the name, tabs included.
+    const at = line.indexOf('\tAGENT_NAME=');
+    const cname = at < 0 ? line.split('\t')[0] : line.slice(0, at);
+    const display = at < 0 ? '' : line.slice(at + '\tAGENT_NAME='.length).trim();
     const container = (cname ?? '').trim().replace(/^\//, '');
     if (container && display) names.set(container, display);
   }
@@ -76,12 +77,15 @@ export async function getAgentDisplayNames(containers: string[], opts: { fresh?:
       ({ stdout: out } = await execFileAsync(
         'docker',
         ['inspect', '--format', AGENT_NAME_INSPECT_FORMAT, ...stale],
-        { encoding: 'utf8', timeout: INSPECT_TIMEOUT_MS },
+        // SIGKILL: a client answering SIGTERM with exit 0 would pass a cut-off list as complete.
+        { encoding: 'utf8', timeout: INSPECT_TIMEOUT_MS, killSignal: 'SIGKILL' },
       ));
     } catch (e) {
-      // `docker inspect` still prints the containers it found when one is missing (exit 1).
-      const partial = (e as { stdout?: string }).stdout;
-      if (typeof partial === 'string' && partial.trim()) out = partial;
+      // `docker inspect` still prints the containers it found when one is missing (exit 1). A client
+      // killed at the deadline or past maxBuffer printed a cut-off list: never cache that.
+      const err = e as { stdout?: string; code?: unknown; killed?: boolean; signal?: unknown };
+      const partial = err.stdout;
+      if (typeof err.code === 'number' && !err.killed && !err.signal && typeof partial === 'string' && partial.trim()) out = partial;
     }
     if (out !== null) {
       const names = parseAgentNames(out);

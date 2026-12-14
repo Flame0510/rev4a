@@ -376,7 +376,8 @@ test('allocation EIO renders Create feedback and returns authenticated JSON 503 
   function CreateForm() {}
   const page = load('app/agents/create/page.tsx', {
     'react/jsx-runtime': require('react/jsx-runtime'),
-    'child_process': { execSync: () => '' },
+    '@/lib/docker-cli': { dockerRead: async () => '' },
+    '@/lib/agent-names': { getAgentDisplayNames: async () => new Map() },
     fs: { readdirSync: () => [] },
     path: {},
     '@/lib/rev4a-paths': { templatesDir: () => '/fixture/templates' },

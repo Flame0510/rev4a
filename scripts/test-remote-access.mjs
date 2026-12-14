@@ -87,7 +87,7 @@ function harness(initial = '# keep\nUNRELATED=keep\nPORT=3740\n', inherited = {}
   const dependencies = { 'next/server': { NextResponse: { json: (body, opts) => ({ body: plain(body), status: opts?.status ?? 200 }) } },
     fs: { readFileSync: () => content, writeFileSync: (_file, next, options) => { assert.equal(options.mode, 0o600); content = next; effects.push('write'); },
       chmodSync: () => effects.push('chmod'), statSync: () => ({ mode: 0o600 }) },
-    child_process: { execSync: () => effects.push('reload') }, '@/lib/rev4a-paths': { ENV_FILE: '/mock/.env' },
+    child_process: { execFile: (command, args, _opts, done) => { assert.deepEqual([command, ...args], ['sudo', '-n', 'systemctl', 'daemon-reload']); effects.push('reload'); done(null); } }, '@/lib/rev4a-paths': { ENV_FILE: '/mock/.env' },
     '@/lib/rev4a-auth': { requireAuthJWT: async () => denied }, '@/lib/env-file': require('../lib/env-file.js'), '@/lib/file-lock': require('../lib/file-lock.js'),
     '@/lib/listen-addresses': require('../lib/listen-addresses.js'), '@/lib/remote-access': access };
   const globals = { process: { env: inherited } };

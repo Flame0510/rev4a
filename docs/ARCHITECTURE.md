@@ -1,7 +1,7 @@
 # Rev4a Architecture — Design & Vision
 
 > **Status:** Active — `main` branch
-> **Last updated:** 2026-12-11
+> **Last updated:** 2026-12-14
 > **Goal:** Transform Rev4a from a monitoring dashboard into a central orchestrator for a distributed multi-container agency.
 
 ---
@@ -619,7 +619,9 @@ the rules for anything you touch, not as a description of the whole tree:
   the Docker CLI child, and rejects once with
   `docker exec output exceeded <n> bytes`. Late output/close/error events cannot
   change the outcome or trigger the missing-wrapper fallback.
-- **Never `execSync`/`execFileSync` in a request path.** They block Node's single
+- **Short host reads** (`docker ps`, `docker inspect`, raw bytes of a container file) can use `lib/docker-cli.ts`:
+  argv, asynchronous, and a read cut off by its deadline is always a failure.
+- **Never `execSync`/`execFileSync` in a request path** (`scripts/test-async-host-commands.mjs` checks `app/`). They block Node's single
   thread: while one runs, no other request is served and no agent's stream
   advances. A `docker exec` costs ~90 ms warm and the OpenClaw CLI costs
   seconds, so a route that walks the fleet freezes the event loop for the sum of
@@ -667,9 +669,12 @@ the rules for anything you touch, not as a description of the whole tree:
   in `daemon.js`: the costs gateway calls and the packages status)
   use the same wrapper; the argv builder, exit-code mapping and fallback decision are
   one CommonJS module, `lib/exec-timeout.js` (with its `.d.ts`).
-  **Not yet covered** (card BUG-7): `app/api/skills/`
-  (save, delete, promote), the atomic write and `docker cp` of
-  `app/api/gateway/sync.ts` (its reads and `config patch` already use the wrapper) and the gateway agent route, `app/api/agents/` (`config-json`, `token`,
+  Skill reads, `test -d` and `rm -rf` of a workspace skill (`app/api/skills/save` GET and
+  `delete`) and the model route's config reads (`app/api/gateway/agent`) use it too, with
+  `rejectOnHostTimeout`.
+  **Not yet covered** (card BUG-7): the reads of `app/api/skills/promote` (host-side deadline
+  only, through `lib/docker-cli.ts`), the atomic write and `docker cp` of
+  `app/api/gateway/sync.ts` (its reads and `config patch` already use the wrapper), `app/api/agents/` (`config-json`, `token`,
   `create`), the Telegram atomic config write in `lib/container-file-write.ts`,
   `lib/subscription-login.ts` (bounded by its own
   `timeout 900`) and `terminal-ws-server.js`.

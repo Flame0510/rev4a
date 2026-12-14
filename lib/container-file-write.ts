@@ -1,4 +1,4 @@
-import { execFile, execFileSync } from 'child_process';
+import { execFile } from 'child_process';
 import { promisify } from 'util';
 
 const execFileAsync = promisify(execFile);
@@ -48,31 +48,6 @@ export function atomicWriteArgv(path: string, expectedBytes: number, opts?: { mk
   return ['sh', '-c', ATOMIC_WRITE_SCRIPT, 'sh', path, String(expectedBytes), opts?.mkdir ? '1' : '0'];
 }
 
-export function writeContainerFileAtomic(
-  container: string,
-  path: string,
-  content: string,
-  opts?: { timeoutMs?: number; mkdir?: boolean },
-): void {
-  if (!CONTAINER_NAME_RE.test(container)) throw new ContainerConfigError('Invalid container name');
-  // An empty agent file is never a valid write here (OpenClaw skips an empty config): refuse it
-  // before Docker, so a future caller that forgets its own guard cannot install one.
-  if (content.length === 0) throw new ContainerConfigError('Refusing to write an empty file');
-  try {
-    execFileSync('docker', ['exec', '-i', container, ...atomicWriteArgv(path, Buffer.byteLength(content, 'utf8'), opts)], {
-      input: content,
-      timeout: opts?.timeoutMs ?? 15000,
-      maxBuffer: 1024 * 1024,
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
-  } catch (e) {
-    const { stderr, status, code, signal } = e as { stderr?: Buffer | string; status?: number; code?: string; signal?: string };
-    // Keep stderr, the exit status and whether it timed out. The original error can carry captured output.
-    const fallback = code === 'ETIMEDOUT' ? 'Docker file write timed out' : 'Docker file write failed';
-    throw Object.assign(new Error(stderr?.toString().trim() || fallback), { status, code, signal });
-  }
-}
-
 /** How long after the deadline's SIGTERM a Docker client still running is killed with SIGKILL. */
 const FORCE_KILL_GRACE_MS = 5_000;
 
@@ -83,6 +58,8 @@ export async function writeContainerFileAtomicAsync(
   opts?: { timeoutMs?: number; mkdir?: boolean },
 ): Promise<void> {
   if (!CONTAINER_NAME_RE.test(container)) throw new ContainerConfigError('Invalid container name');
+  // An empty agent file is never a valid write here (OpenClaw skips an empty config): refuse it
+  // before Docker, so a future caller that forgets its own guard cannot install one.
   if (content.length === 0) throw new ContainerConfigError('Refusing to write an empty file');
 
   const timeoutMs = opts?.timeoutMs ?? 15000;

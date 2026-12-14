@@ -1,7 +1,8 @@
-import { execSync } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
 import { DB_FILE, AGENTS_TOKEN_FILE, templatesDir } from '@/lib/rev4a-paths';
+import { getAgentDisplayNames } from '@/lib/agent-names';
+import { dockerRead } from '@/lib/docker-cli';
 import { REV4A_PORT } from '@/lib/agent-ports';
 import { getUsedHostPorts, PortAllocationPausedError } from '@/lib/agent-ports-server';
 import { loadOfferedModels } from '@/lib/model-catalogue';
@@ -50,31 +51,23 @@ async function getModels(): Promise<ModelInfo[]> {
   return loadOfferedModels().map((m) => ({ id: m.id, name: m.name, provider: m.provider }));
 }
 
-async function getUsedNames(): Promise<string[]> {
+/** Docker can be slow or down: after 5 s this read gives up with `fallback` (names and version advice; the port list has its own handling). */
+async function within5s<T>(read: Promise<T>, fallback: T): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const raw = execSync(
-      `docker ps -a --filter "label=AGENT_ID" --format '{{.Names}}'`,
-      { encoding: 'utf-8', timeout: 5000 },
-    ).trim();
-    if (!raw) return [];
+    return await Promise.race([
+      read,
+      new Promise<T>((resolve) => { timer = setTimeout(() => resolve(fallback), 5000); }),
+    ]);
+  } catch { return fallback; }
+  finally { if (timer) clearTimeout(timer); }
+}
 
-    // Read AGENT_NAME from each container's inspect: a stopped agent still owns its
-    // display name, and `docker exec` cannot reach a stopped container.
-    const names: string[] = [];
-    for (const name of raw.split('\n').filter(Boolean)) {
-      try {
-        const env = execSync(
-          `docker inspect ${name} --format '{{range .Config.Env}}{{println .}}{{end}}'`,
-          { encoding: 'utf-8', timeout: 3000 },
-        );
-        const displayName = env.match(/^AGENT_NAME=(.*)$/m)?.[1]?.trim();
-        if (displayName) names.push(displayName);
-      } catch { /* skip */ }
-    }
-    return names;
-  } catch {
-    return [];
-  }
+/** Names already taken, so the form can refuse a duplicate. Two agents may share a name: their ids differ. */
+async function getUsedNames(): Promise<string[]> {
+  const raw = await dockerRead(['ps', '-a', '--filter', 'label=AGENT_ID', '--format', '{{.Names}}'], { timeoutMs: 5000 });
+  // A stopped agent still owns its display name, and `docker inspect` reads it too.
+  return [...(await getAgentDisplayNames(raw.split('\n'), { fresh: true })).values()];
 }
 
 async function getUsedPorts(): Promise<number[]> {
@@ -85,16 +78,8 @@ async function getUsedPorts(): Promise<number[]> {
   return [...ports];
 }
 
-/** Version advice must not hold the form indefinitely while Docker is unavailable. */
 async function getCreateTargetVersion(): Promise<string | null> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await Promise.race([
-      listLocalAgentImages().then(newestLocalSupportedVersion),
-      new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), 5000); }),
-    ]);
-  } catch { return null; }
-  finally { if (timer) clearTimeout(timer); }
+  return newestLocalSupportedVersion(await listLocalAgentImages());
 }
 
 export default async function CreateAgentPage() {
@@ -102,12 +87,12 @@ export default async function CreateAgentPage() {
   const [templates, models, usedNames, usedPorts, openclawVersion] = await Promise.all([
     getTemplates(),
     getModels(),
-    getUsedNames(),
+    within5s(getUsedNames(), []),
     getUsedPorts().catch((error: unknown) => {
       if (!(error instanceof PortAllocationPausedError)) throw error;
       return error.message;
     }),
-    getCreateTargetVersion(),
+    within5s(getCreateTargetVersion(), null),
   ]);
   if (typeof usedPorts === 'string') {
     return <Page>

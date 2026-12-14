@@ -13,11 +13,12 @@
  * `onlyIfUnset: true` sets a first model without replacing a primary selected by another writer.
  */
 import { NextRequest, NextResponse } from 'next/server';
-import { agentBusyReason } from '@/lib/agent-busy';
+import { agentBusyReason, currentBusyReason } from '@/lib/agent-busy';
 import { invalidateAgentReadKind } from '@/lib/agent-read-cache';
-import { execSync } from 'child_process';
 import { withAgentConfigLock } from '@/lib/agent-config-lock';
-import { writeContainerFileAtomic } from '@/lib/container-file-write';
+import { dockerRead } from '@/lib/docker-cli';
+import { dockerExec } from '@/lib/docker-exec';
+import { CONTAINER_NAME_RE, writeContainerFileAtomicAsync } from '@/lib/container-file-write';
 import { requireAuthJWT } from '@/lib/rev4a-auth';
 import { readFastStatus, statusReadFailedMessage, SubscriptionError, UNSUPPORTED_AGENT_MESSAGE } from '@/lib/subscriptions';
 import { readClaudeAgent } from '@/lib/subscription-claude';
@@ -27,18 +28,6 @@ import { configErrorSummary } from '@/lib/redact-secret';
 
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
-
-function execInContainer(container: string, cmd: string, timeout = 15000): string {
-  try {
-    return execSync(
-      `docker exec ${container} sh -c ${JSON.stringify(cmd)}`,
-      { timeout, maxBuffer: 1024 * 1024, encoding: 'utf-8', stdio: 'pipe' },
-    ).trim();
-  } catch (e: unknown) {
-    const err = e as { stderr?: string; message?: string };
-    throw new Error(err.stderr || err.message || `Failed to exec in ${container}`);
-  }
-}
 
 /**
  * A subscription model is stored as a bare `<provider>/<id>` (lib/subscriptions.ts), while the
@@ -78,10 +67,10 @@ function dedupe<T>(arr: T[]): T[] {
   return [...new Set(arr)];
 }
 
-/** Read file content from container (stderr goes to /dev/null). */
-function readFileFromContainer(container: string, remotePath: string): string {
+/** A file of the container, or '' when it cannot be read. */
+async function readFileFromContainer(container: string, remotePath: string): Promise<string> {
   try {
-    return execInContainer(container, `cat ${remotePath} 2>/dev/null`);
+    return (await dockerExec(container, ['cat', remotePath], { rejectOnHostTimeout: true })).trim();
   } catch {
     return '';
   }
@@ -153,8 +142,7 @@ export async function PUT(request: NextRequest) {
       return NextResponse.json({ status: 'error', error: 'containerName is required' }, { status: 400 });
     }
 
-    const safeContainer = containerName.replace(/[^a-zA-Z0-9_.-]/g, '');
-    if (safeContainer !== containerName) {
+    if (typeof containerName !== 'string' || !CONTAINER_NAME_RE.test(containerName)) {
       return NextResponse.json({ status: 'error', error: 'Invalid container name' }, { status: 400 });
     }
 
@@ -166,19 +154,35 @@ export async function PUT(request: NextRequest) {
       return NextResponse.json({ status: 'error', error: 'Invalid subscription model reference' }, { status: 400 });
     }
 
+    // Docker accepts a container's name and its id for the same container. Everything below, the
+    // config lock above all, uses the name Docker answers with: two saves of one agent, one by name
+    // and one by id, would otherwise hold two different locks and overwrite each other.
+    let inspected: string;
+    try {
+      inspected = await dockerRead(
+        ['inspect', '--format', '{{.Name}}\t{{index .Config.Labels "AGENT_ID"}}', containerName],
+        { timeoutMs: 5000 },
+      );
+    } catch (e) {
+      const stderr = String((e as { stderr?: unknown }).stderr ?? '');
+      if (/no such (object|container)/i.test(stderr)) {
+        return NextResponse.json({ status: 'error', error: 'Container not found' }, { status: 404 });
+      }
+      // Without the agent's id the busy checks cannot run: nothing is written.
+      return NextResponse.json({ status: 'error', error: 'Docker did not answer about this agent; nothing was changed. Try again.' }, { status: 503 });
+    }
+    const [inspectedName = '', inspectedId = ''] = inspected.trim().split('\t');
+    const safeContainer = inspectedName.replace(/^\//, '');
+    if (!CONTAINER_NAME_RE.test(safeContainer)) {
+      return NextResponse.json({ status: 'error', error: 'Docker did not answer about this agent; nothing was changed. Try again.' }, { status: 503 });
+    }
     // Refuse while a long operation is running on this agent: the write would race the
     // recreate/migration that is replacing the container underneath it.
-    let agentId = '';
-    try {
-      agentId = execSync(
-        `docker inspect --format '{{index .Config.Labels "AGENT_ID"}}' ${safeContainer}`,
-        { encoding: 'utf-8', timeout: 5000 },
-      ).trim();
-      if (agentId) {
-        const busy = await agentBusyReason(agentId);
-        if (busy) return NextResponse.json({ status: 'error', error: busy }, { status: 409 });
-      }
-    } catch { /* no container or no label: the rest of the route reports it */ }
+    const agentId = inspectedId.trim();
+    if (agentId) {
+      const busy = await agentBusyReason(agentId);
+      if (busy) return NextResponse.json({ status: 'error', error: busy }, { status: 409 });
+    }
 
     const onlyIfUnset = body.onlyIfUnset === true;
     // Read sign-in outside the config lock. In setup, an existing primary takes precedence.
@@ -190,7 +194,7 @@ export async function PUT(request: NextRequest) {
     // another rewrite landing between the read and the write would be lost, or tear the file.
     const locked = await withAgentConfigLock(safeContainer, async () => {
       // Read current config
-      const raw = readFileFromContainer(safeContainer, '/root/.openclaw/openclaw.json');
+      const raw = await readFileFromContainer(safeContainer, '/root/.openclaw/openclaw.json');
       if (!raw) {
         return signInError ?? NextResponse.json({ status: 'error', error: 'Failed to read config from container (empty)' }, { status: 500 });
       }
@@ -243,11 +247,14 @@ export async function PUT(request: NextRequest) {
 
       // Write back
       const newConfig = JSON.stringify(config, null, 2);
-      writeContainerFileAtomic(safeContainer, '/root/.openclaw/openclaw.json', newConfig, { timeoutMs: 15000 });
+      // A long operation may have claimed the agent while this one waited for the lock or the read.
+      const busy = agentId ? currentBusyReason(agentId, { includePreparing: true }) : null;
+      if (busy) return NextResponse.json({ status: 'error', error: busy }, { status: 409 });
+      await writeContainerFileAtomicAsync(safeContainer, '/root/.openclaw/openclaw.json', newConfig, { timeoutMs: 15000 });
       invalidateAgentReadKind('model-config', safeContainer);
 
       // Read back under the same lock: a second save landing in between would make this one look failed.
-      const verifyRaw = readFileFromContainer(safeContainer, '/root/.openclaw/openclaw.json');
+      const verifyRaw = await readFileFromContainer(safeContainer, '/root/.openclaw/openclaw.json');
       return { model, verifyOk: modelWriteVerified(verifyRaw, { ...model, main: mainModel }), verifyBytes: verifyRaw.length };
     });
     if (locked instanceof NextResponse) return locked;

@@ -1,6 +1,6 @@
 # Rev4a API Reference
 
-> **Last updated:** 2026-12-11
+> **Last updated:** 2026-12-14
 
 All routes are under `/api/`. Authentication is required on every endpoint
 unless otherwise noted.
@@ -410,9 +410,16 @@ A model id sent as `subscription:openai/<id>` is a ChatGPT subscription model an
 `<provider>/<id>`. See [`PUT /api/gateway/agent` and subscription models](#put-apigatewayagent-and-subscription-models)
 for the marks, their checks (409 when the agent has no sign-in for that provider) and what happens to stored fallbacks.
 
-`containerName` is used verbatim as the `docker exec` target, not resolved from the
-`AGENT_ID` label. Every container's name currently equals its label, so an agent id
-works.
+The busy check (409 while a long operation runs on the agent) is repeated just before the write.
+
+`containerName` must be a string matching `^[A-Za-z0-9][A-Za-z0-9_.-]*$`, else **400**
+`Invalid container name`. A container name or a Docker container id is accepted: the route asks
+`docker inspect` for the container's name and its `AGENT_ID` label first, and every read, write,
+config lock and the `agent` field of the answer use that name, so a save by id and a save by name
+of one agent are queued one after the other. Every container's name currently equals its label, so
+an agent id works. A missing container answers **404** `Container not found`; when Docker does not
+answer that inspect, the route answers **503** and changes nothing, because the busy checks need
+the agent id.
 
 **Response:** reports the primary and fallbacks written to `agents.defaults.model`.
 ```json
@@ -665,8 +672,10 @@ Update environment variables on the VPS host.
   and line endings, is preserved. Stored parsed values are compared first, so
   unchanged empty assignments (`KEY=`, `KEY=""`, `KEY=''`) retain their original bytes. An unchanged full GET-to-PUT round trip
   performs no write
-- Runs `systemctl daemon-reload` after a file change so the next restart picks up
-  the new environment; a no-op save neither writes nor reloads
+- After a file change, tries `sudo -n systemctl daemon-reload` (5 s, without blocking the server)
+  so the next restart picks up the new environment. It is best effort: when it fails, for example
+  because `sudo` needs a password, Rev4a logs a warning and the save still succeeds. A no-op save
+  neither writes nor reloads
 - Writes with mode `0600`, then explicitly chmods `.env` to `0600`, including an
   existing file left at `0644`. At startup the launcher independently tightens
   overly broad `.env` permissions and logs the repair once; no content change is
@@ -3597,6 +3606,7 @@ Copy a skill from an agent's workspace to the shared skills directory, making it
 - Every host write checks that its resolved path is inside the skill directory and that the directory's current real path is inside the shared skills root's real path. Symlink directories (including nested skill-name components), regular files in place of directories, and symlink or non-regular file destinations are refused: **403** for the skill directory or `SKILL.md`, or `skipped` for an extra. Dangling symlinks are refused too. Files are opened with `O_NOFOLLOW` before writing through the descriptor, so a final-file symlink introduced after the checks is also refused without truncating its target. Existing regular files can still be overwritten.
 - The skill name is validated against `^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\/[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$`
 - Container must have an `AGENT_ID` Docker label
+- While the same skill is being promoted, a second request answers **409** `"<skill>" is already being promoted`: two at once would mix the files of two agents. A delete of that skill (from any agent or from the shared skills) and a save of its shared `SKILL.md` answer **409** `"<skill>" is being promoted; try again when it has finished` until the promotion ends. A promotion started while the same skill is being deleted answers **409** `"<skill>" is being deleted; try again when it has finished`. Nested names count as the same folder both ways (`team` and `team/tool`). The claims are in memory (`lib/skill-promote-claims.ts`)
 - A `skillName` starting with `rev4a-` is refused with **403** `"rev4a-…" is reserved for Rev4a's own skills: rename the skill first`
 - `containerName` must match `^[a-zA-Z0-9][a-zA-Z0-9_.-]*$` (promote, and delete when given), else **400** `Invalid containerName`
 
@@ -3634,6 +3644,7 @@ Delete a skill from shared skills directory or from an agent's workspace.
 - Bundled skills cannot be deleted (read-only)
 - The skill name is validated against the same regex as promote
 - A shared `rev4a-*` skill (Rev4a's own) is refused with **403** `Rev4a's own skills are managed by Rev4a and cannot be deleted`; workspace skills are not affected
+- While the same skill, or one inside or around it (`team` and `team/tool`), is being promoted, answers **409** and deletes nothing. The delete holds the same claim until it ends: a promotion, another delete or a shared save of that skill meanwhile answers **409** `"<skill>" is being deleted; try again when it has finished` (see promote)
 
 ---
 
@@ -4449,7 +4460,7 @@ A manifest `404` or a tarball `404` or `403` sets `publishing: true` and
 `updateAvailable: false`. `publishing` is `false` otherwise. If the check is inconclusive,
 the different version is still offered.
 
-The cache keeps a missing tarball result for 60 seconds and other results for 15 minutes. Requests that arrive during a refresh share it. When `npm view` fails, an expired missing result no longer hides the update.
+The cache keeps a missing tarball result for 60 seconds and other results for 15 minutes. Requests that arrive during a refresh share it. When `npm view` fails or prints nothing, the last known version is served and the next try waits 1, 2, 4, 8, then 15 minutes, until one succeeds; an expired missing result no longer hides the update.
 Both flags are recomputed against the installed version on each request, including a
 cache hit.
 

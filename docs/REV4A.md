@@ -13,6 +13,8 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
 ## Unreleased
 
+- **PERF-3e** — The dashboard stays responsive while the Create agent page loads, while it checks npm for a new version, and while you save a model or read, delete or promote an agent's skill, also when Docker or npm is slow. If the version check fails, Rev4a keeps the last known version and tries again after 1 minute, then at longer intervals up to 15 minutes, so the update banner can appear a little later. While a skill is being promoted, promoting it again, deleting it (from the agent or from the shared skills) or saving its shared copy is refused until the promotion ends. A model save that cannot get an answer from Docker about the agent now changes nothing and asks you to try again.
+
 ## 1.47.0 — Safer rollbacks, edits and creates, a faster Agents page, OpenClaw 2026.10.10 or later
 
 - **BACKUP-3** — Older pre-update archives are now deleted after that agent's next successful OpenClaw update. Rev4a keeps the newest two across all source versions and protects the latest update's rollback archive. Copy any pre-update archive you want to keep for good to a location outside Rev4a's backups folder: going back to an older Rev4a does not bring deleted archives back. Recreate also cleans up older pre-recreate archives after a failure when the backup succeeded and cleanup was confirmed. **Maintenance → Backup** shows the archive count, total size, and what each archive was made for.
@@ -510,7 +512,7 @@ When environment variables are saved via the Config page (Save & Restart):
    Clearing an inherited-only non-empty value returns `400` with
    "This value comes from the service environment, not .env; change it there."
    Config shows this error, keeps the edit and does not restart or save any part of the request.
-2. After a file change, `sudo systemctl daemon-reload` is attempted; it is harmless
+2. After a file change, `sudo -n systemctl daemon-reload` is attempted; it is harmless
    where there is no systemd. A no-op save neither writes nor reloads.
 3. **Save & Restart** uses `lib/rev4a-restart.ts`, shared with setup and System. After
    sending the answer, it restarts its own systemd unit or writes the supervisor's

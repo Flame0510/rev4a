@@ -50,6 +50,10 @@ test('a name containing "=" keeps everything after the first one', () => {
   assert.equal(m.parseAgentNames('/c\tAGENT_NAME=a=b').get('c'), 'a=b');
 });
 
+test('a name containing a tab keeps everything after it', () => {
+  assert.equal(m.parseAgentNames('/c\tAGENT_NAME=Sales\tOps\n/d').get('c'), 'Sales\tOps');
+});
+
 test('empty output gives an empty map', () => {
   assert.equal(m.parseAgentNames('').size, 0);
 });
