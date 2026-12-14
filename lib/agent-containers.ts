@@ -21,7 +21,7 @@ export class DockerDownError extends Error {
   }
 }
 
-/** Fleet summaries share successful CLI discovery. Cron reads confirm Docker on each poll. */
+/** CLI discovery for crons and pin checks, which confirm Docker on each call. Display routes use lib/docker-snapshot.ts. */
 export function listAgentContainersCached({ revalidate = false }: { revalidate?: boolean } = {}) {
   return cachedRead('containers:all', CONTAINER_TTL_MS, async () => {
     try {

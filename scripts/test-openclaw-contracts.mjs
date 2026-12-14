@@ -55,6 +55,7 @@ function load(relative, expose = '') {
     if (name === '@/lib/docker-socket') return { dockerFetch: forbidden };
     if (name === '@/lib/container') return { isValidAgentId: forbidden };
     if (name === '@/lib/agent-config-lock') return { withAgentConfigLock: forbidden };
+    if (name === '@/lib/docker-snapshot') return { snapshotAgents: forbidden };
     if (name === '@/lib/agent-containers') return { listAgentContainersCached: forbidden };
     if (name === '@/lib/agent-read-cache') return { cachedAgentRead: forbidden, invalidate: forbidden, invalidatePrefix: forbidden };
     if (name === '@/lib/agent-names') return { CONTAINER_NAME_RE: /^[A-Za-z0-9_-]+$/, describeAgent: value => value };

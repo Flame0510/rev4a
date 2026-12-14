@@ -130,12 +130,14 @@ let listReads = 0;
 let publicReads = 0;
 const { GET } = load('app/api/agents/route.ts', {
   'next/server': { NextResponse: { json } }, '@/lib/rev4a-auth': { requireAuthJWT: async () => null },
-  '@/lib/docker-socket': { dockerAvailable: () => true, dockerFetch: async (_method, url) => url.startsWith('/containers/json')
-    ? ['0.0.0.0', '127.0.0.1', '10.0.0.5'].map((ip, i) => ({ Id: String(i), Labels: { AGENT_ID: String(i) }, Names: ['/a' + i], State: i ? 'exited' : 'running' }))
-    : { Config: { Env: [] }, State: { Running: url === '/containers/0/json' },
+  '@/lib/docker-socket': { dockerAvailable: () => true, dockerFetch: async (_method, url) => ({ Config: { Env: [] }, State: { Running: url === '/containers/0/json' },
       NetworkSettings: { Ports: { '3000/tcp': [{ HostIp: '0.0.0.0', HostPort: '3710' }] } },
-      HostConfig: { PortBindings: { '3000/tcp': [{ HostIp: ['0.0.0.0', '127.0.0.1', '10.0.0.5'][Number(url.split('/')[2])], HostPort: '3710' }] } } } },
-  '@/lib/agent-images': { listLocalAgentImages: async () => [], newestLocalSupportedVersion: () => null, containerOpenClawVersion: async () => null, imageOpenClawVersion: async () => null },
+      HostConfig: { PortBindings: { '3000/tcp': [{ HostIp: ['0.0.0.0', '127.0.0.1', '10.0.0.5'][Number(url.split('/')[2])], HostPort: '3710' }] } } }) },
+  '@/lib/docker-snapshot': {
+    snapshotAgentContainers: async () => ['0.0.0.0', '127.0.0.1', '10.0.0.5'].map((ip, i) => ({ Id: String(i), Labels: { AGENT_ID: String(i) }, Names: ['/a' + i], State: i ? 'exited' : 'running' })),
+    snapshotImages: async () => [],
+  },
+  '@/lib/agent-images': { describeAgentImages: () => [], newestLocalSupportedVersion: () => null, containerOpenClawVersion: async () => null, imageOpenClawVersion: async () => null },
   '@/lib/agent-versions': { LOCAL_IMAGE_REPOSITORY: 'base', compareVersions: () => 0, newBuildAvailableFor: () => false },
   '@/lib/agent-ports-server': { currentAgentPortsListen: () => { listReads++; return setting; } }, '@/lib/agent-ports': portsRules,
   '@/lib/domain': require('../lib/domain.js'),

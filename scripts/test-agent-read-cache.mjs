@@ -505,7 +505,10 @@ function devicesFixture(name) {
     '@/lib/docker-socket': dockerSocket,
     '@/lib/container': { isValidAgentId: () => true },
     '@/lib/gateway-cli': { gatewayCliArgv: (args) => args },
-    '@/lib/agent-containers': { listAgentContainersCached: async () => [{ ...container, agentId, running: true }] },
+    '@/lib/docker-snapshot': { snapshotAgents: async () => {
+      if (!fixture.socketExists) throw new Error('Docker socket not found');
+      return [{ ...container, agentId, running: true, active: true }];
+    } },
   });
   const dependencies = {
     'next/server': { NextResponse: Response }, '@/lib/rev4a-auth': { requireAuthJWT: async () => null },

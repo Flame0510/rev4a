@@ -542,8 +542,8 @@ probe. A conflict is an explicit refusal before either job can mutate the agent.
 **Agent summary read cache** (`lib/agent-read-cache.ts`):
 
 - The dashboard's Next.js routes share a process-local store on
-  `globalThis.__rev4aReadCache`. The fleet summaries share successful discovery
-  for 3 seconds. Crons and System Health revalidate through the same discovery
+  `globalThis.__rev4aReadCache`. The fleet summaries find their agents in the shared
+  Docker lists below. Crons and System Health revalidate through the same discovery
   helper on every request so they can report a Docker outage immediately.
   Discovery errors expire immediately, and mutation and validation callers
   discover containers live. Model config and Telegram summaries use a 30-second
@@ -570,6 +570,29 @@ probe. A conflict is an explicit refusal before either job can mutate the agent.
   bounded history of the last cron results and can answer from that history
   while a new read is pending, including after invalidation. A dashboard restart
   clears all cache state.
+
+**Shared Docker lists** (`lib/docker-snapshot.ts`):
+
+- Docker can take seconds to list containers and images on a busy host. The routes
+  that only display them share one copy in the store above, so one refresh of the Agents
+  page normally costs one container list and at most one image list (a second container list
+  only when the agents take more than 3 seconds to inspect): `GET /api/agents`,
+  `/api/containers`, and the gateway, models, channels, devices, activity and
+  image-status reads.
+- Containers are reused for 3 seconds, images for 30. An expired copy is never served
+  while it refreshes. A failure is never stored and never becomes an empty list: each
+  route decides what it can show without it (`GET /api/agents` works without the image
+  list, not without the containers). A list has a 30-second deadline.
+- `runDocker` forgets the containers when a command that changes them ends (`run`,
+  `start`, `stop`, `rm`, …) and the images after `pull`, `tag`, `rmi` and the like, also when
+  the command failed or timed out. Start, stop, restart and delete also forget the containers
+  through `invalidateAgentReads`. A change made outside Rev4a, or by a detached backup
+  helper, shows when the copy expires.
+- **Only display reads may use it.** Anything that decides or changes something keeps
+  asking Docker: create, ports, image choice and pruning (`listLocalAgentImages`), power,
+  limits, recreate, edit, update, restore, delete, volumes, backups and Caddy. Crons and System
+  Health verify Docker on every poll. Per-container inspects are never shared. The session
+  daemon is another process and has no copy.
 
 **Running commands inside containers** (`lib/docker-exec.ts`):
 

@@ -7,14 +7,16 @@
  *
  * The visible tab shares one read across all image banners every 2 s during a download
  * or for 30 s after a download action, and every 60 s while idle. Hidden tabs pause polling.
- * The local part is two Docker API calls. The registry lookup is cached for ten minutes
+ * The local part is one Docker image list, up to 30 s old and forgotten as soon as Rev4a pulls, tags or
+ * removes an image (lib/docker-snapshot.ts). The registry lookup is cached for ten minutes
  * and shared by concurrent requests (lib/agent-images.ts).
  */
 import { NextResponse, type NextRequest } from 'next/server';
 import { getDownloadProgress, getDownloadingVersion, getIsDownloading, getLastDownloadResult, wasDownloadCanceled } from '@/lib/buildAgentImage';
 import { requireAuthJWT } from '@/lib/rev4a-auth';
 import { dockerAvailable } from '@/lib/docker-socket';
-import { listLocalAgentImages, localSupportedVersions, remoteSupportedVersions, type LocalAgentImage } from '@/lib/agent-images';
+import { snapshotImages } from '@/lib/docker-snapshot';
+import { describeAgentImages, localSupportedVersions, remoteSupportedVersions, type LocalAgentImage } from '@/lib/agent-images';
 import { SUPPORTED_VERSIONS, compareVersions, imageRevisionStatus, localImageRevision, pinnedImageRevision } from '@/lib/agent-versions';
 
 export const dynamic = 'force-dynamic';
@@ -49,7 +51,7 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
   let images: LocalAgentImage[] = [];
   let listed = true;
   try {
-    images = await listLocalAgentImages();
+    images = describeAgentImages(await snapshotImages(), []);
   } catch {
     // Docker answered nothing usable: report no local image, and no revision verdict.
     listed = false;

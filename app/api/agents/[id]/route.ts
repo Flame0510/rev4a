@@ -66,6 +66,8 @@ export async function DELETE(request: Request,
       } catch (e) {
         // A failed delete must not block pinning a surviving agent.
         deleted.delete(id);
+        // After a timeout Docker may still have removed the container: list them again.
+        globalThis.__rev4aForgetDockerSnapshot?.('containers');
         throw e;
       }
       invalidateAgentReads(containerName);

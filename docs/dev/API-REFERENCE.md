@@ -1027,6 +1027,10 @@ Use `EventSource` in the browser or `curl -N` for testing.
 ### `GET /api/agents`
 List running and stopped agent containers (Docker containers with `AGENT_ID` label) with full metadata.
 
+The container list can be up to 3 seconds old and the image list, used for versions and update badges, up to
+30 seconds; a change made through Rev4a shows at the next read. Each container is inspected live. Without the
+image list the agents are still listed; without the container list the route answers `500`.
+
 **Auth:** browser cookie
 
 **Response:**
@@ -2557,7 +2561,8 @@ The long operation each agent is in the middle of, if any — the chip on the ag
   client renders `BACKUP…` then). `version` is on `recreate`/`update`.
 - Idle agents are not listed: an idle system answers `{ "agents": [] }`.
 - Read from the state modules (`agent_restores`, `agent_recreates`, `agent_upgrades`,
-  `agent_edits`) and one Docker list call for the running backup helpers.
+  `agent_edits`) and the shared container list (up to 3 seconds old) for the running backup helpers,
+  whose progress is read live.
 
 ---
 
@@ -2579,8 +2584,8 @@ Lightweight channel status for all running agents (used for TG chips on the agen
 - The per-agent status has a 30-second freshness TTL. Telegram configuration
   and pairing changes invalidate that agent's entry.
 
-Model, channel and device summaries share successful Docker discovery for
-3 seconds. Crons and System Health verify Docker on each poll. Successful start,
+Model, channel and device summaries find their agents in the container list that
+`GET /api/agents` also uses, up to 3 seconds old. Crons and System Health verify Docker on each poll. Successful start,
 stop, restart and delete invalidate discovery and the affected agent's entries.
 When a replacement container is discovered, its new ID starts with empty
 per-agent caches. Restoring volume data in the same container becomes eligible
@@ -2691,7 +2696,8 @@ publishes a newer supported one.
 
 The registry tag list is read over the registry HTTP API (anonymous token for ghcr,
 plain HTTP for a `localhost` registry), cached for 10 minutes and de-duplicated while
-in flight, so polling this endpoint does not re-query the registry every time.
+in flight, so polling this endpoint does not re-query the registry every time. The local image list can be
+up to 30 seconds old; it is read again after Rev4a pulls, tags or removes an image.
 
 **Response:**
 ```json
@@ -3372,7 +3378,8 @@ Full key management documentation at [PROVIDERS.md](PROVIDERS.md).
 
 ### `GET /api/containers`
 Every Docker container, running or stopped, with its identity and network details. What a
-running container consumes lives in `GET /api/metrics/containers`.
+running container consumes lives in `GET /api/metrics/containers`. The list can be up to 3 seconds old; the
+network details are read live.
 
 **Auth:** browser cookie or Bearer
 

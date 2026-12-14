@@ -4,12 +4,13 @@
  * The long operation each agent is in the middle of, if any — the chip on the agent
  * cards: `BACKUP nn%`, `RESTORING`, `RECREATING`, `UPDATING`.
  *
- * One Docker list call plus, per running cold backup, its status read. Idle agents are
- * not listed at all, so an idle system costs one call.
+ * The shared container list (lib/docker-snapshot.ts) plus, per running cold backup, its live status read.
+ * Idle agents are not listed at all.
  */
 import { NextResponse, type NextRequest } from 'next/server';
 import { requireAuthJWT } from '@/lib/rev4a-auth';
-import { coldBackupStatus, listRunningColdBackups } from '@/lib/cold-backup';
+import { coldBackupStatus, runningColdBackupsIn } from '@/lib/cold-backup';
+import { snapshotContainers } from '@/lib/docker-snapshot';
 import { activeRestoreAgentIds, latestRestore } from '@/lib/agent-restore-state';
 import { activeRecreateAgentIds, latestRecreate } from '@/lib/agent-recreate-state';
 import { activeUpdateAgentIds, latestUpdate } from '@/lib/agent-update-state';
@@ -56,7 +57,7 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
     }
   }
 
-  const backupIds = await listRunningColdBackups().catch(() => []);
+  const backupIds = await snapshotContainers().then(runningColdBackupsIn).catch(() => []);
   await Promise.all(backupIds.map(async (agentId) => {
     const job = await coldBackupStatus(agentId).catch(() => null);
     if (!job || job.status !== 'running') return;

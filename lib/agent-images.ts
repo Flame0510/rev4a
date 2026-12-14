@@ -71,7 +71,7 @@ function versionFromTags(tags: string[]): string | null {
   return null;
 }
 
-/** Local `openclaw-agent-base` images, through the Docker API. */
+/** Local `openclaw-agent-base` images, read live through the Docker API: what every image decision uses. */
 export async function listLocalAgentImages({ timeoutMs }: { timeoutMs?: number } = {}): Promise<LocalAgentImage[]> {
   const imageFilter = encodeURIComponent(JSON.stringify({ reference: [LOCAL_IMAGE_REPOSITORY] }));
   const agentFilter = encodeURIComponent(JSON.stringify({ label: ['AGENT_ID'] }));
@@ -93,14 +93,19 @@ export async function listLocalAgentImages({ timeoutMs }: { timeoutMs?: number }
     controller?.abort();
   }
 
+  return describeAgentImages(Array.isArray(images) ? images : [], Array.isArray(containers) ? containers : []);
+}
+
+/** Docker's image and container rows as `LocalAgentImage`s. Which agents use an image is always derived here, never stored. */
+export function describeAgentImages(images: readonly DockerImage[], containers: readonly DockerContainer[]): LocalAgentImage[] {
   const usedBy = new Map<string, string[]>();
-  for (const c of Array.isArray(containers) ? containers : []) {
+  for (const c of containers) {
     const agentId = c.Labels?.AGENT_ID;
     if (!c.ImageID || !agentId) continue;
     usedBy.set(c.ImageID, [...(usedBy.get(c.ImageID) ?? []), agentId]);
   }
 
-  return (Array.isArray(images) ? images : []).map((img) => {
+  return images.map((img) => {
     const tags = imageTags(img.RepoTags);
     return {
       id: img.Id,
@@ -324,6 +329,15 @@ export async function remoteSupportedVersions(): Promise<string[] | null> {
 
 // ── Pull ─────────────────────────────────────────────────────────────────────
 
+const CONTAINER_COMMANDS = new Set(['run', 'create', 'start', 'stop', 'restart', 'kill', 'rm', 'rename', 'pause', 'unpause']);
+const IMAGE_COMMANDS = new Set(['pull', 'tag', 'rmi', 'load', 'build', 'import']);
+
+/** The display copies of Docker's lists (lib/docker-snapshot.ts) are out of date once a command that changes them ends. */
+function forgetSnapshot(command: string): void {
+  if (CONTAINER_COMMANDS.has(command)) globalThis.__rev4aForgetDockerSnapshot?.('containers');
+  if (IMAGE_COMMANDS.has(command)) globalThis.__rev4aForgetDockerSnapshot?.('images');
+}
+
 /**
  * Runs `docker <args>`, streaming output lines; rejects with the last error line.
  *
@@ -399,6 +413,8 @@ export function runDocker(
       flush();
       clearTimeout(timer);
       opts.signal?.removeEventListener('abort', kill);
+      // Also after a failure or a timeout: the command may have done its work.
+      forgetSnapshot(args[0]);
       if (code === 0) resolve();
       else reject(new Error(firstError && firstError !== lastError ? `${firstError} (${lastError})` : lastError || `docker ${args[0]} exited with code ${code}`));
     });
