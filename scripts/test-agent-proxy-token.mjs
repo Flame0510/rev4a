@@ -330,7 +330,7 @@ const sync = load('app/api/gateway/sync.ts', {
   } },
   '@/lib/docker-utils': { detectProviderGatewayUrl: () => 'http://fixture/api/provider/v1' },
   '@/lib/redact-secret': { configErrorSummary },
-  '@/lib/agent-versions': { parseOpenClawVersion: () => '2026.11.2', isSupportedVersion: () => true },
+  '@/lib/agent-versions': { parseOpenClawVersion: () => '2026.11.2', isSupportedVersion: () => true, isKnownVersion: () => true },
   '@/lib/agent-update-state': { activeUpdateAgentIds: () => busy, isUpdateActive: (id) => busy.includes(id) },
   '@/lib/agent-recreate-state': { activeRecreateAgentIds: () => [], isRecreateActive: () => false },
   '@/lib/agent-restore-state': { activeRestoreAgentIds: () => [], isRestoreActive: () => false },

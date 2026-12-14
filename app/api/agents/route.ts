@@ -3,7 +3,7 @@ import { requireAuthJWT } from '@/lib/rev4a-auth';
 import { dockerAvailable, dockerFetch } from '@/lib/docker-socket';
 import { snapshotAgentContainers, snapshotImages } from '@/lib/docker-snapshot';
 import { containerOpenClawVersion, describeAgentImages, imageOpenClawVersion, newestLocalSupportedVersion, type LocalAgentImage } from '@/lib/agent-images';
-import { LOCAL_IMAGE_REPOSITORY, compareVersions, newBuildAvailableFor } from '@/lib/agent-versions';
+import { LOCAL_IMAGE_REPOSITORY, compareVersions, isRetiredVersion, newBuildAvailableFor } from '@/lib/agent-versions';
 import { currentAgentPortsListen } from '@/lib/agent-ports-server';
 import { publishesDifferently } from '@/lib/agent-ports';
 import { domainIsConfigured, readAgentPublicRoutes } from '@/lib/domain-urls';
@@ -150,6 +150,8 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
           portBindings,
           portsDiffer: publishesDifferently(portBindings, portsSetting.hostIp),
           openclawVersion,
+          /** Older than every OpenClaw version this Rev4a supports. */
+          versionRetired: isRetiredVersion(openclawVersion),
           // A newer supported OpenClaw version is downloaded. Recreate keeps the agent's
           // version; moving to the newer one is a separate, backed-up update.
           updateAvailable: !!(openclawVersion && newestLocal && compareVersions(newestLocal, openclawVersion) > 0),

@@ -180,9 +180,10 @@ The central container, running the Next.js dashboard + orchestration API.
   takes each agent's own list (`containerVersion()`: image tag, else the entrypoint's
   `.last-version` file), so an agent on an older supported release is never sent an
   `input` value it would reject — one unknown value discards the whole generated
-  catalogue. A version stays listed while agents still run it, and listing it is also what
-  lets a rollback pull its image: a rollback whose target
-  is no longer listed is refused up front (`startAgentRollback()`) instead of restoring a
+  catalogue. Two or three versions are supported at a time. A version that leaves the window moves to
+  `retired` in the same file: it is no longer downloaded, created or updated to, but agents on it keep
+  working, can be updated, and a recreate or a rollback to it still pulls its image. The dashboard marks
+  them (`versionRetired`). A rollback whose target is in neither list is refused up front (`startAgentRollback()`) instead of restoring a
   volume on a version this build cannot run. `lib/agent-images.ts`
   lists local `openclaw-agent-base:<version>` images through the Docker API, reads an
   agent's version (image label or tag, else `openclaw --version` in the container, cached

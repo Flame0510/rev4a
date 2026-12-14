@@ -26,7 +26,7 @@ import { bundledCatalogueStatus, loadOfferedModels, type ModelConfigEntry } from
 import { singleFileFromTar } from '@/lib/container-file';
 import { ContainerConfigError, writeContainerFileAtomicAsync } from '@/lib/container-file-write';
 import { detectProviderGatewayUrl } from '@/lib/docker-utils';
-import { isSupportedVersion, modelInputFor, parseOpenClawVersion } from '@/lib/agent-versions';
+import { isKnownVersion, modelInputFor, parseOpenClawVersion } from '@/lib/agent-versions';
 import { activeUpdateAgentIds, isUpdateActive } from '@/lib/agent-update-state';
 import { activeRecreateAgentIds, isRecreateActive } from '@/lib/agent-recreate-state';
 import { activeRestoreAgentIds, isRestoreActive } from '@/lib/agent-restore-state';
@@ -104,21 +104,21 @@ const LAST_VERSION_PATH = '/root/.openclaw/.last-version';
  * The OpenClaw version a container runs, for its model `input` list. Best-effort:
  * the image tag when it names a version, else the `.last-version` file the
  * entrypoint writes (through `docker exec` when running, `docker cp` when stopped).
- * Null when no supported version can be resolved. The caller uses the model inputs
- * common to all supported versions.
+ * Null when no known version can be resolved. The caller uses the model inputs
+ * common to all known versions.
  */
 async function containerVersion(name: string): Promise<string | null> {
   try {
     const stdout = await runDockerCli(['inspect', '--format', '{{.Config.Image}}', name], { timeout: 5000 });
     const fromTag = parseOpenClawVersion(stdout.trim());
-    if (fromTag && isSupportedVersion(fromTag)) return fromTag;
+    if (fromTag && isKnownVersion(fromTag)) return fromTag;
   } catch { /* no such container or no image: fall through */ }
   try {
     const raw = await dockerExec(name, ['cat', LAST_VERSION_PATH], {
       timeoutMs: 5000, maxBuffer: 64 * 1024, rejectOnHostTimeout: true,
     });
     const running = parseOpenClawVersion(raw);
-    if (running && isSupportedVersion(running)) return running;
+    if (running && isKnownVersion(running)) return running;
   } catch { /* not running or no file: try the stopped path */ }
   try {
     const stdout = await runDockerCli(['cp', `${name}:${LAST_VERSION_PATH}`, '-'], {
@@ -126,7 +126,7 @@ async function containerVersion(name: string): Promise<string | null> {
     });
     const file = singleFileFromTar(stdout);
     const stopped = parseOpenClawVersion(file.body.toString('utf-8'));
-    if (stopped && isSupportedVersion(stopped)) return stopped;
+    if (stopped && isKnownVersion(stopped)) return stopped;
   } catch { /* nothing to read */ }
   return null;
 }

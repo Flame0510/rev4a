@@ -62,7 +62,7 @@ function fixture(options = {}) {
   const exports = {};
   vm.runInNewContext(versionCode + '\n' + outputText, {
     exports, setTimeout, clearTimeout, INTERRUPTED_ROLLBACK: interrupted,
-    ROLLBACK_FROM: ['rollback_failed'], UpdateRefusedError: Error, isSupportedVersion: () => true,
+    ROLLBACK_FROM: ['rollback_failed'], UpdateRefusedError: Error, isSupportedVersion: () => true, isKnownVersion: () => true,
     console: { warn: warning => warnings.push(warning) },
     RESTORE_TIMEOUT_MS: 60_000, ROLLBACK_READY_TIMEOUT_MS: 60_000,
     latestUpdate: () => options.noRow ? null : row,

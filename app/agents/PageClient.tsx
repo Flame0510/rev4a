@@ -81,6 +81,8 @@ interface Agent {
   openclawVersion?: string | null;
   /** A newer supported OpenClaw version is downloaded. */
   updateAvailable?: boolean;
+  /** Its OpenClaw is older than every version this Rev4a supports. */
+  versionRetired?: boolean;
   /** The build this release pins for the agent's version is downloaded and the agent runs another image. */
   newBuildAvailable?: boolean;
 }
@@ -804,6 +806,7 @@ export default function AgentsPageClient() {
       gatewayState: gwSummary[agent.agentId]?.state,
       pendingBrowsers: dvSummary[agent.agentId]?.pending,
       portsDiffer: agent.portsDiffer,
+      versionRetired: agent.versionRetired,
     });
   }).map((agent) => agent.agentId)), [agents, mdSummary, dvSummary, gwSummary]);
 

@@ -11,7 +11,9 @@
       "version": "2026.10.10",
       "imageRevision": "e5575d4",
       "modelInput": ["text", "image", "audio", "video"]
-    },
+    }
+  ],
+  "retired": [
     {
       "version": "2026.9.9",
       "imageRevision": "384bd8e",

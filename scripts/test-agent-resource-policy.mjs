@@ -315,7 +315,7 @@ function updateModule(limitMb, dockerTotalMb, throwAfterAdmission = false) {
   const mocks = new Proxy({
     '@/lib/docker-exec': { dockerExec: () => { calls.push('count'); throw new Error('Unexpected count'); }, dockerExecNoFail: () => { calls.push('cron'); throw new Error('Unexpected cron'); } },
     '@/lib/container': { isValidAgentId: () => true }, '@/lib/gateway-cli': { gatewayCliArgv: (args) => args },
-    '@/lib/agent-versions': { isSupportedVersion: () => true, compareVersions: () => 1 },
+    '@/lib/agent-versions': { isSupportedVersion: () => true, isKnownVersion: () => true, compareVersions: () => 1 },
     '@/lib/agent-images': { listLocalAgentImages: async () => [], containerOpenClawVersion: async () => '2026.9.9', newestLocalSupportedVersion: () => '2026.10.10', localVersionExists: async () => true },
     '@/lib/agent-recreate': { inspectAgentContainer: async () => container },
     '@/lib/agent-busy': { agentBusyReason: async () => null },

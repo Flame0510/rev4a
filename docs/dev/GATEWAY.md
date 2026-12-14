@@ -140,7 +140,7 @@ in `sync.failed`. The outcome lists follow Docker's discovery order.
 
 OpenClaw's Doctor copies a plain `models.providers.rev4a.apiKey` into an auth profile in the
 state database: `rev4a:default` (type `api_key`), then `rev4a:models-json` when it runs again
-with another key. The step is in every supported release (2026.9.3 to 2026.12.3) and in 2026.12.10.
+with another key. The step is in every release Rev4a knows (2026.9.3 to 2026.12.3) and in 2026.12.10.
 The entrypoint runs Doctor whenever the image's OpenClaw version differs from the one it last
 recorded: after an update, a restore of an archive from an older version, or a missing or failed
 marker write. A user can also run it by hand. A stored profile is tried before the config key, so
@@ -627,11 +627,11 @@ The wizard uses this authenticated endpoint at Finish; Setup restart retains its
    to the file directly without restarting the gateway.
 
    The model `input` list follows each agent's OpenClaw version
-   (`lib/agent-versions.json`, resolved by `containerVersion()`): 2026.9.3 and 2026.9.9 accept
+   (`lib/agent-versions.json`, resolved by `containerVersion()`): every listed version accepts
    `text | image | audio | video`, an older release may accept less, and one unknown
    value makes it discard the whole generated catalogue
-   (`model catalog load issue`). That is why a version stays in the table while agents
-   still run it.
+   (`model catalog load issue`). That is why a version that is no longer supported stays in the
+   table, under `retired`.
 
 5. **The image seeds openclaw.json** — The entrypoint resolves the auth token and
    starts the gateway with `--allow-unconfigured`. The create route

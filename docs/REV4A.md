@@ -21,6 +21,7 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 - **PERF-3f** — Creating an agent no longer makes the rest of the dashboard wait on its Docker commands, also when the create fails and Rev4a cleans up after it.
 - **BUG-87** — While an agent is being created, Delete, Start, Stop, Restart, Recreate, Edit, Update, Restore, backups and limit changes on it are refused with "This agent is still being created" instead of pulling it away from the create. A create that hangs ends by itself after about 5 minutes and cleans up. Two agents created at the same moment with the suggested ports now get different ones; before, the second one failed. A gateway token saved during a create also reaches the new agent.
 - **PERF-3d** — The Agents page asks Docker for its container and image lists once per refresh instead of up to eight times in total, so it loads faster when Docker is slow. Changes made through Rev4a show right away. Changes made outside it, for example with the `docker` command, can take about 3 more seconds to show for containers and 30 for images.
+- **OC-13** — The oldest supported OpenClaw is now **2026.10.10**. Agents on 2026.9.3 and 2026.9.9 keep working and can still be updated and rolled back, but those versions are no longer offered: no new agents, downloads or new image builds for them, and new features are not checked on them. The Agents page lists these agents under **Needs attention**: open **Maintenance** and update them. Agents on 2026.10.10 or later need nothing.
 
 ## 1.46.0 — Safer rollbacks and host backups, a context limit for long Claude chats, a sturdier agent image
 
@@ -610,7 +611,7 @@ back also restores the older setup and loader security behaviour.
 
 ## Pages
 
-On **Agents**, search by display name, container name, agent ID, primary model ID or the model label shown on the card. Press `/` to focus the search and Escape in the field to clear it. **All**, **Running**, **Stopped** and **Needs attention** show fleet counts independent of the search. **Needs attention** covers missing or failing models, running agents with a **NOT READY** Gateway chip, browsers waiting for approval, changed port settings awaiting a recreate, and agents in the dead or restarting state.
+On **Agents**, search by display name, container name, agent ID, primary model ID or the model label shown on the card. Press `/` to focus the search and Escape in the field to clear it. **All**, **Running**, **Stopped** and **Needs attention** show fleet counts independent of the search. **Needs attention** covers missing or failing models, running agents with a **NOT READY** Gateway chip, browsers waiting for approval, an OpenClaw version no longer supported, changed port settings awaiting a recreate, and agents in the dead or restarting state.
 
 Choose **Name** or **Status** to sort. Status shows running agents first, followed by intermediate states and then stopped agents (created, exited or dead). Click the pin button on an agent's row (between its name and Open) to move it to the top group; click it again to unpin. Pinned agents stay in the order you pinned them (the first pinned on top) in every sort mode; the other agents follow the chosen sort. Sort and pins are saved on the server for other devices. The filter is remembered per browser, and search starts empty each visit.
 
@@ -758,7 +759,8 @@ checks, and says so in the log. The background startup provider sync also logs
 when it cannot reach the agents. Run Sync All Agents once Docker is up.
 
 At start-up, Rev4a downloads the agent image only when no supported OpenClaw
-version is downloaded yet, as on a fresh install. If the pull fails, Rev4a falls
+version is downloaded yet, as on a fresh install. A host that only has a retired version starts
+right away and gets the new one from the Agents page. If the pull fails, Rev4a falls
 back to a local build when the Dockerfile builds that version. When a release
 adds a newer version, the Agents page offers the download and existing agents
 keep running on the version they have; new agents use the newest version already
@@ -1007,7 +1009,7 @@ Use a ChatGPT Plus or Pro (Codex) subscription, or a Claude Pro/Max plan (throug
 - **Rollback.** Disconnect **every** agent here before rolling Rev4a back to 1.14.0, and disconnect a Claude-connected agent before rolling back to a version that predates the Claude accordion (the bare `anthropic/<id>` and the Claude Code rule are understood only here; another version would not show or revert them). On 1.14.0 a subscription model may look like the Rev4a proxy model of the same name (`gpt-5.6-sol`, `-terra` and `-luna` are also catalogue models), with no warning, and any save there turns it into the paid proxy model; 1.14.0 also cannot disconnect. An `openai:` API-key profile an operator added by hand is not a ChatGPT sign-in: it is left alone and does not count as connected.
 - On the agent list a subscription model reads "gpt-5.6-sol · ChatGPT" for a bare `openai/<id>` and "<id> · Claude" for a bare `anthropic/<id>` (proxy models keep their plain name, and some share it, such as `gpt-5.6-sol`), with no chip of its own; with **no** fallback it shows the "NO FALLBACK" warning, because the agent goes silent at the usage limit. Whether the agent is connected is in its panel.
 - **Disconnect** asks for confirmation and names the model the agent will use. When the agent has no replacement model, the dialog says it will have no model until you connect a subscription or add an API key. Rev4a clears the subscription model before sign-out, and the Agents page shows **No model** with **Connect subscription** so you can choose what to use next. A subscription model in the `main` entry of `agents.list` is also reverted or cleared. The dialog wording is derived from the default model only: in the rare case where the `main` entry holds a different model than the default, the message can differ from what happens to that entry (known limit). Rev4a verifies the model changes before signing out under a 60 s limit inside the agent, then checks that no ChatGPT profile or Claude sign-in remains ("The sign-out did not complete. Try again.").
-- **Connect** is refused with 409 on an agent that is not on a supported OpenClaw version ("This agent is not on a supported OpenClaw version (2026.12.x or 2026.10.x or 2026.9.x). Update it first.") and with 503 when its status cannot be read ("Could not read this agent's subscription status: <reason>"; there is no slower fallback read). The agent is busy for a login for at most 60 s of readiness wait + 900 s of code lifetime + 60 s of tail; a login job older than that (1020 s) counts as expired, so a paused container cannot keep the agent busy forever. A second Connect over a login that just connected returns that login.
+- **Connect** is refused with 409 on an agent that is not on a supported OpenClaw version ("This agent is not on a supported OpenClaw version (2026.12.x or 2026.10.x). Update it first.") and with 503 when its status cannot be read ("Could not read this agent's subscription status: <reason>"; there is no slower fallback read). The agent is busy for a login for at most 60 s of readiness wait + 900 s of code lifetime + 60 s of tail; a login job older than that (1020 s) counts as expired, so a paused container cannot keep the agent busy forever. A second Connect over a login that just connected returns that login.
 - Stopped agents are listed as "Stopped, status unknown"; an agent that is not on a supported OpenClaw version, or whose status cannot be read, shows the reason as its error, a disabled Connect and a **Retry** button that reads that agent again ("Retrying…"). A failed read has already been retried by the server (up to twice); an agent just created or recreated whose Gateway has not yet created its state database shows "the agent is still starting" rather than the unsupported-version refusal.
 
 ### Container management (`/containers`)
@@ -1191,7 +1193,9 @@ agent means rebuilding the image + Recreate, never `update` inside the container
 **Versions.** Images are kept locally per OpenClaw version, `openclaw-agent-base:<version>`;
 `:latest` is not used. The versions this release supports, newest first, and the model
 `input` list for each, are in `lib/agent-versions.json`, read by the server and the
-`rev4a` CLI. The Agents page banner offers the newest supported version the registry
+`rev4a` CLI. An agent on an older, **retired** version keeps working: it is listed, started, stopped, recreated and can be
+updated, and an update from it can be rolled back. New agents and downloads never use that version, and the panel
+says **OpenClaw version no longer supported**. The Agents page banner offers the newest supported version the registry
 publishes (`ghcr.io/flame0510/rev4a/openclaw-agent-base`, or `REV4A_AGENT_IMAGE_REGISTRY`);
 downloading touches no agent. Create uses the newest supported version downloaded; recreate
 keeps the agent's version, and moves it to the build this release pins for that version: the

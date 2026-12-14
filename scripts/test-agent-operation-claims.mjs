@@ -52,7 +52,7 @@ function rollbackStarter(row, backup, onRun = () => {}) {
   vm.runInNewContext(code, { module, exports: module.exports, process: { env: {} }, AbortSignal, running, UpdateRefusedError, isValidAgentId: () => true,
     randomUUID: () => 'fixture-uuid', runDocker: async args => { assert.equal(args[0], 'ps'); },
     agentBusyReason: async () => null, latestUpdate: () => row,
-    ROLLBACK_FROM: ['done', 'failed', 'interrupted', 'rollback_failed'], isSupportedVersion: () => true,
+    ROLLBACK_FROM: ['done', 'failed', 'interrupted', 'rollback_failed'], isSupportedVersion: () => true, isKnownVersion: () => true,
     backupFileExists: backup, forgetBackupAvailability() {}, inspectAgentContainer: async () => ({}),
     claimRollbackUpdate: realUpdate.claimRollbackUpdate,
     runRollback: async () => { onRun(); },

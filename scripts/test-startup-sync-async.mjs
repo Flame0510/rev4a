@@ -127,7 +127,7 @@ function syncFixture({
       ContainerConfigError, writeContainerFileAtomicAsync: write ?? (() => assert.fail('Unexpected atomic write')),
     },
     '@/lib/docker-utils': { detectProviderGatewayUrl: () => 'http://fixture.test/api/provider/v1' },
-    '@/lib/agent-versions': { parseOpenClawVersion: () => '2026.11.2', isSupportedVersion: () => true },
+    '@/lib/agent-versions': { parseOpenClawVersion: () => '2026.11.2', isSupportedVersion: () => true, isKnownVersion: () => true },
     '@/lib/agent-update-state': { activeUpdateAgentIds: () => [], isUpdateActive: (id) => /update/i.test(busyReason(id) ?? '') },
     '@/lib/agent-recreate-state': { activeRecreateAgentIds: () => [], isRecreateActive: (id) => /recreate/i.test(busyReason(id) ?? '') },
     '@/lib/agent-restore-state': { activeRestoreAgentIds: () => [], isRestoreActive: (id) => /restore/i.test(busyReason(id) ?? '') },

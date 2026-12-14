@@ -6,6 +6,10 @@
  * entry here together with the Dockerfile's `ARG OPENCLAW_VERSION`; nothing detects
  * versions at runtime.
  *
+ * `retired` lists versions no longer offered: no download, create or update goes to them. Rev4a keeps
+ * what an existing agent needs: it can be rolled back to one after an update (the only way out of an
+ * interrupted rollback) or recreated on it, also when the image has to be pulled again.
+ *
  * `modelInput` is the model `input` list written into `models.json` for that version:
  * OpenClaw validates it against the modalities it knows, so a value an older release
  * does not know invalidates the whole catalogue.
@@ -36,6 +40,8 @@ export interface SupportedVersion {
 }
 
 export const SUPPORTED_VERSIONS: readonly SupportedVersion[] = table.supported as SupportedVersion[];
+/** Supported and retired: what Rev4a can still manage on an existing agent. */
+export const KNOWN_VERSIONS: readonly SupportedVersion[] = [...SUPPORTED_VERSIONS, ...(table.retired as SupportedVersion[])];
 
 /** Local image repository; agents run `openclaw-agent-base:<version>`. */
 export const LOCAL_IMAGE_REPOSITORY: string = table.localRepository;
@@ -55,9 +61,17 @@ export const newestSupportedVersion = (): string => SUPPORTED_VERSIONS[0].versio
 export const isSupportedVersion = (version: unknown): version is string =>
   typeof version === 'string' && SUPPORTED_VERSIONS.some((v) => v.version === version);
 
-/** Model `input` values every supported version accepts — the safe list when the version is unknown. */
+/** Supported or retired: an agent on it can be recreated, rolled back and kept in sync. Never a version to offer. */
+export const isKnownVersion = (version: unknown): version is string =>
+  typeof version === 'string' && KNOWN_VERSIONS.some((v) => v.version === version);
+
+/** True when an agent's version is older than every supported one. False for an unreadable version. */
+export const isRetiredVersion = (version: string | null | undefined): boolean =>
+  !!version && VERSION_RE.test(version) && SUPPORTED_VERSIONS.every((v) => compareVersions(version, v.version) < 0);
+
+/** Model `input` values every known version accepts — the safe list when the version is unknown. */
 export function conservativeModelInput(): string[] {
-  return SUPPORTED_VERSIONS.reduce<string[]>(
+  return KNOWN_VERSIONS.reduce<string[]>(
     (acc, v, i) => (i === 0 ? [...v.modelInput] : acc.filter((x) => v.modelInput.includes(x))),
     [],
   );
@@ -67,10 +81,10 @@ export function conservativeModelInput(): string[] {
  * Model `input` values for a version. An unknown version gets the conservative
  * intersection rather than the newest list: sending an older release a value it does
  * not know discards its whole generated catalogue, so the fallback must be the set all
- * supported versions accept.
+ * known versions accept.
  */
 export function modelInputFor(version?: string | null): string[] {
-  const entry = version ? SUPPORTED_VERSIONS.find((v) => v.version === version) : undefined;
+  const entry = version ? KNOWN_VERSIONS.find((v) => v.version === version) : undefined;
   return entry ? entry.modelInput : conservativeModelInput();
 }
 
@@ -117,7 +131,7 @@ export { isRevisionTag };
 
 /** The image revision this release expects for a version, or null (no pin, or a registry override). */
 export function pinnedImageRevision(version: string): string | null {
-  return pinnedRevision(SUPPORTED_VERSIONS.find((v) => v.version === version));
+  return pinnedRevision(KNOWN_VERSIONS.find((v) => v.version === version));
 }
 
 /** The registry tag to pull for a version: `<version>-<sha>` when pinned, else `<version>`. */
