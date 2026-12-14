@@ -1,6 +1,6 @@
 # Rev4a — VPS Dashboard
 
-> **Last updated:** 2026-12-12
+> **Last updated:** 2026-12-14
 
 A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
@@ -13,10 +13,13 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
 ## Unreleased
 
+## 1.47.0 — Safer rollbacks, edits and creates, a faster Agents page, OpenClaw 2026.10.10 or later
+
 - **BACKUP-3** — Older pre-update archives are now deleted after that agent's next successful OpenClaw update. Rev4a keeps the newest two across all source versions and protects the latest update's rollback archive. Copy any pre-update archive you want to keep for good to a location outside Rev4a's backups folder: going back to an older Rev4a does not bring deleted archives back. Recreate also cleans up older pre-recreate archives after a failure when the backup succeeded and cleanup was confirmed. **Maintenance → Backup** shows the archive count, total size, and what each archive was made for.
 - **BUG-33** — Sync All, which also runs at every Rev4a start, no longer deletes an `auth-profiles.json` that OpenClaw has not imported, for example after restoring an old backup. It can hold a login and it can stop the agent from replying or starting, so Rev4a now renames it in the same folder and writes a line in the log. OpenClaw's `models.json` is no longer deleted either.
 - **BUG-55** — Editing a stopped agent (name, ports, or removing a memory or CPU limit) no longer starts it. The change is applied and the agent stays stopped until you start it, also when Rev4a restarts in the middle of the edit. Let running edits finish before you go back to an older Rev4a: 1.46.0 starts an agent whose edit was cut off. If one of its ports cannot be opened, the error now shows when you start it.
 - **BUG-58** — **Roll back** now runs its checks (Docker's CPU count, network, ports, backup file) before it stops the agent and restores the backup. When one fails, for example because Docker is slow to answer, the agent keeps running as it was and you can try again. Before, the agent could be left stopped with the old version's data.
+- **BUG-89** — **Roll back** now reads the whole pre-update backup before it stops the agent. When the backup is damaged, the rollback stops with an error that says so and leaves the agent and its data as they were. Before, the current data was deleted first and a damaged backup left the agent with incomplete data. With a large backup the rollback takes longer, but the agent keeps running during the check. While a rollback runs, or while Docker still lists a helper of one that stopped, its backup can no longer be deleted from the agent's backup list (the delete says why); deleting it mid-rollback could leave the agent with no data.
 - **BUG-56** — The CPU limit is now checked against the cores Docker can use, not the computer's. On Docker Desktop with a smaller virtual machine, a limit the panel accepted could fail with a raw Docker error. If Docker does not answer, setting a limit asks you to try again; agents without a limit are not affected. A saved default above Docker's cores stays saved, and the create page asks for a lower one.
 - **PERF-3f** — Creating an agent no longer makes the rest of the dashboard wait on its Docker commands, also when the create fails and Rev4a cleans up after it.
 - **BUG-87** — While an agent is being created, Delete, Start, Stop, Restart, Recreate, Edit, Update, Restore, backups and limit changes on it are refused with "This agent is still being created" instead of pulling it away from the create. A create whose agent does not become ready gives up after about 5 minutes and cleans up. Two agents created at the same moment with the suggested ports now get different ones; before, the second one failed. A gateway token saved during a create also reaches the new agent; if that fails, the create says so: use **Save & Sync** on the gateway token.

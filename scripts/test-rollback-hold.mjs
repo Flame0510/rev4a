@@ -1,7 +1,10 @@
 #!/usr/bin/env node
 /** Rollback hold and extraction ordering with the production functions and stubbed Docker. */
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import vm from 'node:vm';
 import ts from 'typescript';
@@ -10,15 +13,15 @@ const agentId = 'agent_fixture';
 const version = '2026.9.9';
 const backup = 'agent-agent_fixture-preupdate.tar.gz';
 const interrupted = 'Rev4a restarted while this step was running: rolling_back';
-const message = "A rollback that did not finish may have left this agent's data half restored, so it stays stopped. Use Roll back in its OpenClaw Version section to restore the pre-update backup.";
+const message = "A rollback that did not finish may have left this agent's data half restored, so it stays stopped. Use Roll back in its OpenClaw Version section to restore the pre-update backup, or restore another backup if that one is damaged.";
 const missingMessage = message + ' If the pre-update backup is gone, restore another backup of this agent or delete it.';
 const writerMessage = 'A rollback of this agent is still writing to its data. Wait for it to finish, then try again.';
 const helperId = 'a'.repeat(64);
 const helperName = 'rev4a-rollback-agent_fixture-42-test-uuid';
 const container = { Id: 'agent-container', Image: 'image-id', Name: '/agent-name', State: { Running: false } };
 const source = ts.createSourceFile('agent-update.ts', readFileSync(new URL('../lib/agent-update.ts', import.meta.url), 'utf8'), ts.ScriptTarget.Latest, true);
-const names = new Set(['isUnfinishedRollback', 'runningRollbackMark', 'rollbackHoldReason', 'rollbackHoldMessage', 'rollbackBackupExists', 'rollbackWriterReason', 'backupFileExists', 'listRollbackHelpers', 'cleanInactiveRollbackHelpers', 'removeRollbackHelpers', 'listLegacyRollbackWriters', 'runRollback', 'runRollbackStart']);
-const constants = new Set(['ROLLBACK_HOLD', 'rollbackMark', 'INACTIVE_ROLLBACK_HELPER_STATES']);
+const names = new Set(['rollbackReaderReason', 'isUnfinishedRollback', 'runningRollbackMark', 'rollbackHoldReason', 'rollbackHoldMessage', 'rollbackBackupExists', 'rollbackWriterReason', 'backupFileExists', 'listRollbackHelpers', 'cleanInactiveRollbackHelpers', 'removeRollbackHelpers', 'listLegacyRollbackWriters', 'assertRollbackArchiveReadable', 'runRollback', 'runRollbackStart']);
+const constants = new Set(['ROLLBACK_HOLD', 'rollbackMark', 'INACTIVE_ROLLBACK_HELPER_STATES', 'ARCHIVE_CHECK_LABEL', 'activeArchiveChecks']);
 const declarations = source.statements.filter(node => ts.isFunctionDeclaration(node) && names.has(node.name?.text)
   || ts.isVariableStatement(node) && node.declarationList.declarations.some(decl => constants.has(decl.name.getText(source))));
 assert.equal(declarations.length, names.size + constants.size);
@@ -59,13 +62,18 @@ function fixture(options = {}) {
   const warnings = [];
   let helper = options.helper ? 'leftover-helper' : null;
   let helperState = options.helperState ?? 'running';
+  let target = container;
+  let checkScript = null;
   const exports = {};
   vm.runInNewContext(versionCode + '\n' + outputText, {
-    exports, setTimeout, clearTimeout, INTERRUPTED_ROLLBACK: interrupted,
+    exports, AbortSignal, setTimeout, clearTimeout, randomUUID: () => 'check-uuid', INTERRUPTED_ROLLBACK: interrupted,
     ROLLBACK_FROM: ['rollback_failed'], UpdateRefusedError: Error, isSupportedVersion: () => true, isKnownVersion: () => true,
     console: { warn: warning => warnings.push(warning) },
     RESTORE_TIMEOUT_MS: 60_000, ROLLBACK_READY_TIMEOUT_MS: 60_000,
     latestUpdate: () => options.noRow ? null : row,
+    backupDeletionRunning: file => { assert.equal(file, backup); return !!options.deleting; },
+    forgetBackupAvailability: () => {},
+    claimRollbackUpdate: (claimed, name) => { events.push('claim'); Object.assign(claimed, { status: 'rolling_back', rollback_helper: name }); return claimed.rollback_phase; },
     latestRestore: () => options.restore ?? null,
     isArchiveName: () => true,
     BACKUPS_DIR: '/backups',
@@ -87,13 +95,17 @@ function fixture(options = {}) {
       return 'version' in options ? options.version : version;
     },
     localVersionExists: async () => true,
-    backupMountSource: async () => (options.sourceGone ? null : '/backups'),
+    backupMountSource: async () => {
+      if (options.sourceGone) return null;
+      return options.migratedDuringCheck && !events.includes('check') ? 'rev4a-backups' : '/backups';
+    },
     localImageRef: value => `openclaw-agent-base:${value}`,
     prepareAgentRebuild: async () => {
       events.push('prepare');
       if (options.prepareError) throw new Error(options.prepareError);
       return 'plan';
     },
+    inspectAgentContainer: async () => ('live' in options ? options.live : target),
     stopAgentContainer: async () => { events.push('stop'); },
     recreateAgentContainer: async (_id, _container, _image, opts) => { assert.deepEqual({ ...opts }, { plan: 'plan' }); events.push('recreate'); },
     waitForGatewayReady: async () => true,
@@ -108,6 +120,23 @@ function fixture(options = {}) {
     },
     runDocker: async (args, opts) => {
       const [command] = args;
+      if (command === 'run') {
+        events.push('check');
+        assert.deepEqual(Array.from(args.slice(0, -1)), [
+          'run', '--rm', '--name', 'rev4a-archive-check-check-uuid', '--label', `rev4a.archive-check.agent=${agentId}`, '--network', 'none',
+          '-v', `${options.migratedDuringCheck ? 'rev4a-backups' : '/backups'}:/backup:ro`, 'alpine', 'sh', '-c',
+        ]);
+        assert.equal(opts.env.FILE, backup);
+        checkScript = args.at(-1);
+        if (options.checkError) throw new Error(options.checkError);
+        const answer = options.checkAnswer ?? 'readable';
+        if (answer) opts.onStdout(answer);
+        return;
+      }
+      if (command === 'rm' && args.at(-1) === 'rev4a-archive-check-check-uuid') {
+        events.push('check removed');
+        return;
+      }
       events.push(command);
       if (command === 'ps') {
         if (args.includes(`volume=agent-${agentId}-data`)) {
@@ -157,8 +186,11 @@ function fixture(options = {}) {
       } else assert.fail(`Unexpected Docker command ${command}`);
     },
   });
-  return { ...exports, row, events, warnings, get helper() { return helper; },
-    extract: (phase = row.rollback_phase, target = container) => exports.runRollback(row, target, helperName, phase) };
+  return { ...exports, row, events, warnings, get helper() { return helper; }, get checkScript() { return checkScript; },
+    extract: (phase = row.rollback_phase, atClick = container) => {
+      target = atClick;
+      return exports.runRollback(row, atClick, helperName, phase);
+    } };
 }
 
 for (const [label, options, allowed, state] of [
@@ -220,9 +252,51 @@ for (const at of [9_999, 10_000, 10_001]) {
 test('retry removes leftover helper by ID before writing phase and creating; extraction is confirmed before rebuild', async () => {
   const f = fixture({ helper: true });
   await f.extract();
-  assert.deepEqual(f.events, ['prepare', 'ps', 'rm', 'ps', 'legacy ps', 'extracting', 'create', 'start', 'inspect', 'ps', 'rm', 'ps', 'extracted', 'recreate', 'rolled_back']);
+  assert.deepEqual(f.events, ['check', 'prepare', 'ps', 'rm', 'ps', 'legacy ps', 'extracting', 'create', 'start', 'inspect', 'ps', 'rm', 'ps', 'extracted', 'recreate', 'rolled_back']);
   assert.equal(f.row.rollback_phase, 'extracted');
   assert.equal(f.row.rollback_helper, null);
+});
+
+test('BUG-89: a rollback is refused while its pre-update backup is being deleted, before the claim', async () => {
+  const f = fixture({ deleting: true });
+  await assert.rejects(f.runRollbackStart(agentId), /is being deleted/);
+  assert.ok(!f.events.includes('claim'));
+  assert.equal(f.row.status, 'rollback_failed');
+});
+
+test('BUG-89: deleting the latest rollback archive asks Docker for a surviving helper first', async () => {
+  for (const [writing, other, status, deletes] of [
+    ['A rollback of this agent may still read this backup. Wait for it to finish, then try again.', false, 409, 0],
+    [null, false, 200, 1],
+    ['writing', true, 200, 1],
+  ]) {
+    let deleted = 0; let asked = 0;
+    const route = loadRoute('backup', {
+      '@/lib/container': { isValidAgentId: () => true },
+      '@/lib/backups-volume': { BackupInUseError: class extends Error {}, BackupsMigratingError: class extends Error {}, deleteBackupFile: async () => { deleted++; }, listAgentBackups: async () => [] },
+      '@/lib/backups': { isValidBackupFile: () => true },
+      '@/lib/backups-names': {},
+      '@/lib/agent-restore-state': {},
+      '@/lib/agent-update': { forgetBackupAvailability() {}, rollbackReaderReason: async id => { asked++; assert.equal(id, agentId); return writing; } },
+      '@/lib/agent-update-state': { latestUpdate: () => ({ backup_file: backup }) },
+    });
+    const file = other ? 'agent-agent_fixture-cold.tar.gz' : backup.toUpperCase().replace('.TAR.GZ', '.tar.gz');
+    const result = await route.DELETE({ url: `http://x/api/agents/${agentId}/backup?file=${encodeURIComponent(file)}` }, { params: Promise.resolve({ id: agentId }) });
+    assert.equal(result.status, status);
+    assert.equal(deleted, deletes);
+    assert.equal(asked, other ? 0 : 1);
+  }
+});
+
+test('BUG-89: the delete-side reader check never removes a helper and counts created ones', async () => {
+  for (const [helperState, expected] of [['created', true], ['running', true], ['exited', false], ['dead', false]]) {
+    const f = fixture({ helper: true, helperState });
+    const reason = await f.rollbackReaderReason(agentId);
+    assert.equal(reason !== null, expected, helperState);
+    assert.ok(!f.events.includes('rm'), 'read-only');
+  }
+  const failing = fixture({ helperLookupError: true });
+  assert.match(await failing.rollbackReaderReason(agentId), /may still read/);
 });
 
 test('exited helpers are cleaned even when the archive is missing, and incomplete extraction stays held', async () => {
@@ -334,8 +408,8 @@ for (const [label, options, expected, phase, retainsHelper] of [
     assert.equal(f.row.rollback_helper, retainsHelper ? helperName : null);
     assert.match(f.row.error, expected);
     assert.equal(f.events.includes('recreate'), false);
-    if (options.removalFails) assert.deepEqual(f.events, ['prepare', 'ps', 'rm', 'ps', 'rollback_failed']);
-    if (options.legacyWriter) assert.deepEqual(f.events, ['prepare', 'ps', 'legacy ps', 'rollback_failed']);
+    if (options.removalFails) assert.deepEqual(f.events, ['check', 'prepare', 'ps', 'rm', 'ps', 'rollback_failed']);
+    if (options.legacyWriter) assert.deepEqual(f.events, ['check', 'prepare', 'ps', 'legacy ps', 'rollback_failed']);
   });
 }
 
@@ -359,7 +433,70 @@ test('BUG-58: a running agent is stopped after the checks and right before the e
   const f = fixture({ row: { status: 'rolling_back', rollback_phase: 'pending' } });
   await f.extract('pending', runningContainer);
   assert.equal(f.row.status, 'rolled_back');
-  assert.deepEqual(f.events.slice(0, 5), ['prepare', 'ps', 'stop', 'extracting', 'create']);
+  assert.deepEqual(f.events.slice(0, 6), ['check', 'prepare', 'ps', 'stop', 'extracting', 'create']);
+});
+
+for (const [label, options, expected, removed] of [
+  ['a damaged archive', { checkAnswer: 'damaged tar: crc error' }, /is damaged or cannot be read \(tar: crc error\)\. This rollback did not change/, false],
+  ['a damaged archive without a reason', { checkAnswer: 'damaged' }, /is damaged or cannot be read\. This rollback did not change/, false],
+  ['an archive that vanished', { checkAnswer: 'missing' }, /no longer exists/, false],
+  ['a check without an answer', { checkAnswer: '' }, /gave no answer/, false],
+  ['a check Docker could not run', { checkError: 'docker run timed out' }, /Could not check the pre-update backup.*timed out/, true],
+]) {
+  for (const phase of ['pending', 'extracting', null]) {
+    test(`BUG-89: ${label} fails the rollback with the agent and its data untouched, phase ${phase} kept`, async () => {
+      const f = fixture({ ...options, row: { status: 'rolling_back', rollback_phase: phase } });
+      await f.extract(phase, runningContainer);
+      assert.equal(f.row.status, 'rollback_failed');
+      assert.equal(f.row.rollback_phase, phase);
+      assert.match(f.row.error, expected);
+      assert.deepEqual(f.events, ['check', ...(removed ? ['check removed'] : []), 'rollback_failed']);
+    });
+  }
+}
+
+test('BUG-89: an agent started outside Rev4a during the check is stopped before the extraction', async () => {
+  const f = fixture({ live: runningContainer, row: { status: 'rolling_back', rollback_phase: 'pending' } });
+  await f.extract('pending', container);
+  assert.equal(f.row.status, 'rolled_back');
+  assert.deepEqual(f.events.slice(0, 6), ['check', 'prepare', 'ps', 'stop', 'extracting', 'create']);
+});
+
+for (const [label, live] of [['removed', null], ['replaced', { ...runningContainer, Id: 'another-container' }]]) {
+  test(`BUG-89: a container ${label} during the check fails the rollback before the stop`, async () => {
+    const f = fixture({ live, row: { status: 'rolling_back', rollback_phase: 'pending' } });
+    await f.extract('pending', runningContainer);
+    assert.equal(f.row.status, 'rollback_failed');
+    assert.equal(f.row.rollback_phase, 'pending');
+    assert.match(f.row.error, /container changed during the checks/);
+    for (const event of ['stop', 'extracting', 'create']) assert.ok(!f.events.includes(event), event);
+  });
+}
+
+test('BUG-89: the check command itself tells a good, a truncated and a missing archive apart', async () => {
+  const f = fixture();
+  await f.extract();
+  const dir = mkdtempSync(join(tmpdir(), 'rev4a-archive-check-'));
+  try {
+    writeFileSync(join(dir, 'data'), Buffer.from(Array.from({ length: 200_000 }, (_, i) => (i * 7919) % 251)));
+    execFileSync('tar', ['czf', join(dir, 'good.tar.gz'), '-C', dir, 'data']);
+    const good = readFileSync(join(dir, 'good.tar.gz'));
+    writeFileSync(join(dir, 'bad.tar.gz'), good.subarray(0, good.length >> 1));
+    // The same command as in the helper, with the mount and the error file moved to this directory.
+    const script = f.checkScript.replaceAll('/backup/', `${dir}/`).replaceAll('/tmp/error', join(dir, 'error'));
+    const run = FILE => execFileSync('sh', ['-c', script], { env: { ...process.env, FILE }, encoding: 'utf8' }).trim();
+    assert.equal(run('good.tar.gz'), 'readable');
+    assert.match(run('bad.tar.gz'), /^damaged ./);
+    assert.equal(run('gone.tar.gz'), 'missing');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('BUG-89: an archive migrated during the check is extracted from its new place', async () => {
+  const f = fixture({ migratedDuringCheck: true, row: { status: 'rolling_back', rollback_phase: 'pending' } });
+  await f.extract('pending', runningContainer);
+  assert.equal(f.row.status, 'rolled_back');
 });
 
 test('a removal timeout with confirmed absence still records extracted', async () => {

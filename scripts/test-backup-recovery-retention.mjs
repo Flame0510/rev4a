@@ -22,7 +22,7 @@ function load(file) {
   const resolve = (name) => {
     if (name === '@/lib/rev4a-paths') return { BACKUPS_DIR: dir };
     if (name === '@/lib/agent-restore-state') return { retainedRestoreRecoveryFiles: () => { if (unreadable) throw new Error('unavailable'); return protectedFiles; } };
-    if (name === '@/lib/agent-update-state') return { latestUpdate: () => { if (updateUnreadable) throw new Error('unavailable'); return latestBackup; } };
+    if (name === '@/lib/agent-update-state') return { latestUpdate: () => { if (updateUnreadable) throw new Error('unavailable'); return latestBackup; }, rollbackUsesBackup: () => false };
     if (name === 'next/server') return { NextResponse: { json: (body, { status = 200 } = {}) => ({ body, status }) } };
     if (name === '@/lib/rev4a-auth') return { requireAuthJWT: async () => null };
     if (name === '@/lib/container') return { isValidAgentId: () => true };
