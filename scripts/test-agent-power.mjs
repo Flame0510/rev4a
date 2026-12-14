@@ -756,6 +756,9 @@ for (const killReply of ['success', 'timed out']) {
         runDocker: async (args, opts) => {
           if (args[0] === 'ps') {
             if (helper) opts.onStdout(`${'a'.repeat(64)} ${helper} exited`);
+          } else if (args[0] === 'run') {
+            assert.equal(running, true, 'the archive is read before the stop');
+            opts.onStdout('readable');
           } else if (args[0] === 'create') {
             helper = args[2];
           } else if (args[0] === 'start') {

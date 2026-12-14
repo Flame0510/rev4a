@@ -346,7 +346,7 @@ export default function UpdateSection({
 
       {update && update.status === 'rolling_back' && (
         <div style={{ margin: '6px 0 10px', ...metaStyle }}>
-          Rolling back to OpenClaw {update.fromVersion}: restoring {update.backupFile}. The agent is offline until it finishes.
+          Rolling back to OpenClaw {update.fromVersion}: Rev4a checks the backup {update.backupFile}, then restores it. The agent goes offline once the checks pass.
         </div>
       )}
 
@@ -520,7 +520,7 @@ export default function UpdateSection({
         onConfirm={() => { void run('rollback'); }}
         title={update?.fromVersion ? `Roll back to OpenClaw ${update.fromVersion}?` : 'Roll back?'}
         message={
-          `The agent goes offline, its volume is replaced by the pre-update backup ${update?.backupFile ?? ''} ` +
+          `Rev4a checks the backup first. Then the agent goes offline, its volume is replaced by the pre-update backup ${update?.backupFile ?? ''} ` +
           `taken on ${when(update?.startedAtMs ?? null) || 'the day of the update'}, and it starts again on the previous version. ` +
           `Everything the agent did since that backup is lost.` +
           (update?.laterJob ? ` ${laterJobText(update.laterJob)} The rollback undoes that too.` : '')
@@ -540,7 +540,7 @@ export default function UpdateSection({
           {`This update was checked and the agent works on OpenClaw ${update?.toVersion ?? 'the new version'}. ` +
             `Rolling back replaces its whole volume with the pre-update backup ${update?.backupFile ?? ''}, taken on ${dateAndAge(update?.startedAtMs ?? null)}, ` +
             `and starts it again on OpenClaw ${update?.fromVersion ?? 'the previous version'}.\n\n` +
-            `EVERYTHING the agent did since that date is lost: conversations, memory, workspace files and cron changes. The agent is offline until it finishes.`}
+            `EVERYTHING the agent did since that date is lost: conversations, memory, workspace files and cron changes. Rev4a checks the backup first; then the agent is offline until it finishes.`}
         </div>
         <Input
           label={`Type the agent's name (${confirmName}) to confirm`}

@@ -21,7 +21,7 @@ for (const table of ['agent_upgrades', 'agent_recreates', 'agent_restores', 'age
 }
 const connection = { prepare: db.prepare.bind(db), transaction: db.transaction.bind(db), close() {} };
 let busy = null, syncBusy = null, inspectHook, probeHook, commands, recreates, state, ip, setting, settingReads;
-const holdMessage = "A rollback that did not finish may have left this agent's data half restored, so it stays stopped. Use Roll back in its OpenClaw Version section to restore the pre-update backup.";
+const holdMessage = "A rollback that did not finish may have left this agent's data half restored, so it stays stopped. Use Roll back in its OpenClaw Version section to restore the pre-update backup, or restore another backup if that one is damaged.";
 let held = false;
 const rollback = { rollbackHoldReason: async () => held ? holdMessage : null };
 const busyDeps = {

@@ -338,7 +338,7 @@ test('memory and CPU rebuilds respect the shared rollback hold', async () => {
     '@/lib/cron-account-adoption-state': {}, '@/lib/agent-update-resolution': {}, '@/lib/agent-update-cron': {},
   });
   const resolution = load('lib/agent-update-resolution.ts', {});
-  const message = "A rollback that did not finish may have left this agent's data half restored, so it stays stopped. Use Roll back in its OpenClaw Version section to restore the pre-update backup.";
+  const message = "A rollback that did not finish may have left this agent's data half restored, so it stays stopped. Use Roll back in its OpenClaw Version section to restore the pre-update backup, or restore another backup if that one is damaged.";
   let version = '2026.10.10';
   let update = {
     status: 'interrupted', error: resolution.INTERRUPTED_ROLLBACK, from_version: '2026.9.9',

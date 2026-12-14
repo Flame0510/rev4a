@@ -1879,7 +1879,7 @@ test('the running process waits for restart after same-domain setup moves the da
 test('lifecycle start, stop and both restart routes request a sync after the Docker operation', async () => {
   const effects = [];
   const statuses = { start: 'exited', stop: 'running', restart: 'running' };
-  const holdMessage = "A rollback that did not finish may have left this agent's data half restored, so it stays stopped. Use Roll back in its OpenClaw Version section to restore the pre-update backup.";
+  const holdMessage = "A rollback that did not finish may have left this agent's data half restored, so it stays stopped. Use Roll back in its OpenClaw Version section to restore the pre-update backup, or restore another backup if that one is damaged.";
   let action;
   let held = false;
   const modules = {
