@@ -70,7 +70,8 @@ function loadRoute(deps = {}, routeConsole) {
       },
     },
     '@/lib/agent-busy': { agentBusyReason: async () => null, currentBusyReason: () => null },
-    '@/lib/docker-cli': { dockerRead: async () => '' },
+    // Docker answers with the canonical name (leading slash) and the AGENT_ID label, tab-separated.
+    '@/lib/docker-cli': { dockerRead: async (args) => `/${args[args.length - 1]}\t\n` },
     '@/lib/docker-exec': { dockerExec: async () => '' },
     '@/lib/container-file-write': { CONTAINER_NAME_RE, writeContainerFileAtomicAsync: () => assert.fail('Unexpected file write') },
     '@/lib/agent-config-lock': configLock,
@@ -102,13 +103,18 @@ const config = () => ({
 function harness({
   claudeState = 'connected', claudeError = null, claudeThrows = false, claudeFailure = null,
   profiles = [{ id: 'openai:fixture' }], agentId = 'agent_fixture', initialConfig = config(),
-  initialRaw, verifyRaw, writeError, claimedDuringRead = null,
+  initialRaw, verifyRaw, writeError, claimedDuringRead = null, inspectError = null,
 } = {}) {
   let stored = initialConfig;
   const calls = { openai: 0, claude: 0, writes: 0 };
   const logs = [];
   let busy = null;
-  const dockerRead = async (args) => { assert.equal(args[0], 'inspect'); return `${agentId}\n`; };
+  // Docker resolves a name or an id to the one canonical name, agent_fixture.
+  const dockerRead = async (args) => {
+    assert.equal(args[0], 'inspect');
+    if (inspectError) throw inspectError;
+    return `/agent_fixture\t${agentId}\n`;
+  };
   const dockerExec = async (container, args, options) => {
     assert.equal(container, 'agent_fixture');
     assert.deepEqual(Array.from(args), ['cat', '/root/.openclaw/openclaw.json']);
@@ -461,6 +467,36 @@ await test('guarded setup keeps fallbacks already stored on the agent (defaults 
   const stored = h.stored();
   assert.deepEqual(stored.agents.defaults.model, { primary: 'openai/gpt-6-astra', fallbacks: ['rev4a/keep-default'] });
   assert.deepEqual(stored.agents.list[0].model, { primary: 'openai/gpt-6-astra', fallbacks: ['rev4a/keep-main'] });
+});
+
+await test('a save by container id and a guarded save by name share one config lock', async () => {
+  const h = harness({ initialConfig: { agents: { defaults: {} } } });
+  const manual = { primary: 'rev4a/deepseek/selected-by-user', fallbacks: ['rev4a/deepseek/another'] };
+  const byId = put(h.route, { containerName: '3f9c2a1b7d4e', model: manual.primary, fallbacks: manual.fallbacks });
+  const byName = put(h.route, setup);
+  assert.equal((await byId).status, 200);
+  const guarded = await byName;
+  assert.equal(guarded.status, 409, 'the guarded save sees the manual primary');
+  assert.equal(guarded.body.code, 'model-already-set');
+  assert.equal(h.calls.writes, 1);
+  assert.deepEqual(modelOf(h.stored()), manual);
+  assert.equal((await byId).body.agent, 'agent_fixture', 'the answer names the canonical container');
+});
+
+await test('Docker not answering the inspect: 503 and nothing is read or written', async () => {
+  const h = harness({ inspectError: Object.assign(new Error('timed out'), { killed: true, signal: 'SIGKILL' }) });
+  const res = await put(h.route, modelRequest);
+  assert.equal(res.status, 503);
+  assert.match(res.body.error, /nothing was changed/);
+  assert.equal(h.calls.writes, 0);
+});
+
+await test('a missing container: 404 before any read', async () => {
+  const h = harness({ inspectError: Object.assign(new Error('exit 1'), { code: 1, stderr: 'Error: No such object: agent_fixture\n' }) });
+  const res = await put(h.route, modelRequest);
+  assert.equal(res.status, 404);
+  assert.equal(res.body.error, 'Container not found');
+  assert.equal(h.calls.writes, 0);
 });
 
 console.log(`\n${passed} passed`);

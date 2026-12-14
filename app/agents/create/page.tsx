@@ -51,7 +51,7 @@ async function getModels(): Promise<ModelInfo[]> {
   return loadOfferedModels().map((m) => ({ id: m.id, name: m.name, provider: m.provider }));
 }
 
-/** Docker can be slow or down: after 5 s the form opens with `fallback`. */
+/** Docker can be slow or down: after 5 s this read gives up with `fallback` (names and version advice; the port list has its own handling). */
 async function within5s<T>(read: Promise<T>, fallback: T): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {

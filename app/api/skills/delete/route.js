@@ -7,6 +7,7 @@ import { dockerExec } from '@/lib/docker-exec';
 import { describeAgent } from '@/lib/agent-names';
 import { SHARED_SKILLS_DIR } from '@/lib/rev4a-paths';
 import { isRev4aOwnedSkill } from '@/lib/rev4a-skills';
+import { skillPromotionBusy } from '@/lib/skill-promote-claims';
 import { CONTAINER_NAME_RE } from '@/lib/skill-files';
 
 
@@ -44,6 +45,10 @@ export async function DELETE(request) {
     if (containerName && (typeof containerName !== 'string' || !CONTAINER_NAME_RE.test(containerName))) {
       return NextResponse.json({ error: 'Invalid containerName' }, { status: 400 });
     }
+    // A promotion of this skill reads the agent's copy and writes the shared one between awaits:
+    // deleting either meanwhile would leave a half copy reported as promoted.
+    const promoting = skillPromotionBusy(skillName);
+    if (promoting) return NextResponse.json({ error: promoting }, { status: 409 });
     if (containerName) {
       // Delete from agent container workspace
       const skillDir = `/root/.openclaw/workspace/skills/${skillName}`;

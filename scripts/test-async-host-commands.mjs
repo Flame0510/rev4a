@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-/** PERF-3e: request paths that used to block the server on a child process. Every process is stubbed. */
+/** PERF-3e: request paths that used to block the server on a child process. Docker, npm and sudo are stubbed. */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -149,6 +149,8 @@ test('an empty answer from npm is a failure, not a version', async () => {
 
 // ── Skills ──────────────────────────────────────────────────────────────────
 
+const promoteClaims = load('lib/skill-promote-claims.ts', {});
+
 function skills(file, { exec = async () => '', inspect = async () => 'id' } = {}) {
   const calls = [];
   const shared = fs.mkdtempSync(path.join(os.tmpdir(), 'perf3e-'));
@@ -159,6 +161,7 @@ function skills(file, { exec = async () => '', inspect = async () => 'id' } = {}
     '@/lib/rev4a-skills': { isRev4aOwnedSkill: () => false },
     '@/lib/skill-files': { CONTAINER_NAME_RE: /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/, containerSkillWriteArgv: () => [] },
     '@/lib/agent-names': { describeAgent: (name) => name },
+    '@/lib/skill-promote-claims': promoteClaims,
     '@/lib/docker-cli': { dockerRead: async (args) => { calls.push(args[0]); return inspect(); } },
     '@/lib/docker-exec': {
       dockerExec: async (container, argv, options) => {
@@ -169,7 +172,7 @@ function skills(file, { exec = async () => '', inspect = async () => 'id' } = {}
     },
   });
   fs.rmSync(shared, { recursive: true });
-  return { route, calls };
+  return { route, calls, shared };
 }
 
 test('skill delete checks the container, then the folder, and only then removes it', async () => {
@@ -203,6 +206,27 @@ test('a container skill is read asynchronously; a failed read is 404', async () 
   assert.deepEqual(ok.calls, ['cat /a b/SKILL.md']);
   const failed = skills('app/api/skills/save/route.js', { exec: async () => { throw new Error('exit 1'); } });
   assert.equal((await failed.route.GET(request)).status, 404);
+});
+
+test('while a skill is promoted, deleting it (agent or shared copy) or saving its shared copy answers 409', async () => {
+  const release = promoteClaims.claimSkillPromotion('demo');
+  assert.ok(release);
+  try {
+    const del = skills('app/api/skills/delete/route.js');
+    for (const body of [{ skillName: 'demo', containerName: 'agent_x' }, { skillName: 'demo' }]) {
+      const res = await del.route.DELETE({ json: async () => body });
+      assert.equal(res.status, 409);
+      assert.match(res.body.error, /being promoted/);
+    }
+    assert.deepEqual(del.calls, [], 'nothing reaches Docker');
+    const save = skills('app/api/skills/save/route.js');
+    const res = await save.route.POST({ json: async () => ({ skillPath: path.join(save.shared, 'demo', 'SKILL.md'), content: '# x\n' }) });
+    assert.equal(res.status, 409);
+    const other = await skills('app/api/skills/delete/route.js').route.DELETE({ json: async () => ({ skillName: 'other', containerName: 'agent_x' }) });
+    assert.equal(other.body.deleted, true, 'another skill is not held');
+  } finally { release(); }
+  const after = await skills('app/api/skills/delete/route.js').route.DELETE({ json: async () => ({ skillName: 'demo', containerName: 'agent_x' }) });
+  assert.equal(after.body.deleted, true, 'released with the promotion');
 });
 
 // ── The create page ─────────────────────────────────────────────────────────

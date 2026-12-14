@@ -7,6 +7,7 @@ import { SHARED_SKILLS_DIR } from '@/lib/rev4a-paths';
 import { dockerExec, dockerExecWithInput } from '@/lib/docker-exec';
 import { containerSkillWriteArgv, CONTAINER_NAME_RE } from '@/lib/skill-files';
 import { isRev4aOwnedSkill } from '@/lib/rev4a-skills';
+import { skillPromotionBusy } from '@/lib/skill-promote-claims';
 
 const BUNDLED_SKILLS_DIR = '/usr/lib/node_modules/openclaw/skills';
 
@@ -108,6 +109,9 @@ export async function POST(request) {
       if (isRev4aOwnedSkill(first)) {
         return NextResponse.json({ error: "Rev4a's own skills are managed by Rev4a and cannot be edited" }, { status: 403 });
       }
+      // The shared copy of a skill being promoted is still being written (lib/skill-promote-claims.ts).
+      const promoting = skillPromotionBusy(path.relative(absShared, path.dirname(absPath)).split(path.sep).join('/'));
+      if (promoting) return NextResponse.json({ error: promoting }, { status: 409 });
     }
 
     if (isBundled) {

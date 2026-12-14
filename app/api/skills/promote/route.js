@@ -6,6 +6,7 @@ import { dockerRead, dockerReadBytes, isOutputTooLarge } from '@/lib/docker-cli'
 import { describeAgent } from '@/lib/agent-names';
 import { SHARED_SKILLS_DIR } from '@/lib/rev4a-paths';
 import { isRev4aOwnedSkill } from '@/lib/rev4a-skills';
+import { claimSkillPromotion } from '@/lib/skill-promote-claims';
 import { CONTAINER_NAME_RE } from '@/lib/skill-files';
 import { isSafeSkillPromoteName, SKILL_PROMOTE_MAX_FILE_BYTES, SKILL_PROMOTE_MAX_EXTRA_FILES } from '@/lib/skill-promote-names';
 
@@ -82,9 +83,6 @@ function writeDestination(destDir, name, content) {
   return destination;
 }
 
-/** Skills being promoted: two at once would mix the files of two agents in one folder. */
-const promoting = new Set();
-
 const readOptions = { timeoutMs: 5000, maxBuffer: SKILL_PROMOTE_MAX_FILE_BYTES + 1 };
 
 /**
@@ -102,7 +100,9 @@ export async function POST(request) {
   const denied = await requireAuthJWT(request);
   if (denied) return denied;
 
-  let claimed = null;
+  // Two promotions at once would mix the files of two agents in one folder; a delete or a save of the
+  // same skill meanwhile would leave a half copy (lib/skill-promote-claims.ts).
+  let release = null;
   try {
     const { containerName, skillName } = await request.json();
 
@@ -131,11 +131,10 @@ export async function POST(request) {
       );
     }
 
-    if (promoting.has(skillName)) {
+    release = claimSkillPromotion(skillName);
+    if (!release) {
       return NextResponse.json({ error: `"${skillName}" is already being promoted` }, { status: 409 });
     }
-    claimed = skillName;
-    promoting.add(claimed);
 
     // Verify the container exists and has an AGENT_ID label
     let agentId;
@@ -254,6 +253,6 @@ export async function POST(request) {
     const msg = err instanceof Error ? err.message : 'Internal error';
     return NextResponse.json({ error: msg }, { status: err instanceof UnsafeDestinationError ? 403 : 500 });
   } finally {
-    if (claimed !== null) promoting.delete(claimed);
+    release?.();
   }
 }

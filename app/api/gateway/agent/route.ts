@@ -145,7 +145,6 @@ export async function PUT(request: NextRequest) {
     if (typeof containerName !== 'string' || !CONTAINER_NAME_RE.test(containerName)) {
       return NextResponse.json({ status: 'error', error: 'Invalid container name' }, { status: 400 });
     }
-    const safeContainer = containerName;
 
     if (!body.model) {
       return NextResponse.json({ status: 'error', error: 'model is required' }, { status: 400 });
@@ -155,19 +154,35 @@ export async function PUT(request: NextRequest) {
       return NextResponse.json({ status: 'error', error: 'Invalid subscription model reference' }, { status: 400 });
     }
 
+    // Docker accepts a container's name and its id for the same container. Everything below, the
+    // config lock above all, uses the name Docker answers with: two saves of one agent, one by name
+    // and one by id, would otherwise hold two different locks and overwrite each other.
+    let inspected: string;
+    try {
+      inspected = await dockerRead(
+        ['inspect', '--format', '{{.Name}}\t{{index .Config.Labels "AGENT_ID"}}', containerName],
+        { timeoutMs: 5000 },
+      );
+    } catch (e) {
+      const stderr = String((e as { stderr?: unknown }).stderr ?? '');
+      if (/no such (object|container)/i.test(stderr)) {
+        return NextResponse.json({ status: 'error', error: 'Container not found' }, { status: 404 });
+      }
+      // Without the agent's id the busy checks cannot run: nothing is written.
+      return NextResponse.json({ status: 'error', error: 'Docker did not answer about this agent; nothing was changed. Try again.' }, { status: 503 });
+    }
+    const [inspectedName = '', inspectedId = ''] = inspected.trim().split('\t');
+    const safeContainer = inspectedName.replace(/^\//, '');
+    if (!CONTAINER_NAME_RE.test(safeContainer)) {
+      return NextResponse.json({ status: 'error', error: 'Docker did not answer about this agent; nothing was changed. Try again.' }, { status: 503 });
+    }
     // Refuse while a long operation is running on this agent: the write would race the
     // recreate/migration that is replacing the container underneath it.
-    let agentId = '';
-    try {
-      agentId = (await dockerRead(
-        ['inspect', '--format', '{{index .Config.Labels "AGENT_ID"}}', safeContainer],
-        { timeoutMs: 5000 },
-      )).trim();
-      if (agentId) {
-        const busy = await agentBusyReason(agentId);
-        if (busy) return NextResponse.json({ status: 'error', error: busy }, { status: 409 });
-      }
-    } catch { /* no container or no label: the rest of the route reports it */ }
+    const agentId = inspectedId.trim();
+    if (agentId) {
+      const busy = await agentBusyReason(agentId);
+      if (busy) return NextResponse.json({ status: 'error', error: busy }, { status: 409 });
+    }
 
     const onlyIfUnset = body.onlyIfUnset === true;
     // Read sign-in outside the config lock. In setup, an existing primary takes precedence.

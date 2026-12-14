@@ -22,6 +22,16 @@ const source = fs.readFileSync(new URL('../app/api/skills/promote/route.js', imp
 const compiled = ts.transpileModule(source, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
 }).outputText;
+/** The real claim module (lib/skill-promote-claims.ts), in a context of its own. */
+function loadClaims() {
+  const { outputText } = ts.transpileModule(fs.readFileSync(new URL('../lib/skill-promote-claims.ts', import.meta.url), 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  });
+  const m = { exports: {} };
+  vm.runInNewContext(outputText, { module: m, exports: m.exports });
+  return m.exports;
+}
+const claims = loadClaims();
 
 let passed = 0;
 async function test(label, fn) {
@@ -117,6 +127,7 @@ async function fixture(fn, { skillName = 'demo', listing = '', listingError = nu
     '@/lib/rev4a-skills': { isRev4aOwnedSkill: name => /^rev4a-/i.test(name) },
     '@/lib/skill-files': { CONTAINER_NAME_RE: /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/ },
     '@/lib/skill-promote-names': names,
+    '@/lib/skill-promote-claims': claims,
   };
   const mod = { exports: {} };
   vm.runInNewContext(compiled, {

@@ -1,7 +1,7 @@
 # Rev4a Architecture — Design & Vision
 
 > **Status:** Active — `main` branch
-> **Last updated:** 2026-12-11
+> **Last updated:** 2026-12-14
 > **Goal:** Transform Rev4a from a monitoring dashboard into a central orchestrator for a distributed multi-container agency.
 
 ---
@@ -669,9 +669,12 @@ the rules for anything you touch, not as a description of the whole tree:
   in `daemon.js`: the costs gateway calls and the packages status)
   use the same wrapper; the argv builder, exit-code mapping and fallback decision are
   one CommonJS module, `lib/exec-timeout.js` (with its `.d.ts`).
-  **Not yet covered** (card BUG-7): `app/api/skills/`
-  (save, delete, promote), the atomic write and `docker cp` of
-  `app/api/gateway/sync.ts` (its reads and `config patch` already use the wrapper) and the gateway agent route, `app/api/agents/` (`config-json`, `token`,
+  Skill reads, `test -d` and `rm -rf` of a workspace skill (`app/api/skills/save` GET and
+  `delete`) and the model route's config reads (`app/api/gateway/agent`) use it too, with
+  `rejectOnHostTimeout`.
+  **Not yet covered** (card BUG-7): the reads of `app/api/skills/promote` (host-side deadline
+  only, through `lib/docker-cli.ts`), the atomic write and `docker cp` of
+  `app/api/gateway/sync.ts` (its reads and `config patch` already use the wrapper), `app/api/agents/` (`config-json`, `token`,
   `create`), the Telegram atomic config write in `lib/container-file-write.ts`,
   `lib/subscription-login.ts` (bounded by its own
   `timeout 900`) and `terminal-ws-server.js`.

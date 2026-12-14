@@ -13,6 +13,8 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
 ## Unreleased
 
+- **PERF-3e** — The dashboard stays responsive while the Create agent page loads, while it checks npm for a new version, and while you save a model or read, delete or promote an agent's skill, also when Docker or npm is slow. If the version check fails, Rev4a keeps the last known version and tries again after 1 minute, then at longer intervals up to 15 minutes, so the update banner can appear a little later. While a skill is being promoted, promoting it again, deleting it (from the agent or from the shared skills) or saving its shared copy is refused until the promotion ends. A model save that cannot get an answer from Docker about the agent now changes nothing and asks you to try again.
+
 ## 1.47.0 — Safer rollbacks, edits and creates, a faster Agents page, OpenClaw 2026.10.10 or later
 
 - **BACKUP-3** — Older pre-update archives are now deleted after that agent's next successful OpenClaw update. Rev4a keeps the newest two across all source versions and protects the latest update's rollback archive. Copy any pre-update archive you want to keep for good to a location outside Rev4a's backups folder: going back to an older Rev4a does not bring deleted archives back. Recreate also cleans up older pre-recreate archives after a failure when the backup succeeded and cleanup was confirmed. **Maintenance → Backup** shows the archive count, total size, and what each archive was made for.
@@ -27,7 +29,6 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 - **OC-13** — The oldest supported OpenClaw is now **2026.10.10**. Agents on 2026.9.3 and 2026.9.9 keep working and can still be updated and rolled back, but those versions are no longer offered: no new agents, downloads or new image builds for them, and new features are not checked on them. The Agents page lists these agents under **Needs attention**: open **Maintenance** and update them. Agents on 2026.10.10 or later need nothing.
 - **BUG-88** — On the Credentials page, the switches of a busy agent (for example during an update, or while its Claude context limit is being saved) now unlock by themselves a few seconds after the job ends. Before, they stayed disabled until you reloaded the page. The reason is now written under the agent's row.
 - **BUG-54** — Creating an agent on a busy computer is quicker and no longer warns about settings that were in fact applied. Rev4a now writes the system rules, shared skills and Gateway provider together with the model, instead of starting the OpenClaw command line once for each. Recreate, edit, update and restore check the agent's configuration after a timeout and report a problem only when the setting is really missing.
-- **PERF-3e** — The dashboard stays responsive while the Create agent page loads, while it checks npm for a new version, and while you save a model or read, delete or promote an agent's skill, also when Docker or npm is slow. If the version check fails, Rev4a keeps the last known version and tries again after 1 minute, then at longer intervals up to 15 minutes, so the update banner can appear a little later. Promoting the same skill twice at once is refused.
 
 ## 1.46.0 — Safer rollbacks and host backups, a context limit for long Claude chats, a sturdier agent image
 
