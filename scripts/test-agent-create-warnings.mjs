@@ -37,6 +37,7 @@ const { CREATE_WARNING_MESSAGES } = warningModule;
 const modelSetup = load('lib/agent-model-setup.ts', {});
 const redactor = load('lib/redact-secret.ts', { './update-state.js': {} });
 const agentId = 'agent_00000001';
+const providerBlock = { baseUrl: 'http://fixture.test/v1', models: [{ id: 'deepseek/deepseek-flash' }] };
 const volume = `agent-${agentId}-data`;
 const tokenFile = '/fixture/agents-token.json';
 const templateDir = '/fixture/templates/custom';
@@ -46,7 +47,11 @@ const failure = Object.assign(new Error(`Invalid OpenClaw config: {"apiKey":"${f
   status: 2,
   stderr: fixtureSecret,
 });
-const configLock = { withAgentConfigLock: (_container, run) => run() };
+let lockHeld = false;
+const configLock = { async withAgentConfigLock(_container, run) {
+  lockHeld = true;
+  try { return await run(); } finally { lockHeld = false; }
+} };
 
 const ports = load('lib/agent-ports.ts', {});
 class PortAllocationPausedError extends Error {}
@@ -60,12 +65,14 @@ const loadBusy = () => load('lib/agent-busy.ts', {
   '@/lib/subscription-actions': { actionBusyReason: () => null },
 });
 
-function loadAgentSetup({ calls, logs, failedPatches = [] }) {
+const configValues = load('lib/config-values.ts', {});
+
+function loadAgentSetup({ calls, logs, saved, failedPatches = [] }) {
   return load('lib/agent-setup.ts', {
     fs: {},
     '@/lib/rev4a-paths': {},
     '@/lib/docker-exec': {
-      dockerExec: async () => '{}',
+      dockerExec: async () => saved.config,
       async dockerExecWithInput(_container, _args, patch) {
         const [key] = Object.keys(JSON.parse(patch));
         calls.push(key);
@@ -76,6 +83,7 @@ function loadAgentSetup({ calls, logs, failedPatches = [] }) {
     '@/lib/credentials/delivery': { async reapplyWhenReady() { calls.push('credentials'); } },
     '@/lib/agent-config-lock': configLock,
     '@/lib/redact-secret': redactor,
+    '@/lib/config-values': configValues,
   }, logs);
 }
 
@@ -83,7 +91,7 @@ const fixtureDirs = [];
 process.on('exit', () => { for (const d of fixtureDirs) fs.rmSync(d, { recursive: true, force: true }); });
 
 function createRoute({
-  failConfig, failedPatches, throwRuntime, failProvider, hasKey = true,
+  failConfig, failedPatches, throwRuntime, failProvider, failBlock, hasKey = true, initialConfig = {},
   outcome = 'ready', restartCount = 0, emulated = false, volumeExisted = false,
   containerMissing = false, removeFails = false, authorized = true,
   networks = [], networkMissing = false, nameTaken = false, templates = [], volumeRemoveFails = false,
@@ -93,7 +101,8 @@ function createRoute({
   const dockerCalls = [];
   const seeded = [];
   const logs = [];
-  const setup = loadAgentSetup({ calls, logs, failedPatches });
+  const saved = { config: JSON.stringify(initialConfig) };
+  const setup = loadAgentSetup({ calls, logs, saved, failedPatches });
   if (throwRuntime) setup.applyRuntimeConfig = async () => { throw failure; };
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bug47-route-'));
   fixtureDirs.push(dataDir);
@@ -137,7 +146,7 @@ function createRoute({
         assert.equal(opts.rejectOnHostTimeout, true);
         dockerCalls.push(['docker exec', ...argv].join(' '));
         await new Promise((resolve) => setImmediate(resolve));
-        if (argv[0] === 'cat') return '{}';
+        if (argv[0] === 'cat') return saved.config;
         return '';
       },
       async dockerExecWithInput(container, argv, input) {
@@ -159,7 +168,14 @@ function createRoute({
     },
     path,
     'better-sqlite3': {},
+    '@/lib/config-values': configValues,
     '../../gateway/sync': {
+      async rev4aProviderBlock(container) {
+        assert.equal(container, id);
+        assert.ok(lockHeld, 'built in the hold that writes it');
+        if (failBlock) throw failure;
+        return hasKey === true ? { rev4a: providerBlock, version: '2026.12.3' } : null;
+      },
       async patchRev4aProvider() {
         calls.push('provider');
         if (failProvider) throw failure;
@@ -174,10 +190,12 @@ function createRoute({
     '@/lib/agent-create-warnings': warningModule,
     '@/lib/agent-config-lock': configLock,
     '@/lib/container-file-write': {
-      async writeContainerFileAtomicAsync() {
+      async writeContainerFileAtomicAsync(_container, file, content) {
+        assert.equal(file, '/root/.openclaw/openclaw.json');
         await new Promise((resolve) => setImmediate(resolve));
         calls.push('config');
         if (failConfig) throw failure;
+        saved.config = content;
       },
     },
     '@/app/api/provider/upstream': { extractProviderAndModel: () => ({ provider: 'deepseek', model: 'deepseek-flash' }) },
@@ -259,7 +277,7 @@ function createRoute({
     },
   }, logs);
 
-  return { route, calls, dockerCalls, seeded, logs, dataDir, busy };
+  return { route, calls, dockerCalls, seeded, logs, dataDir, busy, saved };
 }
 
 const request = { json: async () => ({ name: 'Warnings test agent', template: 'custom' }) };
@@ -268,10 +286,13 @@ const rollbacks = (dockerCalls) => dockerCalls.filter((call) => /^docker (?:volu
 for (const [name, options, steps] of [
   ['clean create', {}, []],
   ['config write fails', { failConfig: true }, ['config']],
-  ['a runtime patch fails', { failedPatches: ['hooks'] }, ['runtime']],
-  ['provider patch fails', { failProvider: true }, ['provider']],
-  ['runtime and provider fail together', { failedPatches: ['skills', 'gateway'], failProvider: true }, ['runtime', 'provider']],
-  ['a runtime rejection still allows a provider attempt', { throwRuntime: true, failProvider: true }, ['runtime', 'provider']],
+  ['a runtime patch fails after a failed write', { failConfig: true, failedPatches: ['hooks'] }, ['config', 'runtime']],
+  ['everything fails', { failConfig: true, failedPatches: ['skills', 'gateway'], failProvider: true }, ['config', 'runtime', 'provider']],
+  ['a runtime rejection still allows a provider attempt', { failConfig: true, throwRuntime: true, failProvider: true }, ['config', 'runtime', 'provider']],
+  // BUG-54: patches that would fail are never sent, because the single write carries their values.
+  ['a busy host whose CLI patches would all fail', { failedPatches: ['hooks', 'skills', 'gateway'], failProvider: true }, []],
+  ['a block that cannot be built is tried once more', { failBlock: true }, []],
+  ['a block that cannot be built twice is reported', { failBlock: true, failProvider: true }, ['provider']],
   ['no Gateway key skips the provider patch', { hasKey: false, failProvider: true }, []],
   // Checker finding: an unreadable keys file must not pass as "no key yet".
   ['unreadable provider-keys.json reports the provider step', { hasKey: 'unreadable' }, ['provider']],
@@ -286,14 +307,48 @@ for (const [name, options, steps] of [
     assert.deepEqual(structuredClone(body.warnings), steps.map((step) => ({ step, message: CREATE_WARNING_MESSAGES[step] })));
     assert.deepEqual(calls, [
       'readiness', 'config',
-      ...(options.throwRuntime ? [] : ['hooks', 'skills', 'gateway', 'credentials']),
-      ...(options.hasKey === false || options.hasKey === 'unreadable' ? [] : ['provider']),
+      ...(options.failConfig && !options.throwRuntime ? ['hooks', 'skills', 'gateway'] : []),
+      ...(options.throwRuntime ? [] : ['credentials']),
+      ...(options.failConfig || options.failBlock ? ['provider'] : []),
     ]);
     assert.deepEqual(rollbacks(dockerCalls), []);
     assert.ok(!JSON.stringify(body).includes(fixtureSecret));
     assert.ok(!logs.join('\n').includes(fixtureSecret));
   });
 }
+
+await test('the single write carries the model, the guaranteed settings and the provider, and keeps the rest', async () => {
+  const initialConfig = {
+    gateway: { auth: { mode: 'token' }, controlUi: { allowedOrigins: ['*'], basePath: '/ui' } },
+    hooks: { internal: { entries: { other: { enabled: true } } } },
+    skills: { load: { extraDirs: ['/data/.openclaw/shared-skills', '/operator/skills'], watch: true } },
+    models: { mode: 'merge', providers: { other: { baseUrl: 'http://other.test' }, rev4a: { stale: true } } },
+  };
+  const { route, calls, saved } = createRoute({ initialConfig });
+  assert.equal((await route.POST(request)).body.success, true);
+  assert.equal(calls.filter((call) => call === 'config').length, 1);
+  const config = JSON.parse(saved.config);
+  assert.deepEqual(config.gateway, { auth: { mode: 'token' }, controlUi: { basePath: '/ui', dangerouslyAllowHostHeaderOriginFallback: true } });
+  assert.deepEqual(config.hooks.internal.entries, {
+    other: { enabled: true }, 'bootstrap-extra-files': { enabled: true, paths: ['.rev4a/*.md'] },
+  });
+  assert.deepEqual(config.skills, initialConfig.skills);
+  assert.equal(config.models.mode, 'merge');
+  assert.deepEqual(config.models.providers.other, { baseUrl: 'http://other.test' });
+  assert.deepEqual(config.models.providers.rev4a, { stale: true, ...providerBlock });
+  assert.ok(config.agents.defaults.model.primary.startsWith('rev4a/'));
+  assert.equal(config.update.checkOnStart, false);
+});
+
+await test('a config that is not an object is reported, not replaced', async () => {
+  for (const initialConfig of [null, [], 'text', -1]) {
+    const { route, calls, saved } = createRoute({ initialConfig, failedPatches: ['hooks', 'skills', 'gateway'] });
+    const { body } = await route.POST(request);
+    assert.ok(body.warnings.some(({ step }) => step === 'config'));
+    assert.ok(!calls.includes('config'));
+    assert.equal(saved.config, JSON.stringify(initialConfig));
+  }
+});
 
 for (const outcome of ['timeout', 'crashed']) {
   await test(`${outcome}: diagnostics run before rollback and before configuration`, async () => {
@@ -549,7 +604,7 @@ await test('an emulated image keeps the timeout hint and the same startup window
 await test('runtime reports failed steps and continues with the remaining patches', async () => {
   for (const [patch, step] of [['hooks', 'system-rules'], ['skills', 'shared-skills'], ['gateway', 'control-ui']]) {
     const calls = [];
-    const { applyRuntimeConfig } = loadAgentSetup({ calls, logs: [], failedPatches: [patch] });
+    const { applyRuntimeConfig } = loadAgentSetup({ calls, logs: [], saved: { config: '{}' }, failedPatches: [patch] });
     const { failed } = await applyRuntimeConfig(agentId);
     assert.deepEqual(Array.from(failed), [step]);
     assert.deepEqual(calls, ['hooks', 'skills', 'gateway', 'credentials']);

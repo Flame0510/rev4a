@@ -8,8 +8,8 @@
  *   await syncAllAgents()    — sync all containers with AGENT_ID label
  *
  * A single-container `syncAgent()` used to be exported too. Nothing called it —
- * the create route builds the block with `buildRev4aProviderConfig()` and writes
- * it with `openclaw config patch` itself — so it was removed.
+ * the create route asks for the block with `rev4aProviderBlock()` and puts it in its
+ * own write of openclaw.json — so it was removed.
  */
 import { execFile } from 'child_process';
 import { removeCopiedRev4aProfilesLocked } from '@/lib/agent-rev4a-profile';
@@ -38,6 +38,7 @@ import { priceAt, type ModelCost } from '@/lib/model-pricing';
 import { AGENT_HEADER } from '@/lib/proxy-usage';
 import { deriveAgentProxyToken } from '@/lib/agent-proxy-token';
 import { configErrorSummary } from '@/lib/redact-secret';
+import { configHasValues } from '@/lib/config-values';
 
 const PROVIDER_GATEWAY_BASE_URL = detectProviderGatewayUrl();
 const execFileAsync = promisify(execFile);
@@ -410,11 +411,61 @@ async function containerAgentId(name: string): Promise<string> {
 }
 
 /**
- * Write `models.providers.rev4a` into one running container.
+ * The `models.providers.rev4a` block for one container, with its OpenClaw version. Null without a
+ * Gateway key (a subscription-only install): there is no block to write, and the derived per-agent
+ * key cannot be made.
  *
- * Throws instead of writing when the catalogue could not be read: an unreadable
+ * Throws instead of building when the catalogue could not be read: an unreadable
  * catalogue is not an empty one, and patching it in would strip every model from
  * the agent. `syncAllAgents()` refuses for the same reason.
+ *
+ * Call it inside the config lock hold that writes the block: built earlier, it could replace a
+ * newer key or catalogue that a fleet sync wrote while the caller waited for the lock.
+ */
+export async function rev4aProviderBlock(
+  container: string,
+): Promise<{ rev4a: Rev4aProviderConfig; version: string | null } | null> {
+  // Read the catalogue, then check: the status reports the LAST read, and in a module instance
+  // that has not read it yet it still says 'ok' (BUG-46). Read before the Docker lookups below,
+  // so an unreadable catalogue is refused at once instead of after their timeouts.
+  loadOfferedModels();
+  const unreadable = () => new Error('models.config.json could not be read; models.providers.rev4a left unchanged');
+  if (bundledCatalogueStatus() === 'unavailable') throw unreadable();
+  if (!readProviderKeys()['rev4a']) return null;
+  // The agent's own version: an older release rejects `input` values it does not know.
+  const version = await containerVersion(container);
+  const agentId = await containerAgentId(container);
+  const rev4a = buildRev4aProviderConfig(version, agentId);
+  // The build reads the catalogue again; check that read too.
+  if (bundledCatalogueStatus() === 'unavailable') throw unreadable();
+  return { rev4a, version };
+}
+
+/**
+ * A patch that timed out can still land some seconds later: the CLI hands it to the Gateway, which
+ * finishes it after the CLI has been killed (seen on a loaded host).
+ */
+const LANDED_RECHECK_MS = 2_000;
+const LANDED_READS = 5;
+
+/** Whether openclaw.json carries `patch`. The caller holds the agent's config lock; an unreadable file is a no. */
+async function configPatchLandedLocked(container: string, patch: object): Promise<boolean> {
+  const sent: unknown = JSON.parse(JSON.stringify(patch)); // as it went in: without undefined fields
+  for (let attempt = 0; attempt < LANDED_READS; attempt++) {
+    if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, LANDED_RECHECK_MS));
+    try {
+      const raw = await dockerExec(container, ['cat', '/root/.openclaw/openclaw.json'], {
+        timeoutMs: 15_000, rejectOnHostTimeout: true,
+      });
+      if (configHasValues(JSON.parse(raw), sent)) return true;
+    } catch { /* unreadable: not known to have landed */ }
+  }
+  return false;
+}
+
+/**
+ * Write `models.providers.rev4a` into one running container; see {@link rev4aProviderBlock} for
+ * when there is nothing to write or it refuses.
  *
  * Async, and queued behind every other writer of this agent's openclaw.json
  * (lib/agent-config-lock.ts): `config patch` is a read-modify-write of the file.
@@ -424,35 +475,24 @@ async function containerAgentId(name: string): Promise<string> {
  * gateway.reload defaulting to hybrid.
  */
 export async function patchRev4aProvider(container: string): Promise<void> {
-  // Read the catalogue, then check: the status reports the LAST read, and in a module instance
-  // that has not read it yet it still says 'ok' (BUG-46). Read before the Docker lookups below,
-  // so an unreadable catalogue is refused at once instead of after their timeouts.
-  loadOfferedModels();
-  const unreadable = () => new Error('models.config.json could not be read; models.providers.rev4a left unchanged');
-  if (bundledCatalogueStatus() === 'unavailable') throw unreadable();
-  // No Gateway key (a subscription-only install): there is no block to write, and the derived
-  // per-agent key cannot be made. Nothing to do, and nothing worth a warning.
-  if (!readProviderKeys()['rev4a']) return;
-  // The agent's own version: an older release rejects `input` values it does not know.
-  const version = await containerVersion(container);
-  const agentId = await containerAgentId(container);
-  const rev4a = buildRev4aProviderConfig(version, agentId);
-  // The build reads the catalogue again; check that read too.
-  if (bundledCatalogueStatus() === 'unavailable') throw unreadable();
-  const input = JSON.stringify({ models: { providers: { rev4a } } });
-  // Through dockerExecWithInput: the patch goes in on stdin, and the in-container timeout
-  // wrapper kills `config patch` at its deadline, so a slow patch cannot keep writing after
-  // the lock has moved on to the next writer.
   await withAgentConfigLock(container, async () => {
+    const block = await rev4aProviderBlock(container);
+    if (!block) return;
+    const patch = { models: { providers: { rev4a: block.rev4a } } };
+    // Through dockerExecWithInput: the patch goes in on stdin, and the in-container timeout
+    // wrapper kills `config patch` at its deadline, so a slow patch cannot keep writing after
+    // the lock has moved on to the next writer.
     try {
-      await dockerExecWithInput(container, gatewayCliArgv(['config', 'patch', '--stdin']), input, { timeoutMs: 15000 });
-      globalThis.__rev4aInvalidateAgentRead?.('model-config', container);
+      await dockerExecWithInput(container, gatewayCliArgv(['config', 'patch', '--stdin']), JSON.stringify(patch), { timeoutMs: 15000 });
     } catch (e) {
-      throw new Error(String((e as Error).message || e).split('\n')[0]);
+      // On a busy host the CLI can time out after its write: only a block that is not there is a failure.
+      const landed = configErrorSummary(e) === 'Error (timed out)' && await configPatchLandedLocked(container, patch);
+      if (!landed) throw new Error(String((e as Error).message || e).split('\n')[0]);
     }
+    globalThis.__rev4aInvalidateAgentRead?.('model-config', container);
     // `auth: 'api-key'` already makes the key just written win; also drop the stale copy
     // OpenClaw's Doctor may keep in an auth profile (logged, never fatal).
-    await removeCopiedRev4aProfilesLocked(container, version);
+    await removeCopiedRev4aProfilesLocked(container, block.version);
   });
 }
 

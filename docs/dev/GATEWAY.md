@@ -162,7 +162,7 @@ Two parts fix it:
   id. Never with `credentialType: "api_key"`, which would also strip the key from openclaw.json.
   The call rewrites openclaw.json (it drops the profile's `auth.profiles` entry), so it runs
   inside the agent's config lock. It runs at the end of `patchRev4aProvider` (so after every
-  create, update, edit and recreate), after a successful restore, and in every fleet sync for
+  update, edit and recreate; a new agent has no copy, so create normally skips it), after a successful restore, and in every fleet sync for
   each running agent after its file is written. The check is one short `node` read of the
   profile store; the OpenClaw CLI starts only when a copy is there and the Gateway answers
   ready (a Gateway still starting is left for the next sync). Only plain profile ids are sent
@@ -635,8 +635,8 @@ The wizard uses this authenticated endpoint at Finish; Setup restart retains its
 
 5. **The image seeds openclaw.json** — The entrypoint resolves the auth token and
    starts the gateway with `--allow-unconfigured`. The create route
-   (`POST /api/agents/create`) writes Control UI, model and provider settings
-   after the gateway is ready.
+   (`POST /api/agents/create`) writes Control UI, system rules, shared skills, model and
+   provider settings in one write after the gateway is ready.
    Before the gateway starts, the entrypoint runs `openclaw doctor --fix --non-interactive`
    when `/root/.openclaw/.rev4a-doctor-version` is missing or differs from the running
    version. New volumes inherit the defaults and run doctor on first boot to initialize
@@ -648,9 +648,12 @@ The wizard uses this authenticated endpoint at Finish; Setup restart retains its
    See [REV4A.md](../REV4A.md#agent-templates).
 
 6. **Model setup after gateway readiness** — Create waits for the gateway to finish
-   starting and writes the Control UI origin policy (`gateway.controlUi`). The
+   starting, then writes the Control UI origin policy (`gateway.controlUi`), the rules hook,
+   the shared skills directory, the model and the provider block in one file write, so it
+   normally starts no `openclaw config patch` (each is a full CLI start, slow on a busy host). The
    runtime config pass after create, recreate, update or edit checks the saved
-   policy, rules hook and shared skills directory before patching. Timed-out
+   policy, rules hook and shared skills directory before patching. When a patch times out, the
+   file is read again, and a setting that is there counts as applied. The other timed-out
    runtime config steps are retried in the background once the Gateway is ready.
    Retries wait for active lifecycle jobs, including update verification, for
    up to 10 minutes of busy waiting. Success requires a config read that confirms
@@ -658,8 +661,11 @@ The wizard uses this authenticated endpoint at Finish; Setup restart retains its
    or report that readiness or lifecycle ownership prevented the retry.
    A create with a model writes its primary and fallbacks.
    A create with `noModel: true` leaves `agents.defaults.model` absent. When the
-   shared Rev4a key exists, create also writes the provider block from
-   `buildRev4aProviderConfig()` with `openclaw config patch --stdin`. If the key
+   shared Rev4a key exists, the same write carries the provider block from
+   `rev4aProviderBlock()`. `patchRev4aProvider()` (`openclaw config patch --stdin`) runs at create
+   only when that write did not carry the block, and after recreate, update, edit and restore; a
+   timeout there is a failure only if the block is not in the file after five reads, 2 seconds apart. Both build
+   the block while they hold the agent's config lock, so they never replace a newer key or catalogue. If the key
    is unavailable during create, a successful sync after the key becomes
    available writes the block.
    Rev4a's config patch callers use `gatewayCliArgv` to read the current Gateway token inside

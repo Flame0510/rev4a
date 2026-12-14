@@ -1140,7 +1140,7 @@ the secret store entries and managed GitHub identity from the agent volume. Prot
 **One write queue per agent for `openclaw.json`.** Several things write that file:
 `openclaw config patch` (runtime config in `lib/agent-setup.ts`, the Rev4a provider block in
 `app/api/gateway/sync.ts`, the model changes in `lib/subscriptions.ts`, credentials in
-`lib/credentials/delivery.ts`) and whole-file rewrites (agent create, `PUT /api/gateway/agent`,
+`lib/credentials/delivery.ts`) and whole-file rewrites (agent create, which includes the runtime config and the provider block, `PUT /api/gateway/agent`,
 the Telegram channel in `lib/channelManager.ts`, and `syncAllAgents`). All of them run through
 `withAgentConfigLock(container, fn)` in `lib/agent-config-lock.ts`: one promise chain per
 container on `globalThis` (every route bundle shares it), a failure never blocks the next

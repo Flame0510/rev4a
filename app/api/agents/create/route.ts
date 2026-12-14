@@ -2,15 +2,16 @@ import { NextResponse, type NextRequest } from 'next/server';
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
-import { patchRev4aProvider } from '../../gateway/sync';
+import { patchRev4aProvider, rev4aProviderBlock } from '../../gateway/sync';
 import { loadProviderKeys } from '../../gateway/provider/keys';
+import { mergeConfigValues } from '@/lib/config-values';
 import { resolveCreateModel } from '@/lib/agent-model-setup';
 import { withAgentConfigLock } from '@/lib/agent-config-lock';
 import { writeContainerFileAtomicAsync } from '@/lib/container-file-write';
 import { dockerExec, dockerExecWithInput } from '@/lib/docker-exec';
 import { extractProviderAndModel } from '@/app/api/provider/upstream';
 import { DB_FILE, AGENTS_TOKEN_FILE, PROVIDER_KEYS_FILE, templatesDir } from '@/lib/rev4a-paths';
-import { getMountFlags, applyRuntimeConfig, withControlUiPolicy } from '@/lib/agent-setup';
+import { getMountFlags, applyRuntimeConfig, withGuaranteedConfig } from '@/lib/agent-setup';
 import { listLocalAgentImages, runDocker, newestLocalSupportedVersion } from '@/lib/agent-images';
 import { localImageRef } from '@/lib/agent-versions';
 import { isModelOffered } from '@/lib/model-catalogue';
@@ -372,6 +373,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
 
     // ── Container is up, now seed the workspace and config ──
     const warnings: CreateWarning[] = [];
+    let providerWritten = false;
     try {
       // Create workspace dir
       await dockerExec(containerName, ['mkdir', '-p', '/root/.openclaw/workspace'], {
@@ -404,16 +406,21 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
         const raw = (await dockerExec(containerName, ['cat', '/root/.openclaw/openclaw.json'], {
           timeoutMs: 8000, rejectOnHostTimeout: true,
         })).trim();
-        const config = JSON.parse(raw);
+        let config = JSON.parse(raw);
+        if (config === null || typeof config !== 'object' || Array.isArray(config)) throw new TypeError('openclaw.json is not an object');
+
+        // Built inside the lock and after the read, so it cannot replace a newer block from a fleet
+        // sync. Null without a Gateway key. A block that cannot be built is left to the provider step below, which
+        // tries once more and reports it: the rest of the config is written anyway.
+        const provider = await rev4aProviderBlock(containerName).catch(() => null);
 
         // Merge all required sections in one pass (one write; the Gateway reloads the file by itself)
 
-        // controlUi — keep what the image and OpenClaw wrote, and apply the browser-origin
-        // policy so the Control UI opens on whatever host the agent is reached on.
-        // Recreate re-applies the same policy through applyRuntimeConfig.
-        const gatewaySection = (config.gateway || {}) as Record<string, unknown>;
-        gatewaySection.controlUi = withControlUiPolicy(gatewaySection.controlUi);
-        config.gateway = gatewaySection;
+        // System rules, shared skills and the browser-origin policy (the Control UI opens on
+        // whatever host the agent is reached on). Keeps what the image and OpenClaw wrote.
+        // Recreate applies the same settings through applyRuntimeConfig.
+        config = withGuaranteedConfig(config);
+        if (provider) config = mergeConfigValues(config, { models: { providers: { rev4a: provider.rev4a } } });
 
         const agents = (config.agents || {}) as Record<string, unknown>;
         const defaults = (agents.defaults || {}) as Record<string, unknown>;
@@ -439,10 +446,10 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
           auto: { enabled: false },
         };
 
-        // Merge model + update + gateway settings (create-specific, not in applyRuntimeConfig)
-
         // Single write
         await writeContainerFileAtomicAsync(containerName, '/root/.openclaw/openclaw.json', JSON.stringify(config, null, 2), { timeoutMs: 15000 });
+        providerWritten = provider !== null;
+        globalThis.__rev4aInvalidateAgentRead?.('model-config', containerName);
       });
 
       // No restart: the Gateway watches openclaw.json and reloads it by itself
@@ -455,7 +462,8 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       console.error(`[agent:create] post-creation config failed: ${configErrorSummary(e)}; openclaw.json may not have been updated.`);
     }
 
-    // Apply the runtime patches after the create-specific config.
+    // The write above already carries these settings: this reads the file once, patches only what is
+    // missing (the write failed), and starts the credential delivery.
     let runtimeFailed: boolean;
     try {
       runtimeFailed = (await applyRuntimeConfig(containerName)).failed.length > 0;
@@ -467,9 +475,8 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       warnings.push({ step: 'runtime', message: CREATE_WARNING_MESSAGES.runtime });
     }
 
-    // The host-dependent provider patch runs independently of the runtime patches.
-    // The Gateway reloads openclaw.json by itself.
-    try {
+    // Only when the write above did not carry the provider block.
+    if (!providerWritten) try {
       // An unreadable provider-keys.json is not "no Gateway key yet": the agent would keep its
       // rev4a/ primary with no provider block, so it is reported like a failed patch.
       const providerKeys = loadProviderKeys();

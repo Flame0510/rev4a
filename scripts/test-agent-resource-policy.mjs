@@ -252,7 +252,7 @@ function createRoute(admit) {
     '@/lib/docker-exec': { dockerExec: async () => { throw new Error('Unexpected Docker mutation'); } },
     crypto: { randomBytes: () => Buffer.from('00000001', 'hex') }, fs, path,
     '../../gateway/sync': {}, '../../gateway/provider/keys': { loadProviderKeys: () => ({ keys: {}, state: 'missing' }) },
-    '@/lib/agent-config-lock': {}, '@/lib/container-file-write': {},
+    '@/lib/agent-config-lock': {}, '@/lib/container-file-write': {}, '@/lib/config-values': {},
     '@/lib/agent-model-setup': load('lib/agent-model-setup.ts', {}),
     '@/lib/agent-create-warnings': load('lib/agent-create-warnings.ts', {}),
     '@/app/api/provider/upstream': { extractProviderAndModel: () => ({ provider: 'deepseek', model: 'deepseek-flash' }) },

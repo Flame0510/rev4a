@@ -1407,6 +1407,7 @@ four steps below reported a failure. If one fails after readiness, the response 
    If the Gateway is ready after an earlier restart and the container is running, Create
    continues and records the restart count in the server log.
 3. Once ready, atomically replaces `openclaw.json` in one write — `gateway.controlUi`,
+   the system rules hook, the shared skills directory, `models.providers.rev4a`,
    `agents.defaults.model` (primary and fallbacks, always as `rev4a/<provider>/<model>`)
    and `update`. With `noModel: true` the config has no `agents.defaults.model` and the
    response reports `noModel: true`. A config failure is logged with the shared
@@ -1417,14 +1418,17 @@ four steps below reported a failure. If one fails after readiness, the response 
    or `Docker not available`. It omits raw messages, command output and configuration
    contents. Update resolution notes also use this summary. The Gateway reloads
    the file by itself after a successful write.
-4. Applies the runtime config (hooks, shared skills, Control UI access) with
-   `openclaw config patch --stdin`. The remaining patches still run when a patch fails.
-5. Writes `models.providers.rev4a` independently of runtime patch outcomes.
-   These patches need no restart. `gateway.reload`
+4. Reads the file back and applies only the runtime settings that are missing (hooks, shared
+   skills, Control UI access) with `openclaw config patch --stdin`: none after a successful
+   write. The remaining patches still run when a patch fails. After a timeout the file is read
+   again, and it is a failure only if the setting is still missing or the file cannot be read.
+5. Patches `models.providers.rev4a` the same way, only when step 3 did not write it,
+   independently of runtime patch outcomes.
+   None of these writes needs a restart. `gateway.reload`
    defaults to `hybrid`, which hot-applies changes under `agents`, `models` and
    `routing`. `rev4a serve` generates the shared Gateway key at startup when it is
    missing, so the provider block can be written at create. A missing key skips
-   the patch without a warning; an unreadable `provider-keys.json` skips it with the
+   the block without a warning; an unreadable `provider-keys.json` skips it with the
    `provider` warning (Sync All Agents can write the block only once the file is
    readable again). With a key present, an unreadable catalogue or a
    failed write produces a provider warning. A successful sync writes the block

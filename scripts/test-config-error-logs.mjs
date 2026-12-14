@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import { format } from 'node:util';
 import vm from 'node:vm';
 import ts from 'typescript';
+import * as configValues from '../lib/config-values.ts';
 
 function load(file, dependencies, capturedConsole) {
   const source = fs.readFileSync(new URL('../' + file, import.meta.url), 'utf8');
@@ -75,6 +76,7 @@ const { applyRuntimeConfig } = load('lib/agent-setup.ts', {
   },
   '@/lib/agent-config-lock': { withAgentConfigLock: (_container, run) => run() },
   '@/lib/redact-secret': redactor,
+  '@/lib/config-values': configValues,
 }, capturedConsole);
 
 await applyRuntimeConfig('agent_fixture');
@@ -101,7 +103,7 @@ const retrySetup = load('lib/agent-setup.ts', {
     async dockerExec(_container, args) {
       if (args[0] === 'true') return '';
       // The final verification read can fail with a config excerpt in its error.
-      if (++retryReads === 5) throw new SyntaxError(rawConfig);
+      if (++retryReads === 6) throw new SyntaxError(rawConfig);
       return JSON.stringify({
         skills: { load: { extraDirs: ['/data/.openclaw/shared-skills'] } },
         gateway: { controlUi: { dangerouslyAllowHostHeaderOriginFallback: true } },
@@ -114,6 +116,7 @@ const retrySetup = load('lib/agent-setup.ts', {
   '@/lib/credentials/delivery': { async reapplyWhenReady() {} },
   '@/lib/agent-config-lock': { withAgentConfigLock: (_container, run) => run() },
   '@/lib/redact-secret': redactor,
+  '@/lib/config-values': configValues,
   '@/lib/agent-readiness': { async waitForGatewayReady() { return gatewayReady; } },
   '@/lib/agent-busy': {
     async agentBusyReason() { return busyReason; },

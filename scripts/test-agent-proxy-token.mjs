@@ -9,6 +9,7 @@ import { createRequire } from 'node:module';
 import { gatewayCliArgv } from '../lib/gateway-cli.ts';
 import { ContainerConfigError } from '../lib/container-file-write.ts';
 import { configErrorSummary } from '../lib/redact-secret.ts';
+import * as configValues from '../lib/config-values.ts';
 
 const require = createRequire(import.meta.url);
 const ts = require('typescript');
@@ -330,6 +331,7 @@ const sync = load('app/api/gateway/sync.ts', {
   } },
   '@/lib/docker-utils': { detectProviderGatewayUrl: () => 'http://fixture/api/provider/v1' },
   '@/lib/redact-secret': { configErrorSummary },
+  '@/lib/config-values': configValues,
   '@/lib/agent-versions': { parseOpenClawVersion: () => '2026.11.2', isSupportedVersion: () => true, isKnownVersion: () => true },
   '@/lib/agent-update-state': { activeUpdateAgentIds: () => busy, isUpdateActive: (id) => busy.includes(id) },
   '@/lib/agent-recreate-state': { activeRecreateAgentIds: () => [], isRecreateActive: () => false },
