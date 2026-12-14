@@ -120,7 +120,7 @@ the Gateway:
    copy: a non-atomic restore could tear a file that was intact. These containers apply a
    verified update when started or resumed
 6. **Removes a copied key** on running containers: see [The Gateway key copied into an auth profile](#the-gateway-key-copied-into-an-auth-profile)
-7. **Sets aside a leftover `auth-profiles.json`** on running agents with a supported version, once the entrypoint and
+7. **Sets aside a leftover `auth-profiles.json`** on running agents with a supported or retired version, once the entrypoint and
    OpenClaw's doctor have ended: doctor did not import it, and while it is there OpenClaw can refuse every reply or
    stop during startup, over and over. It is renamed to `auth-profiles.json.rev4a-<ms>` in the same folder, never
    deleted (`lib/agent-legacy-auth.ts`). An agent that restarts in a loop recovers at its next restart; one that runs
@@ -207,7 +207,7 @@ keys for running and stopped agents; skipped/failed agents need a later sync/pat
 
 Every model in the `rev4a` block carries a `cost` — `{ input, output, cacheRead,
 cacheWrite }` in $ per 1M tokens, from `priceAt()` in `lib/model-pricing.ts`. That is the
-field OpenClaw's own cost accounting reads first after an agent's `models.json`, so each
+field OpenClaw's own cost accounting reads from `openclaw.json`, so each
 agent prices every call, session and day itself, with the cache split out, and shows it in
 its own Control UI too. Rev4a computes no cost: the daemon reads OpenClaw's figures into
 `costs.db` and the Costs page (`/costs`) shows them (see
@@ -235,7 +235,7 @@ its own Control UI too. Rev4a computes no cost: the daemon reads OpenClaw's figu
   minute — and exactly at a change due within the minute — whether the bands in force
   differ from the ones last written, and runs a full sync when they do; a sync that
   missed an agent is retried every 5 minutes, at most 3 times for one band — an agent busy
-  with an update, recreate or edit writes the prices itself when it finishes, and one in a
+  with an update or recreate writes the prices itself when it finishes, and one in an edit, a
   restore or a subscription sign-in gets a fleet sync once that ends; the
   bands count as written after any sync, since a sync that misses one agent writes all the
   others — and a new change is written at once, whatever retry was pending. A check rather than one timer to the next

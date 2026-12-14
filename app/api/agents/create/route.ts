@@ -402,17 +402,18 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       // Read, change and write openclaw.json under the agent's config lock, so no patch
       // (credentials, subscriptions) can land between the read and the write and be lost.
       await withAgentConfigLock(containerName, async () => {
+        // Built inside the lock, so it cannot replace a newer block from a fleet sync, and before the
+        // read: its Docker lookups must not widen the time in which OpenClaw's own write could be
+        // lost. Null without a Gateway key. A block that cannot be built is left to the provider step
+        // below, which tries once more and reports it: the rest of the config is written anyway.
+        const provider = await rev4aProviderBlock(containerName).catch(() => null);
+
         // Read the config OpenClaw generated on first boot
         const raw = (await dockerExec(containerName, ['cat', '/root/.openclaw/openclaw.json'], {
           timeoutMs: 8000, rejectOnHostTimeout: true,
         })).trim();
         let config = JSON.parse(raw);
         if (config === null || typeof config !== 'object' || Array.isArray(config)) throw new TypeError('openclaw.json is not an object');
-
-        // Built inside the lock and after the read, so it cannot replace a newer block from a fleet
-        // sync. Null without a Gateway key. A block that cannot be built is left to the provider step below, which
-        // tries once more and reports it: the rest of the config is written anyway.
-        const provider = await rev4aProviderBlock(containerName).catch(() => null);
 
         // Merge all required sections in one pass (one write; the Gateway reloads the file by itself)
 

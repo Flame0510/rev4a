@@ -1435,7 +1435,7 @@ four steps below reported a failure. If one fails after readiness, the response 
    once the key and catalogue are available.
 
 **Side effects:**
-- Template files (`AGENTS.md`, `SOUL.md`, etc.) are copied into the container workspace via `docker cp`
+- Template files (`AGENTS.md`, `SOUL.md`, etc.) that the workspace does not have yet are written into it through `docker exec`
 - An `agent_created` event is logged to `data/events.db` if available. An explicit
   no-model create records `model: null` and `noModel: true`. A model create records its
   selected or default model.
@@ -2030,7 +2030,7 @@ interrupted rollback is red again with Roll back.
 
 1. Rev4a attempts to remove inactive labelled rollback helpers before checking archive availability.
    The previous version's image is made local (pulled only when its version tag is
-   confirmed missing and the version is supported). An inconclusive lookup fails the
+   confirmed missing and the version is supported or retired). An inconclusive lookup fails the
    job with `Could not check the local image for <version>; try again.` before any
    pull, retag, stop or volume restore.
 2. Every check that can refuse the rollback runs while the agent is still untouched: Docker's
@@ -2717,21 +2717,21 @@ up to 30 seconds old; it is read again after Rev4a pulls, tags or removes an ima
   "downloadMessage": null,
   "canceled": false,
   "lastResult": {
-    "version": "2026.9.3",
+    "version": "2026.12.3",
     "result": "succeeded",
     "source": "registry",
-    "message": "OpenClaw 2026.9.3 image downloaded",
+    "message": "OpenClaw 2026.12.3 image downloaded",
     "at": 1758700000000
   },
   "serverTime": 1758700004000,
   "exists": true,
   "needsUpdate": false,
-  "localVersions": ["2026.9.3"],
-  "newestLocal": "2026.9.3",
+  "localVersions": ["2026.12.3"],
+  "newestLocal": "2026.12.3",
   "available": null,
   "registryReachable": true,
   "revisions": [
-    { "version": "2026.9.3", "status": "current", "expected": "28cf675", "local": "28cf675" }
+    { "version": "2026.12.3", "status": "current", "expected": "7209169", "local": "7209169" }
   ],
   "outdatedVersions": []
 }
@@ -3892,7 +3892,7 @@ Revoke Rev4a's grant, clear the local OAuth tokens and pending sign-in, and swit
 Streamable HTTP proxy for the fixed Cloudflare MCP endpoint. The assignment bearer gates access. For defense in depth, the proxy requires a loopback or private socket peer, a client key equal to the peer's key, and `Host: host.docker.internal` when `server.js` supplies the peer header. A network check failure returns **403**. If the peer header is absent (without `server.js`, as in `next dev`), authentication uses the bearer alone. A LAN client that knows a valid bearer can pass the check. Disconnect and Delete close the profile to the proxy before they wait for its lock. An invalid bearer or a bearer revoked by switch-off returns **401**. Only a recognized bearer can receive the disabled assignment **403** or disconnected profile **409**. An upstream **401** after one refresh and retry also returns **409**. Request bodies larger than 4 MB return **413**. Cloudflare's **403** passes through unchanged. Rev4a forwards MCP session and protocol headers and streams the response.
 
 ### `GET /api/credentials/assignments?agent=<container>`
-Every assignment (enabled, switched off, removal pending, failed; optionally of one agent) with the credential `label` and `providerId`, plus `knownAgents`: the containers that exist, running or stopped, and `agents`: per known agent `{ container, displayName, running, busy }` (`displayName` is the `AGENT_NAME` env or null; `busy` is the reason from `agentBusyReason` while an update, recreate, restore, edit, backup or memory-limit change owns the agent, else null). Reads the vault database and one `docker ps`/`inspect`; never execs into an agent.
+Every assignment (enabled, switched off, removal pending, failed; optionally of one agent) with the credential `label` and `providerId`, plus `agentsRead` (false when Docker did not answer: the two lists below are then empty and say nothing about the agents), `knownAgents`: the containers that exist, running or stopped, and `agents`: per known agent `{ container, displayName, running, busy }` (`displayName` is the `AGENT_NAME` env or null; `busy` is the reason from `agentBusyReason` while an update, recreate, restore, edit, backup or memory-limit change owns the agent, else null). Reads the vault database and one `docker ps`/`inspect`; never execs into an agent.
 
 **Auth:** browser cookie or bearer token
 
