@@ -13,6 +13,7 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
 ## Unreleased
 
+- **BUG-92** — On a phone or tablet, the Lineage graph now fits the screen every time it opens. Before, it could stay at full size with part of the tree out of view, on a page load or when you came back to the Graph tab, until you pressed **Reset view**.
 - **UX-31** — The Lineage graph shows the model of each session under its name, above the cost, so you no longer need to hover or open the session to see it, also on a phone. Only the model's short name is shown (`deepseek-flash`, not `deepseek/deepseek-flash`); the provider is in the session details. Nodes are a little taller, so a graph with many sessions can appear slightly smaller.
 
 ## 1.48.0 — A dashboard that stays responsive when Docker or npm is slow, services named in the agent panel
