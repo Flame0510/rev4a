@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { test } from 'node:test';
-import { format } from 'node:util';
+import { format, isDeepStrictEqual } from 'node:util';
 import vm from 'node:vm';
 import ts from 'typescript';
 
@@ -35,6 +35,10 @@ const setup = compile('lib/agent-setup.ts');
 const configLock = compile('lib/agent-config-lock.ts');
 const redactor = load(compile('lib/redact-secret.ts'), { './update-state.js': {} });
 const configValues = load(compile('lib/config-values.ts'));
+// The real constants and pure helpers; the background handoff itself is stubbed in the harness.
+const rulesDelivery = load(compile('lib/rules-delivery.ts'), {
+  'node:util': { isDeepStrictEqual }, '@/lib/agent-config-lock': {}, '@/lib/agent-readiness': {}, '@/lib/docker-exec': {}, '@/lib/gateway-cli': {},
+});
 const name = 'agent_fixture';
 const configPath = '/root/.openclaw/openclaw.json';
 const rules = { hooks: { internal: { entries: { 'bootstrap-extra-files': { enabled: true, paths: ['.rev4a/*.md'] } } } } };
@@ -136,9 +140,7 @@ function harness({
     '@/lib/redact-secret': redactor,
     '@/lib/config-values': configValues,
     '@/lib/rules-delivery': {
-      RULES_DIRECTORY: '/root/.openclaw/workspace/.rev4a',
-      RULES_HOOK: 'bootstrap-extra-files', RULES_PLUGIN: 'agent-guidance', SYSTEM_RULES_GLOB: '.rev4a/*.md',
-      isRev4aRulesPlugin: (entry) => entry?.config?.directory === '/root/.openclaw/workspace/.rev4a',
+      ...rulesDelivery,
       async ensureRulesDeliveryWhenReady(container) { assert.equal(container, agentName); rulesCalls++; },
     },
     get ['@/lib/agent-readiness']() {
@@ -217,6 +219,27 @@ test('the origin policy deletes a wildcard-only allowlist and removes retired de
   ]);
   assert.deepEqual(h.holds, [['cat'], ['cat', 'patch'], ['patch']]);
   t.diagnostic(`Control UI patch includes ${JSON.stringify(h.patches[0].gateway.controlUi)}; each write has its own lock hold`);
+});
+
+test('a missing rules path is added next to the files the operator loads today', async () => {
+  for (const key of ['paths', 'patterns', 'files']) {
+    const config = satisfied();
+    config.hooks.internal.entries['bootstrap-extra-files'] = { enabled: true, paths: [' '], [key]: ['operator/*.md'] };
+    const h = harness({ config });
+    assert.deepEqual(await h.apply(), []);
+    assert.deepEqual(h.patches.map((patch) => patch.hooks?.internal?.entries?.['bootstrap-extra-files']), [
+      { enabled: true, paths: ['operator/*.md', '.rev4a/*.md'] },
+    ]);
+  }
+});
+
+test('included hook or plugin settings never get a hook patch', async () => {
+  for (const change of [{ hooks: { $include: './hooks.json5' } }, { hooks: undefined, $include: './base.json5' },
+    { hooks: undefined, plugins: { $include: './plugins.json5' } }]) {
+    const h = harness({ config: { ...satisfied(), ...change } });
+    assert.deepEqual(await h.apply(), []);
+    assert.deepEqual(h.patches, []);
+  }
 });
 
 test('operator paths, extra directories and allowlists pass when the required settings are present', async () => {

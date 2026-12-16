@@ -31,7 +31,7 @@ const { configErrorSummary } = redactor;
 const rulesDelivery = {
   RULES_DIRECTORY: '/root/.openclaw/workspace/.rev4a',
   RULES_HOOK: 'bootstrap-extra-files', RULES_PLUGIN: 'agent-guidance', SYSTEM_RULES_GLOB: '.rev4a/*.md',
-  isRev4aRulesPlugin: () => false,
+  isRev4aRulesPlugin: () => false, rulesConfigIncluded: () => false, pathsWithRules: () => ['.rev4a/*.md'],
   async ensureRulesDeliveryWhenReady() {},
 };
 

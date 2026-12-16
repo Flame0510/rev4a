@@ -202,10 +202,11 @@ function draw(
   };
 
   const resetView = () => {
-    const contentNode = content.node();
-    if (!contentNode) return;
+    const graphNode = g.node();
+    if (!graphNode) return;
 
-    const bbox = contentNode.getBBox();
+    // Measure the zoomed group, not the content inside it: the content's own offset is part of the view.
+    const bbox = graphNode.getBBox();
     if (!bbox.width || !bbox.height) {
       startFit(d3.zoomIdentity.translate(40, 20));
       return;

@@ -88,6 +88,7 @@ function loadAgentSetup({ calls, logs, saved, failedPatches = [] }) {
       RULES_DIRECTORY: '/root/.openclaw/workspace/.rev4a',
       RULES_HOOK: 'bootstrap-extra-files', RULES_PLUGIN: 'agent-guidance', SYSTEM_RULES_GLOB: '.rev4a/*.md',
       isRev4aRulesPlugin: (entry) => entry?.config?.directory === '/root/.openclaw/workspace/.rev4a',
+      rulesConfigIncluded: () => false, pathsWithRules: () => ['.rev4a/*.md'],
       async ensureRulesDeliveryWhenReady() {},
     },
   }, logs);

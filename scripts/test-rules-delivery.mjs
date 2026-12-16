@@ -206,6 +206,79 @@ test('patch, reload, marker, then remove the glob while keeping newly added path
   assert.equal(h.logs.length, 1);
 });
 
+test('a handoff gives the hook back in the state the operator left it', async () => {
+  const off = harness({ ...fixture(), hook: { enabled: false, paths: ['operator/*.md'] } });
+  assert.equal(await result(off), 'plugin');
+  assert.deepEqual(off.writes.at(0), hookPatch(true, ['operator/*.md', glob]));
+  assert.deepEqual(off.snapshot.hook, { enabled: false, paths: ['operator/*.md'] });
+  for (const key of ['patterns', 'files']) {
+    const on = harness({ ...fixture(), hook: { enabled: true, paths: [], [key]: ['operator/AGENTS.md'] } });
+    assert.equal(await result(on), 'plugin');
+    assert.deepEqual(on.writes.at(0), hookPatch(true, ['operator/AGENTS.md', glob]), 'never hidden by the rules path');
+    assert.deepEqual(on.snapshot.hook, { enabled: true, paths: ['operator/AGENTS.md'], [key]: ['operator/AGENTS.md'] });
+    assert.equal(on.decideRulesDelivery(on.snapshot).action, 'current');
+  }
+});
+
+test('the off state survives a deferred and a failed handoff', async () => {
+  const h = harness({ ...fixture(), hook: { enabled: false, paths: ['operator/*.md'] } });
+  h.handlers.afterPatch = () => { h.owner = 'recreating'; };
+  await result(h);
+  assert.equal(h.snapshot.hook.enabled, true);
+  h.owner = null;
+  h.handlers.afterPatch = undefined;
+  h.handlers.reload = () => { throw failure(); };
+  assert.equal(await result(h), 'failed');
+  h.handlers.reload = undefined;
+  assert.equal(await result(h), 'plugin');
+  assert.deepEqual(h.snapshot.hook, { enabled: false, paths: ['operator/*.md'] });
+});
+
+test('an off state read before a restore does not switch off the restored hook', async () => {
+  const h = harness({ ...fixture(), hook: { enabled: false, paths: ['operator/*.md'] } });
+  h.handlers.afterPatch = () => { h.owner = 'restoring'; };
+  await result(h);
+  h.owner = null;
+  h.handlers.afterPatch = undefined;
+  Object.assign(h.snapshot, { pid1Start: 'fixture-boot:900', hook: { enabled: true, paths: ['operator/*.md', glob] } });
+  assert.equal(await result(h), 'plugin');
+  assert.deepEqual(h.snapshot.hook, { enabled: true, paths: ['operator/*.md'] });
+});
+
+test('a handoff confirmed by a later check forgets the off state', async () => {
+  const h = harness({ ...fixture(), hook: { enabled: false, paths: ['operator/*.md'] } });
+  h.handlers.afterPatch = (patch) => {
+    if (patch.hooks?.internal.entries[hook].enabled === false) h.handlers.read = () => { h.handlers.read = undefined; throw failure(); };
+  };
+  assert.equal(await result(h), 'failed');
+  assert.equal(await result(h), 'plugin');
+  h.snapshot.hook.enabled = true; // the operator switches it on again
+  h.snapshot.agentIds = ['worker'];
+  assert.equal(await result(h), 'plugin');
+  assert.deepEqual(h.snapshot.hook, { enabled: true, paths: ['operator/*.md'] });
+});
+
+test('a rules path with spaces around it is removed too', async () => {
+  const h = harness({ ...fixture(), hook: { enabled: true, paths: [' .rev4a/AGENTS.md ', 'operator/*.md'] } });
+  assert.equal(await result(h), 'plugin');
+  assert.deepEqual(h.snapshot.hook.paths, ['operator/*.md']);
+});
+
+test('recovery never patches a config split with $include', async () => {
+  const h = harness({ ...fixture(), hook: undefined });
+  h.handlers.read = () => { h.handlers.read = undefined; h.snapshot.included = true; throw failure(); };
+  assert.equal(await result(h), 'failed');
+  assert.deepEqual(h.writes, []);
+});
+
+test('a config split with $include is left alone and reported once', async () => {
+  const h = harness({ ...fixture(), included: true, hook: undefined });
+  assert.equal(await result(h), 'skipped');
+  assert.equal(await result(h), 'skipped');
+  assert.deepEqual(h.writes, []);
+  assert.equal(h.logs.length, 1);
+});
+
 test('no prior carrier gets a hook first, and an empty allowlist stays empty', async () => {
   const h = harness({ ...fixture(), hook: undefined, allow: [] });
   assert.equal(await result(h), 'plugin');
@@ -223,6 +296,14 @@ test('owned entry is replaced under merge-patch semantics', async () => {
   assert.deepEqual(h.writes[0], pluginPatch({
     ...entry(), hooks: { ...entry().hooks, extra: null }, config: { ...entry().config, extra: null }, other: null,
   }));
+});
+
+test('a marker of this container start outranks the file time', () => {
+  const h = harness();
+  const read = { ...fixture(), entry: entry(), hook: { enabled: false, paths: [] }, pid1StartedMs: 2001 };
+  const marker = { sha256: 'b'.repeat(64), pid1Start: read.pid1Start };
+  assert.equal(h.decideRulesDelivery({ ...read, marker }).action, 'plugin');
+  assert.equal(h.decideRulesDelivery({ ...read, marker: { ...marker, pid1Start: 'fixture-boot:1' } }).action, 'current');
 });
 
 test('start after the file change proves load even without a marker', async () => {
@@ -599,6 +680,18 @@ test('the container reader returns only rules metadata and the required config f
     pid1Start: 'fixture-boot:153', pid1StartedMs: 3530, freeMemoryBytes: 350, marker: null,
     hook: { enabled: true, paths: [glob] }, entry: entry(), agentIds: ['worker', 'legacy'],
   });
+  const configPath = '/root/.openclaw/openclaw.json';
+  const saved = files[configPath];
+  for (const [change, expected] of [
+    [{ plugins: { $include: './plugins.json5' } }, true],
+    [{ agents: { entries: { $include: './agents.json5' } } }, true],
+    [{ $include: './base.json5' }, true],
+    [{ channels: { $include: './channels.json5' } }, undefined],
+  ]) {
+    files[configPath] = JSON.stringify({ ...JSON.parse(saved), ...change });
+    assert.equal(inspect().included, expected);
+  }
+  files[configPath] = saved;
   files['/sys/fs/cgroup/memory.max'] = 'max\n';
   assert.equal(inspect().freeMemoryBytes, null);
   delete files['/sys/fs/cgroup/memory.max'];

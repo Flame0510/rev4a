@@ -1388,19 +1388,25 @@ the job that queued it to release the agent. The pass returns to busy or
 unready agents after the others, with the same wait. It selects the exact
 OpenClaw agent IDs, including `main`, and respects plugin disable and deny
 settings and operator-owned `agent-guidance` entries. Agents without a usable
-plugin keep the hook.
+plugin keep the hook. A config that uses `$include` at the top level or inside `hooks`,
+`plugins` or `agents` is left alone: the saved file does not show the included values,
+but a config patch writes through to the included file and could replace an operator's entry.
 
 These commands run inside the agent's memory limit, and the Gateway grows while it
 loads the plugin: a first handoff peaked near 660 MB on an agent limited to 2 GiB.
 It therefore needs 768 MB free (file cache counts as free), and a later reload or
-hook repair 512 MB. With less, the check changes nothing, logs a warning and tries
+hook repair 512 MB. A new agent ID changes the plugin entry and needs the 768 MB again. With less, the check changes nothing, logs a warning and tries
 again at the next pass, so it does not push the Gateway into an out-of-memory kill. Agents without a limit are not
 affected.
 
 Rev4a reloads the plugin before removing every `.rev4a/` path from the hook and
-preserves other hook paths. The plugin reads the file at registration. A successful reload
+preserves other hook paths, as well as the operator's own on/off choice, unless the
+dashboard or the container restarted in the middle of a handoff. Edit, Recreate and
+Update switch the hook on when neither carrier is configured. Files listed under the hook's
+`patterns` or `files` are copied to `paths`, which hides those keys in OpenClaw. The plugin reads the file at registration. A successful reload
 records the file hash and PID 1 start in `/root/.rev4a/rules-delivery.json`.
-Unchanged rules on the same container start need no reload. A failed reload
+Unchanged rules on the same container start need no reload. Without a marker of this
+start, a container that started after the file changed counts as loaded. A failed reload
 restores the hook before removing Rev4a's plugin entry. A failure after the
 reload keeps the plugin, because a timed-out hook removal can still land. An
 interrupted handoff can leave both carriers active until the next pass. After
