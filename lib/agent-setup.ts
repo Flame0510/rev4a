@@ -17,7 +17,8 @@ import { withAgentConfigLock } from '@/lib/agent-config-lock';
 import { configErrorSummary } from '@/lib/redact-secret';
 import { mergeConfigValues } from '@/lib/config-values';
 import {
-  ensureRulesDeliveryWhenReady, isRev4aRulesPlugin, RULES_DIRECTORY, RULES_HOOK, RULES_PLUGIN, SYSTEM_RULES_GLOB,
+  ensureRulesDeliveryWhenReady, isRev4aRulesPlugin, pathsWithRules, rulesConfigIncluded, RULES_DIRECTORY, RULES_HOOK, RULES_PLUGIN,
+  SYSTEM_RULES_GLOB,
 } from '@/lib/rules-delivery';
 
 const SHARED_SKILLS_TARGET = '/data/.openclaw/shared-skills';
@@ -168,7 +169,9 @@ export function missingRuntimeSteps(config: unknown, acceptRulesPlugin = true): 
   const deny = current?.plugins?.deny;
   const hasPlugin = acceptRulesPlugin && plugin?.enabled === true && isRev4aRulesPlugin(plugin)
     && current?.plugins?.enabled !== false && !(Array.isArray(deny) && deny.includes(RULES_PLUGIN));
-  if (!hasHook && !hasPlugin) missing.push('system-rules');
+  // Included settings are not visible here: a patch could replace the operator's list in that file, or add
+  // the hook next to a working plugin.
+  if (!hasHook && !hasPlugin && !(acceptRulesPlugin && rulesConfigIncluded(config))) missing.push('system-rules');
   if (!Array.isArray(extraDirs) || !extraDirs.includes(SHARED_SKILLS_TARGET)) missing.push('shared-skills');
   if (controlUi?.dangerouslyAllowHostHeaderOriginFallback !== true || isWildcardOnly(controlUi.allowedOrigins)
     || Object.hasOwn(controlUi, 'dangerouslyDisableDeviceAuth')) missing.push('control-ui');
@@ -255,10 +258,8 @@ async function patchRuntimeStep(containerName: string, step: RuntimeStep, guard?
       const current = await dockerExec(containerName, ['cat', CONFIG_PATH], { timeoutMs: CONFIG_PATCH_TIMEOUT_MS })
         .then((text) => runtimeConfig(JSON.parse(text)));
       if (!missingRuntimeSteps(current).includes(step)) return;
-      const paths = current?.hooks?.internal?.entries?.[RULES_HOOK]?.paths;
       guard?.checkOwner();
-      const currentPaths = Array.isArray(paths) ? paths : [];
-      const nextPaths = currentPaths.includes(SYSTEM_RULES_GLOB) ? currentPaths : [...currentPaths, SYSTEM_RULES_GLOB];
+      const nextPaths = pathsWithRules(current?.hooks?.internal?.entries?.[RULES_HOOK]);
       await patchConfig(containerName, { hooks: { internal: { entries: {
         [RULES_HOOK]: { enabled: true, paths: nextPaths },
       } } } });

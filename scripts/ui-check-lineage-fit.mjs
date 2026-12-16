@@ -36,6 +36,9 @@ const sessions = [
   ...Array.from({ length: 40 }, (_, i) => session(`agent:main:explicit:${i}`, { label: `Fixture session ${i}` })),
 ];
 
+/** One session with a long model name: the fit enlarges a tree this small, so any offset shows. */
+const smallTree = [session(main, { kind: 'main', model: 'fixture/long-model-name-2025' })];
+
 /** True when the drawn tree lies inside the graph area. */
 const fitted = (page) => page.evaluate(() => {
   const svg = document.querySelector('#graph-svg');
@@ -59,7 +62,8 @@ try {
     const page = await context.newPage();
     page.setDefaultTimeout(15_000);
     // The "all" period reads this endpoint instead of the live stream.
-    await page.route('**/api/sessions?since=*', (route) => route.fulfill({ json: { sessions, total: sessions.length, version: 1 } }));
+    let served = sessions;
+    await page.route('**/api/sessions?since=*', (route) => route.fulfill({ json: { sessions: served, total: served.length, version: 1 } }));
 
     let loads = 0;
     let returns = 0;
@@ -77,6 +81,16 @@ try {
     }
     report(loads === rounds, `fitted on ${loads} of ${rounds} loads`);
     if (tabs) report(returns === rounds, `fitted on ${returns} of ${rounds} returns to the Graph tab`);
+
+    served = smallTree;
+    await page.goto(new URL('/lineage?period=all', base).href);
+    await settle(page);
+    await page.locator('#graph-svg .node text', { hasText: 'long-model-name-2025' }).waitFor();
+    const nodes = await page.locator('#graph-svg .node').count();
+    report(nodes <= 3 && await fitted(page), `a tree with a single session is fitted (${nodes} nodes; needs an instance without live sessions)`);
+    served = sessions;
+    await page.goto(new URL('/lineage?period=all', base).href);
+    await settle(page);
 
     if (name === 'desktop') {
       const box = await page.locator('#graph-svg').boundingBox();

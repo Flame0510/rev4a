@@ -32,11 +32,13 @@ const COMMAND_MEMORY_BYTES = 512 * 1024 * 1024;
 /** The daemon reads every agent when the dashboard starts. Let that finish before adding commands. */
 const FIRST_PASS_DELAY_MS = 2 * 60_000;
 
-interface HookEntry { enabled?: unknown; paths?: unknown }
+interface HookEntry { enabled?: unknown; paths?: unknown; patterns?: unknown; files?: unknown }
 interface PluginEntry { enabled?: unknown; config?: { directory?: unknown } }
 interface RulesMarker { sha256: string; pid1Start: string }
 
 interface RulesSnapshot {
+  /** A rules-related part of the config comes from another file through `$include`. */
+  included?: boolean;
   manifest: boolean;
   file: { sha256: string | null; bytes: number; regular: boolean; nlink: number; ctimeMs: number; blank: boolean } | null;
   pid1Start: string | null;
@@ -107,6 +109,11 @@ function readConfig() {
   return JSON.parse(fs.readFileSync(configPath, 'utf8'));
 }
 
+function hasInclude(value) {
+  return value !== null && typeof value === 'object'
+    && (Object.hasOwn(value, '$include') || Object.values(value).some(hasInclude));
+}
+
 function readPid1() {
   let ticks;
   let bootId;
@@ -161,7 +168,8 @@ try {
   ].filter(id => typeof id === 'string' && id.length > 0);
   process.stdout.write(JSON.stringify({
     manifest: manifestPresent(), file: readRules(), ...readPid1(), freeMemoryBytes: readFreeMemory(), marker,
-    hook: rawHook && { enabled: rawHook.enabled, paths: rawHook.paths },
+    included: Object.hasOwn(config, '$include') || [config.hooks, plugins, agents].some(hasInclude) || undefined,
+    hook: rawHook && { enabled: rawHook.enabled, paths: rawHook.paths, patterns: rawHook.patterns, files: rawHook.files },
     entry: plugins?.entries?.[${JSON.stringify(RULES_PLUGIN)}],
     pluginsEnabled: plugins?.enabled, allow: plugins?.allow, deny: plugins?.deny, agentIds,
   }));
@@ -193,9 +201,31 @@ function pathsFor(hook: HookEntry | undefined): string[] {
   return Array.isArray(hook?.paths) ? hook.paths : [];
 }
 
+/** The list OpenClaw really uses: the first one that is not empty. Writing `paths` hides the other two. */
+function effectivePaths(hook: HookEntry | undefined): string[] {
+  return [hook?.paths, hook?.patterns, hook?.files]
+    .map(list => (Array.isArray(list) ? list.filter(path => typeof path === 'string' && path.trim() !== '') : []))
+    .find(list => list.length > 0) ?? [];
+}
+
+/** The hook's `paths` with the rules added and every file the operator loads today kept. */
+export function pathsWithRules(hook: HookEntry | undefined): string[] {
+  const paths = effectivePaths(hook);
+  return paths.includes(SYSTEM_RULES_GLOB) ? paths : [...paths, SYSTEM_RULES_GLOB];
+}
+
+/** True when the hook or the plugin entry can live in another file, so the saved config does not show them. */
+export function rulesConfigIncluded(config: unknown): boolean {
+  const nested = (value: unknown): boolean => typeof value === 'object' && value !== null
+    && (Object.hasOwn(value, '$include') || Object.values(value).some(nested));
+  return typeof config === 'object' && config !== null
+    && (Object.hasOwn(config, '$include') || nested((config as { hooks?: unknown }).hooks)
+      || nested((config as { plugins?: unknown }).plugins));
+}
+
 /** The whole folder is Rev4a's mount: any path into it would load the same file a second time. */
 function isRulesPath(path: unknown): boolean {
-  return typeof path === 'string' && path.replace(/^\.\//, '').startsWith('.rev4a/');
+  return typeof path === 'string' && path.trim().replace(/^\.\//, '').startsWith('.rev4a/');
 }
 
 function hasRulesHook(hook: HookEntry | undefined): boolean {
@@ -220,11 +250,15 @@ function sameEntry(a: unknown, b: unknown): boolean {
 }
 
 type Decision =
+  | { action: 'leave' }
   | { action: 'hook' }
   | { action: 'current' }
   | { action: 'plugin'; entry: ReturnType<typeof desiredEntry>; entryChanged: boolean; allow?: string[]; marker: RulesMarker };
 
 export function decideRulesDelivery(read: RulesSnapshot): Decision {
+  // The saved config does not show included values, but a patch writes through to the included file:
+  // it could replace an operator's entry that Rev4a cannot see.
+  if (read.included) return { action: 'leave' };
   const { file, entry } = read;
   const ids = [...new Set(['main', ...read.agentIds])].sort();
   if (!read.manifest || !read.pid1Start || read.pluginsEnabled === false
@@ -239,15 +273,18 @@ export function decideRulesDelivery(read: RulesSnapshot): Decision {
   const allow = Array.isArray(read.allow) && read.allow.length > 0 && !read.allow.includes(RULES_PLUGIN)
     ? [...read.allow, RULES_PLUGIN] : undefined;
   const marker = { sha256: file.sha256, pid1Start: read.pid1Start };
-  const loaded = (read.pid1StartedMs !== null && read.pid1StartedMs > file.ctimeMs)
-    || isDeepStrictEqual(marker, read.marker);
+  // A marker of this container start knows the loaded text. Times come from two clocks (the host's and
+  // Docker's), so they decide only without one.
+  const loaded = read.marker?.pid1Start === read.pid1Start
+    ? read.marker.sha256 === file.sha256
+    : read.pid1StartedMs !== null && read.pid1StartedMs > file.ctimeMs;
   if (!entryChanged && !allow && !pathsFor(read.hook).some(isRulesPath) && loaded) {
     return { action: 'current' };
   }
   return { action: 'plugin', entry: desired, entryChanged, allow, marker };
 }
 
-/** `skipped`: too little free memory in the agent; a later pass tries again. */
+/** `skipped`: nothing was changed (too little free memory, or a config split with `$include`); a later pass checks again. */
 type DeliveryResult = 'plugin' | 'hook' | 'failed' | 'skipped';
 /** `deferred`: the agent was busy or its Gateway not ready, so nothing was checked. */
 type AttemptResult = DeliveryResult | 'deferred';
@@ -256,13 +293,18 @@ interface DeliveryState {
   waiting: Map<string, Promise<DeliveryResult>>;
   failures: Map<string, { key: string; count: number }>;
   warnings: Map<string, string>;
+  /**
+   * Agents whose operator had switched the hook off, with the container start it was read in: kept across
+   * deferred and failed handoffs, but not for a config that a restore or recreate put in its place.
+   */
+  hookOff: Map<string, string | null>;
   timer?: ReturnType<typeof setInterval>;
   passing?: boolean;
   listFailed?: boolean;
 }
 const g = globalThis as typeof globalThis & { __rev4aRulesDelivery?: DeliveryState };
 const state: DeliveryState = (g.__rev4aRulesDelivery ??= {
-  active: new Map(), waiting: new Map(), failures: new Map(), warnings: new Map(),
+  active: new Map(), waiting: new Map(), failures: new Map(), warnings: new Map(), hookOff: new Map(),
 });
 
 function warnOnChange(container: string, warning: string) {
@@ -312,9 +354,11 @@ function replaceEntry(current: unknown, desired: Record<string, unknown>): Recor
 /** Preserve every other path. Recovery confirms the hook even if OpenClaw returned an error. */
 async function enableHook(container: string, read: RulesSnapshot, recovering: boolean): Promise<RulesSnapshot> {
   if (hasRulesHook(read.hook)) return read;
-  const paths = pathsFor(read.hook);
+  if (read.hook?.enabled === false && effectivePaths(read.hook).some(path => !isRulesPath(path))) {
+    state.hookOff.set(container, read.pid1Start);
+  }
   try {
-    await patchConfig(container, hookPatch(true, paths.includes(SYSTEM_RULES_GLOB) ? paths : [...paths, SYSTEM_RULES_GLOB]));
+    await patchConfig(container, hookPatch(true, pathsWithRules(read.hook)));
   } catch (error) {
     if (!recovering) throw error;
   }
@@ -324,7 +368,9 @@ async function enableHook(container: string, read: RulesSnapshot, recovering: bo
 }
 
 async function useHook(container: string, read: RulesSnapshot, recovering = false): Promise<boolean> {
+  if (read.included) throw new Error('Config uses $include');
   const hooked = await enableHook(container, read, recovering);
+  if (hooked.included) throw new Error('Config uses $include');
   if (isRev4aRulesPlugin(hooked.entry)) {
     try {
       await patchConfig(container, { plugins: { entries: { [RULES_PLUGIN]: null } } });
@@ -349,8 +395,13 @@ async function configureRules(container: string, agentId: string): Promise<Attem
       let read = await readRules(container);
       if (claimed()) return 'deferred';
       let decision = decideRulesDelivery(read);
+      if (decision.action === 'leave') {
+        warnOnChange(container, 'the OpenClaw config uses $include for hooks, plugins or agents. Rules delivery stays as it is.');
+        return 'skipped';
+      }
       if (decision.action === 'current') {
         state.warnings.delete(container);
+        state.hookOff.delete(container);
         return 'plugin';
       }
       const settled = decision.action === 'hook' && hasRulesHook(read.hook) && !isRev4aRulesPlugin(read.entry);
@@ -404,7 +455,7 @@ async function configureRules(container: string, agentId: string): Promise<Attem
       step = 'finish the rules handoff';
       const after = await readRules(container);
       const verified = decideRulesDelivery(after);
-      if (verified.action === 'hook' || !sameEntry(after.entry, decision.entry)
+      if (verified.action === 'hook' || verified.action === 'leave' || !sameEntry(after.entry, decision.entry)
         || after.file?.sha256 !== decision.marker.sha256 || after.file?.ctimeMs !== read.file?.ctimeMs
         || after.pid1Start !== decision.marker.pid1Start
         || (verified.action === 'plugin' && (verified.entryChanged || verified.allow))) {
@@ -414,13 +465,16 @@ async function configureRules(container: string, agentId: string): Promise<Attem
       const paths = pathsFor(after.hook);
       if (paths.some(isRulesPath)) {
         const remaining = paths.filter(path => !isRulesPath(path));
-        await patchConfig(container, hookPatch(remaining.length > 0 && after.hook?.enabled === true, remaining));
+        // The handoff may have switched the hook on itself: go back to the operator's own choice.
+        const enabled = remaining.length > 0 && after.hook?.enabled === true && state.hookOff.get(container) !== after.pid1Start;
+        await patchConfig(container, hookPatch(enabled, remaining));
         if (decideRulesDelivery(await readRules(container)).action !== 'current') {
           throw new Error('Rules handoff could not be confirmed');
         }
       }
       state.warnings.delete(container);
       state.failures.delete(container);
+      state.hookOff.delete(container);
       console.log(`[rules-delivery] ${container}: using agent guidance`);
       return 'plugin';
     } catch {
