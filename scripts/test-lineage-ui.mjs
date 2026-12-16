@@ -287,11 +287,11 @@ test('events: milliseconds (the *1000 bug), the agent named, container from data
 });
 
 // --- graph layout (LIN-8) ---
-const texts = (n) => [P.truncateLabel(P.nodeLabel(n)), n._agentNode ? '' : '$0.0012'];
-const mk = (name, children = []) => ({ uid: name, name, state: 'idle', children });
+const texts = (n) => P.nodeLines(n, n._agentNode ? null : '$0.0012');
+const mk = (name, children = []) => ({ uid: name, name, state: 'idle', model: 'vendor/a-very-long-model-name-with-a-date-2026-12-16', children });
 const rootOf = (kids) => ({ uid: '__root__', name: '', state: 'idle', _virtualRoot: true, children: kids });
 function boxRect(b) {
-  return { l: b.x - b.width / 2, r: b.x + b.width / 2, t: b.y - 8, b: b.y + P.COST_DY + 2 };
+  return { l: b.x - b.width / 2, r: b.x + b.width / 2, t: b.y - 10, b: b.y + P.LABEL_DY + (texts(b.node).length - 1) * P.LINE_HEIGHT + 3 };
 }
 function overlaps(boxes) {
   const rs = boxes.filter((b) => !b.node._virtualRoot).map((b) => ({ ...boxRect(b), n: b.node.name }));
@@ -331,6 +331,22 @@ test('layout: wide tree with grandchildren has no overlap and is deterministic',
   const a = P.layoutTree(t, texts);
   assert.equal(overlaps(a), null);
   assert.deepEqual(P.layoutTree(t, texts).map((b) => [b.x, b.y]), a.map((b) => [b.x, b.y]));
+});
+
+test('model line: the short name sits between label and cost, and is absent when unknown or on an agent', () => {
+  assert.equal(P.shortModelName('gpt-6-luna'), 'gpt-6-luna');
+  assert.equal(P.shortModelName('deepseek/deepseek-flash'), 'deepseek-flash');
+  assert.equal(P.shortModelName('openrouter/vendor/model:free'), 'model:free');
+  for (const none of [null, undefined, '', ' ', '/', 'vendor/']) assert.equal(P.shortModelName(none), null);
+
+  const node = { ...mk('Chat'), model: 'deepseek/deepseek-flash' };
+  assert.deepEqual(P.nodeLines(node, '$0.0012'), ['Chat', 'deepseek-flash', '$0.0012']);
+  assert.deepEqual(P.nodeLines({ ...node, model: 'claude-sonnet-5-5' }, 'subscription'), ['Chat', 'claude-sonnet-5-5', 'subscription']);
+  assert.deepEqual(P.nodeLines({ ...node, model: null }, 'not priced'), ['Chat', 'not priced']);
+  assert.deepEqual(P.nodeLines({ ...node, _agentNode: true }, null), ['Chat']);
+  assert.equal(P.nodeLines(node, '$12345678901234567890.0000')[2], '$12345678901234567890.0000', 'a cost is never cut');
+  const long = P.nodeLines(mk('Chat'), null)[1];
+  assert.ok(Array.from(long).length <= P.LABEL_MAX_CHARS && long.endsWith('…'));
 });
 
 test('labels: truncation keeps the full text on the node and ends with an ellipsis', () => {
