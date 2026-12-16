@@ -51,9 +51,13 @@ function draw(
   lastActivation: { id: string; ts: number },
   press: { at: { x: number; y: number } | null },
   registerReset: (reset: () => void) => void,
+  fit: { current: object | null },
+  onUserZoom: () => void,
 ): boolean {
   const svg = d3.select(svgEl);
-  const fitWasRunning = d3.active(svgEl) !== null;
+  // Read before the interrupt below clears it. Not d3.active(): that is null for a fit which is
+  // scheduled but has not started, and a redraw right after the load would drop that fit.
+  const fitWasRunning = fit.current !== null;
   // A fit transition scheduled by the previous draw would otherwise drive the old zoom behaviour
   // and leave the new <g> half-way.
   svg.interrupt();
@@ -69,7 +73,11 @@ function draw(
 
   const zoom = d3.zoom<SVGSVGElement, unknown>()
     .scaleExtent([0.05, 5])
-    .on('zoom', (event) => g.attr('transform', event.transform));
+    .on('zoom', (event) => {
+      // Only a gesture has a source event; a fit has none.
+      if (event.sourceEvent) onUserZoom();
+      g.attr('transform', event.transform);
+    });
   svg.call(zoom).on('dblclick.zoom', null);
   // A redraw (new data, a resize) keeps the current pan/zoom instead of snapping back to identity.
   g.attr('transform', d3.zoomTransform(svgEl).toString());
@@ -184,13 +192,22 @@ function draw(
     .style('font-size', '10px')
     .style('fill', (_, i) => (i === 0 ? '#d6e2e8' : '#89a1ad'));
 
+  // A fit is under way until its transition ends, or something (a redraw, a pan, a newer fit) stops it.
+  const startFit = (to: d3.ZoomTransform) => {
+    const transition = svg.transition().duration(250);
+    fit.current = transition;
+    transition
+      .on('end.fit interrupt.fit cancel.fit', () => { if (fit.current === transition) fit.current = null; })
+      .call(zoom.transform, to);
+  };
+
   const resetView = () => {
     const contentNode = content.node();
     if (!contentNode) return;
 
     const bbox = contentNode.getBBox();
     if (!bbox.width || !bbox.height) {
-      svg.transition().duration(250).call(zoom.transform, d3.zoomIdentity.translate(40, 20));
+      startFit(d3.zoomIdentity.translate(40, 20));
       return;
     }
 
@@ -207,10 +224,7 @@ function draw(
     const tx = width / 2 - (bbox.x + bbox.width / 2) * scale;
     const ty = height / 2 - (bbox.y + bbox.height / 2) * scale;
 
-    svg
-      .transition()
-      .duration(250)
-      .call(zoom.transform, d3.zoomIdentity.translate(tx, ty).scale(scale));
+    startFit(d3.zoomIdentity.translate(tx, ty).scale(scale));
   };
 
   if (focusedUid) {
@@ -231,6 +245,7 @@ const SessionTopology = forwardRef<SessionTopologyHandle, SessionTopologyProps>(
   const prevFitKeyRef = useRef<string>('');
   const fitFrameRef = useRef<number | null>(null);
   const pendingFitRef = useRef(false);
+  const runningFitRef = useRef<object | null>(null);
   const lastActivationRef = useRef({ id: '', ts: 0 });
   const pressRef = useRef<{ at: { x: number; y: number } | null }>({ at: null });
   const [isTouch, setIsTouch] = useState(false);
@@ -306,16 +321,27 @@ const SessionTopology = forwardRef<SessionTopologyHandle, SessionTopologyProps>(
       runFit();
     };
 
+    // The user moved the view: a fit still waiting for its frame must not take it back.
+    const dropPendingFit = () => {
+      pendingFitRef.current = false;
+      if (fitFrameRef.current !== null) cancelAnimationFrame(fitFrameRef.current);
+      fitFrameRef.current = null;
+    };
+
     const render = (autoFit: boolean) => {
       const width = svgEl.clientWidth || 900;
       const height = svgEl.clientHeight || 480;
       const fitWasRunning = draw(
         svgEl, tooltipEl, width, height, treeData, isTouch, onNodeClick, onAgentClick, lastActivationRef.current, pressRef.current,
         (reset) => { resetRef.current = reset; },
+        runningFitRef,
+        dropPendingFit,
       );
 
-      // A fit that the redraw interrupted runs again on the new drawing.
-      if (autoFit || pendingFitRef.current || fitWasRunning) {
+      // A fit that the redraw interrupted, even before its first frame, runs again on the new drawing.
+      // It is pending again, so one more redraw before its frame cannot lose it.
+      if (fitWasRunning) pendingFitRef.current = true;
+      if (autoFit || pendingFitRef.current) {
         scheduleAutoFit();
       }
     };
