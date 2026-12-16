@@ -7,6 +7,9 @@
  */
 export async function register() {
   if (process.env.NEXT_RUNTIME === 'nodejs') {
+    void import('./lib/rules-delivery')
+      .then(({ startRulesDelivery }) => startRulesDelivery())
+      .catch(() => console.warn('[rules-delivery] could not start rules delivery'));
     // The credential vault holds secrets in clear: tighten it to 0600 at every start, so an
     // install updated from a version that created it 0644 is fixed now, not at its first use.
     try {

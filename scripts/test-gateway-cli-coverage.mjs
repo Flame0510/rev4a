@@ -16,6 +16,7 @@ const allowlist = [
   { file: 'lib/credentials/native.ts', pattern: /^export const SECRETS_RELOAD_ARGV: readonly string\[\] = \['openclaw', 'secrets', 'reload'\];$/, reason: 'Describes the plan. Execution uses secretsReloadExecArgv.' },
   { file: 'lib/claude-lean-tools.ts', pattern: /^\s*'create_goal', 'get_goal', 'update_goal', 'intent', 'transcripts', 'codex_plugins', 'openclaw',$/, reason: 'OpenClaw is a Codex tool name in this filter.' },
   { file: 'lib/channel-pairing-store.js', pattern: /^'\/usr\/local\/lib\/node_modules\/openclaw'$/, reason: 'Locates the installed pairing SDK package.' },
+  { file: 'lib/rules-delivery.ts', pattern: /^const OPENCLAW_EXECUTABLE = 'openclaw';$/, reason: 'Locates the bundled guidance manifest without running the CLI.' },
 ];
 
 const wrappers = new Set(['gatewayCliArgv', 'gatewayShellScript', 'gatewayCliScript']);
@@ -23,6 +24,7 @@ const gatewayCommands = [
   'config patch', 'config set', 'config unset', 'secrets store set', 'secrets store rm',
   'secrets store delete', 'secrets reload', 'pairing', 'devices', 'gateway call', 'channels',
   'cron', 'sessions', 'approvals', 'nodes', 'agent', 'models list', 'models auth login', 'status --usage', 'dashboard', 'mcp',
+  'plugins reload',
 ];
 
 // A shell template can hide the executable in an interpolation. Match the command at a
@@ -121,6 +123,7 @@ const rejected = [
   'dockerExec(container, [...base, "mcp", "list"]);',
   'const login = `timeout ${limit} script -e -qfc "openclaw models auth login --provider openai --device-code" /dev/null`; dockerExecShell(container, login);',
   'dockerExecShell(container, `${cliName} models auth login --provider openai --device-code`);',
+  'dockerExecShell(container, `${cliName} plugins reload agent-guidance`);',
 ];
 const accepted = [
   "dockerExec(container, gatewayCliArgv(['config', 'patch', '--stdin']));",
@@ -129,6 +132,7 @@ const accepted = [
   'dockerExecShell(container, gatewayShellScript(`${cliName} config patch`));',
   'dockerExec(container, gatewayCliArgv([...flags, "config", "patch"]));',
   'dockerExec(container, gatewayCliArgv(["mcp", "list"]));',
+  'dockerExec(container, gatewayCliArgv(["plugins", "reload", "agent-guidance"]));',
   'const login = gatewayShellScript(`timeout ${limit} script -e -qfc "openclaw models auth login --provider openai --device-code" /dev/null`); dockerExecShell(container, login);',
   "// Example of a bare call: ['openclaw', 'config', 'patch']",
 ];

@@ -90,6 +90,9 @@ export async function POST(request: Request,
             .catch(() => console.warn('[restart] Could not start the Caddy sync'));
         }
         void reapplyWhenReady(containerName).catch((e) => console.warn(`[restart] credential re-apply failed on ${containerName}:`, (e as Error).message));
+        void import('@/lib/rules-delivery')
+          .then(({ ensureRulesDeliveryWhenReady }) => ensureRulesDeliveryWhenReady(containerName, id))
+          .catch(() => console.warn('[rules-delivery] could not queue rules delivery after restart'));
       };
       try {
         await runPowerCommand(id, ['restart', containerId], { softTimeoutMs: 30_000 });

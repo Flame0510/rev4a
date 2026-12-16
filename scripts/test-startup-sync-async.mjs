@@ -33,9 +33,11 @@ function load(file, dependencies, globals = {}) {
 for (const outcome of [true, false, 'throw']) {
   test(`register returns before startup sync settles (${outcome})`, async () => {
     const sync = Promise.withResolvers();
+    const rules = Promise.withResolvers();
     const events = [];
     const logs = [];
     const { register } = load('instrumentation.ts', {
+      './lib/rules-delivery': { startRulesDelivery: () => { events.push('rules'); return rules.promise; } },
       './lib/credentials/file-mode': { secureDbFiles: () => events.push('vault') },
       './lib/credentials/db': { CREDENTIALS_DB_PATH: '/virtual/vault' },
       './app/api/gateway/sync': { syncAllAgents: () => { events.push('sync'); return sync.promise; } },
@@ -67,9 +69,10 @@ for (const outcome of [true, false, 'throw']) {
     });
 
     await register();
-    const startup = ['vault', 'sync', 'recreate', 'restore', 'edit', 'prune'];
+    const startup = ['rules', 'vault', 'sync', 'recreate', 'restore', 'edit', 'prune'];
     assert.deepEqual(events, startup);
     assert.deepEqual(logs, []);
+    rules.resolve();
     if (outcome === 'throw') sync.reject(new Error('offline sync failed'));
     else sync.resolve({ ok: outcome, summary: 'fixture outcome' });
     await delay(0);

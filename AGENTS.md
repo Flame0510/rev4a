@@ -35,7 +35,8 @@ If you are an AI agent arriving on this repo for the first time:
 >
 > **Key source files (centralized logic):**
 > - `lib/agent-setup.ts` — single source of truth for Rev4a volumes + runtime config
-> - `rev4a-rules/AGENTS.md` — system rules injected into every agent session via hook
+> - `lib/rules-delivery.ts` — system rules delivery through agent guidance with a bootstrap hook fallback
+> - `rev4a-rules/AGENTS.md` — shared system rules for Claude and GPT sessions
 
 ---
 

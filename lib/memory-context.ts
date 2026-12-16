@@ -23,7 +23,7 @@ export const MEMORY_FILES_MAX = 200;
 /** Most entries the memory/ walk visits before it stops and flags the list as truncated. */
 export const MEMORY_VISIT_MAX = 20000;
 
-/** The `.rev4a` rules file (a read-only mount), relative to the workspace. */
+/** The read-only Rev4a rules file delivered through agent guidance or the compatibility hook. */
 export const RULES_FILE = '.rev4a/AGENTS.md';
 
 export const CONTEXT_TIMEOUT_MS = 20_000;

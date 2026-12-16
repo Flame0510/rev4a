@@ -10,7 +10,9 @@
   "B35: OpenClaw 2026.12.3 returns __OPENCLAW_REDACTED__ for MCP Authorization from C25. KR14 supplies the authored header for in-agent hashing."
  ],
  "configKeys": [
-  { "id": "KW1", "mode": "write", "paths": ["hooks.internal.entries.bootstrap-extra-files.enabled", "hooks.internal.entries.bootstrap-extra-files.paths[]"], "evidence": { "file": "lib/agent-setup.ts", "text": "'bootstrap-extra-files'" } },
+  { "id": "KW16", "mode": "write", "paths": ["plugins.entries.agent-guidance.enabled", "plugins.entries.agent-guidance.hooks.allowConversationAccess", "plugins.entries.agent-guidance.hooks.allowPromptModification", "plugins.entries.agent-guidance.config.directory", "plugins.entries.agent-guidance.config.agents[]", "plugins.entries.agent-guidance.config.prepend[]", "plugins.allow[]"], "evidence": { "file": "lib/rules-delivery.ts", "text": "allowPromptModification: true" } },
+  { "id": "KR15", "mode": "read", "paths": ["plugins.enabled", "plugins.deny[]", "agents.entries.<key>", "agents.list[].id"], "evidence": { "file": "lib/rules-delivery.ts", "text": "pluginsEnabled: plugins?.enabled" } },
+  { "id": "KW1", "mode": "write", "paths": ["hooks.internal.entries.bootstrap-extra-files.enabled", "hooks.internal.entries.bootstrap-extra-files.paths[]"], "evidence": { "file": "lib/rules-delivery.ts", "text": "'bootstrap-extra-files'" } },
   { "id": "KW2", "mode": "write", "paths": ["skills.load.extraDirs[]"], "evidence": { "file": "lib/agent-setup.ts", "text": "extraDirs: [SHARED_SKILLS_TARGET]" } },
   { "id": "KW3", "mode": "write", "paths": ["gateway.controlUi.dangerouslyAllowHostHeaderOriginFallback", "gateway.controlUi.allowedOrigins"], "evidence": { "file": "lib/agent-setup.ts", "text": "next.dangerouslyAllowHostHeaderOriginFallback = true" } },
   { "id": "KR6", "mode": "read", "paths": ["gateway.controlUi.dangerouslyDisableDeviceAuth"], "retiredOk": true, "evidence": { "file": "lib/agent-setup.ts", "text": "dangerouslyDisableDeviceAuth" } },
@@ -70,6 +72,7 @@
   {"id":"J6","item":"cli.cron-list","optional":true,"paths":["$.jobs[].declarationKey","$.ok","$.success","$.error","$.total","$.totalCount","$.offset","$.hasMore","$.nextOffset","$.truncated","$.partial"],"evidence":{"file":"lib/agent-update-cron.ts","text":"declarationKey"}}
  ],
  "cli": [
+  { "id": "C26", "argv": ["plugins", "reload", "agent-guidance"], "evidence": { "file": "lib/rules-delivery.ts", "text": "['plugins', 'reload', RULES_PLUGIN]" } },
   { "id": "C1", "argv": ["gateway", "call", "--json", "--timeout", "--params"], "evidence": { "file": "daemon.js", "text": "'--params'" } },
   { "id": "C2", "argv": ["cron", "list", "--json", "--all"], "evidence": { "file": "lib/openclaw-cron.ts", "text": "'--all'" } },
   { "id": "C3", "argv": ["cron", "enable"], "evidence": { "file": "lib/openclaw-cron.ts", "text": "'enable'" } },
@@ -106,12 +109,16 @@
   { "id": "skill-scripts", "argv": ["channels", "status", "--channel", "--json"], "evidence": { "file": "skills/rev4a-openclaw-upgrade/scripts/snapshot.mjs", "text": "'channels', 'status'" } }
  ],
  "ids": [
-  { "id": "KW1", "kind": "hook", "name": "bootstrap-extra-files", "evidence": { "file": "lib/agent-setup.ts", "text": "'bootstrap-extra-files'" } },
+  { "id": "KW16", "kind": "plugin", "name": "agent-guidance", "evidence": { "file": "lib/rules-delivery.ts", "text": "dist/extensions/agent-guidance/openclaw.plugin.json" } },
+  { "id": "KW1", "kind": "hook", "name": "bootstrap-extra-files", "evidence": { "file": "lib/rules-delivery.ts", "text": "'bootstrap-extra-files'" } },
   { "id": "KW11", "kind": "skill", "name": "github", "evidence": { "file": "lib/credentials/native.ts", "text": "github" } },
   { "id": "KW11", "kind": "skill", "name": "trello", "evidence": { "file": "lib/credentials/native.ts", "text": "trello" } },
   { "id": "KW11", "kind": "skill", "name": "notion", "evidence": { "file": "lib/credentials/native.ts", "text": "notion" } },
   { "id": "KR4", "kind": "plugin", "name": "telegram", "evidence": { "file": "lib/channelManager.ts", "text": "telegram" } },
   { "id": "KW8", "kind": "plugin", "name": "codex", "evidence": { "file": "lib/subscriptions-parse.js", "text": "openclaw-codex" } }
+ ],
+ "localFiles": [
+  { "id": "P21", "path": "/root/.rev4a/rules-delivery.json", "evidence": { "file": "lib/rules-delivery.ts", "text": "/root/.rev4a/rules-delivery.json" } }
  ],
  "internals": [
   {"id":"I1","fileGlob":"^pairing-store-.*\\.mjs$","namesFrom":{"file":"lib/channel-pairing-store.js","pattern":"value\\.name === '([A-Za-z_$][\\w$]*)'"},"user":"lib/channel-pairing-store.js (legacy read fallback, private removal/clear; public async reader preferred)","evidence":{"file":"lib/channel-pairing-store.js","text":"pairing-store-"}}

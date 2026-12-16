@@ -457,12 +457,14 @@ function ensureRev4aRules() {
     return;
   }
 
+  const tempFile = join(rev4aRulesDir, `.rules-${crypto.randomUUID()}.tmp`);
   try {
-    // Direct write — the old /tmp + `sudo cp` + `sudo rm` dance was only
-    // needed because the destination sat outside the user's home.
-    writeFileSync(ruleFile, sourceContent, 'utf-8');
+    // Keep both the hook and the plugin's reads atomic across a deployment.
+    writeFileSync(tempFile, sourceContent, { encoding: 'utf-8', flag: 'wx' });
+    renameSync(tempFile, ruleFile);
     log('RULES', `Deployed rev4a system rules to ${rev4aRulesDir}/`);
   } catch (err) {
+    try { unlinkSync(tempFile); } catch { /* No temporary file to clean up. */ }
     log('RULES', `⚠ Failed to deploy rev4a rules: ${err.message}`);
   }
 }

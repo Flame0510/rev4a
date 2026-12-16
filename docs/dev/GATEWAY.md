@@ -652,7 +652,9 @@ The wizard uses this authenticated endpoint at Finish; Setup restart retains its
    the shared skills directory, the model and the provider block in one file write, so it
    normally starts no `openclaw config patch` (each is a full CLI start, slow on a busy host). The
    runtime config pass after create, recreate, update or edit checks the saved
-   policy, rules hook and shared skills directory before patching. When a patch times out, the
+   policy, rules delivery config and shared skills directory before patching. The rules step
+   accepts the bootstrap hook or Rev4a's enabled `agent-guidance` entry. Rev4a verifies the
+   plugin load and switches carriers in the background. When a patch times out, the
    file is read again, and a setting that is there counts as applied. The other timed-out
    runtime config steps are retried in the background once the Gateway is ready.
    Retries wait for active lifecycle jobs, including update verification, for
