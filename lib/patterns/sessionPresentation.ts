@@ -453,13 +453,14 @@ export function buildSessionTree(sessions: Session[], agents: AgentOption[], fil
 export const LABEL_MAX_CHARS = 24;
 /** Width of one character of the 10px monospace graph font. */
 export const LABEL_CHAR_WIDTH = 6.2;
-/** Vertical room of one node: circle, label line and cost line, plus a gap. */
-export const NODE_BLOCK_HEIGHT = 52;
+/** Vertical room of one node: circle, label, model and cost lines, plus a gap. */
+export const NODE_BLOCK_HEIGHT = 64;
 /** Free space kept between the label columns of two depths. */
 export const DEPTH_GAP = 36;
-/** Label and cost line below the node circle, relative to the node centre. */
+/** Baseline of the first text line (the label) below the node circle, relative to the node centre. */
 export const LABEL_DY = 22;
-export const COST_DY = 34;
+/** Distance between the baselines of two text lines. */
+export const LINE_HEIGHT = 12;
 
 export function truncateLabel(text: string, max: number = LABEL_MAX_CHARS): string {
   const chars = Array.from(text);
@@ -469,6 +470,20 @@ export function truncateLabel(text: string, max: number = LABEL_MAX_CHARS): stri
 /** The node's text: a container shows its agent name, marked when the container is stopped. */
 export function nodeLabel(d: TreeNode): string {
   return d._agentNode && d.stopped ? `${d.name} (stopped)` : d.name;
+}
+
+/** The model's own name, without the provider and vendor before the last slash; null when unknown. */
+export function shortModelName(model: string | null | undefined): string | null {
+  return model?.split('/').pop()?.trim() || null;
+}
+
+/**
+ * The lines drawn under a node, top to bottom: label, model, cost. An unknown model or cost takes
+ * no line; a cost is never cut. An agent node shows its name only: its sessions can run on different models.
+ */
+export function nodeLines(d: TreeNode, cost: string | null): string[] {
+  const model = d._agentNode ? null : shortModelName(d.model);
+  return [truncateLabel(nodeLabel(d)), model && truncateLabel(model), cost].filter((line): line is string => Boolean(line));
 }
 
 export interface LayoutBox {
@@ -486,7 +501,7 @@ export interface LayoutBox {
  * Lays the tree out left to right. Every leaf gets its own vertical slot of NODE_BLOCK_HEIGHT, so
  * siblings never overlap whatever their number, and a parent sits at the middle of its children.
  * Every depth gets a column as wide as its widest text plus DEPTH_GAP, so a parent's label never
- * runs into its child's. `textsOf` returns the lines drawn under a node (label, cost).
+ * runs into its child's. `textsOf` returns the lines drawn under a node (label, model, cost).
  * A virtual root takes no room.
  */
 export function layoutTree(root: TreeNode, textsOf: (n: TreeNode) => string[]): LayoutBox[] {

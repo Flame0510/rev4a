@@ -5,7 +5,7 @@ import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState }
 import { createPortal } from 'react-dom';
 import * as d3 from 'd3';
 import type { AgentOption, Session, TreeNode } from '@/lib/types';
-import { buildSessionTree, topologyFitKey, layoutTree, nodeLabel as nodeText, truncateLabel, LABEL_DY, COST_DY } from '@/lib/patterns/sessionPresentation';
+import { buildSessionTree, topologyFitKey, layoutTree, nodeLabel as nodeText, nodeLines, LABEL_DY, LINE_HEIGHT } from '@/lib/patterns/sessionPresentation';
 
 interface SessionTopologyProps {
   sessions: Session[];
@@ -76,7 +76,7 @@ function draw(
 
   const root = d3.hierarchy<TreeNode>(treeData);
   // Positions come from the measured layout: x is the depth column, y the vertical slot.
-  const boxes = new Map(layoutTree(treeData, (n) => [truncateLabel(nodeText(n)), costText(n) ?? '']).map((b) => [b.node, b]));
+  const boxes = new Map(layoutTree(treeData, (n) => nodeLines(n, costText(n))).map((b) => [b.node, b]));
   root.each((d) => {
     const b = boxes.get(d.data)!;
     (d as any).px = b.x;
@@ -173,22 +173,16 @@ function draw(
 
   node.append('circle').attr('r', 8);
 
+  // The same lines the layout measured: the label, then the model and the cost, dimmer.
   node
-    .append('text')
-    .text((d) => truncateLabel(nodeText(d.data)))
-    .attr('dy', LABEL_DY)
+    .selectAll('text')
+    .data((d) => nodeLines(d.data, costText(d.data)))
+    .join('text')
+    .text((line) => line)
+    .attr('dy', (_, i) => LABEL_DY + i * LINE_HEIGHT)
     .attr('text-anchor', 'middle')
     .style('font-size', '10px')
-    .style('fill', '#d6e2e8');
-
-  node
-    .filter((d) => costText(d.data) !== null)
-    .append('text')
-    .text((d) => costText(d.data) as string)
-    .attr('dy', COST_DY)
-    .attr('text-anchor', 'middle')
-    .style('font-size', '10px')
-    .style('fill', '#89a1ad');
+    .style('fill', (_, i) => (i === 0 ? '#d6e2e8' : '#89a1ad'));
 
   const resetView = () => {
     const contentNode = content.node();
