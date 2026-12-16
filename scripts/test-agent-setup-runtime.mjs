@@ -680,6 +680,11 @@ test('runtime accepts only the enabled Rev4a plugin and Create still seeds the h
   assert.deepEqual(await h.apply(), []);
   assert.deepEqual(h.patches, []);
   assert.deepEqual(JSON.parse(JSON.stringify(h.withGuaranteedConfig(config).hooks)), rules.hooks);
+  config.plugins.deny = ['agent-guidance'];
+  assert.deepEqual(h.missing(config), ['system-rules']);
+  config.plugins = { enabled: false, entries: config.plugins.entries };
+  assert.deepEqual(h.missing(config), ['system-rules']);
+  delete config.plugins.enabled;
   entry.enabled = false;
   assert.deepEqual(h.missing(config), ['system-rules']);
   entry.enabled = true;

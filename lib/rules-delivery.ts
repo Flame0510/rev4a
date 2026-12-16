@@ -17,7 +17,10 @@ const CLI_TIMEOUT_MS = 60_000;
 const PASS_INTERVAL_MS = 30 * 60_000;
 const BUSY_RETRY_MS = 15_000;
 const BUSY_RETRIES = 40;
-/** Handoffs tried for one rules text and one Gateway container before the hook stays until either changes. */
+/**
+ * Handoffs tried for one rules text before the hook stays until the text changes or the dashboard restarts. A container
+ * restart does not reset the count: the failure may be what restarted it.
+ */
 const MAX_FAILURES = 3;
 /**
  * Free memory needed under the agent's own limit, or the kernel could kill the Gateway. Measured on 2026.12.3 with a
@@ -126,14 +129,16 @@ function readPid1() {
 
 function readFreeMemory() {
   try {
-    const read = name => fs.readFileSync('/sys/fs/cgroup/' + name, 'utf8').trim();
-    const max = read('memory.max');
-    if (!/^\\d+$/.test(max)) return null;
+    const v2 = fs.existsSync('/sys/fs/cgroup/memory.max');
+    const read = name => fs.readFileSync('/sys/fs/cgroup/' + (v2 ? '' : 'memory/') + name, 'utf8').trim();
+    const max = read(v2 ? 'memory.max' : 'memory.limit_in_bytes');
+    // cgroup v1 writes "no limit" as a number near 2^63.
+    if (!/^\\d+$/.test(max) || Number(max) > Number.MAX_SAFE_INTEGER) return null;
     const stat = read('memory.stat');
     // The kernel drops file cache before it kills a process.
-    const cache = ['inactive_file', 'active_file']
+    const cache = (v2 ? ['inactive_file', 'active_file'] : ['total_inactive_file', 'total_active_file'])
       .reduce((sum, key) => sum + Number(stat.match(new RegExp('^' + key + ' ([0-9]+)$', 'm'))?.[1] ?? 0), 0);
-    const free = Number(max) - Number(read('memory.current')) + cache;
+    const free = Number(max) - Number(read(v2 ? 'memory.current' : 'memory.usage_in_bytes')) + cache;
     return Number.isFinite(free) ? free : null;
   } catch { return null; }
 }
@@ -349,7 +354,7 @@ async function configureRules(container: string, agentId: string): Promise<Attem
         return 'plugin';
       }
       const settled = decision.action === 'hook' && hasRulesHook(read.hook) && !isRev4aRulesPlugin(read.entry);
-      const firstHandoff = decision.action === 'plugin' && decision.entryChanged;
+      const firstHandoff = decision.action === 'plugin' && (decision.entryChanged || pathsFor(read.hook).some(isRulesPath));
       if (!settled && lowMemory(read, firstHandoff ? HANDOFF_MEMORY_BYTES : COMMAND_MEMORY_BYTES)) {
         warnOnChange(container, 'too little free memory to update rules delivery. Rules stay as they are; the next check tries again.');
         return 'skipped';
@@ -362,7 +367,7 @@ async function configureRules(container: string, agentId: string): Promise<Attem
         return 'hook';
       }
 
-      key = JSON.stringify(decision.marker);
+      key = decision.marker.sha256;
       const failure = state.failures.get(container);
       if (failure?.key === key && failure.count >= MAX_FAILURES) {
         step = 'return to the rules hook';

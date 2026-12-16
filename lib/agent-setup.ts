@@ -150,7 +150,7 @@ function isWildcardOnly(value: unknown): boolean {
 function runtimeConfig(config: unknown) {
   return config as {
     hooks?: { internal?: { entries?: { [RULES_HOOK]?: { enabled?: unknown; paths?: unknown } } } };
-    plugins?: { entries?: { [RULES_PLUGIN]?: { enabled?: unknown; config?: { directory?: unknown } } } };
+    plugins?: { enabled?: unknown; deny?: unknown; entries?: { [RULES_PLUGIN]?: { enabled?: unknown; config?: { directory?: unknown } } } };
     skills?: { load?: { extraDirs?: unknown } };
     gateway?: { controlUi?: Record<string, unknown> };
   } | null | undefined;
@@ -165,7 +165,10 @@ export function missingRuntimeSteps(config: unknown, acceptRulesPlugin = true): 
   const controlUi = current?.gateway?.controlUi;
   const missing: RuntimeStep[] = [];
   const hasHook = hook?.enabled === true && Array.isArray(hook.paths) && hook.paths.includes(SYSTEM_RULES_GLOB);
-  if (!hasHook && !(acceptRulesPlugin && plugin?.enabled === true && isRev4aRulesPlugin(plugin))) missing.push('system-rules');
+  const deny = current?.plugins?.deny;
+  const hasPlugin = acceptRulesPlugin && plugin?.enabled === true && isRev4aRulesPlugin(plugin)
+    && current?.plugins?.enabled !== false && !(Array.isArray(deny) && deny.includes(RULES_PLUGIN));
+  if (!hasHook && !hasPlugin) missing.push('system-rules');
   if (!Array.isArray(extraDirs) || !extraDirs.includes(SHARED_SKILLS_TARGET)) missing.push('shared-skills');
   if (controlUi?.dangerouslyAllowHostHeaderOriginFallback !== true || isWildcardOnly(controlUi.allowedOrigins)
     || Object.hasOwn(controlUi, 'dangerouslyDisableDeviceAuth')) missing.push('control-ui');

@@ -292,6 +292,16 @@ for (const operation of ['afterPatch', 'reload']) {
   });
 }
 
+test('a handoff that kills the Gateway is tried three times, not at every pass', async () => {
+  const h = harness();
+  let boots = 0;
+  h.handlers.reload = () => { h.snapshot.pid1Start = `fixture-boot:${200 + boots++}`; throw failure(); };
+  for (let i = 0; i < 6; i++) await result(h);
+  assert.equal(h.writes.filter((write) => write === 'reload').length, 3);
+  assert.equal(await result(h), 'hook');
+  assert.equal(h.snapshot.entry, undefined);
+});
+
 test('a failure after the reload keeps the loaded plugin and the next pass finishes', async () => {
   const h = harness();
   h.handlers.marker = () => { throw failure(); };
@@ -324,7 +334,7 @@ for (const landed of ['before', 'after']) {
 }
 
 for (const operation of ['reload', 'marker']) {
-  test(`three ${operation} failures return to the hook until the rules or the container change`, async () => {
+  test(`three ${operation} failures return to the hook until the rules change`, async () => {
     const h = harness();
     h.handlers[operation] = () => { throw failure(); };
     for (let i = 0; i < 3; i++) assert.equal(await result(h), 'failed');
@@ -376,7 +386,8 @@ test('a queued check waits for the job that queued it to release the agent', asy
 
 test('an agent close to its memory limit runs no command until memory is free again', async () => {
   for (const [megabytes, change] of [
-    [768, {}], [768, { hook: undefined }], [512, { manifest: false, entry: entry() }], [512, { entry: entry() }],
+    [768, {}], [768, { hook: undefined }], [768, { entry: entry() }],
+    [512, { manifest: false, entry: entry() }], [512, { entry: entry(), hook: undefined }],
   ]) {
     const h = harness({ ...fixture(), ...change, freeMemoryBytes: megabytes * 1024 * 1024 - 1 });
     assert.equal(await h.ensureRulesDeliveryWhenReady(name), 'skipped');
@@ -551,7 +562,7 @@ test('the container reader returns only rules metadata and the required config f
     accessSync: (path) => assert.equal(path, '/fixture/bin/openclaw'),
     realpathSync: () => '/fixture/package/openclaw.mjs',
     statSync: () => stat,
-    existsSync: (path) => path === '/fixture/package/dist/extensions/agent-guidance/openclaw.plugin.json',
+    existsSync: (path) => path === '/fixture/package/dist/extensions/agent-guidance/openclaw.plugin.json' || Object.hasOwn(files, path) && path.startsWith('/sys/'),
     lstatSync: (path) => path === directory ? { isDirectory: () => true } : stat,
     readFileSync(path) {
       if (!Object.hasOwn(files, path)) throw new Error('missing');
@@ -592,6 +603,12 @@ test('the container reader returns only rules metadata and the required config f
   assert.equal(inspect().freeMemoryBytes, null);
   delete files['/sys/fs/cgroup/memory.max'];
   assert.equal(inspect().freeMemoryBytes, null);
+  files['/sys/fs/cgroup/memory/memory.limit_in_bytes'] = '1000\n';
+  files['/sys/fs/cgroup/memory/memory.usage_in_bytes'] = '900\n';
+  files['/sys/fs/cgroup/memory/memory.stat'] = 'active_file 1\ntotal_inactive_file 50\ntotal_active_file 100\n';
+  assert.equal(inspect().freeMemoryBytes, 250, 'cgroup v1');
+  files['/sys/fs/cgroup/memory/memory.limit_in_bytes'] = '9223372036854771712\n';
+  assert.equal(inspect().freeMemoryBytes, null, 'cgroup v1 without a limit');
   opened = 0;
   stat.nlink = 2;
   assert.equal(inspect().file.sha256, null);

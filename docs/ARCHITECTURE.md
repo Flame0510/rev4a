@@ -1404,8 +1404,9 @@ Unchanged rules on the same container start need no reload. A failed reload
 restores the hook before removing Rev4a's plugin entry. A failure after the
 reload keeps the plugin, because a timed-out hook removal can still land. An
 interrupted handoff can leave both carriers active until the next pass. After
-three failures with the same rules text and container start, the agent stays on
-the hook until either changes or the dashboard restarts.
+three failures with the same rules text, the agent stays on the hook until the
+text changes or the dashboard restarts. A container restart does not reset the
+count, because the failure may have caused it.
 
 All shared volumes are defined in `lib/agent-setup.ts` — a single source
 of truth used by both create and recreate API routes.
