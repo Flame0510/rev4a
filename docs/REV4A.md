@@ -13,6 +13,7 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
 ## Unreleased
 
+- **BUG-93** — Agents running on GPT (ChatGPT subscription) now receive the Rev4a system rules: until now only Claude sessions got them, so a GPT agent could, for example, start a dev server nobody could open and answer with a `localhost` link. Running agents are switched in the background after the update, without a restart. It needs an agent whose OpenClaw includes the Agent Guidance plugin (2026.12.3 does, 2026.10.10 does not); older agents keep working as before. An agent with less than 768 MB free under its memory limit is not switched until that much is free: Rev4a checks every 30 minutes. A GPT agent limited to 2 GB may never have that much free: raise its limit to 3 GB or more. An OpenClaw agent you add by hand inside a container receives the rules within 30 minutes.
 - **BUG-92** — On a phone or tablet, the Lineage graph now fits the screen every time it opens. Before, it could stay at full size with part of the tree out of view, on a page load or when you came back to the Graph tab, until you pressed **Reset view**.
 - **UX-31** — The Lineage graph shows the model of each session under its name, above the cost, so you no longer need to hover or open the session to see it, also on a phone. Only the model's short name is shown (`deepseek-flash`, not `deepseek/deepseek-flash`); the provider is in the session details. Nodes are a little taller, so a graph with many sessions can appear slightly smaller.
 

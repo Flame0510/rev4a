@@ -136,6 +136,9 @@ export async function POST(
         // a secret edited while it was stopped and a removal left pending both land now.
         if (action !== 'stop') {
           void reapplyWhenReady(containerName).catch((e) => console.warn(`[lifecycle] credential re-apply after ${action} failed on ${containerName}:`, (e as Error).message));
+          void import('@/lib/rules-delivery')
+            .then(({ ensureRulesDeliveryWhenReady }) => ensureRulesDeliveryWhenReady(containerName, id))
+            .catch(() => console.warn('[rules-delivery] could not queue rules delivery after start or restart'));
         }
       };
       try {

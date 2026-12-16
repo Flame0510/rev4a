@@ -28,6 +28,12 @@ const fixtureCredential = 'sk-live-FAKECRED-123'; // secret-ok: synthetic fixtur
 const rawConfig = `{"apiKey": "${fixtureCredential}", "fixtureTail": [!`;
 const redactor = load('lib/redact-secret.ts', { './update-state.js': {} });
 const { configErrorSummary } = redactor;
+const rulesDelivery = {
+  RULES_DIRECTORY: '/root/.openclaw/workspace/.rev4a',
+  RULES_HOOK: 'bootstrap-extra-files', RULES_PLUGIN: 'agent-guidance', SYSTEM_RULES_GLOB: '.rev4a/*.md',
+  isRev4aRulesPlugin: () => false,
+  async ensureRulesDeliveryWhenReady() {},
+};
 
 const patchError = Object.assign(new Error(rawConfig), {
   status: 2,
@@ -77,6 +83,7 @@ const { applyRuntimeConfig } = load('lib/agent-setup.ts', {
   '@/lib/agent-config-lock': { withAgentConfigLock: (_container, run) => run() },
   '@/lib/redact-secret': redactor,
   '@/lib/config-values': configValues,
+  '@/lib/rules-delivery': rulesDelivery,
 }, capturedConsole);
 
 await applyRuntimeConfig('agent_fixture');
@@ -84,7 +91,7 @@ await applyRuntimeConfig('agent_fixture');
 await new Promise(setImmediate);
 assert.ok(messages.every(([, line]) => !line.includes(fixtureCredential)));
 assert.deepEqual(messages, [
-  ['warn', '[agent-setup] config patch failed on agent_fixture: Error (exit 2)'],
+  ['warn', '[agent-setup] config patch failed on agent_fixture: SyntaxError'],
   ['warn', '[agent-setup] config patch failed on agent_fixture: Error (exit 2)'],
   ['warn', '[agent-setup] Control UI origin policy not applied on agent_fixture: SyntaxError'],
   ['warn', '[agent-setup] credentials not re-applied on agent_fixture: TypeError'],
@@ -103,7 +110,7 @@ const retrySetup = load('lib/agent-setup.ts', {
     async dockerExec(_container, args) {
       if (args[0] === 'true') return '';
       // The final verification read can fail with a config excerpt in its error.
-      if (++retryReads === 6) throw new SyntaxError(rawConfig);
+      if (++retryReads === 10) throw new SyntaxError(rawConfig);
       return JSON.stringify({
         skills: { load: { extraDirs: ['/data/.openclaw/shared-skills'] } },
         gateway: { controlUi: { dangerouslyAllowHostHeaderOriginFallback: true } },
@@ -117,6 +124,7 @@ const retrySetup = load('lib/agent-setup.ts', {
   '@/lib/agent-config-lock': { withAgentConfigLock: (_container, run) => run() },
   '@/lib/redact-secret': redactor,
   '@/lib/config-values': configValues,
+  '@/lib/rules-delivery': rulesDelivery,
   '@/lib/agent-readiness': { async waitForGatewayReady() { return gatewayReady; } },
   '@/lib/agent-busy': {
     async agentBusyReason() { return busyReason; },

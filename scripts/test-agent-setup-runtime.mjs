@@ -76,6 +76,7 @@ function harness({
   let busy = null;
   let time = 0;
   let credentialCalls = 0;
+  let rulesCalls = 0;
   let held;
   const checked = (container, options, needsLock) => {
     assert.equal(container, agentName);
@@ -134,6 +135,12 @@ function harness({
     },
     '@/lib/redact-secret': redactor,
     '@/lib/config-values': configValues,
+    '@/lib/rules-delivery': {
+      RULES_DIRECTORY: '/root/.openclaw/workspace/.rev4a',
+      RULES_HOOK: 'bootstrap-extra-files', RULES_PLUGIN: 'agent-guidance', SYSTEM_RULES_GLOB: '.rev4a/*.md',
+      isRev4aRulesPlugin: (entry) => entry?.config?.directory === '/root/.openclaw/workspace/.rev4a',
+      async ensureRulesDeliveryWhenReady(container) { assert.equal(container, agentName); rulesCalls++; },
+    },
     get ['@/lib/agent-readiness']() {
       loadReadiness();
       return {
@@ -166,15 +173,17 @@ function harness({
     }, () => time);
     return module;
   };
-  const { applyRuntimeConfig, missingRuntimeSteps } = loadSetup();
+  const { applyRuntimeConfig, missingRuntimeSteps, withGuaranteedConfig } = loadSetup();
 
   return {
     async apply() { return Array.from((await applyRuntimeConfig(agentName)).failed); },
     async applyFromOtherBundle() { return Array.from((await loadSetup().applyRuntimeConfig(agentName)).failed); },
     missing: (config) => Array.from(missingRuntimeSteps(config)),
+    withGuaranteedConfig,
     patches, reads, logs, waits, delays, checks, holds, patchTimes,
     withLock: (run) => dependencies['@/lib/agent-config-lock'].withAgentConfigLock(agentName, run),
     get credentialCalls() { return credentialCalls; },
+    get rulesCalls() { return rulesCalls; },
     stop: () => { running = false; },
     setBusy: (reason) => { busy = reason; },
   };
@@ -187,6 +196,7 @@ test('a satisfied file is read once and produces zero config patches or log line
   assert.deepEqual(h.patches, []);
   assert.deepEqual(h.logs, []);
   assert.equal(h.credentialCalls, 1);
+  assert.equal(h.rulesCalls, 1);
 });
 
 test('only the missing rules hook is patched', async () => {
@@ -234,11 +244,11 @@ for (const [label, firstRead] of [
   ['exec error', () => { throw new Error('Cannot read config'); }],
   ['invalid JSON', () => '{'],
 ]) {
-  test(`a first read with ${label} falls back to all three steps`, async () => {
+  test(`a first read with ${label} rechecks rules before the fallback patches`, async () => {
     const h = harness({ read: (count) => count === 1 ? firstRead() : JSON.stringify(satisfied()) });
     assert.deepEqual(await h.apply(), []);
-    assert.deepEqual(h.patches, [rules, skills, policy]);
-    assert.deepEqual(h.reads, [name, name]);
+    assert.deepEqual(h.patches, [skills, policy]);
+    assert.deepEqual(h.reads, [name, name, name]);
   });
 }
 
@@ -250,7 +260,7 @@ test('a timeout is reported on the first pass and retried after readiness in the
   ready.resolve(true);
   await flush();
   assert.deepEqual(h.waits, [[name, 120_000]]);
-  assert.deepEqual(h.reads, [name, name, name, name]);
+  assert.deepEqual(h.reads, Array(6).fill(name));
   assert.deepEqual(h.patches, [rules, rules]);
   assert.deepEqual(h.logs, [['warn', firstWarning], ['log', successLog]]);
 });
@@ -283,7 +293,7 @@ test('an unreadable retry snapshot cannot cause a blind patch', async () => {
   const h = harness({
     config, patchErrors: [timeout()],
     onPatch: () => Object.assign(config, rules),
-    read: (count) => count === 2 || count === 3 ? '{' : JSON.stringify(config),
+    read: (count) => count === 3 || count === 4 ? '{' : JSON.stringify(config),
   });
   assert.deepEqual(await h.apply(), ['system-rules']);
   await flush();
@@ -292,9 +302,18 @@ test('an unreadable retry snapshot cannot cause a blind patch', async () => {
   assert.deepEqual(h.logs, [['warn', firstWarning], ['log', successLog]]);
 });
 
+test('a failed read before the rules write never replaces the operator paths', async () => {
+  const config = rulesMissing();
+  config.hooks = { internal: { entries: { 'bootstrap-extra-files': { enabled: true, paths: ['operator/*.md'] } } } };
+  const h = harness({ config, read: (count) => count === 1 ? JSON.stringify(config) : '{' });
+  assert.deepEqual(await h.apply(), ['system-rules']);
+  assert.deepEqual(h.patches, []);
+  assert.deepEqual(config.hooks.internal.entries['bootstrap-extra-files'].paths, ['operator/*.md']);
+});
+
 test('unreadable retry snapshots preserve the known missing settings without patching blindly', async (t) => {
   const config = rulesMissing();
-  const h = harness({ config, patchErrors: [timeout()], read: (count) => count === 1 ? JSON.stringify(config) : '{' });
+  const h = harness({ config, patchErrors: [timeout()], read: (count) => count <= 2 ? JSON.stringify(config) : '{' });
   assert.deepEqual(await h.apply(), ['system-rules']);
   await flush();
   assert.deepEqual(h.patches, [rules]);
@@ -307,11 +326,11 @@ test('an unreadable final read preserves the known result after three timeout wr
   const config = rulesMissing();
   const h = harness({
     config, patchErrors: Array.from({ length: 4 }, timeout),
-    read: (count) => count === 6 ? '{' : JSON.stringify(config),
+    read: (count) => count === 10 ? '{' : JSON.stringify(config),
   });
   assert.deepEqual(await h.apply(), ['system-rules']);
   await flush();
-  assert.equal(h.reads.length, 6);
+  assert.equal(h.reads.length, 10);
   assert.deepEqual(h.patches, [rules, rules, rules, rules]);
   assert.deepEqual(h.logs, [['warn', firstWarning], ['warn', failureLog]]);
   t.diagnostic(`Unreadable final read: ${h.patches.length - 1} writes; ${h.logs.at(-1)[1]}`);
@@ -325,7 +344,7 @@ test('a stopped agent is left alone before a retry', async () => {
   ready.resolve(true);
   await flush();
   assert.deepEqual(h.patches, [rules]);
-  assert.deepEqual(h.reads, [name, name]);
+  assert.deepEqual(h.reads, [name, name, name]);
   assert.deepEqual(h.logs, [['warn', firstWarning]]);
 });
 
@@ -336,7 +355,7 @@ test('an agent that stays busy exhausts the ten-minute waiting budget without us
   await flush();
   assert.deepEqual(h.delays, Array(40).fill(15_000));
   assert.deepEqual(h.patches, [rules]);
-  assert.deepEqual(h.reads, [name, name]);
+  assert.deepEqual(h.reads, [name, name, name]);
   const busyLog = '[agent-setup] runtime config retry gave up on agent_fixture: busy (system-rules)';
   assert.deepEqual(h.logs, [['warn', firstWarning], ['warn', busyLog]]);
   t.diagnostic(`${h.delays.reduce((total, ms) => total + ms, 0)} ms of busy waiting; ${busyLog}`);
@@ -550,8 +569,8 @@ test('same-agent writers can acquire the real lock between runtime patches', asy
   assert.deepEqual(h.missing(config), []);
   assert.ok(h.holds.every((hold) => hold.filter((action) => action === 'patch').length <= 1));
   assert.deepEqual(h.holds.filter((hold) => hold.includes('patch')), [
-    ['patch'], ['patch'], ['cat', 'patch'],
-    ['patch'], ['patch'], ['cat', 'patch'], ['patch'],
+    ['cat', 'patch'], ['patch'], ['cat', 'patch'],
+    ['cat', 'patch'], ['patch'], ['cat', 'patch'], ['patch'],
   ]);
   t.diagnostic('Real config lock: same-agent writers ran after patches 1 and 4; maximum one patch per hold');
 });
@@ -567,7 +586,7 @@ test('each retry rereads the file and skips a step another writer has applied', 
   await flush();
   assert.deepEqual(h.delays, [30_000]);
   assert.deepEqual(h.checks, ['running', 'busy', 'busy after cat', 'running', 'busy', 'busy after cat', 'running']);
-  assert.deepEqual(h.reads, [name, name, name, name]);
+  assert.deepEqual(h.reads, Array(6).fill(name));
   assert.deepEqual(h.patches, [rules, rules]);
   assert.deepEqual(h.logs, [['warn', firstWarning], ['log', successLog]]);
 });
@@ -579,7 +598,7 @@ test('a patch that landed although its CLI timed out is neither a failure nor re
   assert.deepEqual(await h.apply(), []);
   await flush();
   assert.deepEqual(h.patches, [rules]);
-  assert.deepEqual(h.reads, [name, name]);
+  assert.deepEqual(h.reads, [name, name, name]);
   assert.deepEqual(h.waits, []);
   assert.deepEqual(h.logs, []);
 });
@@ -650,4 +669,42 @@ test('readiness expiry leaves no retry warning when the agent has stopped', asyn
   await flush();
   assert.deepEqual(h.patches, [rules]);
   assert.deepEqual(h.logs, [['warn', firstWarning]]);
+});
+
+test('runtime accepts only the enabled Rev4a plugin and Create still seeds the hook', async () => {
+  const config = rulesMissing();
+  const entry = { enabled: true, config: { directory: '/root/.openclaw/workspace/.rev4a' } };
+  config.plugins = { entries: { 'agent-guidance': entry } };
+  const h = harness({ config });
+  assert.deepEqual(h.missing(config), []);
+  assert.deepEqual(await h.apply(), []);
+  assert.deepEqual(h.patches, []);
+  assert.deepEqual(JSON.parse(JSON.stringify(h.withGuaranteedConfig(config).hooks)), rules.hooks);
+  config.plugins.deny = ['agent-guidance'];
+  assert.deepEqual(h.missing(config), ['system-rules']);
+  config.plugins = { enabled: false, entries: config.plugins.entries };
+  assert.deepEqual(h.missing(config), ['system-rules']);
+  delete config.plugins.enabled;
+  entry.enabled = false;
+  assert.deepEqual(h.missing(config), ['system-rules']);
+  entry.enabled = true;
+  entry.config.directory = '/operator/rules';
+  assert.deepEqual(h.missing(config), ['system-rules']);
+});
+
+test('runtime preserves operator hook paths and skips a hook write if the plugin wins the lock', async () => {
+  const config = rulesMissing();
+  const hook = { enabled: false, paths: ['operator/*.md'] };
+  config.hooks = { internal: { entries: { 'bootstrap-extra-files': hook } } };
+  const h = harness({ config });
+  assert.deepEqual(await h.apply(), []);
+  assert.deepEqual(hook, { enabled: true, paths: ['operator/*.md', '.rev4a/*.md'] });
+  const won = harness({ read: (count) => JSON.stringify(count === 1 ? rulesMissing() : {
+    ...rulesMissing(),
+    plugins: { entries: { 'agent-guidance': {
+      enabled: true, config: { directory: '/root/.openclaw/workspace/.rev4a' },
+    } } },
+  }) });
+  assert.deepEqual(await won.apply(), []);
+  assert.deepEqual(won.patches, []);
 });

@@ -21,6 +21,7 @@ for (const table of ['agent_upgrades', 'agent_recreates', 'agent_restores', 'age
 }
 const connection = { prepare: db.prepare.bind(db), transaction: db.transaction.bind(db), close() {} };
 let busy = null, syncBusy = null, inspectHook, probeHook, commands, recreates, state, ip, setting, settingReads;
+let rulesChecks;
 const holdMessage = "A rollback that did not finish may have left this agent's data half restored, so it stays stopped. Use Roll back in its OpenClaw Version section to restore the pre-update backup, or restore another backup if that one is damaged.";
 let held = false;
 const rollback = { rollbackHoldReason: async () => held ? holdMessage : null };
@@ -32,6 +33,7 @@ const operations = load('lib/agent-operation.ts', { '@/lib/db': { openDb: () => 
 function reset() {
   for (const table of ['agent_upgrades', 'agent_recreates', 'agent_restores', 'agent_edits']) db.exec(`DELETE FROM ${table}`);
   busy = null; syncBusy = null; inspectHook = null; probeHook = null; commands = []; recreates = []; state = 'exited'; ip = '0.0.0.0'; settingReads = 0;
+  rulesChecks = [];
   held = false;
   setting = { mode: 'local', hostIp: '127.0.0.1' };
 }
@@ -57,6 +59,9 @@ const deps = {
   '@/lib/rev4a-auth': { requireAuthJWT: async () => null }, '@/lib/agent-busy': busyDeps,
   '@/lib/agent-update': rollback,
   '@/lib/agent-operation': operations, '@/lib/credentials/delivery': { reapplyWhenReady: async () => {} },
+  '@/lib/rules-delivery': {
+    ensureRulesDeliveryWhenReady: async (...args) => { rulesChecks.push(args); },
+  },
   '@/lib/agent-ports-server': { currentAgentPortsListen: () => { settingReads++; return setting; } }, '@/lib/agent-ports': rules,
   '@/lib/agent-recreate': { RecreateRefusedError, recreateErrorStatus: () => 409, startAgentRecreate: async id => { recreates.push(id); return 73; } },
 };
@@ -113,6 +118,15 @@ for (const choice of [undefined, 'as_is', 'move']) {
 }
 reset(); state = 'running'; assert.deepEqual(await post(restart), { status: 200, body: { success: true } }); assert.equal(settingReads, 0);
 reset(); ip = null; assert.equal((await post(lifecycle, { action: 'start' })).status, 200);
+for (const [action, initialState, expected] of [['start', 'exited', true], ['restart', 'running', true],
+  ['start', 'running', false], ['stop', 'running', false]]) {
+  reset();
+  state = initialState;
+  ip = null;
+  assert.equal((await post(lifecycle, { action })).status, 200);
+  await new Promise(setImmediate);
+  assert.deepEqual(rulesChecks, expected ? [['agent_fixture', 'agent_fixture']] : []);
+}
 for (const body of [null, {}, [], { action: 'invalid' }]) { reset(); assert.equal((await post(lifecycle, body)).status, 400); }
 for (const ports of [null, '', false, {}, []]) { reset(); assert.equal((await post(restart, { ports })).status, 400); }
 

@@ -133,7 +133,8 @@ The central container, running the Next.js dashboard + orchestration API.
 **Rev4a System Rules** (`rev4a-rules/AGENTS.md`):
 - Versioned in the repo, deployed to `~/.config/rev4a/shared/rev4a-rules/` on every `rev4a serve` start
 - Mounted read-only into every agent at `/root/.openclaw/workspace/.rev4a/AGENTS.md`
-- Injected into every session via the `bootstrap-extra-files` hook (glob `.rev4a/*.md`)
+- Delivered to Claude and GPT sessions through the bundled `agent-guidance` plugin where available
+- Uses the `bootstrap-extra-files` hook (glob `.rev4a/*.md`) until the plugin has loaded the rules
 - Immutable by agents — enforced by the `:ro` mount
 - See `lib/agent-setup.ts` for the centralized volume + config guarantee logic
 - **Waiting for a new container** uses `lib/agent-readiness.ts`. Create uses
@@ -945,10 +946,11 @@ All shared volumes are defined centrally in `lib/agent-setup.ts`
 (`REV4A_VOLUMES`) and used by both the create and recreate API routes.
 The base image seeds the `bootstrap-extra-files` hook and the shared skills directory.
 After create, recreate, update or edit, `applyRuntimeConfig()` reads `openclaw.json`
-under the agent's config lock and patches only missing settings. The hook must be
-enabled and include `.rev4a/*.md`, and `skills.load.extraDirs` must include
-`/data/.openclaw/shared-skills`. A satisfied step preserves any additional list
-entries. If a patch writes either list, OpenClaw replaces the array with the patch value.
+under the agent's config lock and patches only missing settings. The rules step
+accepts either the enabled hook with `.rev4a/*.md` or Rev4a's enabled
+`agent-guidance` entry. The skills step requires `skills.load.extraDirs` to include
+`/data/.openclaw/shared-skills`. A rules hook patch preserves the operator's paths.
+OpenClaw replaces arrays with the patch value.
 The Control UI policy requires the Host-header fallback and removes an allowlist
 of exactly `["*"]` and any `dangerouslyDisableDeviceAuth` key.
 
@@ -1372,9 +1374,39 @@ This keeps the layout simple and avoids hierarchy debates at this stage.
 
 Versioned in the repo at `rev4a-rules/AGENTS.md`. Deployed to
 `~/.config/rev4a/shared/rev4a-rules/` on every `rev4a serve` startup via
-`ensureRev4aRules()` in `bin/rev4a.js`. Mounted read-only into every
-agent container and injected into sessions through the
-`bootstrap-extra-files` hook (glob `.rev4a/*.md`).
+`ensureRev4aRules()` in `bin/rev4a.js`, with an atomic rename when the text
+changes. Every agent container mounts the same file read-only. Create seeds the
+`bootstrap-extra-files` hook. OpenClaw's Codex runtime filters the extra
+`AGENTS.md` out of that hook, so Rev4a uses the bundled `agent-guidance` plugin
+to load the rules for both runtimes, including sub-agents and regular and light
+cron sessions.
+
+`lib/rules-delivery.ts` checks running agents sequentially two minutes after the
+dashboard starts, then every 30 minutes. Runtime config and lifecycle start or restart also queue
+a background check: it waits for the Gateway and then, for up to 10 minutes, for
+the job that queued it to release the agent. The pass returns to busy or
+unready agents after the others, with the same wait. It selects the exact
+OpenClaw agent IDs, including `main`, and respects plugin disable and deny
+settings and operator-owned `agent-guidance` entries. Agents without a usable
+plugin keep the hook.
+
+These commands run inside the agent's memory limit, and the Gateway grows while it
+loads the plugin: a first handoff peaked near 660 MB on an agent limited to 2 GiB.
+It therefore needs 768 MB free (file cache counts as free), and a later reload or
+hook repair 512 MB. With less, the check changes nothing, logs a warning and tries
+again at the next pass, so it does not push the Gateway into an out-of-memory kill. Agents without a limit are not
+affected.
+
+Rev4a reloads the plugin before removing every `.rev4a/` path from the hook and
+preserves other hook paths. The plugin reads the file at registration. A successful reload
+records the file hash and PID 1 start in `/root/.rev4a/rules-delivery.json`.
+Unchanged rules on the same container start need no reload. A failed reload
+restores the hook before removing Rev4a's plugin entry. A failure after the
+reload keeps the plugin, because a timed-out hook removal can still land. An
+interrupted handoff can leave both carriers active until the next pass. After
+three failures with the same rules text, the agent stays on the hook until the
+text changes or the dashboard restarts. A container restart does not reset the
+count, because the failure may have caused it.
 
 All shared volumes are defined in `lib/agent-setup.ts` — a single source
 of truth used by both create and recreate API routes.

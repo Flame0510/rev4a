@@ -929,7 +929,7 @@ await test('neutralize-backup.mjs: channels, cron, tokens, credentials and sign-
 await test('every deps.json entry still points at code that contains its evidence', () => {
   const deps = JSON.parse(fs.readFileSync(path.join(ROOT, 'skills', 'rev4a-openclaw-upgrade', 'references', 'deps.json'), 'utf8'));
   const stale = [];
-  for (const k of ['configKeys', 'fields', 'cli', 'ids', 'internals']) {
+  for (const k of ['configKeys', 'fields', 'cli', 'ids', 'internals', 'localFiles']) {
     for (const e of deps[k]) {
       let text = '';
       try { text = fs.readFileSync(path.join(ROOT, e.evidence.file), 'utf8'); } catch { stale.push(`${k} ${e.id}: ${e.evidence.file} is gone`); continue; }

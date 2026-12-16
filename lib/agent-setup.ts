@@ -16,9 +16,11 @@ import { reapplyWhenReady } from '@/lib/credentials/delivery';
 import { withAgentConfigLock } from '@/lib/agent-config-lock';
 import { configErrorSummary } from '@/lib/redact-secret';
 import { mergeConfigValues } from '@/lib/config-values';
+import {
+  ensureRulesDeliveryWhenReady, isRev4aRulesPlugin, RULES_DIRECTORY, RULES_HOOK, RULES_PLUGIN, SYSTEM_RULES_GLOB,
+} from '@/lib/rules-delivery';
 
 const SHARED_SKILLS_TARGET = '/data/.openclaw/shared-skills';
-const SYSTEM_RULES_GLOB = '.rev4a/*.md';
 
 // ── Volumes ──────────────────────────────────────────────────────────────────
 
@@ -43,7 +45,7 @@ export const REV4A_VOLUMES: Rev4aVolume[] = [
   },
   {
     source: REV4A_RULES_DIR,
-    target: '/root/.openclaw/workspace/.rev4a',
+    target: RULES_DIRECTORY,
     mode: 'ro',
   },
 ];
@@ -88,12 +90,12 @@ export function ensureHostDirs(): void {
  * Arrays are replaced either way.
  */
 const GUARANTEED_CONFIG_PATCHES = {
-  // Rev4a system rules hook — loads .rev4a/*.md into every session
+  // Create seeds the compatibility hook before background rules delivery runs.
   'system-rules': {
     hooks: {
       internal: {
         entries: {
-          'bootstrap-extra-files': {
+          [RULES_HOOK]: {
             enabled: true,
             paths: [SYSTEM_RULES_GLOB],
           },
@@ -145,18 +147,28 @@ function isWildcardOnly(value: unknown): boolean {
   return Array.isArray(value) && value.length === 1 && value[0] === '*';
 }
 
-/** Returns the missing settings in patch order. */
-export function missingRuntimeSteps(config: unknown): RuntimeStep[] {
-  const current = config as {
-    hooks?: { internal?: { entries?: { 'bootstrap-extra-files'?: { enabled?: unknown; paths?: unknown } } } };
+function runtimeConfig(config: unknown) {
+  return config as {
+    hooks?: { internal?: { entries?: { [RULES_HOOK]?: { enabled?: unknown; paths?: unknown } } } };
+    plugins?: { enabled?: unknown; deny?: unknown; entries?: { [RULES_PLUGIN]?: { enabled?: unknown; config?: { directory?: unknown } } } };
     skills?: { load?: { extraDirs?: unknown } };
     gateway?: { controlUi?: Record<string, unknown> };
   } | null | undefined;
-  const hook = current?.hooks?.internal?.entries?.['bootstrap-extra-files'];
+}
+
+/** Returns the missing settings in patch order. Create still requires the hook. */
+export function missingRuntimeSteps(config: unknown, acceptRulesPlugin = true): RuntimeStep[] {
+  const current = runtimeConfig(config);
+  const hook = current?.hooks?.internal?.entries?.[RULES_HOOK];
+  const plugin = current?.plugins?.entries?.[RULES_PLUGIN];
   const extraDirs = current?.skills?.load?.extraDirs;
   const controlUi = current?.gateway?.controlUi;
   const missing: RuntimeStep[] = [];
-  if (hook?.enabled !== true || !Array.isArray(hook.paths) || !hook.paths.includes(SYSTEM_RULES_GLOB)) missing.push('system-rules');
+  const hasHook = hook?.enabled === true && Array.isArray(hook.paths) && hook.paths.includes(SYSTEM_RULES_GLOB);
+  const deny = current?.plugins?.deny;
+  const hasPlugin = acceptRulesPlugin && plugin?.enabled === true && isRev4aRulesPlugin(plugin)
+    && current?.plugins?.enabled !== false && !(Array.isArray(deny) && deny.includes(RULES_PLUGIN));
+  if (!hasHook && !hasPlugin) missing.push('system-rules');
   if (!Array.isArray(extraDirs) || !extraDirs.includes(SHARED_SKILLS_TARGET)) missing.push('shared-skills');
   if (controlUi?.dangerouslyAllowHostHeaderOriginFallback !== true || isWildcardOnly(controlUi.allowedOrigins)
     || Object.hasOwn(controlUi, 'dangerouslyDisableDeviceAuth')) missing.push('control-ui');
@@ -199,7 +211,7 @@ export function withControlUiPolicy(current: unknown): Record<string, unknown> {
  */
 export function withGuaranteedConfig(config: Record<string, unknown>): Record<string, unknown> {
   let next = { ...config };
-  for (const step of missingRuntimeSteps(config)) {
+  for (const step of missingRuntimeSteps(config, false)) {
     if (step !== 'control-ui') next = mergeConfigValues(next, GUARANTEED_CONFIG_PATCHES[step]);
   }
   const gateway = next.gateway as Record<string, unknown> | undefined;
@@ -236,6 +248,23 @@ async function patchRuntimeStep(containerName: string, step: RuntimeStep, guard?
     guard?.checkOwner();
     return patchConfig(containerName, patch);
   });
+  if (step === 'system-rules') {
+    await withAgentConfigLock(containerName, async () => {
+      // The background handoff may have installed the plugin since the first read. An unreadable file
+      // fails the step: writing the list blind would drop the operator's own paths.
+      const current = await dockerExec(containerName, ['cat', CONFIG_PATH], { timeoutMs: CONFIG_PATCH_TIMEOUT_MS })
+        .then((text) => runtimeConfig(JSON.parse(text)));
+      if (!missingRuntimeSteps(current).includes(step)) return;
+      const paths = current?.hooks?.internal?.entries?.[RULES_HOOK]?.paths;
+      guard?.checkOwner();
+      const currentPaths = Array.isArray(paths) ? paths : [];
+      const nextPaths = currentPaths.includes(SYSTEM_RULES_GLOB) ? currentPaths : [...currentPaths, SYSTEM_RULES_GLOB];
+      await patchConfig(containerName, { hooks: { internal: { entries: {
+        [RULES_HOOK]: { enabled: true, paths: nextPaths },
+      } } } });
+    });
+    return;
+  }
   if (step !== 'control-ui') {
     await patchLocked(GUARANTEED_CONFIG_PATCHES[step]);
     return;
@@ -426,5 +455,6 @@ export async function applyRuntimeConfig(containerName: string): Promise<{ faile
   void reapplyWhenReady(containerName).catch((e) => {
     console.warn(`[agent-setup] credentials not re-applied on ${containerName}:`, configErrorSummary(e));
   });
+  void ensureRulesDeliveryWhenReady(containerName);
   return { failed };
 }
