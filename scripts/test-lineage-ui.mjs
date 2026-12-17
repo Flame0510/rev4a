@@ -395,14 +395,16 @@ test('periods: parsing, old links, garbage, default, remembered value', () => {
   assert.equal(P.resolvePeriod('garbage', '1h'), '1h');
 });
 
-test('options: the home page keeps 7d and never reads storage; Lineage uses 1d and remembers', () => {
+test('options: Home defaults to 1d without storage; Lineage defaults to 1d and remembers', () => {
   assert.deepEqual(P.resolveDashboardOptions(), { defaultPeriod: '7d', rememberPeriod: false });
   let reads = 0;
   const spy = () => { reads++; return '6h'; };
   assert.equal(P.startPeriod(null, spy), '7d');
-  assert.equal(P.startPeriod(null, spy, {}), '7d');
-  assert.equal(P.startPeriod('3d', spy), '7d');
-  assert.equal(P.startPeriod('1h', spy), '1h');
+  const home = { defaultPeriod: '1d' };
+  assert.equal(P.startPeriod(null, spy, home), '1d');
+  assert.equal(P.startPeriod('3d', spy, home), '7d');
+  assert.equal(P.startPeriod('30d', spy, home), '30d');
+  assert.equal(P.startPeriod('all', spy, home), 'all');
   assert.equal(reads, 0, 'home never reads storage');
   const lin = { defaultPeriod: '1d', rememberPeriod: true };
   assert.equal(P.startPeriod(null, spy, lin), '6h');
@@ -412,11 +414,16 @@ test('options: the home page keeps 7d and never reads storage; Lineage uses 1d a
   assert.equal(P.startPeriod(null, () => null, lin), '1d');
 });
 
-test('options: the default period is left out of the URL (1d on Lineage, 7d on home)', () => {
+test('options: URLs omit the default period unless a link needs to carry the exact choice', () => {
   assert.equal(P.filterToParams(cfg({ period: '1d' }), '1d').toString(), '');
   assert.equal(P.filterToParams(cfg({ period: '7d' }), '1d').toString(), 'period=7d');
   assert.equal(P.filterToParams(cfg({ period: '7d' })).toString(), '');
   assert.equal(P.filterToParams(cfg({ period: '1d' })).toString(), 'period=1d');
+  assert.equal(P.filterToParams(cfg({ period: '1d' }), null).toString(), 'period=1d');
+  assert.equal(
+    P.filterToParams(cfg({ agent: 'c2', period: '30d', showCron: false, showOnlyActive: true }), null).toString(),
+    'agent=c2&period=30d&active=1&cron=0',
+  );
   assert.equal(P.filterToParams(cfg({ period: '15m', showCron: false }), '1d').toString(), 'period=15m&cron=0');
   assert.equal(
     P.filterToParams(cfg({ agent: 'c2', period: '5m', showCron: false, showOnlyActive: true }), '1d').toString(),

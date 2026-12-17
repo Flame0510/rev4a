@@ -5,6 +5,10 @@
 import type Database from 'better-sqlite3';
 import { isSubscriptionProvider, SUBSCRIPTION_PROVIDERS } from './agent-costs';
 import { compareSessionListOrder } from './types/index';
+import {
+  ERROR_EVENT_TYPES, ERROR_TYPE_FRAGMENTS, SYSTEM_EVENT_TYPES, SYSTEM_SESSION, SYSTEM_SESSION_PREFIX,
+  type EventGroup,
+} from './patterns/eventGroups';
 
 export type Session = {
   uid: string;
@@ -370,12 +374,58 @@ export function sessionsSummary(db: Database.Database): { total: number; latest:
  * get no label. A row whose `data` is not JSON (the table is shared with older writers) only
  * loses its label; it never fails the query. A read error throws: an empty feed would hide it.
  */
-export function recentEvents(db: Database.Database, opts: { limit: number; afterId?: number; ascending?: boolean }): Record<string, unknown>[] {
+export function recentEvents(db: Database.Database, opts: {
+  limit: number;
+  afterId?: number;
+  ascending?: boolean;
+  group?: EventGroup;
+  container?: string;
+  before?: { ts: number; id: number };
+}): Record<string, unknown>[] {
   // The stream reads ascending after its last id, so it must page by id: events can carry a
   // backdated ts, and a ts order would skip a newer event behind older-dated ones.
   const sort = opts.ascending ? 'e.id ASC' : 'e.ts DESC, e.id DESC';
   const hasTable = hasSessionsTable(db);
   const container = "CASE WHEN json_valid(e.data) THEN json_extract(e.data, '$.container') END";
+  if (opts.group !== undefined || opts.container !== undefined || opts.before !== undefined) {
+    const where = ['e.id > @after_id'];
+    const params: Record<string, string | number> = { after_id: opts.afterId ?? 0, limit: opts.limit };
+    const systemSession = '(e.session_id = @system_session OR instr(e.session_id, @system_prefix) = 1)';
+    if (opts.group || opts.container !== undefined) {
+      params.system_session = SYSTEM_SESSION;
+      params.system_prefix = SYSTEM_SESSION_PREFIX;
+    }
+    if (opts.group) {
+      const bindEach = (prefix: string, values: readonly string[]) => values.map((value, index) => {
+        const key = `${prefix}_${index}`;
+        params[key] = value;
+        return `@${key}`;
+      });
+      const errorTypes = bindEach('error_type', ERROR_EVENT_TYPES).join(', ');
+      const errorFragments = bindEach('error_fragment', ERROR_TYPE_FRAGMENTS)
+        .map((key) => `instr(lower(e.type), ${key}) > 0`).join(' OR ');
+      const systemTypes = bindEach('system_type', SYSTEM_EVENT_TYPES).join(', ');
+      where.push(`(CASE WHEN e.type IN (${errorTypes}) OR ${errorFragments} THEN 'errors'
+                        WHEN e.type IN (${systemTypes}) OR ${systemSession} THEN 'system'
+                        ELSE 'sessions' END) = @event_group`);
+      params.event_group = opts.group;
+    }
+    if (opts.container !== undefined) {
+      where.push(`NOT ${systemSession} AND (${container}) = @container`);
+      params.container = opts.container;
+    }
+    if (opts.before) {
+      where.push('(e.ts < @before_ts OR (e.ts = @before_ts AND e.id < @before_id))');
+      params.before_ts = opts.before.ts;
+      params.before_id = opts.before.id;
+    }
+    // Apply LIMIT before the session join so only the returned rows need a label lookup.
+    const page = `SELECT e.* FROM events e WHERE ${where.join(' AND ')} ORDER BY ${sort} LIMIT @limit`;
+    const labelColumns = hasTable ? 's.label AS session_label, s.agent_name AS agent_name' : 'NULL AS session_label, NULL AS agent_name';
+    const join = hasTable ? `LEFT JOIN agent_sessions s ON s.session_key = e.session_id AND s.container = ${container}` : '';
+    return db.prepare(`SELECT e.*, ${labelColumns}, ${container} AS container
+      FROM (${page}) e ${join} ORDER BY ${sort}`).all(params) as Record<string, unknown>[];
+  }
   const sql = hasTable
     ? `SELECT e.*, s.label AS session_label, s.agent_name AS agent_name, ${container} AS container
        FROM events e

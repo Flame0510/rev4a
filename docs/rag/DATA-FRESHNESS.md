@@ -51,8 +51,11 @@ Session updates can reflect changes the daemon stored, changes to session costs,
 out of the live window. The delta stream also rechecks the list every 60 seconds to catch
 changes the cost signature can miss. Home and Lineage can display a cached snapshot while
 waiting for live data, and make a fallback request if no live session list arrives within
-4 seconds or the stream errors first. Lineage fetches additional history separately for the
+4 seconds or the stream errors first. Both graphs fetch additional session history for the
 30-day and all-time periods.
+
+Dashboard Event history reads 30 events at a time from the 30-day retention window,
+using the selected type group and agent. Matching stream events are added as they arrive.
 
 The event feed is as close to real-time as Rev4a gets. However, events are
 written by the daemon — session events by its reads of the agents (every 30 to 60 seconds),
@@ -70,8 +73,9 @@ every 30 seconds too, so a figure is at most about a minute old.
 **Retention:** 30 days, in their own database (`metrics.db`).
 
 Shown on the **System** page (`/system`) — current CPU, memory, swap and storage, and
-their history over 1 hour, 24 hours, 7 days or 30 days — and, as three figures, on the
-Dashboard's Machine card. If the newest sample is older than 90 seconds the page says
+their history over 1 hour, 24 hours, 7 days or 30 days. The Dashboard's Machine card
+shows current CPU, RAM and fullest disk alongside one-hour CPU and RAM charts.
+If the newest sample is older than 90 seconds the page says
 the collector is not running instead of showing stale numbers as current.
 
 ---
