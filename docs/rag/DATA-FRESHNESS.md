@@ -76,7 +76,7 @@ every 30 seconds too, so a figure is at most about a minute old.
 
 Shown on the **System** page (`/system`) — current CPU, memory, swap and storage, and
 their history over 1 hour, 24 hours, 7 days or 30 days. The Dashboard's Machine card
-shows current CPU, RAM and fullest disk alongside one-hour CPU and RAM charts.
+shows current CPU, RAM and fullest disk with a small line of the last hour next to CPU and RAM.
 If the newest sample is older than 90 seconds the page says
 the collector is not running instead of showing stale numbers as current.
 

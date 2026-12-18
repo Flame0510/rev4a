@@ -845,6 +845,11 @@ body > .error-panel { height: 100%; }
 .ui-meter { display: flex; align-items: center; gap: 8px; margin-top: 12px; min-height: 15px; }
 .ui-meter__track { flex: 1; height: 6px; background: var(--bg3); border-radius: 0; overflow: hidden; }
 .ui-meter__fill { height: 100%; transition: width 0.3s; }
+.ui-sparkline { display: block; width: 100%; height: 18px; overflow: visible; }
+.ui-sparkline polyline { stroke: var(--violet); stroke-width: 1.5; stroke-linejoin: round; }
+.ui-sparkline--warning polyline { stroke: var(--yellow); }
+.ui-sparkline--critical polyline { stroke: var(--red); }
+.ui-sparkline--stale { opacity: 0.4; }
 .ui-meter__fill--ok { background: var(--violet); }
 .ui-meter__fill--warning { background: var(--yellow); }
 .ui-meter__fill--critical { background: var(--red); }
@@ -860,8 +865,16 @@ body > .error-panel { height: 100%; }
 .usage-window--compact .ui-meter__track { height: 4px; }
 .usage-window__limit { font-size: 12px; color: var(--red); }
 .usage-window--compact .usage-window__notice { grid-column: 1 / -1; }
+/* Stacked compact row (title and figures on one line, the bar under them): on a phone, and in a
+   container narrower than 520 px, such as the dashboard's Subscriptions column, where three
+   columns squeeze the figures into four lines. */
 @media (max-width: 640px) {
-  .usage-window--compact { grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr); }
+  .usage-window--compact { grid-template-columns: auto minmax(0, 1fr); }
+  .usage-window--compact .usage-window__bar { grid-column: 1 / -1; grid-row: 2; }
+  .usage-window--compact .usage-window__details { grid-column: 2; grid-row: 1; text-align: right; }
+}
+@container (width < 520px) {
+  .usage-window--compact { grid-template-columns: auto minmax(0, 1fr); }
   .usage-window--compact .usage-window__bar { grid-column: 1 / -1; grid-row: 2; }
   .usage-window--compact .usage-window__details { grid-column: 2; grid-row: 1; text-align: right; }
 }
@@ -975,11 +988,13 @@ body > .error-panel { height: 100%; }
 .dashboard-page__screenshot .ui-btn { padding: 6px 10px; border-color: var(--border); }
 .cockpit { container: cockpit / inline-size; display: grid; gap: 16px; padding: 20px; overflow-wrap: anywhere; }
 .cockpit__metrics { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
-.cockpit__machine-values { display: flex; flex-wrap: wrap; column-gap: 12px; margin-top: 14px; font-size: 15px; font-weight: 700; }
+.cockpit__machine-values { display: grid; gap: 4px; margin-top: 14px; font-size: 15px; font-weight: 700; }
+.cockpit__machine-line { display: flex; align-items: center; gap: 12px; min-height: 20px; }
+.cockpit__machine-line .cockpit__machine-item { min-width: 8ch; }
+.cockpit__machine-line .ui-sparkline { flex: 1 1 auto; max-width: 160px; height: 18px; }
 .cockpit__machine-item { white-space: nowrap; color: var(--text); }
 .cockpit__machine-item--warning { color: var(--yellow); }
 .cockpit__machine-item--critical { color: var(--red); }
-.cockpit__machine-charts { display: grid; gap: 12px; margin-top: 14px; }
 .cockpit__health-row { margin-top: 12px; display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; }
 .cockpit__health { font-size: 34px; text-transform: uppercase; font-weight: 800; }
 .cockpit__health--ok { color: var(--green); }
@@ -990,6 +1005,8 @@ body > .error-panel { height: 100%; }
 .cockpit__aside .ui-key-value > :first-child { overflow-wrap: normal; }
 .cockpit__lineage .ui-card-head { align-items: baseline; font-size: 12px; }
 .cockpit__lineage-filters, .cockpit__filter-buttons { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.cockpit__lineage-filters .ui-field__label { color: var(--text-dim); font-size: 11px; white-space: nowrap; }
+.cockpit__lineage-filters .lineage-toolbar__agent { flex: 0 1 260px; min-width: 180px; }
 .cockpit__graph { display: flex; flex-direction: column; height: 240px; margin: 12px 0 8px; border: 1px solid var(--border); background: var(--bg); }
 .cockpit__recommendations { display: flex; flex-direction: column; gap: 10px; list-style: none; }
 .cockpit__recommendation { padding-left: 10px; color: var(--text); font-size: 12px; line-height: 1.5; border-left: 2px solid var(--border); }
@@ -1001,7 +1018,7 @@ body > .error-panel { height: 100%; }
 .cockpit__subscriptions { min-width: 0; }
 .cockpit__subscriptions-header { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
 .cockpit__subscriptions-header .ui-kicker { margin: 0; }
-.cockpit__subscription-accounts { font-size: 12px; }
+.cockpit__subscription-accounts { container-type: inline-size; font-size: 12px; }
 .cockpit__subscription-provider, .cockpit__subscription-account { display: grid; gap: 8px; }
 .cockpit__subscription-provider + .cockpit__subscription-provider { margin-top: 12px; }
 .cockpit__subscription-account-heading { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; }
@@ -1035,10 +1052,11 @@ body > .error-panel { height: 100%; }
 }
 @container cockpit (width >= 752px) {
   .cockpit__metrics { grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr) minmax(0, 1.4fr) minmax(0, 1fr); }
-  .cockpit__row { grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); }
+  .cockpit__row { grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); }
 }
 @container cockpit (width >= 1200px) {
   .cockpit__metrics { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .cockpit__row { grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); }
 }
 .ui-link { color: var(--violet); text-decoration: none; }
 .ui-link:hover { text-decoration: underline; }
