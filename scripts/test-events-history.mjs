@@ -80,7 +80,7 @@ test('three filtered pages preserve timestamp ties and leave no gaps or duplicat
   assert.equal(recentEvents(db, opts)[0].id, newer);
 });
 
-test('legacy newest-first results and ascending stream reads retain their exact shape and order', (t) => {
+test('legacy newest-first results and ascending stream reads keep their id order', (t) => {
   const { db, add } = fixture(t);
   add('session_started', { ts: TS + 1 });
   add('session_ended', { container: 'beta' });

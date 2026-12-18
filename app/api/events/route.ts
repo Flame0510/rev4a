@@ -1,6 +1,5 @@
 import { NextResponse, type NextRequest } from 'next/server';
-import Database from 'better-sqlite3';
-import { DB_PATH, openDb } from '@/lib/db';
+import { openDb } from '@/lib/db';
 import { requireAuthJWT } from '@/lib/rev4a-auth';
 import { recentEvents } from '@/lib/agent-sessions-db';
 import { CONTAINER_NAME_RE } from '@/lib/agent-names';
@@ -35,7 +34,9 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
   }
   try {
     const extended = group !== undefined || container !== undefined || before !== undefined;
-    const db = extended ? new Database(DB_PATH, { readonly: true }) : openDb();
+    // openDb() creates events.db on a fresh install before opening it read-only, so a filtered
+    // read before the daemon's first write answers [] like the plain read, never a 500.
+    const db = openDb();
     try {
       return NextResponse.json(recentEvents(db, extended ? { limit, group, container, before } : { limit }));
     } finally {

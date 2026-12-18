@@ -1,7 +1,7 @@
 'use client';
 
 import { useState } from 'react';
-import type { AgentOption, SessionEvent } from '@/lib/types';
+import type { AgentOption, Session, SessionEvent } from '@/lib/types';
 import { useEventHistory } from '@/lib/hooks/useEventHistory';
 import { useRev4aTimezone } from '@/lib/hooks/useRev4aTimezone';
 import { isSystemSession, type EventGroup } from '@/lib/patterns/eventGroups';
@@ -22,6 +22,8 @@ interface EventHistoryProps {
   agent: string;
   agents: AgentOption[];
   events: SessionEvent[];
+  /** The sessions the dashboard knows: a row opens the drawer only for one of them. */
+  sessions: Session[];
   selectSession: (uid: string) => void;
 }
 
@@ -34,12 +36,15 @@ function relativeTime(ts: number | undefined, now: number): string {
   return `${Math.floor(minutes / 1440)}d ago`;
 }
 
-function EventRows({ group, agent, agents, events, selectSession }: EventHistoryProps & { group: Group }) {
+function EventRows({ group, agent, agents, events, sessions, selectSession }: EventHistoryProps & { group: Group }) {
   useRev4aTimezone();
   const { rows, pending, error, hasMore, loadMore } = useEventHistory(group, agent, events);
   const now = Date.now();
   const dateFormatter = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeZone: getTimeZone() });
   const agentNames = new Map(agents.map(({ value, label }) => [value, label]));
+  // An event outlives its session row (30 days against the sessions kept): such a row would open
+  // a drawer that can only say "not found", so it stays plain text.
+  const knownSessions = new Set(sessions.map((session) => session.uid));
 
   return (
     <div aria-busy={pending !== null}>
@@ -51,7 +56,9 @@ function EventRows({ group, agent, agents, events, selectSession }: EventHistory
               // A stored ts outside the range a Date can hold (bad data) shows as unknown, never throws.
               const ts = event.ts !== undefined && Math.abs(event.ts) <= 8.64e15 ? event.ts : undefined;
               const system = isSystemSession(sessionId);
-              const uid = container && sessionId && !system ? makeUid(container, sessionId) : null;
+              const uid = container && sessionId && !system && knownSessions.has(makeUid(container, sessionId))
+                ? makeUid(container, sessionId)
+                : null;
               const agentName = event.agent_name || (container && (agentNames.get(container) || container));
               const absoluteTime = ts === undefined ? undefined : `${dateFormatter.format(ts)} ${formatTimeFromUnixSeconds(ts / 1000)}`;
               const content = (

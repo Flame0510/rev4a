@@ -21,6 +21,8 @@ interface MetricsPayload {
     ram_used_mb: number | null;
     ram_total_mb: number | null;
     age_s: number;
+    /** Unix seconds of the sample, on the server's clock. */
+    ts?: number;
     disks?: { percent: number }[];
   } | null;
   history?: MachineBucket[];
@@ -56,7 +58,9 @@ function useMachineNow(): MachineNow | null {
         const history = {
           history: d.history ?? [],
           bucket: d.bucket_s ?? 30,
-          sampledAt: Math.floor(Date.now() / 1000),
+          // The chart ends at the later of the browser's clock and the newest sample, so a browser
+          // clock running behind the server never pushes fresh samples off the right edge.
+          sampledAt: Math.max(Math.floor(Date.now() / 1000), d.latest?.ts ?? 0),
         };
         const l = d.latest;
         if (!l) { setNow({ cpu: null, ram: null, disk: null, state: 'empty', ...history }); return; }

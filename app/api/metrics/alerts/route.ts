@@ -20,7 +20,7 @@ interface AnomalyData { vendor?: unknown; metric?: unknown; message?: unknown; t
  * with a `container` field, or a spend alarm whose `agent` is that name; the machine-wide ones carry none).
  * Optional `metric=<name>` keeps only the events of that metric (exact match, `^[a-z_.]{1,64}$`, 400 otherwise);
  * the limit then counts matches only. Other params are ignored. Nothing else in `events`: the generic
- * /api/events has no type filter.
+ * /api/events filters only by coarse group (errors, sessions, system), not by metric.
  */
 export async function GET(request: NextRequest): Promise<NextResponse> {
   const denied = await requireAuthJWT(request);

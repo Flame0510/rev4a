@@ -395,7 +395,7 @@ test('periods: parsing, old links, garbage, default, remembered value', () => {
   assert.equal(P.resolvePeriod('garbage', '1h'), '1h');
 });
 
-test('options: Home defaults to 1d without storage; Lineage defaults to 1d and remembers', () => {
+test('options: the 1d dashboard options (as DashboardLayout passes them) store nothing; Lineage defaults to 1d and remembers', () => {
   assert.deepEqual(P.resolveDashboardOptions(), { defaultPeriod: '7d', rememberPeriod: false });
   let reads = 0;
   const spy = () => { reads++; return '6h'; };
