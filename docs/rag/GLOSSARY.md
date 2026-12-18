@@ -43,13 +43,13 @@ A third-party service connection managed from the Credentials page. Rev4a signs 
 A scheduled task that runs an agent automatically at a fixed time (e.g. every night at 3:15 AM). Configured with standard cron syntax. Jobs can be enabled/disabled per entry.
 
 ## Dashboard
-The main page of Rev4a (`/`). Shows live sessions, cost summary, health cards for Rev4a's runtime, cron and lineage, and a real-time event feed. Its Machine card shows the server's CPU, RAM and fullest disk right now, with a link to the System page. There is no setup banner: an incomplete wizard redirects to `/wizard`.
+The main page of Rev4a (`/`). Shows active sessions, costs, health, a compact Lineage graph, and filterable Event history. Its Machine card shows the server's current CPU, RAM and fullest disk, plus one-hour CPU and RAM charts and a link to System. An incomplete wizard redirects to `/wizard`.
 
 The **Subscriptions** section shows quota left, reset and pace for connected accounts with usage
 from a running agent. Select **Open** to see the full Subscriptions page.
 
 ## Event
-A lifecycle occurrence for a session: `session_started`, `subagent_spawned`, `session_ended`, `session_failed` or `session_aborted`; the daemon also records system anomalies (high CPU or RAM, a container with too many processes or nearly all of Docker's memory) as events. Events appear in the live feed on the Dashboard and are pushed via SSE every 5 seconds.
+A lifecycle occurrence for a session, such as `session_started`, `subagent_spawned`, `session_ended`, `session_failed` or `session_aborted`. The daemon also records system anomalies such as high CPU or RAM. Events are pushed via SSE every 5 seconds. The Dashboard's Event history can page through the past 30 days.
 
 ## Gateway
 The routing layer that connects agents to AI providers. The Gateway page manages provider API keys and the model catalogue, and pushes that catalogue to every agent. Which model a given agent runs is set elsewhere, in the Model section of that agent's detail panel.

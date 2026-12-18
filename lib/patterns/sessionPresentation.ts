@@ -63,7 +63,7 @@ export interface DashboardOptions {
   rememberPeriod?: boolean;
 }
 
-/** The home page passes nothing: period 7d, nothing stored. Lineage passes { defaultPeriod: '1d', rememberPeriod: true }. */
+/** Home and Lineage both pass a 1d default. Only Lineage opts into persistence. */
 export function resolveDashboardOptions(opts: DashboardOptions = {}): Required<DashboardOptions> {
   return { defaultPeriod: opts.defaultPeriod ?? '7d', rememberPeriod: opts.rememberPeriod === true };
 }
@@ -84,8 +84,8 @@ export function startPeriod(
   return parsePeriod(readStored()) ?? defaultPeriod;
 }
 
-/** The URL of a filter: every value that is the default is left out. */
-export function filterToParams(filter: FilterConfig, defaultPeriod: Period = '7d'): URLSearchParams {
+/** Omit default values. Pass null for defaultPeriod to carry the period in a link between pages. */
+export function filterToParams(filter: FilterConfig, defaultPeriod: Period | null = '7d'): URLSearchParams {
   const p = new URLSearchParams();
   if (filter.agent !== 'all') p.set('agent', filter.agent);
   if (filter.period !== defaultPeriod) p.set('period', filter.period);

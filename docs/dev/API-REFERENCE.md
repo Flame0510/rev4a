@@ -966,11 +966,29 @@ object when a scheduled model is on offer).
 ## Events
 
 ### `GET /api/events?limit=50`
-The newest events, newest first. There is no `offset`.
+Events from the retained history, sorted by timestamp descending, then ID descending.
 
 **Auth:** browser cookie
 
-**Query params:** `limit` (default 50, clamped to 1-500)
+| Query parameter | Behaviour |
+|---|---|
+| `limit` | Defaults to 50 and clamps to 1–500. |
+| `group` | Optional. `errors`, `sessions` or `system`. Omit for all groups. |
+| `container` | Optional. Exact Docker container name from `data.container`. System-session events are only included when this parameter is omitted. |
+| `before_ts` and `before_id` | Optional pair of safe integers. Pass the last row's raw `ts` (Unix milliseconds) and `id`. The next page contains only rows with a lower timestamp or the same timestamp and a lower ID. Keep the same filters on each request. |
+
+Each event belongs to one group. **Errors** includes `session_failed`,
+`session_aborted`, `fail`, `spawn_timeout` and types containing `error` or `fail`
+regardless of case. The remaining events belong to **Agents & system** if the
+type is `system_anomaly`, `agent_created` or `agent_deleted`, or if the session ID
+is `system` or starts with `system:`. **Sessions** includes everything else.
+
+A page shorter than the requested limit ends the history. Requests with only
+`limit` keep the existing response.
+
+**Errors:** `400` with an `error` message for an unknown group, an empty or
+invalid container name, a missing cursor partner, or a cursor value that is
+not a safe integer.
 
 **Response:**
 ```json

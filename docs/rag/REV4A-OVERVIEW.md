@@ -7,9 +7,11 @@ Rev4a is the control panel for your AI agent infrastructure. It shows you everyt
 ## What can you do in Rev4a?
 
 ### Dashboard (`/`)
-The main page. See live sessions (who's working right now), cost summary, an overall health indicator, and a real-time event feed. Click any session row to open the Session Drawer and see the session's recent actions.
+The main page shows active sessions, today's spend, overall health, and a Runtime & cron card. The compact Lineage graph opens on 1d and offers 1h, 1d and 7d shortcuts, an agent filter and Active only. **Open in Lineage** carries your filters to the full graph.
 
-The health cards cover Rev4a's own runtime, cron and watchdog, and lineage. The Machine card shows the server's CPU, RAM and fullest disk right now, coloured when it reaches a threshold, and links to the System page for details. There is no wizard banner on the dashboard; an incomplete setup redirects to `/wizard` instead.
+**Event history** adds new events as they arrive. Choose All, Errors, Sessions or Agents & system, or choose an agent in the Lineage widget to narrow the history. **Load more** pages back through up to 30 days of retained events. Choose a session node or a session event to open the Session Drawer.
+
+The Machine card shows the server's current CPU, RAM and fullest disk, and one-hour CPU and RAM charts. It links to the System page for details. An incomplete setup redirects to `/wizard`.
 
 The compact **Subscriptions** section shows provider, plan, account email, quota left, reset time
 and pace when usage is available from a running agent. **Open** takes you to the Subscriptions page

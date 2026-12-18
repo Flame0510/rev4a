@@ -14,13 +14,32 @@ interface DashboardToolbarProps {
 const periodOptions = PERIODS.map((period) => ({ value: period, label: period }));
 const allAgents = { value: 'all', label: 'All agents' };
 
-export default function DashboardToolbar({ filter, onChange, agents = [] }: DashboardToolbarProps) {
-  const showAgent = agents.length > 1 || filter.agent !== allAgents.value;
-  const selectedAgent = filter.agent === allAgents.value
+export function LineageAgentSelect({ agent, agents, onChange }: {
+  agent: string;
+  agents: AgentOption[];
+  onChange: (agent: string) => void;
+}) {
+  if (agents.length < 2 && agent === allAgents.value) return null;
+  const selectedAgent = agent === allAgents.value
     ? allAgents
-    : agents.find((agent) => agent.value === filter.agent);
-  const agentOptions = selectedAgent ? [allAgents] : [allAgents, { value: filter.agent, label: filter.agent }];
+    : agents.find((option) => option.value === agent);
+  const agentOptions = selectedAgent ? [allAgents] : [allAgents, { value: agent, label: agent }];
 
+  return (
+    <div className="lineage-toolbar__agent" role="group" aria-label="Agent">
+      <Select
+        label="Agent"
+        title={selectedAgent?.label ?? agent}
+        options={agentOptions}
+        groups={groupAgentOptions(agents)}
+        value={agent}
+        onChange={(event) => onChange(event.target.value)}
+      />
+    </div>
+  );
+}
+
+export default function DashboardToolbar({ filter, onChange, agents = [] }: DashboardToolbarProps) {
   return (
     <section className="toolbar lineage-toolbar" aria-label="Lineage filters">
       <div className="lineage-toolbar__period" role="group" aria-label="Period">
@@ -49,18 +68,7 @@ export default function DashboardToolbar({ filter, onChange, agents = [] }: Dash
         />
       </div>
 
-      {showAgent && (
-        <div className="lineage-toolbar__agent" role="group" aria-label="Agent">
-          <Select
-            label="Agent"
-            title={selectedAgent?.label ?? filter.agent}
-            options={agentOptions}
-            groups={groupAgentOptions(agents)}
-            value={filter.agent}
-            onChange={(event) => onChange({ agent: event.target.value })}
-          />
-        </div>
-      )}
+      <LineageAgentSelect agent={filter.agent} agents={agents} onChange={(agent) => onChange({ agent })} />
 
       <div className="lineage-toolbar__switches">
         <Switch label="Active only" size="sm" checked={filter.showOnlyActive} onChange={(showOnlyActive) => onChange({ showOnlyActive })} />

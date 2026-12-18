@@ -19,9 +19,9 @@ interface PageContext {
 const PAGE_CONTEXT: Record<string, PageContext> = {
   '/': {
     title: 'Dashboard',
-    description: 'Main overview with live sessions, cost summary by model, health cards for the Rev4a runtime, cron and lineage, and a real-time event feed. The Machine card shows current server CPU, RAM and the fullest disk, with threshold colours and a link to System. The compact Subscriptions section shows account quota, reset and pace for plans with usage from a running agent. Open links to the Subscriptions page.',
-    actions: ['Click any session row to open the Session Drawer for full details and recent actions', 'See what the agents spent today, by model (the Costs page has 7 and 30 days)', 'See live events as they happen', 'Take a screenshot of the dashboard'],
-    hints: 'The Session Drawer shows the recent actions of any session — just click a row.',
+    description: 'Main overview. Top row: Rev4a system health, active sessions, the Machine card (current server CPU, RAM and the fullest disk with threshold colours, a CPU and RAM chart of the last hour, and a link to System) and what the agents spent today. Below: a compact Lineage graph with a quick filter (period 1h, 1d or 7d, agent, Active only) next to the Subscriptions section (account quota, reset and pace for plans with usage from a running agent). Then the Event history, filterable by type (All, Errors, Sessions, Agents & system) and following the selected agent, with Load more back through the 30 days of events Rev4a keeps; recommended actions; one Runtime & cron card; and the spend by model.',
+    actions: ['Pick a period, an agent or Active only above the Lineage graph; Open in Lineage opens the full page with the same filter', 'Click a session in the graph or an event row to open the Session Drawer', 'Filter the Event history by type and use Load more to see older events', 'See what the agents spent today, by model (the Costs page has 7 and 30 days)', 'Take a screenshot of the dashboard'],
+    hints: 'The dashboard period starts at 1d and is kept in the address (?period=), so a bookmark keeps it; it does not change the period the Lineage page remembers. Events of the machine and of agent creation or deletion have no agent and show only with All agents.',
   },
   '/agents': {
     title: 'Agents',

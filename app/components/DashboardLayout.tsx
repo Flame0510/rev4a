@@ -18,12 +18,14 @@ export default function DashboardLayout({ initialCosts }: DashboardLayoutProps) 
     events,
     costs,
     filter,
-    visibleEvents,
+    setFilter,
+    availableAgents,
+    visibleSessions,
     selectedSessionId,
     selectSession,
     hasSessionsLoaded,
     hasCostLoaded,
-  } = useDashboard({ initialCosts });
+  } = useDashboard({ initialCosts, defaultPeriod: '1d' });
 
   const { loading: screenshotLoading, takeScreenshot } = useScreenshot();
 
@@ -54,7 +56,10 @@ export default function DashboardLayout({ initialCosts }: DashboardLayoutProps) 
         events={events}
         costs={costs}
         filter={filter}
-        visibleEvents={visibleEvents}
+        setFilter={setFilter}
+        agents={availableAgents}
+        visibleSessions={visibleSessions}
+        selectSession={selectSession}
         loading={!hasSessionsLoaded}
       />
 
