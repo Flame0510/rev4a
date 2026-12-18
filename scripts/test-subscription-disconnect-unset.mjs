@@ -17,7 +17,7 @@ function load(file, dependencies = {}, globals = {}) {
   }).outputText;
   const module = { exports: {} };
   vm.runInNewContext(code, {
-    module, exports: module.exports, globalThis: globals, setTimeout, clearTimeout,
+    module, exports: module.exports, globalThis: globals, console, setTimeout, clearTimeout,
     require: (name) => {
       assert.ok(Object.hasOwn(dependencies, name), `Unmocked dependency: ${name}`);
       return dependencies[name];
@@ -38,7 +38,7 @@ const workspace = load('lib/workspace-fs.ts', { 'node:path': { posix: {} } });
 const agentModelSetup = load('lib/agent-model-setup.ts');
 const { needsModelSetup } = agentModelSetup;
 
-function harness(provider, { defaults = {}, list = [], blockWrite, keepNull = false } = {}) {
+function harness(provider, { defaults = {}, list = [], blockWrite, keepNull = false, routeOn = true, execFails = false, readbackFails = false } = {}) {
   const isClaude = provider === 'anthropic';
   const config = {
     agents: {
@@ -46,27 +46,37 @@ function harness(provider, { defaults = {}, list = [], blockWrite, keepNull = fa
       list: structuredClone(list),
     },
   };
-  if (isClaude) config.agents.defaults.models = { 'anthropic/*': { agentRuntime: { id: 'claude-cli' } } };
+  if (isClaude && routeOn) {
+    config.agents.defaults.models ??= {};
+    config.agents.defaults.models['anthropic/*'] = { agentRuntime: { id: 'claude-cli' } };
+  }
 
   const signedIn = { openai: true, anthropic: true };
   let locked = false;
+  let lockCalls = 0;
   const events = [];
   const modelPatches = [];
   const dockerExec = async (name, args) => {
     assert.equal(name, container);
     if (args[0] === 'node') {
+      const disconnect = args[3] === '--';
+      assert.equal(locked, disconnect, 'the planning read holds the config lock');
+      if (disconnect) assert.deepEqual(Array.from(args.slice(3)), ['--', '--disconnect']);
+      events.push(disconnect ? 'read-plan' : 'verify-status');
+      const model = subscriptionsParse.normalizeModel(config.agents.defaults.model);
+      const list = disconnect ? config.agents.list : undefined;
       if (args[2] === claudeParse.CLAUDE_STATUS_SCRIPT_SRC) {
         return JSON.stringify({
           installed: true,
           status: { loggedIn: signedIn.anthropic, authMethod: 'claude.ai' },
           models: config.agents.defaults.models,
+          model, list,
         });
       }
       assert.equal(args[2], subscriptionsParse.STATUS_SCRIPT_SRC);
-      if (modelPatches.length) events.push('status');
       return JSON.stringify({
         profiles: signedIn.openai ? [{ id: 'openai:fixture', type: 'oauth' }] : [],
-        model: subscriptionsParse.normalizeModel(config.agents.defaults.model),
+        model, list,
       });
     }
     if (args[0] === 'timeout') {
@@ -86,30 +96,33 @@ function harness(provider, { defaults = {}, list = [], blockWrite, keepNull = fa
   const dockerExecNoFail = async (name, args) => {
     assert.ok(name === container || name === containerId);
     assert.deepEqual(Array.from(args), ['cat', configPath]);
-    if (locked) events.push('read-config');
+    if (name === container) {
+      assert.equal(locked, true, 'the read-back holds the config lock');
+      events.push('read-config');
+      if (readbackFails) return '';
+    }
     return JSON.stringify(config);
   };
   const dockerExecWithInput = async (name, args, input) => {
     assert.equal(name, container);
     assert.equal(locked, true, 'config patch holds the lock');
     assert.deepEqual(Array.from(args), Array.from(gatewayCli.gatewayCliArgv(['config', 'patch', '--stdin'])));
-    const { agents } = JSON.parse(input);
-    if (agents.defaults?.models === null) {
-      events.push('remove-rule');
-      delete config.agents.defaults.models;
-      return '';
+    const patch = JSON.parse(input);
+    modelPatches.push(patch);
+    events.push('patch');
+    const { defaults, list } = patch.agents;
+    if (list && blockWrite !== 'list') config.agents.list = list;
+    if (defaults && Object.hasOwn(defaults, 'model') && blockWrite !== 'default') {
+      const previous = config.agents.defaults.model;
+      if (defaults.model === null && !keepNull) delete config.agents.defaults.model;
+      else if (defaults.model === null) config.agents.defaults.model = null;
+      else config.agents.defaults.model = { ...(typeof previous === 'object' ? previous : {}), ...defaults.model };
     }
-    modelPatches.push(input);
-    if (agents.list) {
-      events.push('write-list');
-      if (blockWrite !== 'list') config.agents.list = agents.list;
-    } else {
-      events.push('write-default');
-      if (blockWrite !== 'default') {
-        if (agents.defaults.model === null && !keepNull) delete config.agents.defaults.model;
-        else config.agents.defaults.model = agents.defaults.model;
-      }
+    if (defaults && Object.hasOwn(defaults, 'models') && blockWrite !== 'route') {
+      if (defaults.models === null) delete config.agents.defaults.models;
+      else delete config.agents.defaults.models['anthropic/*'];
     }
+    if (execFails) throw new Error('simulated exec timeout');
     return '';
   };
   const childProcess = {
@@ -130,6 +143,7 @@ function harness(provider, { defaults = {}, list = [], blockWrite, keepNull = fa
     '@/lib/agent-config-lock': { withAgentConfigLock: async (name, fn) => {
       assert.equal(name, container);
       assert.equal(locked, false, 'the config lock is acquired once at a time');
+      lockCalls++;
       locked = true;
       try { return await fn(); } finally { locked = false; }
     } },
@@ -153,6 +167,7 @@ function harness(provider, { defaults = {}, list = [], blockWrite, keepNull = fa
     '@/lib/subscriptions': subscriptions,
     '@/lib/claude-lean-tools': {},
     '@/lib/claude-probe': {},
+    '@/lib/subscription-claude-usage': {},
     '@/lib/claude-sandbox-env': {},
     '@/lib/subscription-claude-parse': claudeParse,
   }, globals);
@@ -175,7 +190,7 @@ function harness(provider, { defaults = {}, list = [], blockWrite, keepNull = fa
     '@/lib/rev4a-auth': { requireAuthJWT: async () => null },
   });
   return {
-    config, events, modelPatches, signedIn: (id = provider) => signedIn[id],
+    config, events, modelPatches, lockCalls: () => lockCalls, signedIn: (id = provider) => signedIn[id],
     disconnect: () => (isClaude ? claude.disconnectClaudeAgent(agentId) : subscriptions.disconnectAgent(agentId)),
     summary: async () => (await summary.GET({})).agents[0],
   };
@@ -193,16 +208,16 @@ const failedVerification = (error) => error.status === 502 && error.message === 
 for (const [provider, service] of [['openai', 'ChatGPT'], ['anthropic', 'Claude']]) {
   const primary = `${provider}/subscription-model`;
   const model = { primary, fallbacks: [] };
+  const route = provider === 'anthropic' ? { models: null } : {};
   await test(`${provider}: clears the only model, verifies absence, then signs out; summary is unset`, async () => {
     const h = harness(provider, { defaults: { model } });
     assert.equal((await h.summary()).primary, primary);
     assert.equal((await h.disconnect()).removed, 1);
     assert.equal(Object.hasOwn(h.config.agents.defaults, 'model'), false);
     assert.equal(h.config.agents.defaults.workspace, '/workspace');
-    assert.deepEqual(h.modelPatches, ['{"agents":{"defaults":{"model":null}}}']);
-    const write = h.events.indexOf('write-default');
-    assert.deepEqual(h.events.slice(write, write + 2), ['write-default', 'read-config']);
-    assert.ok(h.events.indexOf('logout') > write + 1);
+    assert.deepEqual(h.modelPatches, [{ agents: { defaults: { model: null, ...route } } }]);
+    assert.deepEqual(h.events, ['read-plan', 'patch', 'read-config', 'logout', 'verify-status']);
+    assert.equal(h.lockCalls(), 1);
     assert.equal(h.signedIn(), false);
     assert.equal(h.signedIn(provider === 'openai' ? 'anthropic' : 'openai'), true);
     const row = await h.summary();
@@ -217,10 +232,8 @@ for (const [provider, service] of [['openai', 'ChatGPT'], ['anthropic', 'Claude'
     const fallbackModel = { primary, fallbacks: [`${provider}/other`, own] };
     const h = harness(provider, { defaults: { model: fallbackModel }, list: [main] });
     assert.equal((await h.disconnect()).removed, 1);
-    assert.deepEqual(h.modelPatches, [
-      JSON.stringify({ agents: { defaults: { model: next } } }),
-      JSON.stringify({ agents: { list: [{ ...main, model: next }] } }),
-    ]);
+    assert.deepEqual(h.modelPatches, [{ agents: { defaults: { model: next, ...route }, list: [{ ...main, model: next }] } }]);
+    assert.equal(h.events.filter((event) => event === 'read-config').length, 1);
     assert.deepEqual(h.config.agents.defaults.model, next);
     assert.equal(h.signedIn(), false);
   });
@@ -231,7 +244,7 @@ for (const [provider, service] of [['openai', 'ChatGPT'], ['anthropic', 'Claude'
     const h = harness(provider, { list: [{ ...main, model: primary }, other] });
     assert.equal((await h.disconnect()).removed, 1);
     assert.deepEqual(h.config.agents.list, [main, other]);
-    assert.deepEqual(h.modelPatches, [JSON.stringify({ agents: { list: [main, other] } })]);
+    assert.deepEqual(h.modelPatches, [{ agents: { list: [main, other], ...(provider === 'anthropic' ? { defaults: route } : {}) } }]);
     assert.equal(h.signedIn(), false);
   });
 
@@ -244,7 +257,6 @@ for (const [provider, service] of [['openai', 'ChatGPT'], ['anthropic', 'Claude'
       const h = harness(provider, options);
       await assert.rejects(() => h.disconnect(), failedVerification);
       assert.equal(h.modelPatches.length, 1);
-      assert.equal(h.events.includes('remove-rule'), false);
       assert.equal(h.events.includes('logout'), false);
       assert.equal(h.signedIn(), true);
     }
@@ -260,5 +272,40 @@ for (const [provider, service] of [['openai', 'ChatGPT'], ['anthropic', 'Claude'
     ));
   });
 }
+
+await test('Claude: no config changes still logs out with two full status reads', async () => {
+  const h = harness('anthropic', { routeOn: false });
+  assert.equal((await h.disconnect()).removed, 1);
+  assert.deepEqual(h.modelPatches, []);
+  assert.deepEqual(h.events, ['read-plan', 'logout', 'verify-status']);
+});
+
+await test('Claude: a timed-out patch succeeds when all three config changes read back', async () => {
+  const otherRule = { 'other/*': { alias: 'Other' } };
+  const h = harness('anthropic', {
+    defaults: { model: 'anthropic/default', models: otherRule },
+    list: [{ id: 'main', model: 'anthropic/main' }],
+    execFails: true,
+  });
+  assert.equal((await h.disconnect()).removed, 1);
+  assert.deepEqual(h.modelPatches, [{
+    agents: { defaults: { model: null, models: { 'anthropic/*': null } }, list: [{ id: 'main' }] },
+  }]);
+  assert.deepEqual(h.config.agents.defaults.models, otherRule);
+  assert.deepEqual(h.events, ['read-plan', 'patch', 'read-config', 'logout', 'verify-status']);
+});
+
+await test('Claude: failed or unreadable route verification prevents sign-out', async () => {
+  for (const options of [{ blockWrite: 'route' }, { readbackFails: true }]) {
+    const h = harness('anthropic', options);
+    await assert.rejects(h.disconnect, failedVerification);
+    assert.deepEqual(h.events, ['read-plan', 'patch', 'read-config']);
+  }
+  const timedOut = harness('anthropic', { execFails: true, blockWrite: 'route' });
+  await assert.rejects(timedOut.disconnect, {
+    status: 502,
+    message: 'The agent is still applying the change or refused it. Check again in a minute.',
+  });
+});
 
 console.log(`\n${passed} passed`);

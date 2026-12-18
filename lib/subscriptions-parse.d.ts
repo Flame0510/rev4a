@@ -57,6 +57,8 @@ export interface StatusRead {
   unsupported: boolean;
   profiles: StatusProfile[];
   model: ModelPair | null;
+  /** Full agent list for disconnect planning only. */
+  list?: unknown[];
   error: string | null;
 }
 

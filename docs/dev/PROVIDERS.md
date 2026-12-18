@@ -463,6 +463,21 @@ Rev4a reads only the selected store. A missing legacy database, table or
 `auth store location unreadable`. The read opens the databases read-only in a
 single exec and returns profile metadata. OAuth tokens stay inside the agent.
 
+On Disconnect, the same status read also supplies the config needed to revert
+the ChatGPT model references. Rev4a applies the changes in one verified patch
+before the Gateway sign-out RPC. Claude Disconnect includes runtime rule removal
+in that patch and verifies it from the config before running Claude Code sign-out.
+Both providers confirm sign-out with a final status read.
+
+A Claude Disconnect started right after a sign-in first waits (at most 75 s) for the terms probe
+that sign-in started in the background, so `claude -p` never overlaps `claude auth logout`.
+
+Every Connect, Disconnect and post-sign-in terms probe logs one line with named step durations,
+for example `[subscriptions] disconnect claude agent=atlas read=1.2s patch=8.4s readback=0.9s
+logout=0.6s verify=1.1s total=12.2s result=ok`. Operations: `disconnect chatgpt`,
+`disconnect claude`, `login chatgpt`, `login claude`, `probe claude`. The line carries only
+the agent id and step names, never an email, link, code, token or config content.
+
 Claude subscription usage is read with the local `claude -p /usage --output-format json`
 command in one running connected agent per account. It uses zero plan tokens. Rev4a
 keeps only the parsed quota windows and usage advice from the command's result text.
@@ -471,8 +486,10 @@ parts; the reset is read from the part that starts with `resets`, wherever it si
 parts (the progress part Claude Code 2.1.346 added, such as `day 2 of 7`) are ignored.
 Quota readings are fresh for three minutes per account and are served for up to 30 minutes while
 one background read refreshes them; a failure is cached for three minutes. Anthropic terms answers live
-in a separate in-memory register fed by the token-consuming Haiku probe and the connect
-check. Rev4a uses Haiku on the first read after server start, every 30 minutes after a
+in a separate in-memory register fed by the token-consuming Haiku probe. Claude Connect
+reports success after the config steps, then runs the probe in the background. A terms
+request for the same account can join that probe, including the first-model setup check.
+Rev4a uses Haiku on the first read after server start, every 30 minutes after a
 "not required" answer, and at most once per 60 s while a notice is pending. Ordinary reads
 wait three minutes after a failed probe. Haiku also supplies quotas when `/usage` fails.
 **Check again** uses `terms=1` to join an in-flight probe or retry as often as every 10 s

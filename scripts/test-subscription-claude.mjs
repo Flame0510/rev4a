@@ -553,8 +553,9 @@ test('connect: IS_SANDBOX=1 is set after the route is on, and a failure never fa
   const source = fsx.readFileSync(new URL('../lib/subscription-claude.ts', import.meta.url), 'utf8');
   const body = source.slice(source.indexOf('async function verifyAndConnect'));
   const fn = body.slice(0, body.indexOf('\n}'));
-  assert.ok(fn.indexOf('await writeRouteOn') < fn.indexOf('await ensureSandboxEnvInAgent'), 'after the route is written');
-  assert.ok(fn.indexOf('await ensureSandboxEnvInAgent') < fn.indexOf("finish(j, 'connected')"), 'before connected is reported');
+  const sandbox = fn.indexOf('ensureSandboxEnvInAgent(j.container)');
+  assert.ok(sandbox > fn.indexOf('await writeRouteOn') && sandbox > 0, 'after the route is written');
+  assert.ok(sandbox < fn.indexOf("finish(j, 'connected')"), 'before connected is reported');
   const helper = source.slice(source.indexOf('async function ensureSandboxEnvInAgent'));
   const hbody = helper.slice(0, helper.indexOf('\n}'));
   assert.match(hbody, /catch \{/, 'an exec failure is caught');
@@ -637,7 +638,7 @@ test('kill scripts: the script text never matches its own pattern, and the patte
   }
 });
 
-test('cancel: a submitted code finishes on its own (configuration writes and the terms read)', () => {
+test('cancel: a submitted code finishes on its own through the configuration writes', () => {
   const source = fsx.readFileSync(new URL('../lib/subscription-claude.ts', import.meta.url), 'utf8');
   const cancel = source.slice(source.indexOf('export async function cancelClaudeLogin'));
   const body = cancel.slice(0, cancel.indexOf('\n}'));
@@ -645,10 +646,6 @@ test('cancel: a submitted code finishes on its own (configuration writes and the
   assert.notEqual(guard, -1, 'a submitted code returns the current view');
   assert.ok(guard < body.indexOf('j.cancelled = true'), 'before anything is changed');
   assert.ok(guard < body.indexOf('KILL_CLAUDE_SCRIPT'), 'and before the sign-in is killed');
-  const remove = source.slice(source.indexOf('async function removeClaudeRoute'));
-  assert.match(remove.slice(0, remove.indexOf('\n}')), /if \(before\.configError\) throw new SubscriptionError\(502, 'Could not read the agent configuration\.'\)/);
-  const patch = source.slice(source.indexOf('async function patchConfig'));
-  assert.match(patch.slice(0, patch.indexOf('\n}')), /if \(!after\.configError && applied\(after\.models\)\) return;/);
 });
 
 /** Loads lib/subscription-claude.ts with Docker and the agent lookups stubbed; the parse helpers run for real. */
@@ -670,7 +667,10 @@ function loadClaudeModule({ reads, execs, leanCalls = [], sandboxEnvAnswer = '{"
           execs.push(['sandbox-env']);
           return sandboxEnvAnswer;
         }
-        if (argv[0] === 'node') return JSON.stringify(reads[Math.min(read++, reads.length - 1)]);
+        if (argv[0] === 'node') {
+          const answer = reads[Math.min(read++, reads.length - 1)];
+          return JSON.stringify(argv.includes('--disconnect') ? { list: [], ...answer } : answer);
+        }
         execs.push(argv);
         return '';
       },
@@ -688,7 +688,9 @@ function loadClaudeModule({ reads, execs, leanCalls = [], sandboxEnvAnswer = '{"
       findAgentContainer: async () => ({ agentId: 'a1', container: 'c1', running: true, displayName: 'A' }),
       invalidateSubscriptions() {},
       listAgentContainers: async () => [],
-      revertAgentSubscriptionModels: async () => undefined,
+      planSubscriptionModelRevert: () => ({ agents: {} }),
+      writeSubscriptionConfig: () => { throw new Error('unexpected patch in a status-only test'); },
+      subscriptionTiming: () => ({ step: (_name, run) => run(), finish() {} }),
       runsSupportedVersion: async () => 'supported',
       statusReadFailedMessage: (r) => r,
       subscriptionGeneration: () => 0,
@@ -700,7 +702,8 @@ function loadClaudeModule({ reads, execs, leanCalls = [], sandboxEnvAnswer = '{"
     '@/lib/claude-sandbox-env': sandboxEnv,
     '@/lib/claude-lean-tools': { ensureLeanClaudeTools: async (c) => { leanCalls.push(c); return 'written'; } },
     '@/lib/claude-context-cap': { ensureClaudeContextCap: async () => 'already' },
-    '@/lib/claude-probe': { runClaudeProbe: async () => ({ failed: true }) },
+    '@/lib/claude-probe': {},
+    '@/lib/subscription-claude-usage': {},
   };
   vm.runInNewContext('(function(require,module,exports){' + code + '\n})', sandbox)(
     (name) => {
@@ -722,25 +725,6 @@ await testAsync('disconnect: an unreadable configuration is a 502, never a false
   assert.equal(execs.length, 0, 'nothing was patched and no sign-out ran');
 });
 
-await testAsync('disconnect: a read-back that could not read the configuration does not count as applied', async () => {
-  const loggedIn = { loggedIn: true, authMethod: 'claude.ai', email: 'me@example.invalid', subscriptionType: 'pro' };
-  const routeOn = { 'anthropic/*': { agentRuntime: { id: 'claude-cli' } } };
-  const base = { installed: true, version: '2.1.325', status: loggedIn, statusError: false, model: null };
-  const execs = [];
-  const { mod } = loadClaudeModule({
-    reads: [
-      { ...base, models: routeOn, error: null },
-      { ...base, models: routeOn, error: null },
-      { ...base, models: null, error: 'config' },
-    ],
-    execs,
-  });
-  await assert.rejects(() => mod.disconnectClaudeAgent('a1'), (e) => e.status === 502);
-  assert.deepEqual(execs.find((argv) => argv.includes('patch'))?.slice(0, -1),
-    gatewayCliArgv(['config', 'patch', '--stdin']), 'the patch was attempted with the Gateway wrapper');
-  assert.equal(execs.some((argv) => argv.includes('logout')), false, 'the sign-out did not run after a failed removal');
-});
-
 await testAsync('disconnect: unreadable final sign-in status rejects with 502 after logout', async () => {
   const signedIn = {
     installed: true,
@@ -748,11 +732,11 @@ await testAsync('disconnect: unreadable final sign-in status rejects with 502 af
     status: { loggedIn: true, authMethod: 'claude.ai' },
     statusError: false,
     models: null,
-    model: null,
+    model: { primary: null, fallbacks: [] },
   };
   const execs = [];
   const { mod } = loadClaudeModule({
-    reads: [signedIn, signedIn, { ...signedIn, status: null, statusError: true }],
+    reads: [signedIn, { ...signedIn, status: null, statusError: true }],
     execs,
   });
   await assert.rejects(() => mod.disconnectClaudeAgent('a1'), {
@@ -769,7 +753,7 @@ await testAsync('disconnect: a read-back without an explicit loggedIn or install
     status: { loggedIn: true, authMethod: 'claude.ai' },
     statusError: false,
     models: null,
-    model: null,
+    model: { primary: null, fallbacks: [] },
   };
   for (const [after, message] of [
     [{ ...signedIn, status: { authMethod: 'claude.ai' } }, 'Could not confirm the sign-out. Try again.'],
@@ -777,7 +761,7 @@ await testAsync('disconnect: a read-back without an explicit loggedIn or install
     [{ status: null }, 'Could not read the subscription status from this agent.'],
     [{ ...signedIn, installed: 'false', status: null }, 'Could not read the subscription status from this agent.'],
   ]) {
-    const { mod } = loadClaudeModule({ reads: [signedIn, signedIn, after], execs: [] });
+    const { mod } = loadClaudeModule({ reads: [signedIn, after], execs: [] });
     await assert.rejects(() => mod.disconnectClaudeAgent('a1'), { status: 502, message }, JSON.stringify(after));
   }
 });
@@ -798,8 +782,8 @@ test('disconnect: only a missing binary or an explicit signed-out status confirm
 test('connect: the lean tools list is requested after the sandbox step and is not fatal', () => {
   const source = fsx.readFileSync(new URL('../lib/subscription-claude.ts', import.meta.url), 'utf8');
   const body = source.slice(source.indexOf('async function verifyAndConnect'));
-  const sandbox = body.indexOf('await ensureSandboxEnvInAgent(j.container);');
-  const lean = body.indexOf('await ensureLeanClaudeTools(j.container);');
+  const sandbox = body.indexOf('ensureSandboxEnvInAgent(j.container)');
+  const lean = body.indexOf('ensureLeanClaudeTools(j.container)');
   assert.ok(sandbox > 0 && lean > sandbox, 'right after ensureSandboxEnvInAgent');
   assert.ok(lean < body.indexOf("finish(j, 'connected')"), 'before the connection is reported');
   assert.equal(body.slice(sandbox, lean).includes('withAgentConfigLock'), false, 'not inside a lock hold');
@@ -849,6 +833,7 @@ test('status script: runs as written, whitelists and reports the configuration',
           model: { primary: 'anthropic/claude-x', fallbacks: ['rev4a/deepseek-flash'] },
           models: { 'anthropic/*': { agentRuntime: { id: 'claude-cli' } } },
         },
+        list: [{ id: 'main', model: 'anthropic/claude-x' }],
       },
     }));
 
@@ -860,6 +845,9 @@ test('status script: runs as written, whitelists and reports the configuration',
     const out = execFileSync(process.execPath, ['--no-warnings', '-e', script(bin, cfg)], { encoding: 'utf8' });
     assert.equal(/ACCESS-SECRET|ORG-SECRET/.test(out), false, 'no token or organisation id leaves the script');
     const parsed = JSON.parse(out);
+    assert.equal(Object.hasOwn(parsed, 'list'), false);
+    const planning = JSON.parse(execFileSync(process.execPath, ['--no-warnings', '-e', script(bin, cfg), '--', '--disconnect'], { encoding: 'utf8' }));
+    assert.deepEqual(planning, { ...parsed, list: [{ id: 'main', model: 'anthropic/claude-x' }] });
     assert.equal(parsed.installed, true);
     assert.equal(parsed.version, '2.1.325 (Claude Code)');
     assert.equal(parsed.error, null);

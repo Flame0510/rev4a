@@ -20,7 +20,7 @@ import { resolveDockerSocket } from '@/lib/docker-socket';
 import { gatewayShellScript } from '@/lib/gateway-cli';
 import { loginDeadlineAt, parseDeviceLogin } from '@/lib/subscriptions-parse';
 import { isValidAgentId } from '@/lib/container';
-import { SubscriptionError, UNSUPPORTED_AGENT_MESSAGE, findAgentContainer, invalidateSubscriptions, readFastStatus, readProfiles, statusReadFailedMessage, withAgentLock } from '@/lib/subscriptions';
+import { SubscriptionError, UNSUPPORTED_AGENT_MESSAGE, findAgentContainer, invalidateSubscriptions, readFastStatus, readProfiles, statusReadFailedMessage, subscriptionTiming, withAgentLock } from '@/lib/subscriptions';
 
 export type LoginState = 'starting' | 'waiting' | 'connected' | 'failed' | 'expired' | 'cancelled';
 
@@ -44,6 +44,8 @@ interface Job extends LoginView {
   cancelled: boolean;
   /** Set once the early confirmation (on OpenAI's "complete") has started, so it runs once. */
   confirming: boolean;
+  completedAt: number | null;
+  timing: ReturnType<typeof subscriptionTiming>;
   /** The login process has exited (it can outlive an early "connected" by a few seconds). */
   exited: boolean;
 }
@@ -119,6 +121,8 @@ function finish(j: Job, state: LoginState, error: string | null = null): void {
   j.error = error;
   j.finishedAt = Date.now();
   j.child = null;
+  if (state === 'connected' && j.completedAt !== null) j.timing.mark('complete-to-connected', j.completedAt);
+  j.timing.finish(state === 'connected');
 }
 
 function prune(): void {
@@ -139,12 +143,14 @@ function onOutput(j: Job, chunk: string): void {
   if (p.code && !j.code) j.code = p.code;
   if (j.url && j.code && j.state === 'starting') {
     j.state = 'waiting';
+    j.timing.mark('link-code');
     j.expiresAt = Date.now() + (p.expiresInMin ?? 15) * 60_000;
   }
   // OpenAI accepted the code: the CLI keeps going for seconds (it rewrites the config and
   // checks the default model) before it exits. Confirm with the agent now instead of waiting.
   if (p.done === 'ok' && j.state === 'waiting' && !j.confirming) {
     j.confirming = true;
+    j.completedAt = Date.now();
     void confirmEarly(j);
   }
 }
@@ -214,6 +220,7 @@ async function settle(j: Job, code: number | null): Promise<void> {
     return;
   }
   if (p.done === 'ok' || code === 0) {
+    if (p.done === 'ok') j.completedAt ??= Date.now();
     // Confirm with the agent itself: the profile must exist, whatever the output said.
     // The read retries a transient failure itself; if it still fails, say so instead of "no account".
     const read = await readFastStatus(j.container);
@@ -259,6 +266,7 @@ export async function startLogin(agentId: unknown): Promise<LoginView> {
   prune();
   const j: Job = {
     agentId, state: 'starting', url: null, code: null, expiresAt: null, email: null, error: null,
+    timing: subscriptionTiming('login chatgpt', agentId), completedAt: null,
     child: null, container: '', output: '', startedAt: Date.now(), finishedAt: null, cancelled: false, confirming: false, exited: false,
   };
   jobs().set(agentId, j);
@@ -289,6 +297,7 @@ export async function startLogin(agentId: unknown): Promise<LoginView> {
     });
   } catch (e) {
     if (!started && jobs().get(agentId) === j) jobs().delete(agentId);
+    finish(j, 'failed');
     throw e;
   }
   return view(j);

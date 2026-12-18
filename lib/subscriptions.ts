@@ -13,10 +13,10 @@
  *
  *   models list --provider openai --json     the models the account offers (fresh for 10 min)
  *   gateway call models.authLogout --params … --json   disconnect
- *   config patch --stdin                     `agents.defaults.model` only
+ *   config patch --stdin                     one verified disconnect patch for the model refs
  *
- * The model is read first (fast read), written, and read back; a config that cannot be read
- * is never written over. Per-agent status is not cached: every row of the page reads its own agent.
+ * Disconnect plans the patch from the fast status read, then verifies it from the config before
+ * signing out. A config that cannot be read is never written over. Per-agent status is not cached: every row of the page reads its own agent.
  * The container list is cached 5 s (N parallel row reads share one `docker ps`) and the
  * email -> container map used to find a source agent per account 60 s.
  */
@@ -225,6 +225,7 @@ export interface AgentState {
   profiles: AuthProfile[];
   /** `agents.defaults.model`; null when the configuration could not be read. */
   model: AgentModelRef | null;
+  list?: unknown[];
 }
 
 const isChatgptProfile = (p: { id: string; type: string | null }): boolean => p.id.startsWith(`${PROVIDER_ID}:`) && p.type === 'oauth';
@@ -274,10 +275,12 @@ export async function runsSupportedVersion(container: string): Promise<'supporte
   }
 }
 
-async function readStatusOnce(container: string): Promise<FastRead> {
+async function readStatusOnce(container: string, disconnect = false): Promise<FastRead> {
   let out: string;
   try {
-    out = await dockerExec(container, ['node', '-e', STATUS_SCRIPT], { timeoutMs: READ_TIMEOUT_MS });
+    const args = ['node', '-e', STATUS_SCRIPT];
+    if (disconnect) args.push('--', '--disconnect');
+    out = await dockerExec(container, args, { timeoutMs: READ_TIMEOUT_MS });
   } catch (e) {
     return { status: 'failed', reason: statusFailureReason(e instanceof Error ? e.message : String(e)) };
   }
@@ -294,7 +297,7 @@ async function readStatusOnce(container: string): Promise<FastRead> {
       ? { status: 'unsupported' }
       : { status: 'failed', reason: 'the agent is still starting' };
   }
-  return { status: 'ok', state: { profiles: s.profiles.filter(isChatgptProfile), model: s.error ? null : s.model } };
+  return { status: 'ok', state: { profiles: s.profiles.filter(isChatgptProfile), model: s.error ? null : s.model, list: s.list } };
 }
 
 /**
@@ -303,12 +306,12 @@ async function readStatusOnce(container: string): Promise<FastRead> {
  * container not at all. Worst case: two timed-out reads plus a fast failure with both pauses,
  * about 27 s; a failure that is not a timeout costs at most 3 s of pauses. `retry: false` reads once.
  */
-export async function readFastStatus(container: string, opts: { retry?: boolean } = {}): Promise<FastRead> {
-  return readWithRetry(() => readStatusOnce(container), opts.retry === false ? [] : RETRY_DELAYS_MS, sleep);
+export async function readFastStatus(container: string, opts: { retry?: boolean; disconnect?: boolean } = {}): Promise<FastRead> {
+  return readWithRetry(() => readStatusOnce(container, opts.disconnect), opts.retry === false ? [] : RETRY_DELAYS_MS, sleep);
 }
 
 /** The agent's state. Throws a SubscriptionError: 409 when the agent is not on a supported version, 503 when the read failed. */
-export async function readAgentState(container: string, opts: { retry?: boolean } = {}): Promise<AgentState> {
+export async function readAgentState(container: string, opts: { retry?: boolean; disconnect?: boolean } = {}): Promise<AgentState> {
   const r = await readFastStatus(container, opts);
   if (r.status === 'ok') return r.state;
   if (r.status === 'unsupported') throw new SubscriptionError(409, UNSUPPORTED_AGENT_MESSAGE);
@@ -318,13 +321,6 @@ export async function readAgentState(container: string, opts: { retry?: boolean 
 /** The ChatGPT sign-ins of one running agent. Throws when it cannot be read. */
 export async function readProfiles(container: string, opts: { retry?: boolean } = {}): Promise<AuthProfile[]> {
   return (await readAgentState(container, opts)).profiles;
-}
-
-/** `agents.defaults.model` of a running agent. Throws when the config cannot be read. */
-async function readDefaultModel(container: string): Promise<AgentModelRef> {
-  const s = await readAgentState(container);
-  if (s.model === null) throw new SubscriptionError(502, 'Could not read the agent configuration.');
-  return s.model;
 }
 
 function sameModel(a: AgentModelRef, b: AgentModelRef): boolean {
@@ -599,8 +595,34 @@ async function requireRunning(agentId: unknown): Promise<AgentContainer> {
   return a;
 }
 
+/** Tracks only named steps and durations. Never pass provider output to the timing log. */
+export function subscriptionTiming(operation: 'disconnect chatgpt' | 'disconnect claude' | 'login chatgpt' | 'login claude' | 'probe claude', agentId: string) {
+  const startedAt = Date.now();
+  const durations: Record<string, number> = {};
+  return {
+    mark(name: string, since = startedAt) {
+      durations[name] = Date.now() - since;
+    },
+    async step<T>(name: string, run: () => Promise<T>): Promise<T> {
+      const start = Date.now();
+      try {
+        return await run();
+      } finally {
+        durations[name] = Date.now() - start;
+      }
+    },
+    finish(ok: boolean) {
+      const seconds = (ms: number) => `${(ms / 1000).toFixed(1)}s`;
+      const steps = Object.entries(durations).map(([name, ms]) => ` ${name}=${seconds(ms)}`).join('');
+      console.log(`[subscriptions] ${operation} agent=${agentId}${steps} total=${seconds(Date.now() - startedAt)} result=${ok ? 'ok' : 'failed'}`);
+    },
+  };
+}
+
+type SubscriptionTiming = ReturnType<typeof subscriptionTiming>;
+
 interface AgentModelConfig {
-  agents?: { defaults?: { model?: unknown }; list?: unknown };
+  agents?: { defaults?: { model?: unknown; models?: unknown }; list?: unknown };
 }
 
 async function readModelConfig(container: string): Promise<AgentModelConfig> {
@@ -612,72 +634,91 @@ async function readModelConfig(container: string): Promise<AgentModelConfig> {
   throw new SubscriptionError(502, 'Could not read the agent configuration.');
 }
 
-function agentList(config: AgentModelConfig): Record<string, unknown>[] {
-  const list = config.agents?.list;
+function agentList(list: unknown): Record<string, unknown>[] {
   return Array.isArray(list) ? list : [];
 }
 
-/** The caller holds the config lock. A patch can outlast its exec while the Gateway reloads. */
-async function patchModelAndVerify(container: string, patch: object, readBack: () => Promise<boolean>): Promise<void> {
-  const result = await writeThenVerify(
-    () => dockerExecWithInput(
-      container,
-      gatewayCliArgv(['config', 'patch', '--stdin']),
-      JSON.stringify(patch),
-      { timeoutMs: OPENCLAW_RELOAD_TIMEOUT_MS },
-    ),
-    readBack,
+/** The caller holds the config lock across planning, writing and verifying. */
+export async function writeSubscriptionConfig(
+  container: string,
+  patch: object,
+  applied: (config: AgentModelConfig) => boolean,
+  timing?: SubscriptionTiming,
+): Promise<void> {
+  const write = () => dockerExecWithInput(
+    container,
+    gatewayCliArgv(['config', 'patch', '--stdin']),
+    JSON.stringify(patch),
+    { timeoutMs: OPENCLAW_RELOAD_TIMEOUT_MS },
   );
+  const readBack = async () => applied(await readModelConfig(container));
+  const result = await writeThenVerify(
+    () => timing ? timing.step('patch', write) : write(),
+    () => timing ? timing.step('readback', readBack) : readBack(),
+  );
+  // Route and model changes use the same 502 messages for these two outcomes.
   if (result !== 'ok') throw modelWriteError(result);
   globalThis.__rev4aInvalidateAgentRead?.('model-config', container);
-}
-
-async function writeDefaultModel(container: string, model: ModelPair | null): Promise<void> {
-  // A null model deletes the key. A model with only fallbacks retains its existing shape.
-  const value = model && modelPatchValue(model);
-  await patchModelAndVerify(container, { agents: { defaults: { model: value } } }, async () => {
-    if (model) return sameModel(await readDefaultModel(container), model);
-    const defaults = (await readModelConfig(container)).agents?.defaults;
-    return !defaults || !Object.hasOwn(defaults, 'model');
-  });
 }
 
 function modelPatchValue({ primary, fallbacks }: ModelPair) {
   return primary === null ? { fallbacks } : { primary, fallbacks };
 }
 
-async function writeMainModel(
-  container: string,
-  list: Record<string, unknown>[],
-  main: Record<string, unknown>,
-  model: ModelPair | null,
-): Promise<void> {
-  const entry = { ...main };
-  if (model === null) delete entry.model;
-  else entry.model = modelPatchValue(model);
-  const next = list.map((e) => (e === main ? entry : e));
-  await patchModelAndVerify(container, { agents: { list: next } }, async () => {
-    const after = agentList(await readModelConfig(container)).find((e) => e && e.id === 'main');
-    if (!after) return false;
-    return model === null ? !Object.hasOwn(after, 'model') : sameModel(after.model as AgentModelRef, model);
-  });
+/** Plan both model changes from the same config snapshot. The list is replaced in full. */
+export function planSubscriptionModelRevert(current: AgentModelRef, entries: unknown, prefix?: string) {
+  const list = agentList(entries);
+  const plan = revertSubscriptionModel(current, null, prefix);
+  const main = list.find((entry) => entry?.id === 'main');
+  const mainPlan = main && main.model !== undefined
+    ? revertSubscriptionModel(main.model as AgentModelRef, plan.clear ? null : plan.primary, prefix)
+    : null;
+  const agents: NonNullable<AgentModelConfig['agents']> = {};
+  if (plan.clear || plan.changed) {
+    // A null model deletes the key. A model with only fallbacks retains its existing shape.
+    agents.defaults = { model: plan.clear ? null : modelPatchValue(plan) };
+  }
+  if (main && mainPlan && (mainPlan.clear || mainPlan.changed)) {
+    const next = { ...main };
+    if (mainPlan.clear) delete next.model;
+    else next.model = modelPatchValue(mainPlan);
+    agents.list = list.map((entry) => entry === main ? next : entry);
+  }
+  return {
+    agents,
+    applied(config: AgentModelConfig): boolean {
+      const defaults = config.agents?.defaults;
+      if (plan.clear || plan.changed) {
+        const defaultApplied = plan.clear
+          ? !defaults || !Object.hasOwn(defaults, 'model')
+          : sameModel(defaults?.model as AgentModelRef, plan);
+        if (!defaultApplied) return false;
+      }
+      if (!mainPlan || !(mainPlan.clear || mainPlan.changed)) return true;
+      const after = agentList(config.agents?.list).find((entry) => entry?.id === 'main');
+      if (!after) return false;
+      return mainPlan.clear ? !Object.hasOwn(after, 'model') : sameModel(after.model as AgentModelRef, mainPlan);
+    },
+  };
+}
+
+/** Read the sign-ins and the full list needed to plan the disconnect under the config lock. */
+async function readDisconnectState(container: string): Promise<AgentState> {
+  const state = await readAgentState(container, { disconnect: true });
+  if (state.model === null || !state.list) throw new SubscriptionError(502, 'Could not read the agent configuration.');
+  return state;
+}
+
+/** The caller holds the config lock. */
+async function applyModelRevert(container: string, state: AgentState, prefix?: string, timing?: SubscriptionTiming): Promise<void> {
+  const { agents, applied } = planSubscriptionModelRevert(state.model, state.list, prefix);
+  if (agents.defaults || agents.list) await writeSubscriptionConfig(container, { agents }, applied, timing);
 }
 
 /** Revert a provider's model references before signing out of that provider. */
 export async function revertAgentSubscriptionModels(container: string, prefix?: string): Promise<void> {
-  // Plan and verify both writes under the same lock. The main patch replaces the whole list.
   await withAgentConfigLock(container, async () => {
-    const current = await readDefaultModel(container);
-    const list = agentList(await readModelConfig(container));
-    const plan = revertSubscriptionModel(current, null, prefix);
-    const main = list.find((e) => e && e.id === 'main');
-    const mainPlan = main && main.model !== undefined
-      ? revertSubscriptionModel(main.model as AgentModelRef, plan.clear ? null : plan.primary, prefix)
-      : null;
-    if (plan.clear || plan.changed) await writeDefaultModel(container, plan.clear ? null : plan);
-    if (main && mainPlan && (mainPlan.clear || mainPlan.changed)) {
-      await writeMainModel(container, list, main, mainPlan.clear ? null : mainPlan);
-    }
+    await applyModelRevert(container, await readDisconnectState(container), prefix);
   });
 }
 
@@ -688,43 +729,53 @@ export async function revertAgentSubscriptionModels(container: string, prefix?: 
  * An API-key `openai:` profile is left alone.
  */
 export async function disconnectAgent(agentId: unknown): Promise<{ removed: number }> {
-  const a = await requireRunning(agentId);
-  return withAgentLock(a.agentId, async () => {
-    await revertAgentSubscriptionModels(a.container);
-    const profiles = await readProfiles(a.container).catch(() => null);
-    if (!profiles) throw new SubscriptionError(502, 'Could not read the subscription status from this agent.');
-    const profileIds = profiles.map((p) => p.id).filter((id) => /^openai:\S+$/.test(id));
-    let removed = 0;
-    if (profileIds.length > 0) {
-      const args = gatewayCliArgv([
-        'gateway', 'call', 'models.authLogout', '--params', JSON.stringify({ provider: 'openai', profileIds }), '--json',
-        // The CLI's own default is shorter than the in-container limit below.
-        '--timeout', String((LOGOUT_TIMEOUT_S - 5) * 1000),
-      ]);
-      // `timeout` inside the container: a host-side deadline leaves the process running there.
-      const output = await dockerExec(a.container, ['timeout', String(LOGOUT_TIMEOUT_S), ...args], {
-        timeoutMs: (LOGOUT_TIMEOUT_S + 10) * 1000,
-      }).catch(() => '');
-      const result = parseAuthLogout(output, profileIds);
-      if (!result.ok) {
-        invalidateSubscriptions();
-        throw new SubscriptionError(502, 'The agent could not sign out. Try again.');
+  const timing = subscriptionTiming('disconnect chatgpt', typeof agentId === 'string' && isValidAgentId(agentId) ? agentId : 'invalid');
+  let ok = false;
+  try {
+    const a = await requireRunning(agentId);
+    const result = await withAgentLock(a.agentId, async () => {
+      const { profiles } = await withAgentConfigLock(a.container, async () => {
+        const state = await timing.step('read', () => readDisconnectState(a.container));
+        await applyModelRevert(a.container, state, undefined, timing);
+        return state;
+      });
+      const profileIds = profiles.map((p) => p.id).filter((id) => /^openai:\S+$/.test(id));
+      let removed = 0;
+      if (profileIds.length > 0) {
+        const args = gatewayCliArgv([
+          'gateway', 'call', 'models.authLogout', '--params', JSON.stringify({ provider: 'openai', profileIds }), '--json',
+          // The CLI's own default is shorter than the in-container limit below.
+          '--timeout', String((LOGOUT_TIMEOUT_S - 5) * 1000),
+        ]);
+        // `timeout` inside the container: a host-side deadline leaves the process running there.
+        const output = await timing.step('logout', () => dockerExec(a.container, ['timeout', String(LOGOUT_TIMEOUT_S), ...args], {
+          timeoutMs: (LOGOUT_TIMEOUT_S + 10) * 1000,
+        })).catch(() => '');
+        const result = parseAuthLogout(output, profileIds);
+        if (!result.ok) {
+          invalidateSubscriptions();
+          throw new SubscriptionError(502, 'The agent could not sign out. Try again.');
+        }
+        removed = result.removed.length;
       }
-      removed = result.removed.length;
-    }
-    invalidateSubscriptions();
-    // Confirm that the sign-out reached the stored state.
-    const after = await readAgentState(a.container).catch(() => null);
-    if (!after) throw new SubscriptionError(502, 'Could not read the subscription status from this agent.');
-    if (after.profiles.length > 0) throw new SubscriptionError(502, 'The sign-out did not complete. Try again.');
-    // The gateway keeps the Codex runtime (one app-server per session that used the subscription)
-    // running after the sign-out: stop it. Best effort: a failure here leaves a signed-out agent.
-    if (removed > 0) {
-      await dockerExec(a.container, ['sh', '-c', STOP_CODEX_SCRIPT], { timeoutMs: 10_000 }).catch(() => undefined);
-    }
-    globalThis.__rev4aInvalidateAgentRead?.('model-config', a.container);
-    return { removed };
-  });
+      invalidateSubscriptions();
+      // Confirm that the sign-out reached the stored state.
+      const after = await timing.step('verify', () => readAgentState(a.container)).catch(() => null);
+      if (!after) throw new SubscriptionError(502, 'Could not read the subscription status from this agent.');
+      if (after.profiles.length > 0) throw new SubscriptionError(502, 'The sign-out did not complete. Try again.');
+      // The gateway keeps the Codex runtime (one app-server per session that used the subscription)
+      // running after the sign-out: stop it. Best effort: a failure here leaves a signed-out agent.
+      if (removed > 0) {
+        await timing.step('stop', () => dockerExec(a.container, ['sh', '-c', STOP_CODEX_SCRIPT], { timeoutMs: 10_000 })).catch(() => undefined);
+      }
+      globalThis.__rev4aInvalidateAgentRead?.('model-config', a.container);
+      return { removed };
+    });
+    ok = true;
+    return result;
+  } finally {
+    timing.finish(ok);
+  }
 }
 
 /** Counter bumped by every connect or disconnect: a cache fill that started before it is dropped. */

@@ -83,6 +83,7 @@ function harness(provider, { otherReady = true, ownReady = true, email = true, c
     '@/lib/subscriptions': subscriptions,
     '@/lib/claude-lean-tools': {},
     '@/lib/claude-probe': {},
+    '@/lib/subscription-claude-usage': {},
     '@/lib/claude-sandbox-env': {},
     '@/lib/subscription-claude-parse': claudeParse,
   }, globals);

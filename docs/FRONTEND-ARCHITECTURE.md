@@ -366,7 +366,8 @@ Both `ModelSetupModal` and the Subscriptions page call
 signal and a progress callback and returns an outcome for a saved model, an
 existing model, required Claude terms, or an error. Before a Claude model is
 set, a terms check (`/api/subscriptions/usage?provider=anthropic&refresh=1&terms=1`,
-15 s limit) checks the terms for the signed-in account. Setup continues if the
+75 s limit, long enough to join the terms probe a Claude sign-in starts in the background,
+whose exec is limited to 70 s) checks the terms for the signed-in account. Setup continues if the
 usage check fails or times out. **Check again** and the automatic checks after
 **Open claude.ai** send the same parameters for the account. `refresh=1` bypasses
 the quota cache. `terms=1` selects the Haiku-only terms check. An inconclusive
