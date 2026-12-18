@@ -13,6 +13,8 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
 ## Unreleased
 
+## 1.50.0 — A dashboard with the Lineage graph, a filterable event history and machine charts
+
 - **UX-32** — The Dashboard shows a compact Lineage graph with a quick filter (period, agent, Active only); **Open in Lineage** opens the full graph with the same filter. The Dashboard period now starts at **1d** instead of 7 days (a `?period=` in the address still wins). **Event history** replaces Live Events on the Dashboard: filter by type (Errors, Sessions, Agents & system) and agent, click a row to open its session while the dashboard still lists it, and use **Load more** to go back through the 30 days of events Rev4a keeps. Over the graph the mouse wheel scrolls the page; pinch or Ctrl/Cmd + wheel zooms. The Machine card adds one-hour CPU and RAM charts, **Runtime & cron** replaces the two separate cards, and the quick links under Recommended actions are gone (they repeated the sidebar). Going back to 1.49.0 needs nothing: no data or settings change.
 
 ## 1.49.0 — The system rules reach GPT agents too, and Lineage shows each session's model
