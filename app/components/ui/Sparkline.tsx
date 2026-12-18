@@ -6,12 +6,15 @@ import type { MeterLevel } from './Meter';
  * it. The level colours the line like a Meter. The numbers themselves are in the label, so a
  * screen reader gets the range without the picture.
  */
-export function Sparkline({ values, label, level = 'ok', max = 100 }: {
+export function Sparkline({ values, label, level = 'ok', max: maxProp = 100, stale = false }: {
   values: (number | null)[];
   label: string;
   level?: MeterLevel;
   max?: number;
+  /** Dims the line while its figures are not current (a stale sample, a failed refresh). */
+  stale?: boolean;
 }) {
+  const max = Number.isFinite(maxProp) && maxProp > 0 ? maxProp : 100;
   const known = values.filter((v): v is number => v !== null && Number.isFinite(v));
   if (known.length < 2) return null;
   const n = values.length;
@@ -28,10 +31,12 @@ export function Sparkline({ values, label, level = 'ok', max = 100 }: {
     current.push(`${x(i).toFixed(2)},${y(v).toFixed(2)}`);
   });
   if (current.length > 1) segments.push(current.join(' '));
+  // Only isolated points between gaps: nothing to draw, so no empty picture either.
+  if (!segments.length) return null;
   const summary = `${label}: min ${Math.round(Math.min(...known))}%, max ${Math.round(Math.max(...known))}%`;
 
   return (
-    <svg className={`ui-sparkline ui-sparkline--${level}`} viewBox="0 0 100 20" preserveAspectRatio="none" role="img" aria-label={summary}>
+    <svg className={`ui-sparkline ui-sparkline--${level}${stale ? ' ui-sparkline--stale' : ''}`} viewBox="0 0 100 20" preserveAspectRatio="none" role="img" aria-label={summary}>
       <title>{summary}</title>
       {segments.map((points) => (
         <polyline key={points} points={points} fill="none" vectorEffect="non-scaling-stroke" />

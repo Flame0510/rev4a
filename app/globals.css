@@ -849,6 +849,7 @@ body > .error-panel { height: 100%; }
 .ui-sparkline polyline { stroke: var(--violet); stroke-width: 1.5; stroke-linejoin: round; }
 .ui-sparkline--warning polyline { stroke: var(--yellow); }
 .ui-sparkline--critical polyline { stroke: var(--red); }
+.ui-sparkline--stale { opacity: 0.4; }
 .ui-meter__fill--ok { background: var(--violet); }
 .ui-meter__fill--warning { background: var(--yellow); }
 .ui-meter__fill--critical { background: var(--red); }

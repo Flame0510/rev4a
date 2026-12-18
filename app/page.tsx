@@ -39,12 +39,6 @@ function DashboardSkeleton() {
               <div className="ui-kicker"><Skeleton as="span" inline width={width} height={10} /></div>
               <div className="ui-metric-value"><Skeleton as="span" inline width={72} height={26} accent /></div>
               <div className="ui-metric-subtitle"><Skeleton as="span" inline width="80%" height={11} /></div>
-              {index === 2 && (
-                <div className="cockpit__machine-charts">
-                  <Skeleton width="100%" height={56} />
-                  <Skeleton width="100%" height={56} />
-                </div>
-              )}
             </Surface>
           ))}
         </div>

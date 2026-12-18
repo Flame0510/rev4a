@@ -37,6 +37,21 @@ interface MachineNow {
   state: 'ok' | 'empty' | 'stale' | 'error';
   /** The last hour in buckets, oldest first, for the CPU and RAM sparklines. */
   history: MachineBucket[];
+  /** Seconds per history bucket: two buckets further apart than 1.5 of these are a gap. */
+  bucket: number;
+}
+
+/**
+ * The bucket values in order, with a null where samples are missing (the API leaves empty buckets
+ * out), so the sparkline shows a collection outage as a gap instead of a line across it.
+ */
+function withGaps(history: MachineBucket[], bucket: number, pick: (p: MachineBucket) => number | null): (number | null)[] {
+  const out: (number | null)[] = [];
+  history.forEach((p, index) => {
+    if (index > 0 && p.ts - history[index - 1].ts > bucket * 1.5) out.push(null);
+    out.push(pick(p));
+  });
+  return out;
 }
 
 const LEVEL_TONE: Record<MeterLevel, Tone> = { ok: 'neutral', warning: 'warning', critical: 'danger' };
@@ -53,7 +68,7 @@ function useMachineNow(): MachineNow | null {
       .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
       .then((d: MetricsPayload) => {
         if (controller.signal.aborted) return;
-        const history = { history: d.history ?? [] };
+        const history = { history: d.history ?? [], bucket: d.bucket_s ?? 30 };
         const l = d.latest;
         if (!l) { setNow({ cpu: null, ram: null, disk: null, state: 'empty', ...history }); return; }
         const disks = l.disks ?? [];
@@ -68,7 +83,7 @@ function useMachineNow(): MachineNow | null {
       .catch((e) => {
         if (controller.signal.aborted || e?.name === 'AbortError') return;
         setNow((prev) => prev ? { ...prev, state: 'error' } : {
-          cpu: null, ram: null, disk: null, state: 'error', history: [],
+          cpu: null, ram: null, disk: null, state: 'error', history: [], bucket: 30,
         });
       });
   };
@@ -97,13 +112,13 @@ export default function MachineCard() {
       {/* One line per figure; CPU and RAM carry a sparkline of the last hour (the full charts are on /system). */}
       <div className="cockpit__machine-values">
         {machineItems.length ? machineItems.map((i) => {
-          const series = i.name === 'CPU' ? machine?.history.map((p) => p.cpu_avg)
-            : i.name === 'RAM' ? machine?.history.map((p) => p.ram_avg)
-              : undefined;
+          const series = machine && (i.name === 'CPU' || i.name === 'RAM')
+            ? withGaps(machine.history, machine.bucket, (p) => (i.name === 'CPU' ? p.cpu_avg : p.ram_avg))
+            : undefined;
           return (
             <div key={i.name} className="cockpit__machine-line">
               <span className={`cockpit__machine-item cockpit__machine-item--${i.level}`}>{i.name} {pct(i.value)}</span>
-              {series && <Sparkline values={series} level={i.level} label={`${i.name} over the last hour`} />}
+              {series && <Sparkline values={series} level={i.level} stale={machine?.state !== 'ok'} label={`${i.name} over the last hour`} />}
             </div>
           );
         }) : '—'}
