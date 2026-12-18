@@ -96,9 +96,10 @@ function harness({ profiles = [...oauthProfiles, ...unrelatedProfiles], after = 
         assert.equal(name, container);
         assert.ok(globals.__rev4aSubMutating.has(agentId));
         if (args[0] === 'node') {
-          assert.deepEqual(Array.from(args), ['node', '-e', STATUS_SCRIPT_SRC]);
-          events.push(rpcCalls.length ? 'read-back' : 'read-status');
-          return JSON.stringify({ profiles, model: normalizeModel(config.agents.defaults.model) });
+          const planning = events.length === 0;
+          assert.deepEqual(Array.from(args), ['node', '-e', STATUS_SCRIPT_SRC, ...(planning ? ['--', '--disconnect'] : [])]);
+          events.push(planning ? 'read-status' : 'read-back');
+          return JSON.stringify({ profiles, model: normalizeModel(config.agents.defaults.model), list: planning ? [] : undefined });
         }
         if (args[0] === 'timeout') {
           events.push('logout-rpc');
@@ -114,6 +115,7 @@ function harness({ profiles = [...oauthProfiles, ...unrelatedProfiles], after = 
       async dockerExecNoFail(name, args) {
         assert.equal(name, container);
         assert.deepEqual(Array.from(args), ['cat', '/root/.openclaw/openclaw.json']);
+        events.push('read-config');
         return JSON.stringify(config);
       },
       async dockerExecWithInput(name, args, input) {
@@ -137,7 +139,7 @@ test('sends one timed Gateway call for the matching profiles, reads back and sto
   assert.deepEqual(h.gatewayCalls, [['config', 'patch', '--stdin'], args]);
   assert.deepEqual(call.args, ['timeout', '60', ...gatewayCli.gatewayCliArgv(args)]);
   assert.equal(call.timeoutMs, 70_000);
-  assert.deepEqual(h.events, ['read-status', 'write-model', 'read-status', 'read-status', 'logout-rpc', 'read-back', 'stop-codex']);
+  assert.deepEqual(h.events, ['read-status', 'write-model', 'read-config', 'logout-rpc', 'read-back', 'stop-codex']);
 });
 
 test('RPC errors, invalid output and missing removals fail with the fixed 502 message', async () => {
@@ -163,7 +165,7 @@ test('a remaining profile in the read-back fails the disconnect', async () => {
 test('a failed model verification prevents sign-out', async () => {
   const h = harness({ blockModelWrite: true });
   await assert.rejects(h.disconnect, { status: 502, message: 'The model change did not apply as expected. Check the agent panel.' });
-  assert.deepEqual(h.events, ['read-status', 'write-model', 'read-status']);
+  assert.deepEqual(h.events, ['read-status', 'write-model', 'read-config']);
   assert.equal(h.rpcCalls.length, 0);
 });
 
@@ -171,7 +173,7 @@ test('zero matching profiles skips the RPC and Codex stop', async () => {
   const h = harness({ profiles: unrelatedProfiles });
   assert.equal((await h.disconnect()).removed, 0);
   assert.equal(h.rpcCalls.length, 0);
-  assert.deepEqual(h.events, ['read-status', 'write-model', 'read-status', 'read-status', 'read-status']);
+  assert.deepEqual(h.events, ['read-status', 'write-model', 'read-config', 'read-back']);
 });
 
 test('the logout answer is found among notices, log lines and braces in strings', () => {

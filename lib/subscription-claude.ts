@@ -27,7 +27,6 @@ import { spawn, type ChildProcess } from 'child_process';
 import {
   dockerExec,
   dockerExecNoFail,
-  dockerExecWithInput,
   mapWithConcurrency,
 } from '@/lib/docker-exec';
 import { isValidAgentId } from '@/lib/container';
@@ -42,17 +41,19 @@ import {
   listAgentContainers,
   mergeSubscriptionModels,
   readSubscriptionModels,
-  revertAgentSubscriptionModels,
+  planSubscriptionModelRevert,
   runsSupportedVersion,
   statusReadFailedMessage,
   subscriptionGeneration,
+  subscriptionTiming,
+  writeSubscriptionConfig,
   withAgentLock,
   type AgentContainer,
   type AgentSubscription,
 } from '@/lib/subscriptions';
-import { OPENCLAW_RELOAD_TIMEOUT_MS } from '@/lib/credentials/native';
 import { ensureLeanClaudeTools } from '@/lib/claude-lean-tools';
-import { beginClaudeTermsCall, claudeTermsAnswer, recordClaudeTerms, runClaudeProbe } from '@/lib/claude-probe';
+import { claudeTermsAnswer } from '@/lib/claude-probe';
+import { probeClaudeLogin } from '@/lib/subscription-claude-usage';
 import { ENSURE_SANDBOX_ENV_SCRIPT, parseEnsureSandboxResult } from '@/lib/claude-sandbox-env';
 import {
   CLAUDE_STATUS_SCRIPT_SRC,
@@ -163,6 +164,7 @@ interface ClaudeRaw {
   model: { primary: string | null; fallbacks: string[] } | null;
   /** The agent configuration could not be read. */
   configError: boolean;
+  list?: unknown[];
 }
 
 const routeOnFrom = (models: Record<string, unknown> | null): boolean =>
@@ -173,10 +175,12 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 /** One status read; throws a SubscriptionError (409 on an unsupported line, 503 when it failed). */
-async function readClaudeRaw(container: string): Promise<ClaudeRaw> {
+async function readClaudeRaw(container: string, disconnect = false): Promise<ClaudeRaw> {
   let out: string;
   try {
-    out = await dockerExec(container, ['node', '-e', CLAUDE_STATUS_SCRIPT], { timeoutMs: READ_TIMEOUT_MS });
+    const args = ['node', '-e', CLAUDE_STATUS_SCRIPT];
+    if (disconnect) args.push('--', '--disconnect');
+    out = await dockerExec(container, args, { timeoutMs: READ_TIMEOUT_MS });
   } catch (e) {
     // A read that fails on an old line is the version refusal, not a transient failure.
     if ((await runsSupportedVersion(container)) === 'unsupported') {
@@ -209,6 +213,7 @@ async function readClaudeRaw(container: string): Promise<ClaudeRaw> {
     models,
     model,
     configError: parsed.error === 'config',
+    list: Array.isArray(parsed.list) ? parsed.list : undefined,
   };
 }
 
@@ -422,6 +427,9 @@ interface Job extends ClaudeLoginView {
   codeSubmitted: boolean;
   /** Settle runs once, whatever order exit and cancel choose. */
   settled: boolean;
+  timing: ReturnType<typeof subscriptionTiming>;
+  /** The terms probe started after `connected`; a disconnect waits for it before signing out. */
+  termsProbe: Promise<void> | null;
 }
 
 const ACTIVE: readonly ClaudeLoginState[] = ['starting', 'installing', 'waiting', 'verifying', 'connecting'];
@@ -444,6 +452,7 @@ function finish(j: Job, state: ClaudeLoginState, error: string | null = null): v
   // finished job keeps no trace of the sign-in beyond its state and the account it reached.
   j.output = '';
   j.failedText = null;
+  j.timing.finish(state === 'connected');
 }
 
 function prune(): void {
@@ -512,35 +521,9 @@ function onOutput(j: Job, chunk: string): void {
   j.state = claudeLoginOnPrompt(j.state, j.url, p.prompted);
 }
 
-/**
- * One `openclaw config patch`, then a read-back that decides. On OpenClaw 2026.10.10 a patch can
- * outlast its exec while the Gateway reloads (seen live on 2026-11-14: the Claude rule was written
- * but the exec failed; BUG-16 measured 123 s), so it gets the same 150 s as credential patches and a
- * failed exec is not a failure when the read-back shows the change.
- */
-async function patchConfig(container: string, patch: object, applied: (models: ClaudeRaw['models']) => boolean): Promise<void> {
-  let execFailed = false;
-  try {
-    await withAgentConfigLock(container, () => dockerExecWithInput(
-      container,
-      gatewayCliArgv(['config', 'patch', '--stdin']),
-      JSON.stringify(patch),
-      { timeoutMs: OPENCLAW_RELOAD_TIMEOUT_MS },
-    ));
-  } catch {
-    execFailed = true;
-  }
-  const after = await readClaudeRaw(container);
-  if (!after.configError && applied(after.models)) return;
-  throw new SubscriptionError(502, execFailed
-    ? 'The agent is still applying the change or refused it. Check again in a minute.'
-    : 'The model change did not apply as expected. Check the agent panel.');
-}
-
-/** Switch every `anthropic/*` model of the agent to Claude Code and read the rule back. */
-async function writeRouteOn(container: string): Promise<void> {
-  await patchConfig(container, ROUTE_ON_PATCH, (models) => routeOnFrom(models));
-  globalThis.__rev4aInvalidateAgentRead?.('model-config', container);
+/** Switch every `anthropic/*` model to Claude Code and read the config rule back. */
+async function writeRouteOn(container: string, timing: Job['timing']): Promise<void> {
+  await withAgentConfigLock(container, () => writeSubscriptionConfig(container, ROUTE_ON_PATCH, claudeRouteOn, timing));
 }
 
 /**
@@ -562,33 +545,21 @@ async function ensureSandboxEnvInAgent(container: string): Promise<void> {
   }
 }
 
-async function run(j: Job): Promise<void> {
+async function run(j: Job, raw: ClaudeRaw): Promise<void> {
   if (!resolveDockerSocket()) {
     finish(j, 'failed', 'Docker is not available');
     return;
   }
 
-  let raw: ClaudeRaw;
-  try {
-    raw = await readClaudeRaw(j.container);
-  } catch (e) {
-    finish(j, 'failed', e instanceof SubscriptionError ? e.message : 'Could not read the agent.');
-    return;
-  }
-  if (j.cancelled || !ACTIVE.includes(j.state)) return;
-
   if (!raw.installed) {
     j.state = 'installing';
     try {
-      await dockerExec(j.container, ['sh', '-c', INSTALL_CMD], { timeoutMs: (INSTALL_TIMEOUT_S + 20) * 1000 });
-    } catch {
-      finish(j, 'failed', 'Could not install Claude Code in the agent.');
-      return;
-    }
-    if (j.cancelled || !ACTIVE.includes(j.state)) return;
-    try {
-      const version = await dockerExec(j.container, [CLAUDE_BIN, '--version'], { timeoutMs: 20_000 });
-      if (!version.trim()) throw new Error('empty');
+      await j.timing.step('install', async () => {
+        await dockerExec(j.container, ['sh', '-c', INSTALL_CMD], { timeoutMs: (INSTALL_TIMEOUT_S + 20) * 1000 });
+        if (j.cancelled || !ACTIVE.includes(j.state)) return;
+        const version = await dockerExec(j.container, [CLAUDE_BIN, '--version'], { timeoutMs: 20_000 });
+        if (!version.trim()) throw new Error('empty');
+      });
     } catch {
       finish(j, 'failed', 'Could not install Claude Code in the agent.');
       return;
@@ -624,7 +595,7 @@ async function verifyAndConnect(j: Job): Promise<void> {
   if (j.cancelled) { finish(j, 'cancelled'); return; }
   let raw: ClaudeRaw;
   try {
-    raw = await readClaudeRaw(j.container);
+    raw = await j.timing.step('verify', () => readClaudeRaw(j.container));
   } catch {
     finish(j, 'failed', 'The sign-in may have succeeded but the agent could not be read. Reload to check.');
     return;
@@ -647,35 +618,54 @@ async function verifyAndConnect(j: Job): Promise<void> {
   j.state = 'connecting';
   j.output = '';
   try {
-    await writeRouteOn(j.container);
+    await writeRouteOn(j.container, j.timing);
   } catch (e) {
     finish(j, 'failed', e instanceof SubscriptionError ? e.message : 'The model change did not apply.');
     return;
   }
-  await ensureSandboxEnvInAgent(j.container);
+  await j.timing.step('sandbox', () => ensureSandboxEnvInAgent(j.container));
   // FEAT-27.1: Claude runs start lean. Not fatal: the connection reports connected either way.
-  await ensureLeanClaudeTools(j.container);
+  await j.timing.step('lean', () => ensureLeanClaudeTools(j.container));
   // FEAT-30: cap Claude Code auto-compaction. Never throws in auto mode; the sign-in result does not depend on it.
   // Loaded on demand, as the startup repair is; ensureClaudeContextCap logs its own outcomes.
-  await import('@/lib/claude-context-cap')
-    .then(({ ensureClaudeContextCap }) => ensureClaudeContextCap(j.container, { mode: 'auto' }))
+  await j.timing.step('context', () => import('@/lib/claude-context-cap')
+    .then(({ ensureClaudeContextCap }) => ensureClaudeContextCap(j.container, { mode: 'auto' })))
     .catch(() => console.warn(`[claude] could not check the context cap in ${j.container}`));
   if (j.cancelled) { finish(j, 'cancelled'); return; }
-  // Reuse the usage call. An unreadable quota must never turn a successful sign-in into a failure.
-  // Not cancellable (see cancelClaudeLogin): the agent is already connected, and the call is
-  // bounded by its own 60 s timeout.
-  const termsSeq = beginClaudeTermsCall();
-  const probe = await runClaudeProbe(j.container);
-  j.termsRequired = 'termsRequired' in probe;
-  if (j.termsRequired) console.warn(`[claude] ${j.container}: Anthropic asks this account to accept its updated terms`);
-  // The zero-token usage read cannot see the notice: the usage views read this answer (lib/claude-probe.ts).
-  if (j.email && !('failed' in probe)) {
-    recordClaudeTerms(j.email, j.termsRequired, termsSeq);
-    // A newer real call may have answered meanwhile: show the register's answer, not a stale one.
-    j.termsRequired = claudeTermsAnswer(j.email)?.required ?? j.termsRequired;
-  }
   dropClaudeCaches();
   finish(j, 'connected');
+  const probe = checkConnectedClaudeTerms(j).finally(() => { if (j.termsProbe === probe) j.termsProbe = null; });
+  j.termsProbe = probe;
+}
+
+/**
+ * Waits (bounded) for the terms probe that runs after a sign-in. Its `claude -p` call must not
+ * overlap a disconnect's `claude auth logout`: the probe could refresh the credentials after the
+ * sign-out. The probe exec is limited to 70 s; the wait never fails, it only delays.
+ */
+export async function waitForClaudeTermsProbe(agentId: string, maxMs = 75_000): Promise<void> {
+  const probe = jobs().get(agentId)?.termsProbe;
+  if (!probe) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  await Promise.race([probe, new Promise<void>((r) => { timer = setTimeout(r, maxMs); })]);
+  clearTimeout(timer);
+}
+
+async function checkConnectedClaudeTerms(j: Job): Promise<void> {
+  const timing = subscriptionTiming('probe claude', j.agentId);
+  let ok = false;
+  try {
+    const probe = await probeClaudeLogin(j.container, j.email, subscriptionGeneration());
+    if ('failed' in probe) return;
+    if ('termsRequired' in probe) console.warn(`[claude] ${j.container}: Anthropic asks this account to accept its updated terms`);
+    j.termsRequired = (j.email ? claudeTermsAnswer(j.email)?.required : undefined) ?? ('termsRequired' in probe);
+    ok = true;
+  } catch {
+    // The sign-in has finished. Report probe failures without changing the job state.
+  } finally {
+    if (!ok) console.warn(`[claude] ${j.container}: Could not check Anthropic terms after sign-in`);
+    timing.finish(ok);
+  }
 }
 
 async function settle(j: Job, code: number | null): Promise<void> {
@@ -714,6 +704,8 @@ export async function startClaudeLogin(agentId: unknown): Promise<ClaudeLoginVie
   prune();
   const j: Job = {
     agentId, state: 'starting', url: null, email: null, plan: null, error: null, termsRequired: false,
+    timing: subscriptionTiming('login claude', agentId),
+    termsProbe: null,
     child: null, container: '', output: '', failedText: null, startedAt: Date.now(), finishedAt: null, cancelled: false, codeSubmitted: false, settled: false,
   };
   jobs().set(agentId, j);
@@ -739,7 +731,7 @@ export async function startClaudeLogin(agentId: unknown): Promise<ClaudeLoginVie
       }
       let raw: ClaudeRaw;
       try {
-        raw = await readClaudeRaw(a.container);
+        raw = await j.timing.step('read', () => readClaudeRaw(a.container));
       } catch (e) {
         throw e instanceof SubscriptionError ? e : new SubscriptionError(503, statusReadFailedMessage('the read failed'));
       }
@@ -749,10 +741,11 @@ export async function startClaudeLogin(agentId: unknown): Promise<ClaudeLoginVie
       if (j.cancelled || !ACTIVE.includes(j.state)) return;
       j.container = a.container;
       started = true;
-      void run(j).catch(() => finish(j, 'failed', 'The login could not be started.'));
+      void run(j, raw).catch(() => finish(j, 'failed', 'The login could not be started.'));
     });
   } catch (e) {
     if (!started && jobs().get(agentId) === j) jobs().delete(agentId);
+    finish(j, 'failed');
     throw e;
   }
   return view(j);
@@ -802,8 +795,7 @@ export async function cancelClaudeLogin(
   if (!j) return null;
   if (!ACTIVE.includes(j.state)) return view(j);
   // Once the code is submitted the job finishes on its own (connected or failed): a cancel now
-  // would mark it cancelled while the configuration change keeps running and writes the rule, or
-  // (during the final terms read) while the agent is already connected.
+  // would mark it cancelled while the configuration change keeps running and writes the rule.
   if (j.codeSubmitted) return view(j);
   // finish() clears the child: take it first, or the host-side `docker exec` is never killed.
   const child = j.child;
@@ -826,16 +818,6 @@ function dropClaudeCaches(): void {
 
 // ---- disconnect --------------------------------------------------------------------------
 
-/** Remove the Claude Code rule, when it is there, and read it back. */
-async function removeClaudeRoute(container: string): Promise<void> {
-  const before = await readClaudeRaw(container);
-  if (before.configError) throw new SubscriptionError(502, 'Could not read the agent configuration.');
-  const patch = routeRemovalPatch({ agents: { defaults: { models: before.models } } });
-  if (!patch) return;
-  await patchConfig(container, patch, (models) => !routeOnFrom(models));
-  globalThis.__rev4aInvalidateAgentRead?.('model-config', container);
-}
-
 /**
  * Disconnect one agent: revert or clear the `anthropic/` models in `agents.defaults.model`
  * and the `main` entry of `agents.list`, remove the Claude Code rule,
@@ -844,43 +826,65 @@ async function removeClaudeRoute(container: string): Promise<void> {
  * The context cap rows also stay in place. They apply only to Anthropic runs.
  */
 export async function disconnectClaudeAgent(agentId: unknown): Promise<{ removed: number }> {
-  const a = await findAgentContainer(agentId, { fresh: true });
-  if (!a.running) throw new SubscriptionError(409, 'The agent is stopped. Start it first.');
-  return withAgentLock(a.agentId, async () => {
-    let raw: ClaudeRaw;
-    try {
-      raw = await readClaudeRaw(a.container);
-    } catch (e) {
-      throw e instanceof SubscriptionError ? e : new SubscriptionError(502, 'Could not read the subscription status from this agent.');
-    }
-    await revertAgentSubscriptionModels(a.container, CLAUDE_MODEL_PREFIX);
-    await removeClaudeRoute(a.container);
-    const wasLoggedIn = raw.status?.loggedIn === true;
-    if (raw.installed) {
-      // Run the sign-out whenever Claude Code is there: a status that could not be parsed must
-      // not leave an account signed in. It is idempotent when already signed out.
-      try {
-        // `timeout` inside the container: a host-side deadline leaves the process running there.
-        await dockerExec(
-          a.container,
-          ['timeout', String(LOGOUT_TIMEOUT_S), CLAUDE_BIN, 'auth', 'logout'],
-          { timeoutMs: (LOGOUT_TIMEOUT_S + 10) * 1000 },
-        );
-      } catch {
-        dropClaudeCaches();
-        throw new SubscriptionError(502, 'The agent could not sign out. Try again.');
+  const timing = subscriptionTiming('disconnect claude', typeof agentId === 'string' && isValidAgentId(agentId) ? agentId : 'invalid');
+  let ok = false;
+  try {
+    const a = await findAgentContainer(agentId, { fresh: true });
+    if (!a.running) throw new SubscriptionError(409, 'The agent is stopped. Start it first.');
+    const result = await withAgentLock(a.agentId, async () => {
+      const raw = await withAgentConfigLock(a.container, async () => {
+        const before = await timing.step('read', () => readClaudeRaw(a.container, true)).catch((e: unknown) => {
+          throw e instanceof SubscriptionError ? e : new SubscriptionError(502, 'Could not read the subscription status from this agent.');
+        });
+        if (before.configError || before.model === null || !before.list) {
+          throw new SubscriptionError(502, 'Could not read the agent configuration.');
+        }
+        const { agents, applied } = planSubscriptionModelRevert(before.model, before.list, CLAUDE_MODEL_PREFIX);
+        const route = routeRemovalPatch({ agents: { defaults: { models: before.models } } });
+        if (route) agents.defaults = { ...agents.defaults, ...route.agents.defaults };
+        if (agents.defaults || agents.list) {
+          await writeSubscriptionConfig(a.container, { agents }, (config) => {
+            if (!applied(config)) return false;
+            if (!route) return true;
+            const defaults = config.agents?.defaults;
+            if (route.agents.defaults.models === null) return !defaults || !Object.hasOwn(defaults, 'models');
+            const models = defaults?.models;
+            return !isRecord(models) || !Object.hasOwn(models, 'anthropic/*');
+          }, timing);
+        }
+        return before;
+      });
+      const wasLoggedIn = raw.status?.loggedIn === true;
+      if (raw.installed) {
+        // Run the sign-out whenever Claude Code is there: a status that could not be parsed must
+        // not leave an account signed in. It is idempotent when already signed out.
+        try {
+          // `timeout` inside the container: a host-side deadline leaves the process running there.
+          await timing.step('logout', () => dockerExec(
+            a.container,
+            ['timeout', String(LOGOUT_TIMEOUT_S), CLAUDE_BIN, 'auth', 'logout'],
+            { timeoutMs: (LOGOUT_TIMEOUT_S + 10) * 1000 },
+          ));
+        } catch {
+          dropClaudeCaches();
+          throw new SubscriptionError(502, 'The agent could not sign out. Try again.');
+        }
       }
-    }
-    dropClaudeCaches();
-    // A sign-out that timed out answers with no error: read the status back.
-    const after = await readClaudeRaw(a.container).catch(() => null);
-    if (!after) throw new SubscriptionError(502, 'Could not read the subscription status from this agent.');
-    const confirmation = claudeSignOutConfirmed(after);
-    if (confirmation === 'signed-in') throw new SubscriptionError(502, 'The sign-out did not complete. Try again.');
-    if (confirmation === 'unknown') throw new SubscriptionError(502, 'Could not confirm the sign-out. Try again.');
-    globalThis.__rev4aInvalidateAgentRead?.('model-config', a.container);
-    return { removed: wasLoggedIn ? 1 : 0 };
-  });
+      dropClaudeCaches();
+      // A sign-out that timed out answers with no error: read the status back.
+      const after = await timing.step('verify', () => readClaudeRaw(a.container)).catch(() => null);
+      if (!after) throw new SubscriptionError(502, 'Could not read the subscription status from this agent.');
+      const confirmation = claudeSignOutConfirmed(after);
+      if (confirmation === 'signed-in') throw new SubscriptionError(502, 'The sign-out did not complete. Try again.');
+      if (confirmation === 'unknown') throw new SubscriptionError(502, 'Could not confirm the sign-out. Try again.');
+      globalThis.__rev4aInvalidateAgentRead?.('model-config', a.container);
+      return { removed: wasLoggedIn ? 1 : 0 };
+    });
+    ok = true;
+    return result;
+  } finally {
+    timing.finish(ok);
+  }
 }
 
 /** The plan label of a connected Claude account, from the last discovery; null when unknown. */

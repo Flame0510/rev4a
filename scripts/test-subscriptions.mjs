@@ -254,7 +254,10 @@ function withStatusFixture(check) {
     const agentDb = pathx.join(dir, 'openclaw-agent.sqlite');
     const cfg = pathx.join(dir, 'openclaw.json');
     const { DatabaseSync } = require('node:sqlite');
-    fsx.writeFileSync(cfg, JSON.stringify({ agents: { defaults: { model: { primary: 'openai/gpt-5.6-sol', fallbacks: ['rev4a/deepseek/deepseek-flash'] } } } }));
+    fsx.writeFileSync(cfg, JSON.stringify({ agents: {
+      defaults: { model: { primary: 'openai/gpt-5.6-sol', fallbacks: ['rev4a/deepseek/deepseek-flash'] } },
+      list: [{ id: 'main', model: 'openai/gpt-5.6-sol', workspace: '/workspace' }],
+    } }));
     const script = STATUS_SCRIPT_SRC
       .replace("'/root/.openclaw/state/openclaw.sqlite'", () => JSON.stringify(stateDb))
       .replace("'/root/.openclaw/agents/main/agent/openclaw-agent.sqlite'", () => JSON.stringify(agentDb))
@@ -284,10 +287,12 @@ function withStatusFixture(check) {
           db.close();
         }
       },
-      run({ env, error, transform } = {}) {
+      run({ env, error, transform, disconnect = false } = {}) {
         const source = transform ? transform(script) : script;
         if (transform) assert.notEqual(source, script, 'the test hook was inserted');
-        const result = spawnSync(process.execPath, ['--no-warnings', '-e', source], {
+        const args = ['--no-warnings', '-e', source];
+        if (disconnect) args.push('--', '--disconnect');
+        const result = spawnSync(process.execPath, args, {
           encoding: 'utf8',
           env: { ...process.env, OPENCLAW_AGENT_DIR: '', ...env },
         });
@@ -309,6 +314,16 @@ function withStatusFixture(check) {
     fsx.rmSync(dir, { recursive: true, force: true });
   }
 }
+
+test('status script: only disconnect planning includes the full list', () => {
+  withStatusFixture(({ writeState, run }) => {
+    writeState(STATE_DB_MARKER, profileStore('fixture@example.invalid'));
+    assert.equal(Object.hasOwn(run(), 'list'), false);
+    assert.deepEqual(run({ disconnect: true }).list, [
+      { id: 'main', model: 'openai/gpt-5.6-sol', workspace: '/workspace' },
+    ]);
+  });
+});
 
 test('status script: state-db marker lists the 9.9-shaped profile and ignores the agent DB', () => {
   withStatusFixture(({ writeState, writeAgent, run }) => {

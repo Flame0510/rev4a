@@ -119,7 +119,7 @@ test('Claude checks fresh usage for the signed-in account and stops when terms a
   assert.deepEqual(setup.phases, ['waiting']);
 });
 
-test('a stalled Claude terms check gives way to the agent’s catalogue after 15 seconds', async () => {
+test('a stalled Claude terms check gives way to the agent’s catalogue after 75 seconds', async () => {
   const model = { key: 'anthropic/sonnet-test', name: 'Sonnet' };
   const setup = harness(({ url, options }) => {
     if (url.startsWith('/api/subscriptions/usage')) return { ok: true, json: () => stall(options.signal) };
@@ -127,8 +127,9 @@ test('a stalled Claude terms check gives way to the agent’s catalogue after 15
     assert.equal(url, '/api/subscriptions/models?provider=anthropic&agentId=atlas%2Btest');
     return json({ models: [{ key: 'anthropic/opus-test', name: 'Opus' }, model] });
   }, 'anthropic');
-  await setup.tick(14_999);
+  await setup.tick(74_999);
   assert.equal(setup.requests.length, 1);
+  assert.equal(setup.requests[0].options.signal.aborted, false);
   await setup.tick(1);
   assert.equal(setup.requests[0].options.signal.aborted, true);
   assert.deepEqual(await setup.result, { kind: 'set', ...model });

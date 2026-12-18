@@ -446,6 +446,12 @@ An agent's primary is either a **proxy model** (`rev4a/<provider>/<model>`, serv
 
 **Safety net.** When the operator picks a subscription model as primary while the fallback list is empty, the panel pre-fills the previous primary as the first fallback before saving (with the note "Used when the ChatGPT subscription reaches its usage limit", or "Used when the Claude subscription reaches its usage limit." when the chosen primary is a Claude model); the operator can remove it. So an agent that uses a subscription model normally has its previous proxy model as `fallbacks[0]`: if the subscription's usage limit is reached, OpenClaw falls back to it by itself and the call goes through the proxy (and is metered there). Choosing a Rev4a model as primary in the agent panel replaces a subscription primary; that is an explicit choice, and the agent stays connected. Disconnecting on the Subscriptions page puts the agent back on its own model first.
 
+Rev4a reads the config under the per-agent config lock and writes the defaults model, the
+replacement `agents.list` when `main` changes, and the Claude route removal when needed in
+one `openclaw config patch --stdin`. A single config read-back decides whether the changes applied,
+even after an exec timeout. The sign-out runs after verification. If the config already needs no
+changes, Rev4a goes straight to sign-out.
+
 ## API Endpoints
 
 ### `PUT /api/gateway/provider`
@@ -709,8 +715,8 @@ the model refs:
 ```
 
 `POST /api/subscriptions/anthropic/login/code` writes it with `openclaw config patch --stdin` after
-Claude Code reports a `claude.ai` sign-in, and reads it back before reporting connected. Disconnect
-removes exactly that key: `{ "agents": { "defaults": { "models": { "anthropic/*": null } } } }`, or
+Claude Code reports a `claude.ai` sign-in, and reads the config back before continuing with
+sandbox settings, lean tools and the context cap. Disconnect removes exactly that key: `{ "agents": { "defaults": { "models": { "anthropic/*": null } } } }`, or
 `{ "agents": { "defaults": { "models": null } } }` when `anthropic/*` is the only key, so no empty
 `"models": {}` is left behind. Other model keys are never touched. Rev4a does not use OpenClaw's
 `models auth login --provider anthropic`: that method is offline-only and refused while the Gateway
@@ -718,13 +724,16 @@ runs.
 
 The rule matters only for the bare subscription references: a `rev4a/anthropic/<id>` model goes
 through the Rev4a proxy as before, exactly like `openai/<id>` vs `rev4a/openai/<id>`. Removing the
-rule and reverting the model refs is what Disconnect does; the Claude Code binary itself stays in
-`/root/.local/bin`, in the agent's data volume, so the next connect does not reinstall it.
+rule and reverting the model refs share one patch before Claude Code signs out. A full status read
+before the patch supplies its inputs, a config-only read checks the patch, and a final status read
+confirms sign-out. The Claude Code binary stays in `/root/.local/bin`, in the agent's data volume, for
+the next connect.
 
 **Updated Anthropic terms (BUG-23).** A Claude plan can be signed in and routed correctly while
-Anthropic blocks every answer pending acceptance of updated terms. Connect runs the fixed Haiku
-probe after lean tools. Usage reads quotas with the local, zero-token `claude -p /usage`
-command. Quotas are fresh for three minutes per account. A good reading under 30 minutes old
+Anthropic blocks every answer pending acceptance of updated terms. Connect reports success after
+the config steps and starts the fixed Haiku probe in the background. First-model setup joins that
+account's running probe through the terms endpoint and allows 75 seconds for its answer.
+Usage reads quotas with the local, zero-token `claude -p /usage` command. Quotas are fresh for three minutes per account. A good reading under 30 minutes old
 can answer while a request refreshes it in the background or during a three-minute failure
 cooldown. Terms answers live in a separate in-memory register. Rev4a probes with Haiku on the
 first read after server start,
@@ -735,7 +744,8 @@ the request. Ordinary reads with usable quotas answer while a terms check runs. 
 sends `terms=1`, which joins any in-flight probe and can start a new one every 10 s per account.
 The register supplies `code: "terms-required"` while the notice is pending. An inconclusive
 explicit check returns a check error and leaves the prior notice visible.
-Connect stays `connected` and adds `termsRequired: true`; unrelated failures keep today's behaviour.
+A terms notice adds `termsRequired: true` to the connected job view. A probe failure leaves the
+sign-in connected.
 The dialog and Subscriptions usage block offer **Open claude.ai** and **Check again** for that account;
 opening the site starts checks every 15 seconds while the dashboard tab is visible, for at most
 5 minutes. The agent's MODEL line warns too, using its existing 60-second usage poll.

@@ -303,7 +303,7 @@ export function claudeRouteOn(config: unknown): boolean {
  * `models` object is nulled instead, so the configuration is exactly as it was before the rule
  * was written (OpenClaw would leave an empty `"models": {}` otherwise).
  */
-export function routeRemovalPatch(config: unknown): Record<string, unknown> | null {
+export function routeRemovalPatch(config: unknown) {
   if (!claudeRouteOn(config)) return null;
   const models = modelsOf(config);
   if (!models) return null;
@@ -402,7 +402,8 @@ export function describeClaudeFacts(input: ClaudeRowFactsInput): ClaudeRowFacts 
  * and `agents.defaults.model` from `openclaw.json`, then prints ONE JSON line. Only whitelisted
  * fields are copied out: `claude auth status` holds no token, and any token a future version ever
  * adds is dropped here rather than carried through the exec. A config that cannot be read does not
- * fail the whole read: the other fields still print and `error` says `config`.
+ * fail the whole read: the other fields still print and `error` says `config`. Disconnect requests
+ * the full agent list too, so it can replace the main entry from the same config snapshot.
  *
  * It lives here, in the module with no imports, so a test can execute it against fixtures.
  */
@@ -422,10 +423,12 @@ export const CLAUDE_STATUS_SCRIPT_SRC = [
   'try{',
   "const c=JSON.parse(fs.readFileSync('/root/.openclaw/openclaw.json','utf8'));",
   'const d=c&&c.agents&&c.agents.defaults;',
+  "const disconnect=process.argv[1]==='--disconnect';",
+  "if(disconnect){if(!c||typeof c!=='object'||Array.isArray(c))throw new Error('invalid config');out.list=Array.isArray(c.agents?.list)?c.agents.list:[];}",
   'const m=d&&d.models;',
   "if(m&&typeof m==='object'&&!Array.isArray(m)){",
   'const picked={};',
-  'const keys=Object.keys(m).slice(0,200);',
+  'const keys=disconnect?Object.keys(m):Object.keys(m).slice(0,200);',
   'for(const k of keys){',
   'const v=m[k];',
   "picked[k]={agentRuntime:(v&&typeof v==='object'&&!Array.isArray(v)&&v.agentRuntime&&typeof v.agentRuntime==='object'&&typeof v.agentRuntime.id==='string')?{id:v.agentRuntime.id}:null};",

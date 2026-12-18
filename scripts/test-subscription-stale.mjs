@@ -119,6 +119,7 @@ function harness(provider, kind) {
     '@/lib/subscriptions': subscriptions,
     '@/lib/claude-lean-tools': {},
     '@/lib/claude-probe': probe,
+    '@/lib/subscription-claude-usage': {},
     '@/lib/claude-sandbox-env': {},
   };
   const claude = evaluate('lib/subscription-claude.ts', claudeDeps);

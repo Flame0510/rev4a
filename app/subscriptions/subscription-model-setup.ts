@@ -1,7 +1,8 @@
 import { pickSubscriptionModel } from '@/lib/agent-model-setup';
 import type { SubscriptionProviderId } from '@/lib/subscription-providers';
 
-const TERMS_CHECK_MS = 15_000;
+// The account check can join the sign-in probe, whose exec has a 70 s limit.
+const TERMS_CHECK_MS = 75_000;
 const MODELS_RETRY_MS = 5_000;
 const MODELS_WAIT_MS = 120_000;
 const MODELS_TIMEOUT = "Timed out waiting for the account's models.";

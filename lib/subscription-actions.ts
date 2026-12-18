@@ -15,7 +15,7 @@
 import { isValidAgentId } from '@/lib/container';
 import { SubscriptionError, disconnectAgent } from '@/lib/subscriptions';
 import { waitForLoginExit } from '@/lib/subscription-login';
-import { disconnectClaudeAgent, waitForClaudeLoginExit } from '@/lib/subscription-claude';
+import { disconnectClaudeAgent, waitForClaudeLoginExit, waitForClaudeTermsProbe } from '@/lib/subscription-claude';
 
 export type ActionKind = 'logout' | 'claude-logout';
 export type ActionState = 'running' | 'done' | 'failed';
@@ -67,9 +67,12 @@ export function startAction(kind: ActionKind, agentId: unknown): ActionView {
   jobs().set(agentId, j);
   // A login that just connected may still be writing the config: let it finish first. A
   // Claude login finishes its own route patch before it reports connected, so its tail is
-  // bounded by isClaudeLoginActive.
+  // bounded by isClaudeLoginActive; its terms probe (up to 70 s) is awaited separately.
   const work: Promise<unknown> = kind === 'claude-logout'
-    ? waitForClaudeLoginExit(agentId).then((): Promise<unknown> => disconnectClaudeAgent(agentId))
+    ? waitForClaudeLoginExit(agentId)
+      // The terms probe after a sign-in runs `claude -p`: never sign out under it.
+      .then(() => waitForClaudeTermsProbe(agentId))
+      .then((): Promise<unknown> => disconnectClaudeAgent(agentId))
     : waitForLoginExit(agentId).then((): Promise<unknown> => disconnectAgent(agentId));
   work.then(
     () => { j.state = 'done'; j.finishedAt = Date.now(); },

@@ -58,6 +58,7 @@ interface Entry {
 interface ProbeRead {
   order: number;
   startedAt: number;
+  login: boolean;
   at: number;
   result: ClaudeProbeResult;
 }
@@ -67,11 +68,13 @@ const g = globalThis as unknown as {
   __rev4aClaudeUsageInflight?: Map<string, SubscriptionRead<QuotaRead>>;
   __rev4aClaudeProbeInflight?: Map<string, SubscriptionRead<ProbeRead>>;
   __rev4aClaudeProbeLast?: Map<string, ProbeRead>;
+  __rev4aClaudeLoginProbes?: Map<string, Promise<ProbeRead>>;
   __rev4aClaudeUsagePaths?: Map<string, string>;
 };
 const cache = (): Map<string, Entry> => (g.__rev4aClaudeUsageCache ??= new Map());
 const inflight = () => (g.__rev4aClaudeUsageInflight ??= new Map());
 const probes = () => (g.__rev4aClaudeProbeInflight ??= new Map());
+const loginProbes = () => (g.__rev4aClaudeLoginProbes ??= new Map());
 const lastProbe = (): Map<string, ProbeRead> => (g.__rev4aClaudeProbeLast ??= new Map());
 
 function logPath(container: string, email: string, path: string): void {
@@ -84,35 +87,52 @@ function logPath(container: string, email: string, path: string): void {
 /**
  * Share the Haiku probe per account. An explicit terms check keeps its minimum interval between
  * starts. A forced quota read can only use a probe that started after its request.
- * Pending probes, reused results and cooldowns belong to the generation before agent discovery.
- * An older agent's probe cannot serve, delay or overwrite the current generation.
+ * Quota reads share probes within their generation. Explicit terms checks can also join
+ * the active login probe for the same account.
  */
-function probeOnce(container: string, email: string, fresh: boolean, gen: number, after = 0): Promise<ProbeRead> {
+function probeOnce(container: string, email: string, { fresh, gen, after = 0, login = false }: {
+  fresh: boolean; gen: number; after?: number; login?: boolean;
+}): Promise<ProbeRead> {
   const key = `${email}\u0000${gen}`;
   const last = lastProbe().get(key);
-  if (!probes().has(key) && last && (after === 0 || last.order > after)) {
+  if (!login && !probes().has(key) && last && (after === 0 || last.order > after)) {
     const now = Date.now();
     const reuse = fresh
-      ? now - last.startedAt < FRESH_PROBE_INTERVAL_MS
+      ? now - (last.login ? last.at : last.startedAt) < FRESH_PROBE_INTERVAL_MS
       : now - last.at < ('failed' in last.result ? PROBE_RETRY_MS : PROBE_REUSE_MS);
     if (reuse) return Promise.resolve(last);
   }
   return subscriptionReadOnce(probes(), key, async (order) => {
     const startedAt = Date.now();
-    if (!fresh && gen !== subscriptionGeneration()) return { order, startedAt, at: startedAt, result: { failed: true } };
+    if (!fresh && gen !== subscriptionGeneration()) return { order, startedAt, at: startedAt, login, result: { failed: true } };
     const seq = beginClaudeTermsCall();
     const result = await runClaudeProbe(container);
-    const read = { order, startedAt, at: Date.now(), result };
-    // Only the current generation may update the cached probe or the terms notice.
+    const read = { order, startedAt, at: Date.now(), login, result };
+    // The quota cache belongs to its generation. Login terms answers are account-scoped.
     if (gen === subscriptionGeneration()) {
       for (const other of lastProbe().keys()) {
         if (other !== key && other.startsWith(`${email}\u0000`)) lastProbe().delete(other);
       }
       lastProbe().set(key, read);
-      if (!('failed' in result)) recordClaudeTerms(email, 'termsRequired' in result, seq, read.at);
+    }
+    if ((login || gen === subscriptionGeneration()) && !('failed' in result)) {
+      recordClaudeTerms(email, 'termsRequired' in result, seq, read.at);
     }
     return read;
   }, after);
+}
+
+/** Register the sign-in probe immediately so account usage can share its answer. */
+export async function probeClaudeLogin(container: string, email: string | null, gen: number): Promise<ClaudeProbeResult> {
+  if (!email) {
+    beginClaudeTermsCall();
+    return runClaudeProbe(container);
+  }
+  const active = loginProbes().get(email);
+  if (active) return (await active).result;
+  const pending = probeOnce(container, email, { fresh: true, gen, login: true }).finally(() => loginProbes().delete(email));
+  loginProbes().set(email, pending);
+  return (await pending).result;
 }
 
 function needsTermsProbe(email: string, now: number): boolean {
@@ -131,7 +151,7 @@ async function readQuotas(container: string, email: string, gen: number, after: 
     return { quotas: { account: { ...quotaAccount(email, local.windows, Date.now()), insights: local.insights } } };
   }
   logPath(container, email, 'probe fallback');
-  const { result: probe, at, order } = await probeOnce(container, email, false, gen, after);
+  const { result: probe, at, order } = await probeOnce(container, email, { fresh: false, gen, after });
   const quotas = 'windows' in probe
     ? { account: quotaAccount(email, probe.windows, at) }
     : { error: { email, message: CLAUDE_USAGE_ERROR } };
@@ -226,6 +246,9 @@ export function getClaudeUsage(opts: UsageOptions & { terms?: boolean } = {}, re
 }
 
 async function usageInGeneration(only: string | null, termsCheck: boolean, gen: number, after: number, recordSamples?: UsageSampleRecorder): Promise<SubscriptionUsage> {
+  // Capture login probes before discovery so they can be joined even if they finish
+  // during discovery or another agent advances the generation. Verify the source below.
+  const pendingLogins = termsCheck ? new Map(loginProbes()) : null;
   const all = await findClaudeSources();
   if (!termsCheck && subscriptionGeneration() !== gen) return { accounts: [], errors: [] };
   const reads = await Promise.all([...all]
@@ -233,7 +256,7 @@ async function usageInGeneration(only: string | null, termsCheck: boolean, gen: 
     .map(async ([email, container]): Promise<QuotaRead & { email: string; termsFailed: boolean }> => {
       try {
         if (termsCheck) {
-          const probe = await probeOnce(container, email, true, gen);
+          const probe = await (pendingLogins?.get(email) ?? loginProbes().get(email) ?? probeOnce(container, email, { fresh: true, gen }));
           const quotas = termsCheckResult(email, probe);
           const current = cachedFor(email, gen);
           if ('account' in quotas && subscriptionGeneration() === gen && (!current || 'error' in current.result)) {
@@ -245,7 +268,7 @@ async function usageInGeneration(only: string | null, termsCheck: boolean, gen: 
           return { email, quotas, termsFailed: 'failed' in probe.result, recordFreshUsage };
         }
         // Start due terms checks alongside quota reads. A /usage failure can share their probe.
-        const termsProbe = needsTermsProbe(email, Date.now()) ? probeOnce(container, email, false, gen, after) : null;
+        const termsProbe = needsTermsProbe(email, Date.now()) ? probeOnce(container, email, { fresh: false, gen, after }) : null;
         const quota = quotasFor(email, container, gen, after, termsProbe, recordSamples);
         if ('quotas' in quota && 'account' in quota.quotas) {
           void termsProbe?.catch(() => {});

@@ -84,47 +84,115 @@ await test('shared probe: terms take priority, rate limits still parse, exec err
 });
 // The usage read's terms and cache behaviour is covered in scripts/test-claude-usage-text.mjs.
 
-function connectHarness(runProbe) {
+function connectHarness(runProbe, findSources = async () => new Map([[EMAIL, 'container-fixture']])) {
+  let generation = 1;
   const jobs = new Map(); const order = []; const logs = [];
-  const code = functions('lib/subscription-claude.ts', ['view', 'finish', 'verifyAndConnect', 'cancelClaudeLogin']) + '\nmodule.exports = {verifyAndConnect, cancelClaudeLogin, view};';
-  const job = { agentId: 'fixture', container: 'container-fixture', state: 'verifying', email: null, plan: null, error: null, termsRequired: false, codeSubmitted: true, cancelled: false, child: null };
-  jobs.set(job.agentId, job);
-  const { exports: mod } = evaluate(code, {
+  const runner = evaluate(source('lib/claude-probe.ts'), {}, {
+    '@/lib/subscription-claude-parse': parse,
+    '@/lib/docker-exec': {},
+  }).exports;
+  const usage = evaluate(source('lib/subscription-claude-usage.ts'), {}, {
+    '@/lib/subscriptions-parse': require('../lib/subscriptions-parse.js'),
+    '@/lib/subscriptions': { subscriptionGeneration: () => generation },
+    '@/lib/subscription-claude': { findClaudeSources: findSources, claudePlanFor: () => 'Pro' },
+    '@/lib/subscription-claude-parse': parse,
+    '@/lib/claude-probe': {
+      ...runner,
+      beginClaudeTermsCall() { order.push('seq'); return runner.beginClaudeTermsCall(); },
+      async runClaudeProbe(container) { assert.equal(container, 'container-fixture'); order.push('probe'); return runProbe(); },
+      recordClaudeTerms(email, required, seq) {
+        assert.equal(email, EMAIL);
+        order.push(`mark:${required}`);
+        runner.recordClaudeTerms(email, required, seq);
+      },
+    },
+  }).exports;
+  const code = functions('lib/subscriptions.ts', ['subscriptionTiming']) + '\n'
+    + functions('lib/subscription-claude.ts', ['view', 'finish', 'verifyAndConnect', 'checkConnectedClaudeTerms', 'waitForClaudeTermsProbe', 'getClaudeLogin', 'cancelClaudeLogin'])
+    + '\nmodule.exports = {verifyAndConnect, waitForClaudeTermsProbe, cancelClaudeLogin, getClaudeLogin};';
+  const { exports: mod, sandbox } = evaluate(code, {
     ACTIVE: ['starting', 'installing', 'waiting', 'verifying', 'connecting'], jobs: () => jobs,
     readClaudeRaw: async () => ({ installed: true, status: { loggedIn: true, authMethod: 'claude.ai', email: EMAIL, plan: 'Pro' } }),
     writeRouteOn: async () => { order.push('route'); }, ensureSandboxEnvInAgent: async () => { order.push('sandbox'); }, ensureLeanClaudeTools: async () => { order.push('lean'); },
-    runClaudeProbe: async (container) => { assert.equal(container, job.container); order.push('probe'); return runProbe(); },
-    dropClaudeCaches: () => { order.push('invalidate'); }, console: { warn: (line) => logs.push(line) },
-    beginClaudeTermsCall: () => { order.push('seq'); return 7; }, claudeTermsAnswer: () => null,
-    recordClaudeTerms: (email, required, seq) => { order.push(`mark:${required}`); assert.equal(email, EMAIL); assert.equal(seq, 7); },
+    dropClaudeCaches: () => { order.push('invalidate'); },
+    console: { warn: (line) => logs.push(line), log: (line) => logs.push(line) },
+    subscriptionGeneration: () => generation, claudeTermsAnswer: runner.claudeTermsAnswer,
+    probeClaudeLogin: usage.probeClaudeLogin, expireIfOverdue() {},
     dockerExecNoFail: () => { throw new Error('cancelling a probe must not drive the login'); },
+    setTimeout, clearTimeout,
   }, {
-    '@/lib/claude-context-cap': { ensureClaudeContextCap: async (container, mode) => { order.push('cap'); assert.equal(container, job.container); assert.equal(mode.mode, 'auto'); return 'written'; } },
+    '@/lib/claude-context-cap': { ensureClaudeContextCap: async (container, mode) => { order.push('cap'); assert.equal(container, 'container-fixture'); assert.equal(mode.mode, 'auto'); return 'written'; } },
   });
-  return { mod, job, order, logs };
+  const job = {
+    agentId: 'fixture', container: 'container-fixture', state: 'verifying', email: null, plan: null, error: null,
+    termsRequired: false, codeSubmitted: true, cancelled: false, child: null, termsProbe: null, timing: sandbox.subscriptionTiming('login claude', 'fixture'),
+  };
+  jobs.set(job.agentId, job);
+  return { mod, job, order, logs, terms: runner.claudeTermsAnswer, usage, invalidate: () => { generation++; } };
 }
-await test('connect: after lean tools, terms flag + container-only log; unrelated failures still connect', async () => {
-  for (const result of [{ termsRequired: true }, { failed: true }, { windows: account.windows }]) {
-    const h = connectHarness(() => result);
-    await h.mod.verifyAndConnect(h.job);
-    assert.equal(h.job.state, 'connected'); assert.equal(h.job.termsRequired, 'termsRequired' in result);
-    const mark = 'failed' in result ? [] : [`mark:${'termsRequired' in result}`];
-    assert.deepEqual(h.order, ['route', 'sandbox', 'lean', 'cap', 'seq', 'probe', ...mark, 'invalidate']);
-    assert.deepEqual(h.logs, 'termsRequired' in result ? ['[claude] container-fixture: Anthropic asks this account to accept its updated terms'] : []);
-    assert.equal(h.logs.join('').includes(EMAIL), false);
-    assert.equal(h.mod.view({ ...h.job, termsRequired: undefined }).termsRequired, false);
-  }
+
+await test('connect: an indefinitely pending probe cannot keep the job from finishing', async () => {
+  const h = connectHarness(() => new Promise(() => {}));
+  await h.mod.verifyAndConnect(h.job);
+  assert.equal(h.mod.getClaudeLogin('fixture').state, 'connected');
+  assert.equal(h.mod.getClaudeLogin('fixture').termsRequired, false);
+  assert.equal((await h.mod.cancelClaudeLogin('fixture')).state, 'connected');
+  assert.deepEqual(h.order, ['route', 'sandbox', 'lean', 'cap', 'invalidate', 'seq', 'probe']);
+  assert.match(h.logs[0], /^\[subscriptions\] login claude agent=fixture .* result=ok$/);
 });
-await test('connect: a cancel during the terms read is refused; the job still ends connected with the flag', async () => {
+
+await test('disconnect wait: blocks until the post-sign-in probe ends, bounded, and clears the handle', async () => {
+  let resolveProbe;
+  const h = connectHarness(() => new Promise((r) => { resolveProbe = r; }));
+  await h.mod.verifyAndConnect(h.job);
+  await flush();
+  assert.ok(h.job.termsProbe, 'the probe handle is kept while it runs');
+  let waited = false;
+  const wait = h.mod.waitForClaudeTermsProbe('fixture').then(() => { waited = true; });
+  await flush();
+  assert.equal(waited, false, 'a disconnect must not sign out while the probe runs');
+  const started = Date.now();
+  await h.mod.waitForClaudeTermsProbe('fixture', 20);
+  assert.ok(Date.now() - started < 1000, 'the wait is bounded');
+  resolveProbe({ quotas: [] });
+  await wait;
+  await flush();
+  assert.equal(h.job.termsProbe, null);
+  await h.mod.waitForClaudeTermsProbe('fixture');
+  await h.mod.waitForClaudeTermsProbe('unknown-agent');
+});
+
+await test('connect: a terms request shares the pending probe across discovery and cache invalidation', async () => {
   let resolve;
-  const h = connectHarness(() => new Promise((r) => { resolve = r; }));
-  const done = h.mod.verifyAndConnect(h.job);
-  await flush(); assert.deepEqual(h.order, ['route', 'sandbox', 'lean', 'cap', 'seq', 'probe']);
-  assert.equal((await h.mod.cancelClaudeLogin('fixture')).state, 'connecting');
-  assert.equal(h.job.cancelled, false);
-  resolve({ termsRequired: true }); await done;
-  assert.equal(h.job.state, 'connected'); assert.equal(h.job.termsRequired, true);
+  let sources;
+  const h = connectHarness(() => new Promise((r) => { resolve = r; }), () => new Promise((r) => { sources = r; }));
+  await h.mod.verifyAndConnect(h.job);
+  h.invalidate();
+  const check = h.usage.getClaudeUsage({ email: EMAIL, terms: true, refresh: true });
+  await flush();
+  assert.equal(h.order.filter((step) => step === 'probe').length, 1);
+  assert.equal(h.terms(EMAIL), null);
+  resolve({ termsRequired: true });
+  await flush();
+  sources(new Map([[EMAIL, 'container-fixture']]));
+  assert.deepEqual(plain((await check).errors), [termsError]);
+  assert.equal(h.terms(EMAIL).required, true);
+  assert.equal(h.mod.getClaudeLogin('fixture').termsRequired, true);
+  assert.equal(h.order.filter((step) => step === 'probe').length, 1);
+  assert.match(h.logs.at(-1), /^\[subscriptions\] probe claude agent=fixture total=.* result=ok$/);
+  assert.equal(h.logs.join('').includes(EMAIL), false);
 });
+
+await test('connect: a rejected probe leaves the job connected and logs a failure without its details', async () => {
+  const h = connectHarness(() => Promise.reject(new Error(EMAIL)));
+  await h.mod.verifyAndConnect(h.job);
+  await flush();
+  assert.equal(h.mod.getClaudeLogin('fixture').state, 'connected');
+  assert.equal(h.terms(EMAIL), null);
+  assert.match(h.logs.at(-1), /^\[subscriptions\] probe claude agent=fixture total=.* result=failed$/);
+  assert.equal(h.logs.join('').includes(EMAIL), false);
+});
+
 await test('connect: cancellation while configuration writes run keeps previous behaviour', async () => {
   const h = connectHarness(() => ({ failed: true }));
   assert.equal((await h.mod.cancelClaudeLogin('fixture')).state, 'verifying');
