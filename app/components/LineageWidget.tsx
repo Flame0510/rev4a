@@ -79,6 +79,7 @@ export default function LineageWidget({ sessions, agents, filter, setFilter, sel
             onAgentClick={selectAgent}
             emptyMessage="No sessions in the selected period"
             wheelZoom={false}
+            maxFitScale={1}
           />
         )}
       </div>

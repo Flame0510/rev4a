@@ -3,9 +3,8 @@
 import { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { apiFetch } from '@/lib/apiFetch';
-import { useRev4aTimezone } from '@/lib/hooks/useRev4aTimezone';
 import { useVisiblePolling } from '@/lib/hooks/useVisiblePolling';
-import { Surface, TimeSeriesChart, meterLevel, type MeterLevel, type Tone } from './ui';
+import { Sparkline, Surface, meterLevel, type MeterLevel, type Tone } from './ui';
 
 interface MachineBucket {
   ts: number;
@@ -36,9 +35,8 @@ interface MachineNow {
   disk: number | null;
   /** `empty`: no sample yet; `stale`: the newest is older than 3 intervals; `error`: the last refresh failed (figures are the previous ones). */
   state: 'ok' | 'empty' | 'stale' | 'error';
+  /** The last hour in buckets, oldest first, for the CPU and RAM sparklines. */
   history: MachineBucket[];
-  bucket: number;
-  sampledAt: number;
 }
 
 const LEVEL_TONE: Record<MeterLevel, Tone> = { ok: 'neutral', warning: 'warning', critical: 'danger' };
@@ -55,13 +53,7 @@ function useMachineNow(): MachineNow | null {
       .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
       .then((d: MetricsPayload) => {
         if (controller.signal.aborted) return;
-        const history = {
-          history: d.history ?? [],
-          bucket: d.bucket_s ?? 30,
-          // The chart ends at the later of the browser's clock and the newest sample, so a browser
-          // clock running behind the server never pushes fresh samples off the right edge.
-          sampledAt: Math.max(Math.floor(Date.now() / 1000), d.latest?.ts ?? 0),
-        };
+        const history = { history: d.history ?? [] };
         const l = d.latest;
         if (!l) { setNow({ cpu: null, ram: null, disk: null, state: 'empty', ...history }); return; }
         const disks = l.disks ?? [];
@@ -76,7 +68,7 @@ function useMachineNow(): MachineNow | null {
       .catch((e) => {
         if (controller.signal.aborted || e?.name === 'AbortError') return;
         setNow((prev) => prev ? { ...prev, state: 'error' } : {
-          cpu: null, ram: null, disk: null, state: 'error', history: [], bucket: 30, sampledAt: 0,
+          cpu: null, ram: null, disk: null, state: 'error', history: [],
         });
       });
   };
@@ -86,8 +78,6 @@ function useMachineNow(): MachineNow | null {
 }
 export default function MachineCard() {
   const machine = useMachineNow();
-  const timeZone = useRev4aTimezone();
-  const time = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone });
   const pct = (v: number | null | undefined) => (v === null || v === undefined ? '—' : `${v}%`);
   // Each figure with its level, on the thresholds the System page uses (CPU/RAM 85/95, disk 80/90).
   const machineItems: { name: string; value: number | null; level: MeterLevel }[] = machine
@@ -104,10 +94,19 @@ export default function MachineCard() {
   return (
     <Surface as="article" tone={machineTone}>
       <div className="ui-kicker">Machine</div>
+      {/* One line per figure; CPU and RAM carry a sparkline of the last hour (the full charts are on /system). */}
       <div className="cockpit__machine-values">
-        {machineItems.length ? machineItems.map((i) => (
-          <span key={i.name} className={`cockpit__machine-item cockpit__machine-item--${i.level}`}>{i.name} {pct(i.value)}</span>
-        )) : '—'}
+        {machineItems.length ? machineItems.map((i) => {
+          const series = i.name === 'CPU' ? machine?.history.map((p) => p.cpu_avg)
+            : i.name === 'RAM' ? machine?.history.map((p) => p.ram_avg)
+              : undefined;
+          return (
+            <div key={i.name} className="cockpit__machine-line">
+              <span className={`cockpit__machine-item cockpit__machine-item--${i.level}`}>{i.name} {pct(i.value)}</span>
+              {series && <Sparkline values={series} level={i.level} label={`${i.name} over the last hour`} />}
+            </div>
+          );
+        }) : '—'}
       </div>
       <div className="ui-muted ui-metric-subtitle">
         {machine?.state === 'error'
@@ -121,29 +120,6 @@ export default function MachineCard() {
                 : ''}
         <Link href="/system" className="ui-link">Open System →</Link>
       </div>
-      {!!machine?.history.length && (
-        <div className="cockpit__machine-charts">
-          {(['CPU', 'RAM'] as const).map((label) => (
-            <section key={label} aria-label={`${label} over the last hour`}>
-              <h3 className="ui-kicker">{label} · 1h</h3>
-              <TimeSeriesChart
-                label={`${label} over the last hour`}
-                points={machine.history.map((p) => ({
-                  ts: p.ts,
-                  value: label === 'CPU' ? p.cpu_avg : p.ram_avg,
-                  peak: label === 'CPU' ? p.cpu_max : p.ram_max,
-                }))}
-                from={machine.sampledAt - 3600}
-                to={machine.sampledAt}
-                bucket={machine.bucket}
-                height={56}
-                stale={machine.state !== 'ok'}
-                formatTime={(ts) => time.format(ts * 1000)}
-              />
-            </section>
-          ))}
-        </div>
-      )}
     </Surface>
   );
 }

@@ -43,7 +43,7 @@ A third-party service connection managed from the Credentials page. Rev4a signs 
 A scheduled task that runs an agent automatically at a fixed time (e.g. every night at 3:15 AM). Configured with standard cron syntax. Jobs can be enabled/disabled per entry.
 
 ## Dashboard
-The main page of Rev4a (`/`). Shows active sessions, costs, health, a compact Lineage graph, and filterable Event history. Its Machine card shows the server's current CPU, RAM and fullest disk, plus one-hour CPU and RAM charts and a link to System. An incomplete wizard redirects to `/wizard`.
+The main page of Rev4a (`/`). Shows active sessions, costs, health, a compact Lineage graph, and filterable Event history. Its Machine card shows the server's current CPU, RAM and fullest disk, with a small line of the last hour next to CPU and RAM, and a link to System. An incomplete wizard redirects to `/wizard`.
 
 The **Subscriptions** section shows quota left, reset and pace for connected accounts with usage
 from a running agent. Select **Open** to see the full Subscriptions page.

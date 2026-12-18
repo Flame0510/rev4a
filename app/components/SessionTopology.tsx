@@ -20,6 +20,8 @@ interface SessionTopologyProps {
    * scrolls past the graph; a pinch or Ctrl/Cmd + wheel still zooms, and dragging still pans.
    */
   wheelZoom?: boolean;
+  /** The largest scale a fit may use (default 1.5). The dashboard passes 1: a small tree stays life-size. */
+  maxFitScale?: number;
 }
 
 export interface SessionTopologyHandle {
@@ -59,6 +61,7 @@ function draw(
   fit: { current: object | null },
   onUserZoom: () => void,
   wheelZoom = true,
+  maxFitScale = 1.5,
 ): boolean {
   const svg = d3.select(svgEl);
   // Read before the interrupt below clears it. Not d3.active(): that is null for a fit which is
@@ -227,7 +230,7 @@ function draw(
     const scale = Math.max(
       0.05,
       Math.min(
-        1.5,
+        maxFitScale,
         (width - padX * 2) / bbox.width,
         (height - padY * 2) / bbox.height,
       ),
@@ -247,7 +250,7 @@ function draw(
 }
 
 const SessionTopology = forwardRef<SessionTopologyHandle, SessionTopologyProps>(function SessionTopology(
-  { sessions, agents = [], filter, onNodeClick, onAgentClick, emptyMessage = 'No sessions visible', wheelZoom = true },
+  { sessions, agents = [], filter, onNodeClick, onAgentClick, emptyMessage = 'No sessions visible', wheelZoom = true, maxFitScale = 1.5 },
   ref,
 ) {
   const svgRef = useRef<SVGSVGElement>(null);
@@ -348,6 +351,7 @@ const SessionTopology = forwardRef<SessionTopologyHandle, SessionTopologyProps>(
         runningFitRef,
         dropPendingFit,
         wheelZoom,
+        maxFitScale,
       );
 
       // A fit that the redraw interrupted, even before its first frame, runs again on the new drawing.
@@ -376,7 +380,7 @@ const SessionTopology = forwardRef<SessionTopologyHandle, SessionTopologyProps>(
         fitFrameRef.current = null;
       }
     };
-  }, [fitKey, hasVisibleNodes, isTouch, treeData, onNodeClick, onAgentClick, wheelZoom]);
+  }, [fitKey, hasVisibleNodes, isTouch, treeData, onNodeClick, onAgentClick, wheelZoom, maxFitScale]);
 
   return (
     <>

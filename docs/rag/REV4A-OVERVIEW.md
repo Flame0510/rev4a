@@ -11,7 +11,7 @@ The main page shows active sessions, today's spend, overall health, and a Runtim
 
 **Event history** adds new events as they arrive. Choose All, Errors, Sessions or Agents & system, or choose an agent in the Lineage widget to narrow the history. **Load more** pages back through up to 30 days of retained events. Choose a session node or a session event to open the Session Drawer.
 
-The Machine card shows the server's current CPU, RAM and fullest disk, and one-hour CPU and RAM charts. It links to the System page for details. An incomplete setup redirects to `/wizard`.
+The Machine card shows the server's current CPU, RAM and fullest disk, with a small line of the last hour next to CPU and RAM. It links to the System page for details. An incomplete setup redirects to `/wizard`.
 
 The compact **Subscriptions** section shows provider, plan, account email, quota left, reset time
 and pace when usage is available from a running agent. **Open** takes you to the Subscriptions page
