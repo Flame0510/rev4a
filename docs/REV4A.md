@@ -13,6 +13,8 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
 ## Unreleased
 
+## 1.50.1 — A dashboard that fits medium screens
+
 - The Dashboard fits better on medium screens: in the Subscriptions column each usage line puts its figures beside the name and the bar below, instead of squeezing them into four lines, and that column is wider below 1200 px. The Machine card shows a small line of the last hour next to CPU and RAM instead of two charts, so the top row is no taller than its other cards (the full charts are on System). The Lineage widget no longer enlarges a small tree past its normal size.
 
 ## 1.50.0 — A dashboard with the Lineage graph, a filterable event history and machine charts
