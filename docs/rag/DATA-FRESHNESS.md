@@ -55,7 +55,9 @@ waiting for live data, and make a fallback request if no live session list arriv
 30-day and all-time periods.
 
 Dashboard Event history reads 30 events at a time from the 30-day retention window,
-using the selected type group and agent. Matching stream events are added as they arrive.
+using the selected type group and agent. New matching events are added as the live stream
+delivers them, in time order; an event older than the oldest row on screen appears only after
+Load more.
 
 The event feed is as close to real-time as Rev4a gets. However, events are
 written by the daemon — session events by its reads of the agents (every 30 to 60 seconds),

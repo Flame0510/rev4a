@@ -15,6 +15,11 @@ interface SessionTopologyProps {
   onNodeClick: (sessionId: string) => void;
   onAgentClick?: (container: string) => void;
   emptyMessage?: string;
+  /**
+   * Whether a plain mouse wheel zooms the graph (default). The dashboard turns it off so the page
+   * scrolls past the graph; a pinch or Ctrl/Cmd + wheel still zooms, and dragging still pans.
+   */
+  wheelZoom?: boolean;
 }
 
 export interface SessionTopologyHandle {
@@ -53,6 +58,7 @@ function draw(
   registerReset: (reset: () => void) => void,
   fit: { current: object | null },
   onUserZoom: () => void,
+  wheelZoom = true,
 ): boolean {
   const svg = d3.select(svgEl);
   // Read before the interrupt below clears it. Not d3.active(): that is null for a fit which is
@@ -73,6 +79,10 @@ function draw(
 
   const zoom = d3.zoom<SVGSVGElement, unknown>()
     .scaleExtent([0.05, 5])
+    // d3's default filter, except that without wheelZoom a wheel zooms only as a pinch (ctrlKey) or with Cmd.
+    .filter((event) => !event.button && (event.type === 'wheel'
+      ? wheelZoom || event.ctrlKey || event.metaKey
+      : !event.ctrlKey))
     .on('zoom', (event) => {
       // Only a gesture has a source event; a fit has none.
       if (event.sourceEvent) onUserZoom();
@@ -237,7 +247,7 @@ function draw(
 }
 
 const SessionTopology = forwardRef<SessionTopologyHandle, SessionTopologyProps>(function SessionTopology(
-  { sessions, agents = [], filter, onNodeClick, onAgentClick, emptyMessage = 'No sessions visible' },
+  { sessions, agents = [], filter, onNodeClick, onAgentClick, emptyMessage = 'No sessions visible', wheelZoom = true },
   ref,
 ) {
   const svgRef = useRef<SVGSVGElement>(null);
@@ -337,6 +347,7 @@ const SessionTopology = forwardRef<SessionTopologyHandle, SessionTopologyProps>(
         (reset) => { resetRef.current = reset; },
         runningFitRef,
         dropPendingFit,
+        wheelZoom,
       );
 
       // A fit that the redraw interrupted, even before its first frame, runs again on the new drawing.
@@ -365,7 +376,7 @@ const SessionTopology = forwardRef<SessionTopologyHandle, SessionTopologyProps>(
         fitFrameRef.current = null;
       }
     };
-  }, [fitKey, hasVisibleNodes, isTouch, treeData, onNodeClick, onAgentClick]);
+  }, [fitKey, hasVisibleNodes, isTouch, treeData, onNodeClick, onAgentClick, wheelZoom]);
 
   return (
     <>

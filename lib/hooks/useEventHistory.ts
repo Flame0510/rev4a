@@ -39,6 +39,10 @@ function matchesAgent(event: SessionEvent, agent: string): boolean {
   }
 }
 
+function matchesFilter(event: SessionEvent, group: EventGroup | 'all', agent: string): boolean {
+  return matchesAgent(event, agent) && (group === 'all' || eventGroup(event.type ?? event.event, event.session_id) === group);
+}
+
 /** Mount one history per group and agent. The cursor always comes from a fetched page. */
 export function useEventHistory(group: EventGroup | 'all', agent: string, events: SessionEvent[]) {
   const [history, setHistory] = useState<SessionEvent[]>([]);
@@ -47,6 +51,7 @@ export function useEventHistory(group: EventGroup | 'all', agent: string, events
   const [pending, setPending] = useState<'first' | 'more' | null>('first');
   const [error, setError] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
+  const loadedIds = useRef(new Set<string>());
 
   const load = useCallback(async (before: Cursor | null) => {
     if (abortRef.current) return;
@@ -66,10 +71,19 @@ export function useEventHistory(group: EventGroup | 'all', agent: string, events
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const page: EventPageRow[] = await response.json();
       if (controller.signal.aborted) return;
-      const next = decorateEvents(page, []);
+      const decorated = decorateEvents(page, []);
+      if (!before) loadedIds.current = new Set();
+      // Only rows not on screen yet. A server that ignores the cursor (a dashboard tab left open
+      // across a rollback to 1.49.0) sends the first page again: then there is nothing more to load.
+      // The filter is checked here too: a 1.49.0 server ignores group and container.
+      const next = decorated.filter((event) => !loadedIds.current.has(String(event.id)) && matchesFilter(event, group, agent));
+      for (const event of next) loadedIds.current.add(String(event.id));
       setHistory((previous) => before ? [...previous, ...next] : next);
       const last = page[PAGE_SIZE - 1];
-      setCursor(last ? { ts: last.ts, id: last.id } : null);
+      // The cursor must move back: a page whose last row is not older than the one asked from
+      // (a server that ignores the cursor) ends the history instead of offering it again forever.
+      const advanced = !before || (last && (last.ts < before.ts || (last.ts === before.ts && last.id < before.id)));
+      setCursor(last && advanced && (!before || next.length) ? { ts: last.ts, id: last.id } : null);
       setError(false);
     } catch (e) {
       if (!controller.signal.aborted && (e as Error)?.name !== 'AbortError') setError(true);
@@ -90,21 +104,21 @@ export function useEventHistory(group: EventGroup | 'all', agent: string, events
   }, [load]);
 
   useEffect(() => {
-    // Kept even when outside the loaded stretch: `rows` shows it once Load more reaches its place.
-    const matching = events.filter((event) => event.id != null &&
-      matchesAgent(event, agent) && (group === 'all' || eventGroup(event.type ?? event.event, event.session_id) === group));
-    if (!matching.length) return;
+    // Only stream events inside the loaded stretch are kept. One older than the last loaded row
+    // (a stream replay, a backdated write) is in events.db and comes back with Load more in its
+    // place, so dropping it loses nothing and keeps this buffer to the events really new.
+    const matching = events.filter((event) => event.id != null && matchesFilter(event, group, agent));
     setLive((previous) => {
-      const ids = new Set(previous.map((event) => String(event.id)));
-      const added = matching.filter((event) => {
+      const ids = new Set<string>();
+      const kept = [...matching, ...previous].filter((event) => {
         const id = String(event.id);
-        if (ids.has(id)) return false;
+        if (ids.has(id) || loadedIds.current.has(id) || !inLoadedWindow(event, cursor)) return false;
         ids.add(id);
         return true;
       });
-      return added.length ? [...added, ...previous] : previous;
+      return kept.length === previous.length && kept.every((event, i) => event === previous[i]) ? previous : kept;
     });
-  }, [events, group, agent]);
+  }, [events, group, agent, cursor]);
 
   const rows = useMemo(() => {
     const ids = new Set(history.map((event) => String(event.id)));

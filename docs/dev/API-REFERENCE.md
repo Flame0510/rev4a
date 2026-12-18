@@ -968,7 +968,7 @@ object when a scheduled model is on offer).
 ### `GET /api/events?limit=50`
 Events from the retained history, sorted by timestamp descending, then ID descending.
 
-**Auth:** browser cookie
+**Auth:** browser cookie or Bearer token
 
 | Query parameter | Behaviour |
 |---|---|
@@ -984,7 +984,8 @@ type is `system_anomaly`, `agent_created` or `agent_deleted`, or if the session 
 is `system` or starts with `system:`. **Sessions** includes everything else.
 
 A page shorter than the requested limit ends the history. Requests with only
-`limit` keep the existing response.
+`limit` keep the existing response. On a fresh install where `events.db` does not
+exist yet, every form answers `[]` (the database is created first).
 
 **Errors:** `400` with an `error` message for an unknown group, an empty or
 invalid container name, a missing cursor partner, or a cursor value that is

@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useRef } from 'react';
+import { useCallback, useEffect, useRef } from 'react';
 import Link from 'next/link';
 import type { AgentOption, FilterConfig, Session } from '@/lib/types';
 import { filterToParams } from '@/lib/patterns/sessionPresentation';
@@ -21,6 +21,24 @@ const periods = ['1h', '1d', '7d'] as const;
 
 export default function LineageWidget({ sessions, agents, filter, setFilter, selectSession, loading }: LineageWidgetProps) {
   const topologyRef = useRef<SessionTopologyHandle>(null);
+  const boxRef = useRef<HTMLDivElement>(null);
+
+  // The graph keeps its pan and zoom across a resize, which in this small box can leave the tree
+  // out of view (a window made narrower, a phone rotated). Refit once the width settles.
+  useEffect(() => {
+    const box = boxRef.current;
+    if (!box || typeof ResizeObserver === 'undefined') return;
+    let width = box.clientWidth;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const ro = new ResizeObserver(() => {
+      if (box.clientWidth === width) return;
+      width = box.clientWidth;
+      clearTimeout(timer);
+      timer = setTimeout(() => topologyRef.current?.resetView(), 200);
+    });
+    ro.observe(box);
+    return () => { clearTimeout(timer); ro.disconnect(); };
+  }, []);
   const selectAgent = useCallback((agent: string) => setFilter({ agent }), [setFilter]);
   const params = filterToParams(filter, null);
 
@@ -48,7 +66,7 @@ export default function LineageWidget({ sessions, agents, filter, setFilter, sel
         <LineageAgentSelect agent={filter.agent} agents={agents} onChange={selectAgent} />
         <Switch label="Active only" size="sm" checked={filter.showOnlyActive} onChange={(showOnlyActive) => setFilter({ showOnlyActive })} />
       </div>
-      <div className="cockpit__graph" aria-busy={loading}>
+      <div ref={boxRef} className="cockpit__graph" aria-busy={loading}>
         {loading ? (
           <div className="empty-state"><span className="empty-state-msg">Loading lineage…</span></div>
         ) : (
@@ -60,6 +78,7 @@ export default function LineageWidget({ sessions, agents, filter, setFilter, sel
             onNodeClick={selectSession}
             onAgentClick={selectAgent}
             emptyMessage="No sessions in the selected period"
+            wheelZoom={false}
           />
         )}
       </div>
