@@ -446,7 +446,7 @@ An agent's primary is either a **proxy model** (`rev4a/<provider>/<model>`, serv
 
 **Safety net.** When the operator picks a subscription model as primary while the fallback list is empty, the panel pre-fills the previous primary as the first fallback before saving (with the note "Used when the ChatGPT subscription reaches its usage limit", or "Used when the Claude subscription reaches its usage limit." when the chosen primary is a Claude model); the operator can remove it. So an agent that uses a subscription model normally has its previous proxy model as `fallbacks[0]`: if the subscription's usage limit is reached, OpenClaw falls back to it by itself and the call goes through the proxy (and is metered there). Choosing a Rev4a model as primary in the agent panel replaces a subscription primary; that is an explicit choice, and the agent stays connected. Disconnecting on the Subscriptions page puts the agent back on its own model first.
 
-Rev4a reads the config under the per-agent config lock and writes the defaults model, the
+On Disconnect, Rev4a reads the config under the per-agent config lock and writes the defaults model, the
 replacement `agents.list` when `main` changes, and the Claude route removal when needed in
 one `openclaw config patch --stdin`. A single config read-back decides whether the changes applied,
 even after an exec timeout. The sign-out runs after verification. If the config already needs no

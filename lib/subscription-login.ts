@@ -296,8 +296,8 @@ export async function startLogin(agentId: unknown): Promise<LoginView> {
       void run(j).catch(() => finish(j, 'failed', 'The login could not be started.'));
     });
   } catch (e) {
+    // A refusal (busy, already connected, unsupported) is not a login: no timing line.
     if (!started && jobs().get(agentId) === j) jobs().delete(agentId);
-    finish(j, 'failed');
     throw e;
   }
   return view(j);

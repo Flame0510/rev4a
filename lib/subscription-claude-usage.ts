@@ -87,8 +87,9 @@ function logPath(container: string, email: string, path: string): void {
 /**
  * Share the Haiku probe per account. An explicit terms check keeps its minimum interval between
  * starts. A forced quota read can only use a probe that started after its request.
- * Quota reads share probes within their generation. Explicit terms checks can also join
- * the active login probe for the same account.
+ * Quota reads share probes within their generation. A login probe (`login: true`) never reuses an
+ * older read, records its terms answer whatever the generation, and counts its reuse window from
+ * when it answered. Explicit terms checks join the active login probe in usageInGeneration.
  */
 function probeOnce(container: string, email: string, { fresh, gen, after = 0, login = false }: {
   fresh: boolean; gen: number; after?: number; login?: boolean;
