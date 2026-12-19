@@ -13,7 +13,7 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
 ## Unreleased
 
-- **PERF-21** — Disconnecting ChatGPT or Claude takes fewer steps in the agent. Claude Connect reports success as soon as the agent is signed in and configured. If the Anthropic terms check finishes later, the notice may appear on the subscription row instead of in the sign-in dialog; on a slow host the row can show "Setting the model…" for up to 75 seconds while that check ends, and a Disconnect started right after a sign-in waits for it. Each Connect and Disconnect writes one `[subscriptions]` line to the log with the time of each step (no email, code or link), to see where a slow one spends its time.
+- **PERF-21** — Disconnecting ChatGPT or Claude takes fewer steps in the agent. Claude Connect reports success as soon as the agent is signed in and configured. The Anthropic terms check now runs after that: when Rev4a then sets the agent's first model, a terms notice appears on the subscription row instead of in the sign-in dialog (an agent that already has a model shows it in its usage line); on a slow host the row can show "Setting the model…" for up to 75 seconds while that check ends, and a Disconnect started right after a sign-in waits for it. Each Connect, Disconnect and post-sign-in terms check writes one `[subscriptions]` line to the log with the time of each step (no email, code or link), to see where a slow one spends its time.
 
 ## 1.50.1 — A dashboard that fits medium screens
 

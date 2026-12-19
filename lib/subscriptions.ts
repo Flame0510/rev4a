@@ -715,13 +715,6 @@ async function applyModelRevert(container: string, state: AgentState, prefix?: s
   if (agents.defaults || agents.list) await writeSubscriptionConfig(container, { agents }, applied, timing);
 }
 
-/** Revert a provider's model references before signing out of that provider. */
-export async function revertAgentSubscriptionModels(container: string, prefix?: string): Promise<void> {
-  await withAgentConfigLock(container, async () => {
-    await applyModelRevert(container, await readDisconnectState(container), prefix);
-  });
-}
-
 /**
  * Stop using the subscription model (in `agents.defaults.model` and in the `main` entry of
  * `agents.list`, which the model panel writes too), drop the `openai/*` fallbacks that remain,

@@ -4254,7 +4254,7 @@ Cancels the login, including the process inside the container. **Response:** `{ 
 ### `POST /api/subscriptions/openai/logout`
 **Body:** `{ "agentId": "atlas" }`. Starts the disconnect as a background job and answers **202** `{ job }` at once. The job reverts the subscription primary and drops the remaining `openai/*` fallbacks in `agents.defaults.model` and the `main` entry of `agents.list`. When a subscription primary has no replacement, the job removes its `model` key. The model summary reports `health: 'unset'` when there is no effective primary.
 
-After verifying each model change, the job sends one `models.authLogout` RPC to the running agent's Gateway with `provider: 'openai'` and the IDs of the matching ChatGPT (OAuth) profiles in `profileIds`. The command runs with a 60-second in-container timeout. With no matching profiles, the job skips the RPC. A failed call or a response that fails to confirm every requested removal ends the job with "The agent could not sign out. Try again." The job reads the profiles back and fails with "The sign-out did not complete. Try again." if one remains. After confirming the removals, it stops the agent's Codex runtime processes (best effort, no restart). An API-key `openai:` profile is left alone. The route answers **409** when the agent is stopped, busy or already has a subscription change running.
+The job plans both model changes from one status read (which also gives the profile IDs) under the per-agent config lock, writes them in one `openclaw config patch --stdin` and verifies them with one config read-back. It then sends one `models.authLogout` RPC to the running agent's Gateway with `provider: 'openai'` and the IDs of the matching ChatGPT (OAuth) profiles in `profileIds`. The command runs with a 60-second in-container timeout. With no matching profiles, the job skips the RPC. A failed call or a response that fails to confirm every requested removal ends the job with "The agent could not sign out. Try again." The job reads the profiles back and fails with "The sign-out did not complete. Try again." if one remains. After confirming the removals, it stops the agent's Codex runtime processes (best effort, no restart). An API-key `openai:` profile is left alone. The route answers **409** when the agent is stopped, busy or already has a subscription change running.
 
 ### `GET /api/subscriptions/openai/logout?agentId=<id>`
 **Response:** `{ job }`, `{ job: null }` when there is none: `{ agentId, kind: "logout", state, error }`, `state` `running` then `done` or `failed`. In memory, one per agent, kept 30 minutes after it ends; while it runs the agent counts as busy.
@@ -4318,10 +4318,13 @@ is returned with 200. 409 when the agent is stopped, busy, already connected, or
 OpenClaw version; 503 when its status cannot be read. The job is in memory, one per agent; a dashboard
 restart loses it, and the in-container `timeout` bounds the orphaned process.
 
-`termsRequired` is an additive boolean, false by default. After the route, sandbox setting and
-lean tools are applied, the job runs the Haiku probe once (in-container `timeout 60`, host
-exec deadline with grace). A terms notice sets it to true while the state still finishes
-`connected`; every other probe failure is non-fatal. No credential file is read and the terms screen is never driven.
+`termsRequired` is an additive boolean, false by default. After the route, sandbox setting,
+lean tools and context cap are applied, the job finishes `connected` and then runs the Haiku probe
+once in the background (in-container `timeout 60`, host exec deadline with grace). A terms notice
+sets `termsRequired` to true on the already connected job, which a dialog that stopped polling at
+`connected` usually does not see: the page's first-model setup asks the usage route with `terms=1`
+instead, which joins this probe (up to 75 s). Every probe failure is non-fatal and logged without
+details. No credential file is read and the terms screen is never driven.
 The log names only the container. The connect check writes to the same in-memory register used
 by [subscription usage](#get-apisubscriptionsusage). Existing connected accounts can surface
 the notice on a scheduled or explicit terms check, including when the local quota read succeeds.
@@ -4336,8 +4339,8 @@ Cancels the login, including the `claude auth login` process inside the containe
 `/proc`; the images have no `ps`). An installer already running keeps its own `timeout 900` and
 does not start a login afterwards. Once the code has been submitted (`verifying`, `connecting`) it
 changes nothing: the job finishes on its own (connected or failed) and is returned as it stands.
-This includes the final usage probe that checks Anthropic's terms (bounded by its own 60 s timeout):
-the agent is already connected by then.
+The terms probe runs only after `connected`, outside the job's active states, so cancelling never
+reaches it.
 **Response:** `{ login }` with the job as it stands (`cancelled`, its final state if it had already
 ended, or `verifying`/`connecting` after the code), `{ login: null }` when there is none.
 
@@ -4386,9 +4389,12 @@ that cannot be verified because the config read fails returns 502, and unreachab
 **Body:** `{ "agentId": "atlas" }`. Starts the disconnect as a background job and answers **202**
 `{ job }` at once. The job reverts the `anthropic/` models in `agents.defaults.model` and in the `main`
 entry of `agents.list`, removing the `model` key when a subscription primary has no replacement.
-The job verifies each model change before proceeding. It removes the Claude Code runtime rule with
-`openclaw config patch --stdin` (the `anthropic/*` key is sent as `null`; when it was the only key
-`models` itself is nulled, so no empty `models` object is left behind), runs
+When the agent's sign-in finished less than about 70 s earlier, the job first waits (at most 75 s,
+still `running`) for the terms probe that sign-in started, so `claude -p` never overlaps the sign-out.
+The model reverts and the removal of the Claude Code runtime rule (the `anthropic/*` key is sent as
+`null`; when it was the only key `models` itself is nulled, so no empty `models` object is left
+behind) are planned from one status read under the config lock and written in ONE
+`openclaw config patch --stdin`, verified by one config read-back. The job then runs
 `timeout 60 /root/.local/bin/claude auth logout` when Claude Code is installed, and reads the status
 back. Rev4a accepts the CLI status after exit 0 or 1 with no signal or execution
 error and a JSON object containing a boolean `loggedIn`. The job succeeds when
@@ -4408,11 +4414,11 @@ kept 30 minutes after it ends; while it runs the agent counts as busy.
 Polling returns HTTP **200**, including on failure, with `job.state: "failed"`
 and the failure message in `job.error`.
 
-Both disconnect jobs apply model changes with `openclaw config patch --stdin`.
-Each patch allows up to 150 s (`OPENCLAW_RELOAD_TIMEOUT_MS`). The job reads back
-the changed model entry under the config lock. If it shows the intended primary
-and fallbacks, or confirms removal of the `model` key when planned, the job can
-continue even after a patch error or timeout. A failed verification leaves the
+Both disconnect jobs write all their config changes in one `openclaw config patch --stdin`
+(none when nothing needs to change). The patch allows up to 150 s (`OPENCLAW_RELOAD_TIMEOUT_MS`).
+The job reads the config back once, still under the config lock. If every planned change is there
+(intended primary and fallbacks, removed `model` key, removed Claude rule), the job can continue
+even after a patch error or timeout. A failed verification leaves the
 job in `failed` with "The agent is still applying the change or refused it. Check
 again in a minute." after a patch failure, or "The model change did not apply as
 expected. Check the agent panel." after a reported patch success.
