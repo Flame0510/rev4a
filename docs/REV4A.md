@@ -1,6 +1,6 @@
 # Rev4a — VPS Dashboard
 
-> **Last updated:** 2026-12-14
+> **Last updated:** 2026-12-19
 
 A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
@@ -12,6 +12,8 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 ---
 
 ## Unreleased
+
+## 1.51.0 — Faster subscription connect and disconnect
 
 - **PERF-21** — Disconnecting ChatGPT or Claude takes fewer steps in the agent. Claude Connect reports success as soon as the agent is signed in and configured. The Anthropic terms check now runs after that: when Rev4a then sets the agent's first model, a terms notice appears on the subscription row instead of in the sign-in dialog (an agent that already has a model shows it in its usage line); on a slow host the row can show "Setting the model…" for up to 75 seconds while that check ends, and a Disconnect started right after a sign-in waits for it. Each Connect, Disconnect and post-sign-in terms check writes one `[subscriptions]` line to the log with the time of each step (no email, code or link), to see where a slow one spends its time.
 
