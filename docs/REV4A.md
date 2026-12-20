@@ -1,6 +1,6 @@
 # Rev4a — VPS Dashboard
 
-> **Last updated:** 2026-12-19
+> **Last updated:** 2026-12-20
 
 A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
@@ -12,6 +12,10 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 ---
 
 ## Unreleased
+
+## 1.51.1 — A clearer Subscriptions widget
+
+- The Subscriptions widget on the Dashboard draws a thin line between accounts, so the usage lines of one account no longer run into the next.
 
 ## 1.51.0 — Faster subscription connect and disconnect
 
