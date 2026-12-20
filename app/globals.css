@@ -1020,7 +1020,8 @@ body > .error-panel { height: 100%; }
 .cockpit__subscriptions-header .ui-kicker { margin: 0; }
 .cockpit__subscription-accounts { container-type: inline-size; font-size: 12px; }
 .cockpit__subscription-provider, .cockpit__subscription-account { display: grid; gap: 8px; }
-.cockpit__subscription-provider + .cockpit__subscription-provider { margin-top: 12px; }
+.cockpit__subscription-provider + .cockpit__subscription-provider { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--border); }
+.cockpit__subscription-account + .cockpit__subscription-account { padding-top: 8px; border-top: 1px solid var(--border); }
 .cockpit__subscription-account-heading { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; }
 
 .event-history { font-size: 12px; }
