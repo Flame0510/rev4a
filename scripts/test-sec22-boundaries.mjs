@@ -311,6 +311,7 @@ try {
       'next/server': next, fs,
       child_process: { execFile: (_command, _args, _opts, done) => done(null) },
       '@/lib/rev4a-paths': { ENV_FILE }, '@/lib/rev4a-auth': { requireAuthJWT: async () => null },
+      '@/lib/env-write': require('../lib/env-write.js'),
       '@/lib/env-file': envFile, '@/lib/file-lock': (await import('node:module')).createRequire(import.meta.url)('../lib/file-lock.js'), '@/lib/listen-addresses': (await import('node:module')).createRequire(import.meta.url)('../lib/listen-addresses.js'),
     }, { process: { env: {} } });
     resets();
@@ -326,6 +327,7 @@ try {
   await test('PP-01 writeEnvVar creates 0600 and repairs existing 0644', () => {
     const paths = load('lib/rev4a-paths.ts', {
       'node:path': path, 'node:os': os, 'node:fs': fs, './env-file.js': envFile,
+      './env-write.js': require('../lib/env-write.js'),
     }, { process: { env: { REV4A_DATA_DIR: tmp }, platform: process.platform } });
     resets(); paths.writeEnvVar('REV4A_TEST', 'new'); assert.equal(mode(), 0o600);
     fs.chmodSync(ENV_FILE, 0o644); paths.writeEnvVar('REV4A_TEST', 'changed'); assert.equal(mode(), 0o600);
@@ -343,6 +345,7 @@ try {
         '@/lib/rev4a-paths': { ENV_FILE },
         '@/lib/rev4a-auth': { isConfigured: () => false, requireAuthIfConfigured: async () => null },
         '@/lib/env-file': envFile, '@/lib/file-lock': (await import('node:module')).createRequire(import.meta.url)('../lib/file-lock.js'),
+        '@/lib/env-write': require('../lib/env-write.js'),
       }, { process: { env: {} } });
       assert.equal((await route.POST(request({ password: 'fixture-password' }))).status, 200); // secret-ok
       assert.equal(mode(), 0o600);

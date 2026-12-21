@@ -279,6 +279,10 @@ Rev4a reads environment variables from `~/.config/rev4a/.env`
 | `REV4A_CADDY_FILE` | `/etc/caddy/rev4a.caddy` | Generated Caddy import |
 | `REV4A_CADDY_MAIN` | `/etc/caddy/Caddyfile` | Main Caddyfile used for setup, validation and reload |
 
+Saving in Config, applying an access preset and setting the first password replace `.env` with a new file, so
+the folder that holds it (for a linked `.env`, the folder of the file it points to) must be writable by the user
+Rev4a runs as. In a container, mount the folder, not `.env` alone. The root install above needs nothing.
+
 Set them inline or via `.env`:
 
 ```bash

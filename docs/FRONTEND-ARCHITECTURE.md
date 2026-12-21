@@ -410,6 +410,23 @@ When `skippedCount > 0`, it includes the skipped-file count and `skipped` filena
 with an ellipsis if the total exceeds the sample. Complete promotion keeps its existing
 success message, including the overwritten indication.
 
+The Skills editor only saves over a `SKILL.md` it has read. A file is identified by `skillMdPath`
+plus `containerName`, never by the skill name (two agents can hold the same one).
+
+- **Read.** One state holds the selected file and `loading`, `loaded` (the text, which may be empty)
+  or `failed` (a message). It is `loaded` only when the response is ok and `content` is a string;
+  anything else shows `Could not read SKILL.md: <server error or HTTP status>` (`role="alert"`) and
+  **Retry**, which reads the same file again. A new read aborts the previous one, and an aborted or
+  superseded read changes nothing. Leaving the page or deleting the selected skill aborts it.
+- **Edit.** **EDIT SKILL.MD** is disabled, and its handler refuses, unless the read is `loaded`.
+  An empty file shows "SKILL.md is empty" and can be edited (the route refuses saving empty text).
+- **Save.** The target is the file and read the text came from, fixed when EDIT is pressed. While it
+  runs, the textarea and **CANCEL** are disabled and no other save can start. A failed save (an error
+  status or no `ok`) keeps the editor open with the text. The result changes the panel only if that
+  read is still the current one; after moving to another skill, the toast names the saved skill and
+  nothing else changes. After leaving and coming back to the same file during a save, a successful
+  save reads it again and closes an editor opened on the older text.
+
 ## Login page lock
 
 `/login` (`app/login/page.tsx`) handles the throttle of wrong passwords: from the 6th wrong password the address is locked for 30 s, doubling up to 15 minutes, and the login route answers `429` with a `Retry-After` header. The page keeps `lockedUntil` (epoch ms, from `Retry-After`) and a one-second `clock` that ticks only while a lock is active; while locked, the sign-in button (and Enter) is disabled until `lockedUntil`, and the page shows the server's fixed message ("Try again in N seconds."), not a live countdown. A restart of Rev4a clears the lock.
