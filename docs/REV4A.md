@@ -13,6 +13,8 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
 ## Unreleased
 
+- **BUG-91** — Saving settings in Config, applying an access preset and setting the first password now replace `.env` in one step. A full disk or a crash during the save leaves the previous file as it was, instead of cutting it short and losing settings and secrets. What changes for unusual setups: the folder that holds `.env` (for a linked `.env`, the folder of the file it points to) must be writable by the user Rev4a runs as, a writable file is no longer enough; a `.env` mounted on its own into a container can no longer be saved from the dashboard (mount its folder); hard links to `.env` are no longer updated, and a link that points nowhere is refused. When Rev4a does not run as root, a saved `.env` belongs to its user with mode 0600: other accounts that read it through its group lose access, and making the file read-only no longer blocks a save. A crash in the middle of a save can leave a private `.env.tmp-*` file next to `.env`, safe to delete. The format does not change, and going back to 1.51.1 needs nothing.
+
 ## 1.51.1 — A clearer Subscriptions widget
 
 - The Subscriptions widget on the Dashboard draws a thin line between accounts, so the usage lines of one account no longer run into the next.
@@ -515,7 +517,7 @@ When environment variables are saved via the Config page (Save & Restart):
 
 1. The client sends only values changed since the last successful load or save.
    The data directory's `.env` (`~/.config/rev4a/.env`; the `.env` in the installation
-   root is a link to it) is patched by physical line: replace the last assignment of
+   root is a link to it) is edited by physical line and replaced atomically, so its folder must be writable: replace the last assignment of
    an edited key and remove its earlier duplicates, append a new key, or remove all
    assignments of a stored non-empty value when cleared. Unchanged empty assignments stay intact.
    Other keys (including `GATEWAY_TOKEN`, `PORT` and operator-defined settings),

@@ -17,6 +17,7 @@ import * as crypto from 'crypto';
 import { ENV_FILE } from '@/lib/rev4a-paths';
 import { isConfigured, requireAuthIfConfigured } from '@/lib/rev4a-auth';
 import { applyEnvEdits, assertEnvValue, readEnvValue } from '@/lib/env-file';
+import { writeEnvFile } from '@/lib/env-write';
 
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
@@ -92,8 +93,7 @@ export async function POST(request: Request): Promise<NextResponse> {
         { status: 409 },
       );
     }
-    fs.writeFileSync(ENV_FILE, content, { encoding: 'utf-8', mode: 0o600 });
-    try { fs.chmodSync(ENV_FILE, 0o600); } catch (e) { console.warn('[setup/password] could not tighten .env to 0600:', (e as NodeJS.ErrnoException).code); }
+    writeEnvFile(ENV_FILE, content);
 
     // Update in-memory so proxy redirects work before restart
     process.env.REV4A_PASSWORD = body.password;

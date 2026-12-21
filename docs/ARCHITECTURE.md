@@ -700,9 +700,16 @@ the rules for anything you touch, not as a description of the whole tree:
 `promisify(exec)` silently ignores an `input` option: the process starts, stdin
 is never written, and the command hangs with no error to point at.
 
-- **Environment file permissions.** Config saves, initial password setup, `writeEnvVar()` and launcher
-  writes use creation mode `0600` and explicitly chmod `.env` after writing,
-  because creation mode alone does not repair an existing `0644` file.
+- **Environment file permissions.** Config saves (and System access presets), initial password setup
+  and `writeEnvVar()` replace `.env` atomically through `lib/env-write.js`: a `0600` temporary file in
+  the same folder (never readable by group or others, whatever the umask or the old mode), fsync,
+  rename over the file, then a best-effort folder fsync. A full disk, a crash or any other failure
+  leaves the previous file byte for byte; a crash can leave a `0600` `.env.tmp-*` file with the same secrets behind (nothing removes it; delete it by hand).
+  The previous owner is kept (when `chown` fails, root gives up the save and another user continues);
+  a symlinked `.env` stays a link and its target is replaced; a dangling link, a link loop or a target
+  that is not a regular file is refused. The folder must be writable, with no in-place fallback, and
+  hard links to `.env` are detached. The launcher's first-run file is new and its startup repair
+  already uses a temporary file and a rename.
   `ensureEnv()` also tightens an existing file with broader permissions before
   any content repair or child startup, logging the permission repair once.
   It does not rewrite content just to repair permissions.

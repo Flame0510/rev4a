@@ -1827,9 +1827,9 @@ test('failed setup preserves a concurrent Config save and operator Caddyfile edi
     'next/server': { NextResponse: { json: (body, options) => ({ body, status: options?.status ?? 200 }) } },
     'fs': {
       readFileSync: file => m.files.get(file).text,
-      writeFileSync: (file, text) => { m.files.get(file).text = text; },
       chmodSync: () => {},
     },
+    '@/lib/env-write': { writeEnvFile: (file, text) => { m.files.get(file).text = text; } },
     child_process: { execFile: (_command, _args, _opts, done) => done(null) },
     '@/lib/rev4a-paths': { ENV_FILE: envFile },
     '@/lib/env-file': envEditor,
