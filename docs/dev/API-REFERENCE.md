@@ -1016,6 +1016,33 @@ Server-Sent Events stream. It polls immediately and every 5 s. It sends `events`
 `events` table when there are any, and `costs` on each poll with today's UTC spend, the same figure
 as `GET /api/costs`.
 
+| Query parameter | Behaviour |
+|---|---|
+| `delta` | `1` asks for `sessions-delta` updates and resumable event frames. |
+| `after` | Optional. The last event checkpoint, a single non-negative safe integer written with digits only. Invalid or repeated values are ignored. |
+| `generation` | With `delta=1`, send the opaque database generation received with the checkpoint. A different generation invalidates `after`. |
+
+An `events` frame carries up to 50 arrival rows in `data`, in ascending `id` order, with the same fields
+as `GET /api/events`. A normal frame carries the rows written past the checkpoint, regardless of timestamp.
+With `delta=1` it carries `cursor` and `generation`; save both from the last received frame and send
+both on reconnect. An idle poll with a valid checkpoint sends no event frame.
+
+A successful first read without a checkpoint sends an explicit resync, even when the table is empty
+(`cursor: 0`). Resync also occurs when more than 50 rows are waiting, when the database file generation
+changes, or when the highest stored ID drops below the checkpoint. A resync carries `reset: true`,
+the newest arrivals by ID in `data`, and a separate `snapshot`: the dashboard's newest 50 rows by
+`ts DESC, id DESC`, taken in the same read transaction as `cursor`. The snapshot replaces the dashboard
+list; consumers of filtered or older history restart paging from `GET /api/events` after the resync.
+Read failures emit no event frame and do not advance the checkpoint. File replacement is detected
+after reconnect or the scheduled delta handle reopen (within 60 seconds). Same-file changes that do
+not lower the highest ID, such as a partial deletion, do not invalidate the checkpoint.
+
+Without `delta=1`, event frames keep the original `{type, data}` shape, including on overflow, and no
+empty frame is sent. Neither mode replays the full event backlog. Older open tabs can still read
+the frames; reload them after upgrade to get gap recovery. After rollback, a new tab or an existing
+tab without a negotiated checkpoint uses the legacy frames as ordinary arrivals, not as snapshots.
+The events database, agents and `GET /api/events` contract do not change.
+
 The first `sessions` frame after each connection carries the default list from `GET /api/sessions`
 (at most 2,000 rows) and `total`, the number of matching sessions before trimming. With
 `?delta=1`, later updates use `sessions-delta`. Replace or insert each complete row in `upsert`
@@ -1039,6 +1066,10 @@ signals stay the same.
 
 **Event format:**
 ```
+data: {"type":"events","data":[{"id":1042,"ts":1749201500000,"session_id":"agent:ops:subagent:uuid","type":"subagent_spawned","data":"{\"container\":\"rev4a-agent_1\"}","session_label":"Hygiene","agent_name":"Atlas","container":"rev4a-agent_1"}]}
+
+data: {"type":"events","data":[...],"cursor":1042,"generation":"<opaque generation>","reset":true,"snapshot":[...]}
+
 data: {"type":"sessions","data":[...],"total":120}
 
 data: {"type":"sessions-delta","upsert":[],"remove":["agent_1|agent:main:session"],"total":119}

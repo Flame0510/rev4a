@@ -13,6 +13,8 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
 ## Unreleased
 
+- **BUG-98** — The Dashboard and Lineage start with the latest events instead of replaying the backlog. Event history stays up to date across initial loading and reconnects. After a large gap or a replaced event database, Event history returns to its first page; older rows are still available through Load more. No data migration is needed. Reload any dashboard tab left open during the upgrade to get the new behavior.
+
 ## 1.51.1 — A clearer Subscriptions widget
 
 - The Subscriptions widget on the Dashboard draws a thin line between accounts, so the usage lines of one account no longer run into the next.
