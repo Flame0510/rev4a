@@ -58,8 +58,9 @@ Dashboard Event history reads 30 events at a time from the 30-day retention wind
 using the selected type group and agent. New matching events are added as the live stream
 delivers them, in time order; an event older than the oldest row on screen appears only after
 Load more. Event history subscribes before the first read and rechecks page one when the stream
-first establishes a checkpoint, accumulates more than 50 arrivals between polls, or detects file
-replacement. Older rows remain available through Load more. Ordinary arrivals do not reread pages.
+first establishes a checkpoint, accumulates more than 50 arrivals between polls, detects file
+replacement or a highest event id below its checkpoint, and when more than 200 matching arrivals
+come in while a page is loading. Older rows remain available through Load more. Ordinary arrivals do not reread pages.
 
 The event feed is as close to real-time as Rev4a gets. However, events are
 written by the daemon — session events by its reads of the agents (every 30 to 60 seconds),

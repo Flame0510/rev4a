@@ -93,7 +93,7 @@ const PAGE_CONTEXT: Record<string, PageContext> = {
     title: 'Config',
     description: 'Rev4a application configuration page. View and manage settings that control how Rev4a behaves.',
     actions: ['View current configuration values', 'Modify configuration settings', 'Save changes to update Rev4a behavior', 'Set the default memory and CPU limits offered for new agents (Agent defaults)'],
-    hints: 'Saved environment values are written to the .env file (only the lines you changed; other lines are kept); restart Rev4a for those to take effect, including REV4A_LISTEN; REV4A_AGENT_PORTS_LISTEN applies at each agent\'s next Recreate, Update or Edit. A value containing $ is refused (Next.js would expand it), and if .env has multi-line or ambiguous values the save is refused with a message beside Save & Restart: edit .env by hand. Time zone (the zone the dashboard shows times in; by default the one of the server) is saved to settings.json and applies at once. Agent defaults (optional memory and CPU limits for new agents) are saved to agent-defaults.json and apply at once, without a restart; they only prefill the create wizard and never change an existing agent.',
+    hints: 'Saved environment values are written to the .env file (only the lines you changed; other lines are kept); the file is replaced in one step, so the folder that holds .env must be writable by the user Rev4a runs as; restart Rev4a for those to take effect, including REV4A_LISTEN; REV4A_AGENT_PORTS_LISTEN applies at each agent\'s next Recreate, Update or Edit. A value containing $ is refused (Next.js would expand it), and if .env has multi-line or ambiguous values the save is refused with a message beside Save & Restart: edit .env by hand. Time zone (the zone the dashboard shows times in; by default the one of the server) is saved to settings.json and applies at once. Agent defaults (optional memory and CPU limits for new agents) are saved to agent-defaults.json and apply at once, without a restart; they only prefill the create wizard and never change an existing agent.',
   },
   '/login': {
     title: 'Login',
@@ -129,7 +129,7 @@ const PAGE_CONTEXT: Record<string, PageContext> = {
     title: 'Skills',
     description: 'Agent skills available in the workspace — reusable prompt/tool bundles that agents can invoke on demand.',
     actions: ['Browse all available skills', 'View skill name, description, and what it does', 'Understand which skills agents can use in conversations', 'Skills starting with rev4a- are Rev4a\'s own and are read-only'],
-    hints: 'Skills are like pre-built capabilities. An agent can be told "use the weather skill" and it will know how to respond. Promoting a skill copies SKILL.md and its top-level files (at most 200, 1 MiB each); folders, dot-files and unsafe names are not copied, and the message after Promote lists what was skipped.',
+    hints: 'Skills are like pre-built capabilities. An agent can be told "use the weather skill" and it will know how to respond. Promoting a skill copies SKILL.md and its top-level files (at most 200, 1 MiB each); folders, dot-files and unsafe names are not copied, and the message after Promote lists what was skipped. EDIT SKILL.MD is available only after the file has been read; if the read fails the panel says why and offers Retry.',
   },
 };
 
