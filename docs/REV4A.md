@@ -13,6 +13,8 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
 ## Unreleased
 
+- **BUG-90** — Skills page: a `SKILL.md` can be edited only after it has been read. If the read fails or is still running, **EDIT SKILL.MD** is disabled, and a failed read says why and offers **Retry**. Before, the editor could open empty, and saving it replaced the file. A save also stays with the skill it started on: selecting another skill while it runs no longer puts the first one's text into the second.
+
 ## 1.51.1 — A clearer Subscriptions widget
 
 - The Subscriptions widget on the Dashboard draws a thin line between accounts, so the usage lines of one account no longer run into the next.
