@@ -84,8 +84,23 @@ await test('pending panel settings include cleared defaults but preserve already
 
 function harness(initial = '# keep\nUNRELATED=keep\nPORT=3740\n', inherited = {}) {
   let content = initial; let denied = null; const effects = [];
+  // The real writer (lib/env-write.js) over this in-memory file: 0600 temporary file, then rename.
+  let temporary;
+  const io = {
+    lstatSync: () => ({ isSymbolicLink: () => false, isFile: () => true, uid: 0, gid: 0 }),
+    openSync: (_file, flags, mode) => {
+      if (flags === 'r') return 2;
+      assert.equal(flags, 'wx'); assert.equal(mode, 0o600); temporary = {}; return 1;
+    },
+    fchmodSync: (_fd, mode) => assert.equal(mode, 0o600), fstatSync: () => ({ uid: 0, gid: 0 }),
+    writeFileSync: (_fd, next) => { temporary.content = next; }, fsyncSync: () => {}, closeSync: () => {},
+    renameSync: (_from, to) => { assert.equal(to, '/mock/.env'); content = temporary.content; effects.push('write'); },
+    unlinkSync: () => assert.fail('no write was expected to fail'),
+  };
+  const { writeEnvFile } = require('../lib/env-write.js');
   const dependencies = { 'next/server': { NextResponse: { json: (body, opts) => ({ body: plain(body), status: opts?.status ?? 200 }) } },
-    fs: { readFileSync: () => content, writeFileSync: (_file, next, options) => { assert.equal(options.mode, 0o600); content = next; effects.push('write'); },
+    '@/lib/env-write': { writeEnvFile: (file, next) => writeEnvFile(file, next, { io }) },
+    fs: { readFileSync: () => content,
       chmodSync: () => effects.push('chmod'), statSync: () => ({ mode: 0o600 }) },
     child_process: { execFile: (command, args, _opts, done) => { assert.deepEqual([command, ...args], ['sudo', '-n', 'systemctl', 'daemon-reload']); effects.push('reload'); done(null); } }, '@/lib/rev4a-paths': { ENV_FILE: '/mock/.env' },
     '@/lib/rev4a-auth': { requireAuthJWT: async () => denied }, '@/lib/env-file': require('../lib/env-file.js'), '@/lib/file-lock': require('../lib/file-lock.js'),

@@ -1,4 +1,4 @@
-/** Server-only shared Config/preset writes: identical validation, preservation and 0600 rules. */
+/** Server-only shared Config/preset writes: identical validation, preservation and atomic 0600 rules. */
 import { NextResponse } from 'next/server';
 import * as fs from 'fs';
 import { execFile } from 'child_process';
@@ -6,6 +6,7 @@ import { ENV_FILE } from '@/lib/rev4a-paths';
 import { parseSetting } from '@/lib/listen-addresses';
 import { applyEnvEdits, assertEnvKey, assertEnvValue, parseEnvValues, RUNTIME_ONLY_ENV_KEYS } from '@/lib/env-file';
 import { withFileDirectoryLock } from '@/lib/file-lock';
+import { writeEnvFile } from '@/lib/env-write';
 
 const ALLOWED_PREFIXES = ['REV4A_', 'PROVIDER_'];
 // The root CLI sets paths read by Caddy and written by the supervisor. Keep them operator-managed.
@@ -118,9 +119,7 @@ function editEnvironment(entries: Array<[string, unknown]>, explicit: boolean): 
     try { if ((fs.statSync(ENV_FILE).mode & 0o077) !== 0) fs.chmodSync(ENV_FILE, 0o600); } catch { /* missing: nothing to protect */ }
     return { response: NextResponse.json({ status: 'ok', updated: [] }) };
   }
-  fs.writeFileSync(ENV_FILE, next, { encoding: 'utf-8', mode: 0o600 });
-  // The save succeeded; a file owned by another user cannot be chmod-ed: warn, do not fail it.
-  try { fs.chmodSync(ENV_FILE, 0o600); } catch (e) { console.warn('[config/env] could not tighten .env to 0600:', (e as NodeJS.ErrnoException).code); }
+  writeEnvFile(ENV_FILE, next);
 
   return { response: NextResponse.json({ status: 'ok', updated }), updated: true };
 }

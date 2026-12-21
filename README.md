@@ -312,7 +312,7 @@ persists `REV4A_SETUP_CODE`, and the launcher ignores it in `.env`. Environment
 writes abort on read errors other than a missing file; existing dotted keys remain
 valid when saving other keys. Existing passwords and stored data are unchanged.
 
-**BUG-14 update note:** Config saves only edited values and patches `.env` in place,
+**BUG-14 update note:** Config saves only edited values and replaces `.env` atomically (its folder must be writable),
 preserving other keys (including `GATEWAY_TOKEN` and `PORT`), comments, blank lines
 and order. Values shown from the process environment are not saved unless edited.
 Unchanged values (also empty ones) stay byte-for-byte intact, and an unchanged

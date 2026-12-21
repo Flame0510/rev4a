@@ -13,6 +13,7 @@ const require = createRequire(import.meta.url);
 const ts = require('typescript');
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const validator = require('../lib/env-file.js');
+const { writeEnvFile } = require('../lib/env-write.js');
 const fingerprint = require('../lib/session-fingerprint.js');
 const CODE = 'ABCD-EFGH-JKLM-NPQR';
 const ERROR = 'Setup code required: it is printed in the terminal (or the journal) where rev4a serve runs';
@@ -53,7 +54,7 @@ function harness(env = { REV4A_SETUP_CODE: CODE }, content = '', readError = nul
       return files.get(file);
     },
     writeFileSync: (file, value, options) => {
-      if (file === ENV_FILE) assert.equal(options.mode, 0o600);
+      assert.notEqual(file, ENV_FILE, '.env is never written in place');
       effects.push(['write', file]); files.set(file, value);
       if (!modes.has(file)) modes.set(file, options?.mode ?? 0o644);
     },
@@ -62,6 +63,32 @@ function harness(env = { REV4A_SETUP_CODE: CODE }, content = '', readError = nul
     chmodSync: (file, mode) => { assert.ok(files.has(file)); modes.set(file, mode); },
     unlinkSync: (file) => { effects.push(['unlink', file]); files.delete(file); },
   };
+  // The real writer (lib/env-write.js) over the in-memory files: 0600 temporary file, then rename.
+  let temporary;
+  const envIo = {
+    lstatSync: (file) => {
+      if (!files.has(file)) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      return { isSymbolicLink: () => false, isFile: () => true, uid: 0, gid: 0 };
+    },
+    openSync: (file, flags, mode) => {
+      if (flags === 'r') return 2;
+      assert.equal(flags, 'wx');
+      assert.equal(mode, 0o600);
+      temporary = { file, mode };
+      return 1;
+    },
+    fchmodSync: (_fd, mode) => { assert.equal(mode, 0o600); temporary.mode = mode; },
+    fstatSync: () => ({ uid: 0, gid: 0 }),
+    writeFileSync: (_fd, value) => { temporary.value = value; },
+    fsyncSync: () => {},
+    closeSync: () => {},
+    renameSync: (from, to) => {
+      assert.equal(from, temporary.file);
+      effects.push(['write', to]); files.set(to, temporary.value); modes.set(to, temporary.mode);
+    },
+    unlinkSync: () => assert.fail('no write was expected to fail'),
+  };
+  const envWrite = { writeEnvFile: (file, value) => writeEnvFile(file, value, { io: envIo }) };
   const process = { env: { ...env }, platform: 'linux', pid: 1, kill: () => effects.push(['kill']) };
   const globals = { process, console: { log: (...args) => logs.push(args.join(' ')), error: () => {} },
     setTimeout: () => effects.push(['timer']) };
@@ -74,6 +101,7 @@ function harness(env = { REV4A_SETUP_CODE: CODE }, content = '', readError = nul
     path, 'node:path': path, crypto, 'node:os': { homedir: () => '/mock' },
     '@/lib/rev4a-paths': { ENV_FILE, REV4A_DATA: '/mock' },
     '@/lib/env-file': validator,
+    '@/lib/env-write': envWrite, './env-write.js': envWrite,
     '@/lib/file-lock': { withFileDirectoryLock: async (_file, edit) => edit() },
     './env-file.js': validator, '@/lib/listen-addresses': require('../lib/listen-addresses.js'),
     './session-fingerprint.js': fingerprint,

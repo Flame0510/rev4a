@@ -25,7 +25,7 @@ const walk = (dir) => {
     else if (/\.tsx?$/.test(entry.name)) {
       const text = fs.readFileSync(path.join(root, rel), 'utf8');
       const serverImport = text.split('\n').some((line) => !/^\s*import type\b/.test(line)
-        && /from ['"]@\/lib\/(file-lock|caddy|env-edit|domain|domain-status(?:-addresses)?|domain-urls|agent-ports-status)['"]/.test(line));
+        && /from ['"]@\/lib\/(file-lock|caddy|env-edit|env-write|domain|domain-status(?:-addresses)?|domain-urls|agent-ports-status)['"]/.test(line));
       if (/^['"]use client['"]/m.test(text) && serverImport) clientFiles.push(rel);
     }
   }
