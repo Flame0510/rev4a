@@ -304,6 +304,7 @@ try {
       assert.throws(() => writeEnvFile(f.file, NEW, { io: { ...fs, [step]: () => fail(code) } }), (error) => {
         assert.equal(error.code, code);
         assert.ok(error.message.includes(`the folder ${f.dir} must be writable`), error.message);
+        assert.match(error.message, /separate mount.*immutable \(chattr \+i\)/);
         assert.ok(error.stack.includes(error.message), 'the logged stack carries the same message');
         assert.doesNotMatch(error.message + error.stack, /token-marker/);
         return true;

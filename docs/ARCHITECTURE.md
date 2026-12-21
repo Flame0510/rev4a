@@ -702,7 +702,8 @@ is never written, and the command hangs with no error to point at.
 
 - **Environment file permissions.** Config saves (and System access presets), initial password setup
   and `writeEnvVar()` replace `.env` atomically through `lib/env-write.js`: a `0600` temporary file in
-  the same folder (never readable by group or others, whatever the umask or the old mode), fsync,
+  the same folder (never readable by group or others, whatever the umask or the old mode, on a filesystem
+  that honours file modes; a mount that sets its own modes decides for itself), fsync,
   rename over the file, then a best-effort folder fsync. A full disk, a crash or any other failure
   leaves the previous file byte for byte; a crash can leave a `0600` `.env.tmp-*` file with the same secrets behind (nothing removes it; delete it by hand).
   The previous owner is kept (when `chown` fails, root gives up the save and another user continues);
