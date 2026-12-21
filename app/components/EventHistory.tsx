@@ -1,11 +1,11 @@
 'use client';
 
-import { useState } from 'react';
-import type { AgentOption, Session, SessionEvent } from '@/lib/types';
+import { useMemo, useState } from 'react';
+import type { AgentOption, Session } from '@/lib/types';
 import { useEventHistory } from '@/lib/hooks/useEventHistory';
 import { useRev4aTimezone } from '@/lib/hooks/useRev4aTimezone';
 import { isSystemSession, type EventGroup } from '@/lib/patterns/eventGroups';
-import { makeUid } from '@/lib/patterns/sessionPresentation';
+import { decorateEvents, makeUid } from '@/lib/patterns/sessionPresentation';
 import { formatTimeFromUnixSeconds, getTimeZone } from '@/lib/utils/format';
 import { SkeletonLines } from './Skeleton';
 import { Button, Surface } from './ui';
@@ -21,7 +21,6 @@ const groups: { value: Group; label: string }[] = [
 interface EventHistoryProps {
   agent: string;
   agents: AgentOption[];
-  events: SessionEvent[];
   /** The sessions the dashboard knows: a row opens the drawer only for one of them. */
   sessions: Session[];
   selectSession: (uid: string) => void;
@@ -36,9 +35,10 @@ function relativeTime(ts: number | undefined, now: number): string {
   return `${Math.floor(minutes / 1440)}d ago`;
 }
 
-function EventRows({ group, agent, agents, events, sessions, selectSession }: EventHistoryProps & { group: Group }) {
+function EventRows({ group, agent, agents, sessions, selectSession }: EventHistoryProps & { group: Group }) {
   useRev4aTimezone();
-  const { rows, pending, error, hasMore, loadMore } = useEventHistory(group, agent, events);
+  const { rows, pending, error, hasMore, loadMore } = useEventHistory(group, agent);
+  const decorated = useMemo(() => decorateEvents(rows, sessions), [rows, sessions]);
   const now = Date.now();
   const dateFormatter = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeZone: getTimeZone() });
   const agentNames = new Map(agents.map(({ value, label }) => [value, label]));
@@ -48,10 +48,10 @@ function EventRows({ group, agent, agents, events, sessions, selectSession }: Ev
 
   return (
     <div aria-busy={pending !== null}>
-      {pending === 'first' && !error ? <SkeletonLines count={5} /> : (
-        rows.length ? (
+      {pending && !rows.length && !error ? <SkeletonLines count={5} /> : (
+        decorated.length ? (
           <ul className="event-history__list">
-            {rows.map((event) => {
+            {decorated.map((event) => {
               const { container, session_id: sessionId } = event;
               // A stored ts outside the range a Date can hold (bad data) shows as unknown, never throws.
               const ts = event.ts !== undefined && Math.abs(event.ts) <= 8.64e15 ? event.ts : undefined;
@@ -86,6 +86,9 @@ function EventRows({ group, agent, agents, events, sessions, selectSession }: Ev
           </ul>
         ) : !error && <p className="ui-muted">No events</p>
       )}
+      {pending === 'reload' && rows.length > 0 && (
+        <p className="ui-muted" role="status">Refreshing events…</p>
+      )}
       {error ? (
         <div className="event-history__actions">
           <span className="ui-muted" role="status">Could not load events.</span>
@@ -95,7 +98,7 @@ function EventRows({ group, agent, agents, events, sessions, selectSession }: Ev
         </div>
       ) : hasMore && (
         <div className="event-history__actions">
-          <Button type="button" size="sm" loading={pending === 'more'} onClick={loadMore}>
+          <Button type="button" size="sm" loading={pending === 'more'} disabled={pending === 'reload'} onClick={loadMore}>
             {pending === 'more' ? 'Loading…' : 'Load more'}
           </Button>
         </div>

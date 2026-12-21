@@ -378,13 +378,15 @@ export function recentEvents(db: Database.Database, opts: {
   limit: number;
   afterId?: number;
   ascending?: boolean;
+  /** The highest ids first: the newest rows written, whatever their ts. */
+  newest?: boolean;
   group?: EventGroup;
   container?: string;
   before?: { ts: number; id: number };
 }): Record<string, unknown>[] {
   // The stream reads ascending after its last id, so it must page by id: events can carry a
   // backdated ts, and a ts order would skip a newer event behind older-dated ones.
-  const sort = opts.ascending ? 'e.id ASC' : 'e.ts DESC, e.id DESC';
+  const sort = opts.newest ? 'e.id DESC' : opts.ascending ? 'e.id ASC' : 'e.ts DESC, e.id DESC';
   const hasTable = hasSessionsTable(db);
   const container = "CASE WHEN json_valid(e.data) THEN json_extract(e.data, '$.container') END";
   if (opts.group !== undefined || opts.container !== undefined || opts.before !== undefined) {
@@ -433,4 +435,29 @@ export function recentEvents(db: Database.Database, opts: {
        WHERE e.id > ? ORDER BY ${sort} LIMIT ?`
     : `SELECT e.*, NULL AS session_label, NULL AS agent_name, NULL AS container FROM events e WHERE e.id > ? ORDER BY ${sort} LIMIT ?`;
   return db.prepare(sql).all(opts.afterId ?? 0, opts.limit) as Record<string, unknown>[];
+}
+
+/**
+ * The newest rows past the transport cursor, in ascending id order. An unanchored read, overflow,
+ * or cursor ahead of the table requires resync. Delta clients additionally get the top rows by
+ * timestamp from the same SQLite snapshot as the transport checkpoint.
+ */
+export function liveEventsAfter(db: Database.Database, cursor: number | null, max: number, snapshotOnReset: boolean) {
+  return db.transaction(() => {
+    const newestAfter = (afterId: number) => recentEvents(db, { limit: max + 1, afterId, newest: true });
+    let rows = newestAfter(cursor ?? 0);
+    let reset = cursor === null || rows.length > max;
+    if (!rows.length && cursor) {
+      // MAX(id) is one lookup at the end of the primary key, not a scan.
+      const { id } = db.prepare('SELECT MAX(id) AS id FROM events').get() as { id: number | null };
+      if ((id ?? 0) < cursor) {
+        rows = newestAfter(0);
+        reset = true;
+      }
+    }
+    rows = rows.slice(0, max).reverse();
+    const last = rows[rows.length - 1]?.id as number | undefined;
+    const snapshot = reset && snapshotOnReset ? recentEvents(db, { limit: max }) : undefined;
+    return { rows, cursor: last ?? (reset ? 0 : cursor ?? 0), snapshot };
+  })();
 }

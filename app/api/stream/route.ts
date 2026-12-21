@@ -6,10 +6,10 @@ import { COSTS_DB_PATH, openCostsDb } from '@/lib/costs-db';
 import Database from 'better-sqlite3';
 import { requireAuthJWT } from '@/lib/rev4a-auth';
 import {
-  costsDbSignatures, fillCostsFromCostsDb, listSessions, recentEvents, sessionsChanged, sessionsVersion, type Session,
+  costsDbSignatures, fillCostsFromCostsDb, listSessions, liveEventsAfter, sessionsChanged, sessionsVersion, type Session,
 } from '@/lib/agent-sessions-db';
 import { dashboardCosts, readDashboardCosts, readDashboardSpendToday, utcDate } from '@/lib/agent-costs';
-import type { StreamMessage } from '@/lib/types';
+import { LIVE_EVENTS, type StreamMessage } from '@/lib/types';
 
 export const dynamic = 'force-dynamic';
 
@@ -32,7 +32,7 @@ const snapshots = new Map<string, Snapshot>();
 
 function fileIdentity(path: string): string {
   const stat = statSync(path, { bigint: true, throwIfNoEntry: false });
-  return stat ? `${stat.dev}:${stat.ino}` : '';
+  return stat ? `${stat.dev}:${stat.ino}:${stat.birthtimeNs}` : '';
 }
 
 function openReadHandle(path: string, open: () => Database.Database | null): ReadHandle | null {
@@ -97,10 +97,23 @@ function sessionsFrame(current: Snapshot, previous?: Snapshot): StreamMessage | 
   return { type: 'sessions', data: sessions, total };
 }
 
+/** `?after=<id>`: the last event id the client holds. Anything but one safe non-negative integer is ignored. */
+function eventCursor(values: string[]): number | null {
+  if (values.length !== 1 || !/^\d+$/.test(values[0])) return null;
+  const id = Number(values[0]);
+  return Number.isSafeInteger(id) ? id : null;
+}
+
 export async function GET(request: NextRequest): Promise<Response> {
   const denied = await requireAuthJWT(request); if (denied) return denied as any;
-  const delta = new URL(request.url).searchParams.get('delta') === '1';
-  let lastEventId = 0;
+  const { searchParams } = new URL(request.url);
+  const delta = searchParams.get('delta') === '1';
+  // Null until the first successful read, which sends the newest rows as the starting tail.
+  let lastEventId = eventCursor(searchParams.getAll('after'));
+  const generations = searchParams.getAll('generation');
+  let lastGeneration = delta && generations.length === 1 && /^[a-f0-9]{64}$/.test(generations[0])
+    ? generations[0] : null;
+  let lastEventsIdentity: string | null = null;
   let lastSessionsVersion: number | null = null;
   let lastCostSignature = '';
   // Delta streams repeat the last spend they read when costs.db cannot be read, instead of $0.
@@ -140,15 +153,19 @@ export async function GET(request: NextRequest): Promise<Response> {
             closeDatabases();
             reopenAt = now + REFRESH_MS;
           }
-          // Legacy clients used to open fresh handles on every tick.
+          // Legacy clients used to open fresh handles on every tick. Delta streams detect a
+          // replacement on reconnect or when the shared events/sessions handle rotates.
           if (!delta && events && events.identity !== fileIdentity(DB_PATH)) closeEvents();
           events ??= openReadHandle(DB_PATH, () => new Database(DB_PATH, { readonly: true }));
           if (!events) return;
           const db = events.db;
+          const generation = delta ? createHash('sha256').update(events.identity).digest('hex') : null;
+          const replaced = (lastGeneration !== null && lastGeneration !== generation) ||
+            (lastEventsIdentity !== null && lastEventsIdentity !== events.identity);
           let eventsFailed = false;
-          let newEvents: { id: number }[] = [];
+          let newEvents: ReturnType<typeof liveEventsAfter> | undefined;
           try {
-            newEvents = recentEvents(db, { limit: 20, afterId: lastEventId, ascending: true }) as { id: number }[];
+            newEvents = liveEventsAfter(db, replaced ? null : lastEventId, LIVE_EVENTS, delta);
           } catch {
             eventsFailed = true;
           }
@@ -216,9 +233,18 @@ export async function GET(request: NextRequest): Promise<Response> {
           } catch {
             closeCosts();
           }
-          if (newEvents.length > 0) {
-            send({ type: 'events', data: newEvents });
-            lastEventId = newEvents[newEvents.length - 1].id;
+          if (newEvents) {
+            const { rows, cursor, snapshot } = newEvents;
+            if (rows.length || snapshot) {
+              send({ type: 'events', data: rows,
+                ...(generation ? { cursor, generation } : {}),
+                ...(snapshot ? { reset: true, snapshot } : {}),
+              });
+            }
+            // Commit the checkpoint only after enqueue; quiet polls keep the same watermark.
+            lastEventId = cursor;
+            lastGeneration = generation;
+            lastEventsIdentity = events.identity;
           }
           if (frame) send(frame);
           send({ type: 'costs', data: { today } });

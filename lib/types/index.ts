@@ -81,13 +81,16 @@ export interface ModelCost {
   sessions?: number;
 }
 
+/** Events in the dashboard's live list, and the most one stream frame carries. */
+export const LIVE_EVENTS = 50;
+
 // SSE streaming message shapes
 type StreamSession = import('../agent-sessions-db').Session;
 
 export type StreamMessage =
   | { type: 'sessions'; data: unknown[] | { sessions?: unknown[] }; total?: number }
   | { type: 'sessions-delta'; upsert: StreamSession[]; remove: string[]; total: number }
-  | { type: 'events'; data: unknown[] }
+  | { type: 'events'; data: unknown[]; cursor?: number; generation?: string; reset?: true; snapshot?: unknown[] }
   | { type: 'costs'; data: { today?: number } };
 
 /** Default session list order, compared on wire values before the client normalizes timestamps. */

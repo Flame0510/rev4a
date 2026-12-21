@@ -4,7 +4,7 @@
 import { useVisiblePolling } from '@/lib/hooks/useVisiblePolling';
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { useRouter, useSearchParams, usePathname } from 'next/navigation';
-import type { Session, SessionEvent, Costs, FilterConfig, Period, AgentOption } from '../types';
+import { LIVE_EVENTS, type Session, type SessionEvent, type Costs, type FilterConfig, type Period, type AgentOption } from '../types';
 import { Rev4aEventBus } from '../patterns/EventBus';
 import { buildFilterStrategy } from '../patterns/FilterStrategy';
 import { sessionsFromResponse, sessionsTotalFromResponse } from '../patterns/ApiClient';
@@ -63,11 +63,23 @@ type Action =
   | { type: 'SET_SESSIONS'; sessions: Session[]; total?: number | null }
   | { type: 'SET_HISTORY'; sessions: Session[] }
   | { type: 'SET_EVENTS'; events: SessionEvent[] }
-  | { type: 'PREPEND_EVENTS'; events: SessionEvent[] }
+  | { type: 'REPLACE_EVENTS'; events: SessionEvent[] }
   | { type: 'SET_COSTS'; costs: Partial<Costs> }
   | { type: 'UPDATE_COST_TODAY'; today: number }
   | { type: 'SET_FILTER'; patch: Partial<FilterConfig> }
   | { type: 'SELECT_SESSION'; id: string | null };
+
+/** The live list: newest first (ts, then id), without duplicates, LIVE_EVENTS at most. */
+function mergeEvents(incoming: SessionEvent[], current: SessionEvent[]): SessionEvent[] {
+  const byKey = new Map<string, SessionEvent>();
+  for (const event of [...incoming, ...current]) {
+    const key = event.id != null ? String(event.id) : JSON.stringify([event.ts, event.session_id, event.type]);
+    if (!byKey.has(key)) byKey.set(key, event);
+  }
+  return [...byKey.values()]
+    .sort((a, b) => (b.ts ?? 0) - (a.ts ?? 0) || (Number(b.id) || 0) - (Number(a.id) || 0))
+    .slice(0, LIVE_EVENTS);
+}
 
 function reducer(state: DashboardState, action: Action): DashboardState {
   switch (action.type) {
@@ -76,17 +88,10 @@ function reducer(state: DashboardState, action: Action): DashboardState {
     case 'SET_HISTORY':
       return { ...state, history: action.sessions };
     case 'SET_EVENTS':
-      return {
-        ...state,
-        events: action.events.slice(0, 50),
-      };
-    case 'PREPEND_EVENTS':
-      return {
-        ...state,
-        events: [...action.events, ...state.events]
-          .filter((event, index, all) => index === all.findIndex((candidate) => candidate.id === event.id && candidate.ts === event.ts && candidate.session_id === event.session_id && candidate.type === event.type))
-          .slice(0, 50),
-      };
+      // The stream may have answered first: what it brought stays.
+      return { ...state, events: mergeEvents(action.events, state.events) };
+    case 'REPLACE_EVENTS':
+      return { ...state, events: action.events.slice(0, LIVE_EVENTS) };
     case 'SET_COSTS':
       return { ...state, costs: { ...state.costs, ...action.costs }, hasCostLoaded: true };
     case 'UPDATE_COST_TODAY':
@@ -141,6 +146,7 @@ export function useDashboard({ initialCosts, defaultPeriod: wantedDefault, remem
 
   useEffect(() => {
     const controller = new AbortController();
+    const eventsController = new AbortController();
     let receivedLiveSessions = false;
     let requestedSessions = false;
     let appliedFallback = false;
@@ -184,14 +190,21 @@ export function useDashboard({ initialCosts, defaultPeriod: wantedDefault, remem
         }
       },
       onStreamError: fallback,
-      onEvents: (events) => dispatch({ type: 'PREPEND_EVENTS', events }),
+      onEvents: (events, snapshot) => {
+        if (snapshot) {
+          eventsController.abort();
+          dispatch({ type: 'REPLACE_EVENTS', events: snapshot });
+        } else {
+          dispatch({ type: 'SET_EVENTS', events });
+        }
+      },
       onCostUpdate: (today) => dispatch({ type: 'UPDATE_COST_TODAY', today }),
     });
 
-    apiFetch('/api/events?limit=20', { signal: controller.signal })
+    apiFetch(`/api/events?limit=${LIVE_EVENTS}`, { signal: eventsController.signal })
       .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
       .then((events: SessionEvent[]) => {
-        if (Array.isArray(events)) dispatch({ type: 'SET_EVENTS', events });
+        if (!eventsController.signal.aborted && Array.isArray(events)) dispatch({ type: 'SET_EVENTS', events });
       })
       .catch(() => {});
 
@@ -209,6 +222,7 @@ export function useDashboard({ initialCosts, defaultPeriod: wantedDefault, remem
       clearTimeout(sessionsTimer);
       sessionsAbortRef.current?.abort();
       controller.abort();
+      eventsController.abort();
       unsubscribe();
     };
   }, []);

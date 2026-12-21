@@ -418,7 +418,7 @@ await test('only delta=1 opts in and denied or pre-aborted requests open no hand
   t.diagnostic(`missing, 0, 01, 1 on version-only bump: ${JSON.stringify(types)}; pre-abort opens 0; denied 401`);
 });
 
-await test('backdated events retain the 20-row ID cursor across polls', async (t) => {
+await test('backdated events are delivered once, by the ID cursor, across polls', async (t) => {
   const f = streamFixture(t);
   const insert = f.events.prepare("INSERT INTO events VALUES (?, ?, 'a', 'session_ended', '{}')");
   for (let id = 2; id <= 21; id++) insert.run(id, -id);
@@ -427,11 +427,13 @@ await test('backdated events retain the 20-row ID cursor across polls', async (t
   for (let poll = 0; poll < 3; poll++) {
     const frames = messages(await stream.poll());
     batches.push(frames.find(({ type }) => type === 'events')?.data.map(({ id }) => id) ?? []);
+    // Written after the cursor passed them, with a ts older than every row already sent.
+    if (poll === 0) for (let id = 22; id <= 23; id++) insert.run(id, -100 - id);
     f.clock.advance(5000);
   }
-  assert.deepEqual(batches.flat(), Array.from({ length: 21 }, (_, i) => i + 1));
-  assert.deepEqual(batches.map(({ length }) => length), [20, 1, 0]);
-  t.diagnostic('backdated event batches by ID: 20,1,0');
+  assert.deepEqual(batches.flat(), Array.from({ length: 23 }, (_, i) => i + 1));
+  assert.deepEqual(batches.map(({ length }) => length), [21, 2, 0]);
+  t.diagnostic('backdated event batches by ID: 21,2,0');
 });
 
 function browserFixture(clock, stubs = {}) {
