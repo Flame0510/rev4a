@@ -2,6 +2,7 @@ import * as path from 'node:path';
 import * as os from 'node:os';
 import * as fs from 'node:fs';
 import { assertEnvKey, assertEnvValue, applyEnvEdits } from './env-file.js';
+import { writeEnvFile } from './env-write.js';
 
 /**
  * Centralised Rev4a data directory.
@@ -130,6 +131,7 @@ export function loadEnvVars(): Record<string, string> {
  * Write a key-value pair to the persistent .env file through the shared plain-file editor
  * (lib/env-file.js applyEnvEdits): replaces the last assignment of the key and drops earlier
  * duplicates, appends if missing, '' removes it; throws NOT_PLAIN_ENV / UNSAFE_ENV_VALUE.
+ * The file is replaced atomically (lib/env-write.js).
  */
 export function writeEnvVar(key: string, value: string): void {
   assertEnvKey(key);
@@ -143,8 +145,7 @@ export function writeEnvVar(key: string, value: string): void {
   }
 
   const next = applyEnvEdits(content, [[key, value]]).content;
-  fs.writeFileSync(ENV_FILE, next, { encoding: 'utf-8', mode: 0o600 });
-  try { fs.chmodSync(ENV_FILE, 0o600); } catch { /* owner differs: the write itself succeeded */ }
+  writeEnvFile(ENV_FILE, next);
 
   // Also set in process.env so current process picks it up immediately
   process.env[key] = value;

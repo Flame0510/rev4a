@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 const require = createRequire(import.meta.url);
 const ts = require('typescript');
 const envFile = require('../lib/env-file.js');
+const { writeEnvFile } = require('../lib/env-write.js');
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const ENV_FILE = '/mock/.env';
 let passed = 0;
@@ -41,18 +42,37 @@ function harness(initial, inherited = {}, readError = null, lock) {
   const effects = [];
   const denied = { status: 401 };
   let authenticated = true;
+  // The real writer (lib/env-write.js) over this in-memory file: 0600 temporary file, then rename.
+  let temporary;
+  const io = {
+    lstatSync: (file) => { assert.equal(file, ENV_FILE); return { isSymbolicLink: () => false, isFile: () => true, uid: 0, gid: 0 }; },
+    openSync: (file, flags, createMode) => {
+      if (flags === 'r') return 2;
+      assert.equal(flags, 'wx');
+      assert.equal(createMode, 0o600);
+      temporary = { file, mode: createMode };
+      return 1;
+    },
+    fchmodSync: (_fd, nextMode) => { assert.equal(nextMode, 0o600); temporary.mode = nextMode; },
+    fstatSync: () => ({ uid: 0, gid: 0 }),
+    writeFileSync: (_fd, next) => { temporary.content = next; },
+    fsyncSync: () => {},
+    closeSync: () => {},
+    renameSync: (from, to) => {
+      assert.equal(from, temporary.file);
+      assert.equal(to, ENV_FILE);
+      ({ content, mode } = temporary); effects.push('write');
+    },
+    unlinkSync: () => assert.fail('no write was expected to fail'),
+  };
   const route = load('app/api/config/env/route.ts', {
     'next/server': { NextResponse: { json: (body, options) => ({ status: options?.status ?? 200, body }) } },
+    '@/lib/env-write': { writeEnvFile: (file, next) => writeEnvFile(file, next, { io }) },
     fs: {
       readFileSync: (file) => {
         assert.equal(file, ENV_FILE);
         if (readError) throw Object.assign(new Error(readError), { code: readError });
         return content;
-      },
-      writeFileSync: (file, next, options) => {
-        assert.equal(file, ENV_FILE);
-        assert.equal(options.mode, 0o600);
-        content = next; effects.push('write');
       },
       chmodSync: (file, nextMode) => { assert.equal(file, ENV_FILE); assert.equal(nextMode, 0o600); mode = nextMode; },
       statSync: () => ({ mode }),
