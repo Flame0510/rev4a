@@ -833,6 +833,29 @@ test('an unreachable agent can be switched off through the assignment route', as
   assert.equal((await getProxy(id)).status, 401);
 });
 
+test('assignment PUT validates rows and can skip the fleet read after a write', async () => {
+  const id = profile();
+  seedProxy(id);
+  config = { url: c.cloudflareProxyUrl(id) };
+  for (const rows of ['false', null, 0, {}]) {
+    const invalid = await setAssignments(req('PUT', { agent, enabled: false, rows }), params(id));
+    assert.equal(invalid.status, 400);
+    assert.equal(getAssignment(id, agent).enabled, true);
+  }
+  globalThis.cloudflareTest.unreachable = true;
+  const lean = await setAssignments(req('PUT', { assignments: [{ agent, enabled: false }], rows: false }), params(id));
+  assert.equal(lean.status, 200);
+  assert.equal(lean.headers.get('Cache-Control'), 'no-store');
+  assert.deepEqual(Object.keys(await lean.json()), ['results']);
+  assert.equal(getAssignment(id, agent).enabled, false);
+  globalThis.cloudflareTest.unreachable = false;
+  for (const flags of [{}, { rows: true }]) {
+    const full = await setAssignments(req('PUT', { agent, enabled: false, ...flags }), params(id));
+    assert.equal(full.status, 200);
+    assert.deepEqual(Object.keys(await full.json()), ['results', 'agents']);
+  }
+});
+
 test('missing or corrupt vault key gives safe reads and still allows switch-off and Delete', async () => {
   const id = profile();
   const second = profile();

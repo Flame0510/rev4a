@@ -33,10 +33,18 @@ const routeStubs = {
   '@/lib/credentials/detect': `
     export * from ${JSON.stringify(detectUrl)};
     export async function listAgentContainers() { return [{ name: 'agent-test', agentId: 'test' }]; }
-    export async function probeContainer() { return globalThis.detectRouteFixture.probe; }
+    export async function probeContainer(name, logins) {
+      globalThis.detectRouteFixture.probes?.push({ name, logins });
+      return globalThis.detectRouteFixture.probe;
+    }
   `,
   '@/lib/credentials/runtime': 'export async function agentUsesCodex() { return false; }',
-  '@/lib/credentials/delivery': 'export async function detectCloudflareForAgent() { return null; }',
+  '@/lib/credentials/delivery': `export async function detectCloudflareForAgent(name) {
+    const fixture = globalThis.detectRouteFixture;
+    fixture.fallbacks?.push(name);
+    if (fixture.fallbackError) throw new Error('Fixture CLI failure');
+    return fixture.effective ?? null;
+  }`,
   '@/lib/docker-exec': 'export async function mapWithConcurrency(rows, _limit, work) { return Promise.all(rows.map(work)); }',
   '@/lib/rev4a-auth': 'export async function requireAuthJWT() { return globalThis.detectRouteFixture.denied ?? null; }',
 };
@@ -49,6 +57,9 @@ const tryExt = (p) => { for (const e of ['.ts', '.js']) if (existsSync(p + e)) r
 export async function resolve(specifier, context, next) {
   if (context.parentURL?.endsWith('/app/api/credentials/detect/route.ts') && routeStubs[specifier]) {
     return { url: 'data:text/javascript,' + encodeURIComponent(routeStubs[specifier]), shortCircuit: true };
+  }
+  if (context.parentURL === ${JSON.stringify(detectUrl)} && specifier === '@/lib/docker-exec') {
+    return { url: 'data:text/javascript,' + encodeURIComponent('export async function dockerExecShellNoFail(...args) { return globalThis.fixtureProbeExec(...args); }'), shortCircuit: true };
   }
   if (specifier.startsWith('@/')) {
     const p = tryExt(new URL(specifier.slice(2), root).pathname);
@@ -174,7 +185,7 @@ test('DIGEST_SCRIPT, run for real against a sandbox, prints hashes only and matc
 });
 
 /** Run the real DIGEST_SCRIPT against a sandbox laid out by `setup(w, box)`. */
-async function runDigest(setup) {
+async function runDigest(setup, inspect = () => {}) {
   const fs = await import('node:fs');
   const os = await import('node:os');
   const path = await import('node:path');
@@ -183,14 +194,73 @@ async function runDigest(setup) {
   const w = (rel, text) => { fs.mkdirSync(path.dirname(path.join(box, rel)), { recursive: true }); fs.writeFileSync(path.join(box, rel), text); };
   try {
     await setup(w, box, path);
-    const r = spawnSync(process.execPath, ['-e', d.DIGEST_SCRIPT.replaceAll('/root/', box + '/root/')], { encoding: 'utf8' });
+    const src = d.DIGEST_SCRIPT.replaceAll('/root/', box + '/root/');
+    const r = spawnSync('sh', ['-c', '"$1" -e ' + "'" + src + "'", 'fixture', process.execPath], { encoding: 'utf8' });
     assert.equal(r.status, 0, r.stderr);
     noSecrets(r.stdout);
+    inspect(r.stdout);
     return d.parseDigests(r.stdout);
   } finally {
     fs.rmSync(box, { recursive: true, force: true });
   }
 }
+
+test('DIGEST_SCRIPT reads Cloudflare only from unambiguous JSON and never emits a foreign URL', async () => {
+  const owned = 'http://host.docker.internal:3999/api/provider/mcp/cloudflare/cred_cf';
+  const foreign = 'https://example.invalid/?access_token=PRIVATE_FIXTURE';
+  const config = (cloudflare) => ({ mcp: { servers: { cloudflare } } });
+  const cases = [
+    [undefined, null],
+    [config(undefined), { exists: false, url: null }],
+    [config(null), { exists: false, url: null }],
+    [config({ url: owned, headers: { Authorization: 'PRIVATE_FIXTURE' } }), { exists: true, url: owned }],
+    [config({ url: foreign }), { exists: true, url: null }],
+    [{ ...config({ url: owned }), unrelated: [{ nested: { $include: 'other.json' } }] }, null],
+    ['{ mcp: { servers: {} } }', null],
+    [config({ url: owned + '${SUFFIX}' }), null],
+    [config({ url: owned + '\n' + foreign }), { exists: true, url: null }],
+  ];
+  for (const [file, expected] of cases) {
+    const result = await runDigest((w) => {
+      if (file !== undefined) w('root/.openclaw/openclaw.json', typeof file === 'string' ? file : JSON.stringify(file));
+    }, (stdout) => {
+      assert.ok(!stdout.includes(foreign) && !stdout.includes('PRIVATE_FIXTURE'));
+      if (expected === null) assert.doesNotMatch(stdout, /^cloudflare\b/m);
+    });
+    assert.deepEqual(result.cloudflare, expected);
+  }
+});
+
+test('a config too deep for the include scan leaves only Cloudflare unknown', async () => {
+  const deep = '['.repeat(20_000) + ']'.repeat(20_000);
+  const agents = JSON.stringify({ entries: { main: { tools: { github: { profileId: 'ghp_deep' } } } } });
+  const result = await runDigest((w) => {
+    w('root/.openclaw/openclaw.json', `{"agents":${agents},"other":${deep}}`);
+    w('root/.openclaw/credentials/github/agents/' + 'a'.repeat(64) + '/ghp_deep/hosts.yml', 'github.com:\n  user: Flame0510\n  oauth_token: ' + S.ghId + '\n');
+  }, () => {});
+  assert.equal(result.cloudflare, null);
+  assert.equal(result.githubProfileId, 'ghp_deep');
+  assert.equal(result.ghIdentityFound, true);
+  assert.equal(result.digestOk, true);
+});
+
+test('the light and default probes share all local reads and use their respective timeouts', async () => {
+  const calls = [];
+  globalThis.fixtureProbeExec = async (...args) => { calls.push(args); return raw({}); };
+  try {
+    assert.equal((await d.probeContainer('agent-test', false)).ok, true);
+    assert.equal((await d.probeContainer('agent-test')).ok, true);
+    assert.equal(calls[0][1], d.LIGHT_PROBE_SCRIPT);
+    assert.equal(calls[0][2].timeoutMs, 15_000);
+    assert.equal(calls[1][1], d.PROBE_SCRIPT);
+    assert.equal(calls[1][2].timeoutMs, 25_000);
+    assert.equal(d.PROBE_SCRIPT.split('\nk gh:status;')[0] + '\nexit 0', d.LIGHT_PROBE_SCRIPT);
+    for (const command of ['gh auth status', 'vercel whoami', 'supabase projects list']) {
+      assert.ok(d.PROBE_SCRIPT.includes(command));
+      assert.ok(!d.LIGHT_PROBE_SCRIPT.includes(command));
+    }
+  } finally { delete globalThis.fixtureProbeExec; }
+});
 
 test('DIGEST_SCRIPT: an older store has no entries; a corrupt store stays unknown', async () => {
   // Older OpenClaw has a database but no secret_store_entries table.
@@ -528,5 +598,58 @@ test('the detect route skips an unreadable stored profile and matches readable p
   }
 });
 
+await Promise.all(pending);
+test('detect preserves full logins and uses the Cloudflare CLI only for an unknown file answer with profiles', async () => {
+  const { GET } = await import('../app/api/credentials/detect/route.ts');
+  const url = 'https://offline.invalid/api/credentials/detect';
+  const owned = 'http://host.docker.internal:3999/api/provider/mcp/cloudflare/cred_cf';
+  const fields = {
+    'gh:status': 'Logged in to github.com account cli-user',
+    'vercel:whoami': 'vercel-user\nrc=0',
+    'file:vercelConfig': '{"currentTeam":"team"}',
+    'supabase:rc': '0',
+    'supabase:projects': '[]',
+    'file:supabaseConfig': 'project_id = "project"',
+  };
+  const fixture = globalThis.detectRouteFixture = {
+    profiles: [{ id: 'cred_cf', providerId: 'cloudflare', label: 'Cloudflare' }],
+    probes: [], fallbacks: [], effective: { exists: true, url: owned },
+  };
+  const read = async (query, digests) => {
+    fixture.probe = d.parseProbeOutput(raw({ ...fields, digests }));
+    const reply = await GET(new Request(url + query));
+    assert.equal(reply.status, 200);
+    return (await reply.json()).agents[0];
+  };
+  const cloudflare = (agent) => agent.credentials.find((c) => c.providerId === 'cloudflare');
+  try {
+    const full = await read('', `cloudflare\t1\t${owned}\ndigest-ok`);
+    assert.equal(full.githubUser, 'cli-user');
+    assert.equal(full.vercelTeam, 'team');
+    assert.equal(full.supabaseProjectRef, 'project');
+    assert.equal(cloudflare(full).profileId, 'cred_cf');
+    const light = await read('?agent=agent-test&logins=0', DIGESTS + '\ncloudflare\t0');
+    for (const key of ['vercelLoggedIn', 'vercelUser', 'vercelTeam', 'supabaseLoggedIn', 'supabaseLinked', 'supabaseProjectRef']) {
+      assert.ok(!(key in light), key);
+    }
+    assert.equal(light.githubLoggedIn, true);
+    assert.equal(light.githubUser, 'Flame0510');
+    assert.equal(light.githubCliInstalled, true);
+    assert.equal(cloudflare(light).present, false);
+    const foreign = await read('?logins=0', 'digest-ok\ncloudflare\t1');
+    assert.ok(!('githubLoggedIn' in foreign) && !('githubUser' in foreign));
+    assert.equal(cloudflare(foreign).present, false);
+    assert.deepEqual(fixture.fallbacks, []);
+    assert.deepEqual(fixture.probes.slice(0, 2), [{ name: 'agent-test', logins: true }, { name: 'agent-test', logins: false }]);
+    assert.equal(cloudflare(await read('?logins=0', 'digest-ok')).profileId, 'cred_cf');
+    fixture.fallbackError = true;
+    assert.equal(cloudflare(await read('', 'digest-ok')).present, null);
+    assert.deepEqual(fixture.fallbacks, ['agent-test', 'agent-test']);
+    fixture.profiles = [];
+    assert.equal(cloudflare(await read('?logins=0', 'digest-ok')).present, null);
+    assert.equal(fixture.fallbacks.length, 2);
+    assert.equal((await GET(new Request(url + '?agent=missing&logins=0'))).status, 404);
+  } finally { delete globalThis.detectRouteFixture; }
+});
 await Promise.all(pending);
 console.log(`\n${passed} passed`);

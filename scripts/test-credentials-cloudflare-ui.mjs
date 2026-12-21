@@ -11,6 +11,8 @@ const agentId = 'agent_cloudflare';
 const authorizeUrl = 'https://mcp.cloudflare.com/authorize?state=fixture';
 const attempt = '0123456789abcdef';
 const base = '/api/credentials';
+const fleetDetect = `${base}/detect?logins=0`;
+const agentDetect = (agent) => `${base}/detect?agent=${encodeURIComponent(agent)}&logins=0`;
 const row = { container: agentId, agentId };
 const notConnected = { state: 'not-connected', summary: 'Not connected', scopes: [], pending: false };
 const connected = { state: 'connected', summary: 'Read only', scopes: ['dns.read'], pending: false, connectedAt: 10 };
@@ -67,7 +69,8 @@ function harness(fetch, file = 'app/credentials/PageClient.tsx', exportName = 'd
     '@/lib/hooks/useVisiblePolling': 'lib/hooks/useVisiblePolling.ts',
   };
   function load(file) {
-    const source = fs.readFileSync(new URL(`../${file}`, import.meta.url), 'utf8');
+    let source = fs.readFileSync(new URL(`../${file}`, import.meta.url), 'utf8');
+    if (file === 'app/credentials/PageClient.tsx' && exportName === 'AddEditModal') source += '\nexport { AddEditModal };';
     const compiled = ts.transpileModule(source, {
       fileName: file, compilerOptions: { jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.CommonJS },
     }).outputText;
@@ -117,7 +120,7 @@ function harness(fetch, file = 'app/credentials/PageClient.tsx', exportName = 'd
 
 function find(node, type, label, filter = () => true) {
   if (Array.isArray(node)) return node.map((child) => find(child, type, label, filter)).find(Boolean);
-  if (node?.type === type && (label === undefined || node.props.children === label) && filter(node.props)) return node.props;
+  if (node?.props && (type === undefined || node.type === type) && (label === undefined || node.props.children === label) && filter(node.props)) return node.props;
   return node?.props && find(node.props.children, type, label, filter);
 }
 
@@ -265,7 +268,7 @@ test('Credentials uses an ordinary agent Switch gated on the profile connection'
     const ui = harness((url, opts) => {
       if (url === base) return response({ profiles: [{ ...profile, oauth }], providers: [provider] });
       if (url === `${base}/assignments`) return response({ assignments: [], knownAgents: [agentId], agents: [row] });
-      if (url === `${base}/detect`) return response(detected);
+      if (url === fleetDetect || url === agentDetect(agentId)) return response(detected);
       if (url === `${details}/assignments` && opts.method === 'PUT') {
         requests.push(JSON.parse(opts.body));
         return response({ results: [{ status: 'ok' }] });
@@ -280,7 +283,7 @@ test('Credentials uses an ordinary agent Switch gated on the profile connection'
     assert.equal(toggle.disabled, oauth.state !== 'connected');
     if (oauth.state === 'connected') {
       await toggle.onChange(true);
-      assert.deepEqual(requests, [{ agent: agentId, enabled: true, mode: 'env' }]);
+      assert.deepEqual(requests, [{ agent: agentId, enabled: true, mode: 'env', rows: false }]);
     } else assert.equal(toggle.title, 'Connect the profile first');
     assert.equal(find(card, 'Button', 'Connect'), undefined, 'no agent-row Connect button');
   }
@@ -360,7 +363,7 @@ test('assigned Cloudflare agents can switch off while disconnected, busy, stoppe
         assignments, knownAgents: availability === 'unlisted' ? [] : [agentId],
         agents: [{ ...row, running: availability !== 'stopped', busy: availability === 'busy' ? 'Updating' : null }],
       });
-      if (url === `${base}/detect`) return response(seen);
+      if (url === fleetDetect || url === agentDetect(agentId)) return response(seen);
       if (url === `${details}/assignments` && opts.method === 'PUT') {
         requests.push(JSON.parse(opts.body));
         assignments[0] = { ...assignments[0], enabled: false, pendingRemoval: true };
@@ -374,7 +377,7 @@ test('assigned Cloudflare agents can switch off while disconnected, busy, stoppe
     assert.equal(toggle.checked, true);
     assert.equal(toggle.disabled, false);
     await toggle.onChange(false);
-    assert.deepEqual(requests, [{ agent: agentId, enabled: false, held: false, mode: 'env' }]);
+    assert.deepEqual(requests, [{ agent: agentId, enabled: false, held: false, mode: 'env', rows: false }]);
     assert.notEqual(find(ui.render(), 'Switch')?.checked, true);
   }
 });
@@ -395,7 +398,7 @@ test('successful Disconnect and Delete show the shared Cloudflare notice once', 
       assignments: deleted ? [] : [{ profileId, agentId, enabled: true }],
       knownAgents: [agentId], agents: [row],
     });
-    if (url === `${base}/detect`) return response(detected);
+    if (url === fleetDetect || url === agentDetect(agentId)) return response(detected);
     if (url === details && opts.method === 'DELETE') {
       deleted = true;
       return response({ ok: true });
@@ -523,7 +526,7 @@ async function busyPage(agents, put) {
   const ui = harness((url, opts) => {
     if (url === base) return response({ profiles: [{ id: 'mongo', providerId: 'mongodb', label: 'Mongo' }], providers: [{ id: 'mongodb', label: 'MongoDB', category: 'db', fields: [] }] });
     if (url === `${base}/assignments`) return new Promise((resolve) => reads.push({ signal: opts.signal, answer: (data, ok) => resolve(response(data, ok)) }));
-    if (url === `${base}/detect`) {
+    if (url === fleetDetect || url === agentDetect(row.container)) {
       detects++;
       return response({ agents: [{ ...row, credentials: [{ providerId: 'mongodb', present: false, profileId: null, profileIds: [] }] }] });
     }
@@ -715,4 +718,420 @@ test('polling pauses in a hidden tab, reads on return and stops on unmount', asy
   assert.equal(page.reads[1].signal.aborted, true);
   page.advance(120_000);
   assert.equal(page.reads.length, 2);
+});
+
+const mongo = { id: 'mongo', providerId: 'mongodb', label: 'Mongo' };
+const spare = { ...mongo, id: 'spare', label: 'Spare' };
+const mongoProvider = { id: 'mongodb', label: 'MongoDB', category: 'db', fields: [] };
+const visibleAgent = (container, running = true, busy = null) => ({
+  container, displayName: container.toUpperCase(), running, busy,
+});
+const fleet = ['a', 'b', 'c', 'd'].map((container) => visibleAgent(container));
+const listing = (agents = fleet, assignments = []) => ({ knownAgents: agents.map((a) => a.container), agents, assignments });
+const setting = (profileId, agentId, enabled, pendingRemoval = false, lastError = null) =>
+  ({ profileId, agentId, enabled, pendingRemoval, lastError });
+const agentStatus = (container, held) => ({
+  container, agentId: container, displayName: container.toUpperCase(),
+  credentials: [
+    { providerId: 'mongodb', present: !!held, profileIds: held ? [held.id] : [] },
+    { providerId: 'cloudflare', present: false, profileIds: [] },
+  ],
+  installedProviders: held ? ['mongodb'] : [],
+  matchedProfiles: held ? [{ profileId: held.id, providerId: 'mongodb', label: held.label }] : [],
+});
+const toggleFor = (page, profile, name) =>
+  find(page, 'Switch', undefined, ({ ariaLabel }) => ariaLabel === `${profile.label} delivered to ${name}`);
+const deleteFor = (page, profile) =>
+  find(page, 'RemoveButton', undefined, ({ label }) => label === profile.label);
+
+function deferredPage(profiles = [mongo, spare, { ...profile, oauth: connected }]) {
+  const calls = [];
+  const ui = harness((url, opts = {}) => new Promise((resolve) => calls.push({
+    url, ...opts, answer: (data, status = 200) =>
+      resolve({ ok: status >= 200 && status < 300, status, json: async () => data }),
+  })));
+  const requests = (url, method) => calls.filter((r) => r.url === url && (!method || method === (r.method ?? 'GET')));
+  const answer = async (request, data, status) => {
+    request.answer(data, status);
+    await flush();
+    ui.render();
+  };
+  ui.render();
+  return {
+    ...ui, calls, requests, answer,
+    paint: () => answer(requests(base)[0], { profiles, providers: [mongoProvider, provider] }),
+    async ready(agents = fleet, assignments = [], status = fleet.map(({ container }) => agentStatus(container))) {
+      await this.paint();
+      await answer(requests(`${base}/assignments`)[0], listing(agents, assignments));
+      await answer(requests(fleetDetect)[0], { agents: status });
+    },
+    switch(profile, name, on) { return toggleFor(ui.render(), profile, name).onChange(on); },
+  };
+}
+
+test('cards paint from profiles while assignments and one light fleet detect are in flight', async () => {
+  const page = deferredPage();
+  assert.deepEqual(page.calls.map(({ url }) => url), [base, `${base}/assignments`, fleetDetect]);
+  await page.paint();
+  assert.ok(find(page.render(), 'div', 'Mongo'));
+  assert.ok(find(page.render(), 'AgentSyncRowsSkeleton'));
+  assert.equal(find(page.render(), 'Switch'), undefined);
+  assert.equal(find(page.render(), 'RemoveButton'), undefined);
+  await page.answer(page.requests(`${base}/assignments`)[0], listing(
+    [fleet[0], fleet[1], visibleAgent('stopped', false)],
+    [setting(mongo.id, 'a', false, true), setting(profile.id, 'a', false, true),
+      setting(mongo.id, 'stopped', true), setting(mongo.id, 'gone', true)],
+  ));
+  const checking = page.render();
+  assert.equal(find(checking, 'AgentSyncRowsSkeleton'), undefined);
+  assert.equal(toggleFor(checking, mongo, 'A').checked, true);
+  assert.equal(toggleFor(checking, profile, 'A').checked, false);
+  assert.equal(toggleFor(checking, mongo, 'B').checked, false);
+  assert.equal(toggleFor(checking, mongo, 'B').disabled, true);
+  assert.ok(find(checking, 'span', 'Checking…'));
+  assert.equal(find(checking, 'span', '✓'), undefined);
+  assert.equal(find(checking, 'div', 'Not found in the agent'), undefined);
+  assert.equal(find(checking, 'Button', 'Redeliver'), undefined);
+  assert.equal(find(checking, 'Button', 'Remove'), undefined);
+  assert.ok(find(checking, 'span', 'not running'));
+  assert.ok(find(checking, 'span', 'no longer exists'));
+  assert.ok(find(checking, 'Button', 'Forget'));
+  assert.equal(toggleFor(checking, mongo, 'STOPPED').disabled, true);
+  assert.equal(deleteFor(checking, mongo), undefined);
+  await page.answer(page.requests(fleetDetect)[0], {}, 503);
+  assert.equal(toggleFor(page.render(), mongo, 'A').disabled, true);
+  assert.equal(find(page.render(), 'span', 'Checking…'), undefined);
+  assert.ok(find(page.render(), 'div', undefined, ({ children }) => children?.[0] === 'Agent status unavailable'));
+  assert.ok(deleteFor(page.render(), profile), 'Cloudflare Delete does not wait for the agents');
+});
+
+test('detect arriving first and a failed assignments read both withhold switches and every Delete', async () => {
+  const page = deferredPage();
+  await page.paint();
+  await page.answer(page.requests(fleetDetect)[0], { agents: [agentStatus('a', mongo)] });
+  assert.ok(find(page.render(), 'AgentSyncRowsSkeleton'));
+  assert.equal(find(page.render(), 'Switch'), undefined);
+  assert.equal(find(page.render(), 'RemoveButton'), undefined);
+  await page.answer(page.requests(`${base}/assignments`)[0], {}, 500);
+  assert.equal(find(page.render(), 'AgentSyncRowsSkeleton'), undefined);
+  assert.equal(find(page.render(), 'Switch'), undefined);
+  assert.equal(find(page.render(), 'RemoveButton'), undefined);
+  find(page.render(), 'Button', 'Retry').onClick();
+  await page.answer(page.requests(`${base}/assignments`)[1], listing([fleet[0]]));
+  assert.equal(toggleFor(page.render(), mongo, 'A').checked, true);
+  assert.equal(deleteFor(page.render(), mongo), undefined);
+  assert.ok(deleteFor(page.render(), spare));
+});
+
+test('three switch claims are synchronous and only their exact rows load, with exclusive actions blocked', async () => {
+  const page = deferredPage();
+  await page.ready([fleet[0], fleet[1], fleet[2], visibleAgent('d', true, REASON)]);
+  deleteFor(page.render(), spare).onClick();
+  const before = page.render();
+  const staleDelete = find(before, 'Button', 'Delete').onClick;
+  const staleToggle = (p, a) => toggleFor(before, p, a).onChange;
+  void staleToggle(mongo, 'A')(true);
+  void staleToggle(spare, 'A')(true);
+  void staleToggle(mongo, 'B')(true);
+  void staleToggle(mongo, 'C')(true);
+  void staleToggle(mongo, 'D')(true);
+  staleDelete();
+  const active = page.render();
+  const puts = page.requests(`${base}/mongo/assignments`, 'PUT');
+  assert.deepEqual(puts.map((put) => JSON.parse(put.body)), ['a', 'b', 'c'].map((agent) => ({ rows: false, agent, enabled: true, mode: 'env' })));
+  assert.equal(new Set(puts.map(({ signal }) => signal)).size, 3);
+  assert.ok(puts.every(({ signal }) => !signal.aborted));
+  assert.equal(page.requests(`${base}/spare`, 'DELETE').length, 0);
+  assert.equal(toggleFor(active, mongo, 'A').loading, true);
+  assert.equal(toggleFor(active, spare, 'A').loading, false);
+  assert.equal(toggleFor(active, spare, 'A').title, 'Another change on this agent is running');
+  assert.equal(toggleFor(active, mongo, 'D').title, `Busy: ${REASON} — updates by itself when it finishes`);
+  assert.equal(toggleFor(active, profile, 'D').disabled, true);
+  assert.ok(find(active, 'span', 'Switching on…'));
+  assert.equal(find(active, 'Button', 'Edit').disabled, true);
+  assert.equal(find(active, 'Button', '+ Add another').disabled, true);
+  assert.equal(find(active, 'Button', 'Delete').disabled, true);
+  assert.equal(deleteFor(active, spare).disabled, true);
+  const controls = find(active, undefined, undefined, (props) => props.refreshAgents);
+  assert.equal(controls.busy, 'switch');
+  assert.equal(controls.claimBusy('cloudflare:fixture:disconnect'), false);
+  page.unmount();
+  assert.ok(puts.every(({ signal }) => signal.aborted));
+});
+
+test('a fourth agent is disabled with the limit reason and an exclusive page action refuses a switch', async () => {
+  const page = deferredPage();
+  await page.ready();
+  const before = page.render();
+  const controls = find(before, undefined, undefined, (props) => props.refreshAgents);
+  assert.equal(controls.claimBusy('cloudflare:fixture:disconnect'), true);
+  void toggleFor(before, mongo, 'A').onChange(true);
+  assert.equal(page.requests(`${base}/mongo/assignments`, 'PUT').length, 0);
+  controls.releaseBusy();
+  for (const agent of ['A', 'B', 'C']) void page.switch(mongo, agent, true);
+  const fourth = toggleFor(page.render(), mongo, 'D');
+  assert.equal(fourth.disabled, true);
+  assert.equal(fourth.title, 'Up to 3 changes can run at once');
+});
+
+test('Add and Edit dialogs opened before a switch cannot submit while it runs', async () => {
+  for (const edit of [false, true]) {
+    const page = deferredPage();
+    await page.ready();
+    find(page.render(), 'Button', edit ? 'Edit' : '+ Add another').onClick();
+    const dialog = () => find(page.render(), undefined, undefined, (props) =>
+      props.open && props.onSaved && (!!props.editProfile === edit));
+    const requests = [];
+    const modal = harness((url, opts) => {
+      requests.push([url, opts.method]);
+      return response({ id: mongo.id });
+    }, 'app/credentials/PageClient.tsx', 'AddEditModal');
+    let props = { ...dialog(), onSaved: () => {} };
+    const submit = edit ? 'Save Changes' : 'Save';
+    modal.render(props);
+    find(modal.render(props), 'Input', undefined, ({ label }) => label === 'Label').onChange({ target: { value: 'New label' } });
+    const staleSubmit = find(modal.render(props), 'Button', submit).onClick;
+    await flush();
+    const change = page.switch(mongo, 'A', true);
+    props = { ...dialog(), onSaved: () => {} };
+    assert.equal(find(modal.render(props), 'Button', submit).disabled, true);
+    staleSubmit();
+    assert.deepEqual(requests, []);
+    await page.answer(page.requests(`${base}/mongo/assignments`, 'PUT')[0], { results: [{ status: 'ok' }] });
+    await page.answer(page.requests(`${base}/assignments`).at(-1), listing(fleet));
+    await change;
+    props = { ...dialog(), onSaved: () => {} };
+    find(modal.render(props), 'Button', submit).onClick();
+    await flush();
+    assert.deepEqual(requests, edit ? [[`${base}/mongo`, 'PATCH']] : [[base, 'POST']]);
+  }
+});
+
+test('removing a held token, clearing intent, and forgetting use the lean PUT and the right agent', async () => {
+  const page = deferredPage();
+  await page.ready(fleet, [setting(mongo.id, 'b', true), setting(mongo.id, 'gone', true)], [
+    agentStatus('a', mongo), agentStatus('b', spare),
+  ]);
+  const view = page.render();
+  void toggleFor(view, mongo, 'A').onChange(false);
+  void find(view, 'Button', 'Remove').onClick();
+  void find(view, 'Button', 'Forget').onClick();
+  const writes = page.requests(`${base}/mongo/assignments`, 'PUT');
+  assert.deepEqual(writes.map(({ body }) => JSON.parse(body)), [
+    { agent: 'a', enabled: false, held: true, mode: 'env', rows: false },
+    { agent: 'b', enabled: false, held: false, mode: 'env', intentOnly: true, rows: false },
+    { agent: 'gone', forget: true, rows: false },
+  ]);
+  assert.ok(find(page.render(), 'Button', 'Forgetting…').loading);
+  assert.equal(toggleFor(page.render(), mongo, 'A').loading, true);
+  assert.equal(toggleFor(page.render(), spare, 'B').loading, false);
+  // C and D run but the fleet read did not list them: each is asked for on its own meanwhile.
+  assert.equal(toggleFor(page.render(), mongo, 'C').disabled, true);
+  assert.deepEqual(['c', 'd'].map((c) => page.requests(agentDetect(c)).length), [1, 1]);
+});
+
+test('a fleet detect started before or during a switch applies other agents and skips the switched agent', async () => {
+  for (const fleetStartsDuringSwitch of [false, true]) {
+    const page = deferredPage();
+    await page.ready([fleet[0], fleet[1], visibleAgent('c', true, REASON)]);
+    const read = () => page.requests(`${base}/assignments`);
+    const startsFleet = async () => {
+      page.advance(5000);
+      await page.answer(read().at(-1), listing(fleet));
+      return page.requests(fleetDetect)[1];
+    };
+    let fleetRequest;
+    if (!fleetStartsDuringSwitch) fleetRequest = await startsFleet();
+    const click = page.switch(mongo, 'A', true);
+    if (fleetStartsDuringSwitch) fleetRequest = await startsFleet();
+    assert.ok(fleetRequest);
+    await page.answer(page.requests(`${base}/mongo/assignments`, 'PUT')[0], { results: [{ status: 'ok' }] });
+    await page.answer(read().at(-1), listing(fleet, [setting(mongo.id, 'a', true)]));
+    await click;
+    await page.answer(page.requests(agentDetect('a'))[0], { agents: [agentStatus('a', mongo)] });
+    await page.answer(fleetRequest, { agents: [agentStatus('a'), agentStatus('b', spare)] });
+    assert.equal(toggleFor(page.render(), mongo, 'A').checked, true);
+    assert.equal(toggleFor(page.render(), spare, 'B').checked, true);
+    assert.equal(page.requests(fleetDetect).length, 2);
+  }
+});
+
+test('fleet response arriving during the write also skips the switched agent', async () => {
+  const page = deferredPage();
+  await page.ready([fleet[0], fleet[1], visibleAgent('c', true, REASON)]);
+  const click = page.switch(mongo, 'A', true);
+  page.advance(5000);
+  await page.answer(page.requests(`${base}/assignments`).at(-1), listing(fleet));
+  await page.answer(page.requests(fleetDetect)[1], { agents: [agentStatus('a', spare), agentStatus('b', spare)] });
+  assert.equal(toggleFor(page.render(), spare, 'A').checked, false);
+  assert.equal(toggleFor(page.render(), spare, 'B').checked, true);
+  await page.answer(page.requests(`${base}/mongo/assignments`, 'PUT')[0], { results: [{ status: 'ok' }] });
+  await page.answer(page.requests(`${base}/assignments`).at(-1), listing(fleet));
+  await click;
+});
+
+async function settleSwitch(page, name, profile, on, assignments = [], agents = fleet) {
+  const click = page.switch(profile, name, on);
+  await page.answer(page.requests(`${base}/${profile.id}/assignments`, 'PUT').at(-1), { results: [{ status: 'ok' }] });
+  await page.answer(page.requests(`${base}/assignments`).at(-1), listing(agents, assignments));
+  await click;
+  return page.requests(agentDetect(name.toLowerCase())).at(-1);
+}
+
+test('targeted reads run independently, fade only their rows, and newest wins for the same agent', async () => {
+  const page = deferredPage();
+  await page.ready();
+  const aFirst = await settleSwitch(page, 'A', mongo, true);
+  const opacity = (page, name) => find(page.render(), 'span', undefined,
+    ({ style, children }) => children?.[0] === name && style?.opacity !== undefined).style.opacity;
+  assert.equal(opacity(page, 'A'), 0.4);
+  assert.equal(opacity(page, 'B'), 1);
+  const b = await settleSwitch(page, 'B', mongo, true);
+  assert.equal(aFirst.signal.aborted, false);
+  assert.equal(b.signal.aborted, false);
+  const aSecond = await settleSwitch(page, 'A', mongo, false);
+  assert.equal(aFirst.signal.aborted, true);
+  assert.equal(b.signal.aborted, false);
+  await page.answer(aSecond, { agents: [agentStatus('a')] });
+  await page.answer(aFirst, { agents: [agentStatus('a', mongo)] });
+  assert.equal(toggleFor(page.render(), mongo, 'A').checked, false);
+  assert.equal(opacity(page, 'A'), 1);
+  assert.equal(opacity(page, 'B'), 0.4);
+  await page.answer(b, { agents: [agentStatus('b', mongo)] });
+  assert.equal(toggleFor(page.render(), mongo, 'B').checked, true);
+  assert.equal(opacity(page, 'B'), 1);
+  assert.equal(page.requests(fleetDetect).length, 1);
+});
+
+test('a later fleet read supersedes earlier targeted reads even if their replies arrive last', async () => {
+  const page = deferredPage();
+  const busyAgents = [fleet[0], fleet[1], visibleAgent('c', true, REASON)];
+  await page.ready(busyAgents);
+  const first = await settleSwitch(page, 'A', mongo, true, [], busyAgents);
+  const second = await settleSwitch(page, 'B', mongo, true, [], busyAgents);
+  page.advance(5000);
+  await page.answer(page.requests(`${base}/assignments`).at(-1), listing(fleet));
+  const latest = page.requests(fleetDetect)[1];
+  assert.ok(first.signal.aborted && second.signal.aborted);
+  await page.answer(latest, { agents: [agentStatus('a', spare), agentStatus('b', spare)] });
+  await page.answer(second, { agents: [agentStatus('b', mongo)] });
+  await page.answer(first, { agents: [agentStatus('a', mongo)] });
+  for (const name of ['A', 'B']) {
+    assert.equal(toggleFor(page.render(), spare, name).checked, true);
+    assert.equal(toggleFor(page.render(), mongo, name).checked, false);
+  }
+});
+
+test('a targeted HTTP or container failure keeps data and locks a stored token Delete until that agent or the fleet succeeds', async () => {
+  for (const recoverWithFleet of [false, true]) {
+    const page = deferredPage();
+    const busyAgents = [fleet[0], fleet[1], visibleAgent('c', true, REASON)];
+    await page.ready(busyAgents);
+    const bad = await settleSwitch(page, 'A', mongo, true, [], busyAgents);
+    if (recoverWithFleet) await page.answer(bad, { agents: [{ ...agentStatus('a'), error: 'Unreachable' }] });
+    else await page.answer(bad, {}, 503);
+    assert.equal(toggleFor(page.render(), mongo, 'A').checked, true);
+    assert.equal(deleteFor(page.render(), spare), undefined);
+    assert.ok(deleteFor(page.render(), profile), 'a Cloudflare grant can be revoked while an agent does not answer');
+    const b = await settleSwitch(page, 'B', mongo, true, [], busyAgents);
+    await page.answer(b, { agents: [agentStatus('b', mongo)] });
+    assert.equal(deleteFor(page.render(), spare), undefined);
+    if (recoverWithFleet) {
+      page.advance(5000);
+      await page.answer(page.requests(`${base}/assignments`).at(-1), listing(fleet));
+      await page.answer(page.requests(fleetDetect)[1], { agents: [agentStatus('a', mongo), agentStatus('b', mongo), agentStatus('c'), agentStatus('d')] });
+      assert.equal(toggleFor(page.render(), mongo, 'A').checked, true);
+    } else {
+      const newer = await settleSwitch(page, 'A', mongo, false, [], busyAgents);
+      await page.answer(newer, {}, 404);
+      assert.equal(toggleFor(page.render(), mongo, 'A'), undefined, '404 removes the entry');
+      assert.equal(deleteFor(page.render(), spare), undefined, 'A still counts as running: nobody checked it');
+      await page.answer(page.requests(`${base}/assignments`).at(-1), listing([visibleAgent('a', false), ...busyAgents.slice(1)]));
+    }
+    assert.ok(deleteFor(page.render(), spare));
+    assert.ok(deleteFor(page.render(), profile));
+  }
+});
+
+test('latest assignments read wins and a superseded switch applies its confirmed result', async () => {
+  const page = deferredPage();
+  await page.ready();
+  const first = page.switch(mongo, 'A', true);
+  const second = page.switch(mongo, 'B', true);
+  const [a, b] = page.requests(`${base}/mongo/assignments`, 'PUT');
+  await page.answer(a, { results: [{ status: 'ok' }] });
+  const aRead = page.requests(`${base}/assignments`).at(-1);
+  await page.answer(b, { results: [{ status: 'ok' }] });
+  const bRead = page.requests(`${base}/assignments`).at(-1);
+  assert.equal(aRead.signal.aborted, true);
+  await page.answer(bRead, listing(fleet, [setting(mongo.id, 'a', true), setting(mongo.id, 'b', true)]));
+  await second;
+  await page.answer(aRead, listing([visibleAgent('a', true, REASON)]));
+  await first;
+  assert.equal(toggleFor(page.render(), mongo, 'A').checked, true);
+  assert.equal(toggleFor(page.render(), mongo, 'A').disabled, false);
+  assert.equal(toggleFor(page.render(), mongo, 'B').checked, true);
+  assert.equal(page.requests(agentDetect('a')).length, 1);
+  assert.equal(page.requests(agentDetect('b')).length, 1);
+});
+
+test('Delete waits for every running agent, also one the fleet detect did not list', async () => {
+  const page = deferredPage();
+  await page.ready([fleet[0], fleet[1]], [], [agentStatus('a')]);
+  assert.equal(deleteFor(page.render(), spare), undefined);
+  assert.ok(deleteFor(page.render(), profile), 'a Cloudflare grant is revoked without the agents');
+  // The missing agent is checked once on its own, and its answer unlocks Delete.
+  assert.ok(find(page.render(), 'span', 'Checking…'));
+  assert.equal(page.requests(agentDetect('b')).length, 1);
+  await page.answer(page.requests(agentDetect('b'))[0], { agents: [agentStatus('b')] });
+  assert.equal(toggleFor(page.render(), mongo, 'B').disabled, false);
+  assert.ok(deleteFor(page.render(), spare));
+  // An agent that is never found is asked for once, not in a loop.
+  const lost = deferredPage();
+  await lost.ready([fleet[0], fleet[1]], [], [agentStatus('a')]);
+  await lost.answer(lost.requests(agentDetect('b'))[0], {}, 404);
+  await lost.answer(lost.requests(`${base}/assignments`).at(-1), listing([fleet[0], fleet[1]]));
+  lost.advance(120_000);
+  await flush();
+  assert.equal(lost.requests(agentDetect('b')).length, 1);
+  assert.equal(lost.requests(`${base}/assignments`).length, 2);
+  assert.equal(deleteFor(lost.render(), spare), undefined);
+  const listed = deferredPage();
+  await listed.ready([fleet[0], visibleAgent('b', false)], [], [agentStatus('a')]);
+  assert.ok(deleteFor(listed.render(), spare), 'a stopped agent does not lock it');
+});
+
+test('a Cloudflare switch stays locked until the read that superseded its own shows the new state', async () => {
+  for (const on of [true, false]) {
+    const page = deferredPage();
+    const before = on ? [] : [setting(profileId, 'a', true)];
+    await page.ready(fleet, before);
+    const first = page.switch(profile, 'A', on);
+    const second = page.switch(mongo, 'B', true);
+    await page.answer(page.requests(`${base}/${profileId}/assignments`, 'PUT')[0], { results: [{ status: 'ok' }] });
+    const own = page.requests(`${base}/assignments`).at(-1);
+    await page.answer(page.requests(`${base}/mongo/assignments`, 'PUT')[0], { results: [{ status: 'ok' }] });
+    assert.equal(own.signal.aborted, true);
+    await page.answer(own, {}, 503); // a browser rejects an aborted read; here it just ends
+    assert.equal(toggleFor(page.render(), profile, 'A').disabled, true, 'never interactive with the old value');
+    const newest = page.requests(`${base}/assignments`).at(-1);
+    await page.answer(newest, listing(fleet, [...(on ? [setting(profileId, 'a', true)] : []), setting(mongo.id, 'b', true)]));
+    await Promise.all([first, second]);
+    assert.equal(toggleFor(page.render(), profile, 'A').checked, on);
+    assert.equal(toggleFor(page.render(), profile, 'A').disabled, false);
+  }
+});
+
+test('the read after a switch can be the one that sees a job end, and the fleet is checked again', async () => {
+  const page = deferredPage();
+  const busyAgents = [fleet[0], visibleAgent('b', true, REASON)];
+  await page.ready(busyAgents, [], [agentStatus('a'), { ...agentStatus('b'), error: 'Unreachable' }]);
+  await settleSwitch(page, 'A', mongo, true, [setting(mongo.id, 'a', true)], [fleet[0], fleet[1]]);
+  page.render();
+  await flush();
+  const again = page.requests(fleetDetect);
+  assert.equal(again.length, 2);
+  await page.answer(again[1], { agents: [agentStatus('a', mongo), agentStatus('b')] });
+  // A is checked by its own read when that one started later; B always comes from the fleet.
+  assert.equal(toggleFor(page.render(), mongo, 'B').disabled, false);
 });

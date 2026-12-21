@@ -1,4 +1,4 @@
-import { cloudflareProxyProfileId, type CloudflareServer } from './cloudflare';
+import { cloudflareProxyProfileId, PROXY_URL, type CloudflareServer } from './cloudflare';
 import { CLOUDFLARE_PROVIDER_ID } from './cloudflare-profile';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
@@ -54,13 +54,15 @@ export interface ProbeDigests {
   storeOk: boolean;
   /** The script ran to its last line. False: nothing it printed proves anything. */
   digestOk: boolean;
+  /** Authored Cloudflare entry. Null when the effective config needs a CLI read. */
+  cloudflare: CloudflareServer | null;
 }
 
 const EMPTY_DIGESTS: ProbeDigests = {
   store: [], githubProfileId: '', ghIdentityFound: false,
   ghIdentity: { hash: '', login: '' },
   vercel: '', mongoshVersion: '', mongoshForeign: false,
-  storeOk: false, digestOk: false,
+  storeOk: false, digestOk: false, cloudflare: null,
 };
 
 /** Fields the probe script emits, in order. */
@@ -132,7 +134,8 @@ export interface ContainerProbe {
  * hashToken (lib/credentials/hash.ts): sha256 of the trimmed value, first 12 hex characters. A value
  * trimmed empty string counts as no token. It is read from the sources, not from the OpenClaw
  * CLI, which masks some values. A missing database or table prints `store-ok`. The text holds no
- * single quote (it sits inside a shell single-quoted argument) and no interpolation.
+ * single quote (it sits inside a shell single-quoted argument). The Cloudflare record
+ * includes only the existence flag and a URL matching Rev4a's proxy pattern.
  *
  * The secret store is table secret_store_entries of /root/.openclaw/state/openclaw.sqlite.
  * The managed GitHub identity lives in
@@ -150,7 +153,13 @@ export const DIGEST_SCRIPT = [
   'const yml=t=>{let k="",u="",m;for(const l of t.split("\\n")){if(!k&&(m=/^\\s*oauth_token:\\s*(.+?)\\s*$/.exec(l)))k=uq(m[1]);if(!u&&(m=/^\\s*user:\\s*(\\S+)\\s*$/.exec(l)))u=uq(m[1])}return [h(k),u]};',
   'try{if(!fs.existsSync("/root/.openclaw/state/openclaw.sqlite"))o("store-ok");else{const {DatabaseSync}=require("node:sqlite");const d=new DatabaseSync("/root/.openclaw/state/openclaw.sqlite",{readOnly:true});',
   'try{const t=d.prepare("SELECT name FROM sqlite_master WHERE type=? AND name=?").get("table","secret_store_entries");if(t)for(const r of d.prepare("SELECT name,value,kind FROM secret_store_entries WHERE deleted_at_ms IS NULL").all())o("store",r.name,r.kind,h(r.value));o("store-ok")}finally{d.close()}}}catch(e){}',
-  'try{const g=js("/root/.openclaw/openclaw.json");const p=g&&g.agents&&g.agents.entries&&g.agents.entries.main&&g.agents.entries.main.tools&&g.agents.entries.main.tools.github&&g.agents.entries.main.tools.github.profileId;const pid=typeof p==="string"&&/^[A-Za-z0-9_-]{1,80}$/.test(p)?p:"";if(pid){o("gh-profile",pid);',
+  'const g=js("/root/.openclaw/openclaw.json");',
+  // Its own try: a file the reviver cannot walk leaves only Cloudflare unknown.
+  'try{let includes=false;const c=JSON.parse(rd("/root/.openclaw/openclaw.json"),(k,v)=>{if(k==="$include")includes=true;return v});',
+  'const entry=c?.mcp?.servers?.cloudflare,url=entry?.url;',
+  `if(!includes && !(typeof url==="string" && url.includes("\${")))o("cloudflare",entry==null?"0":"1",typeof url==="string" && ${PROXY_URL}.test(url)?url:"");`,
+  '}catch(e){}',
+  'try{const p=g?.agents?.entries?.main?.tools?.github?.profileId;const pid=typeof p==="string"&&/^[A-Za-z0-9_-]{1,80}$/.test(p)?p:"";if(pid){o("gh-profile",pid);',
   'const b="/root/.openclaw/credentials/github/agents/";for(const x of fs.readdirSync(b)){const t=rd(b+x+"/"+pid+"/hosts.yml");if(t){const [k,u]=yml(t);o("gh-identity",k,u);break}}}}catch(e){}',
   'o("vercel",h(js("/root/.local/share/com.vercel.cli/auth.json").token));',
   MONGOSH_PROBE_SCRIPT,
@@ -161,7 +170,7 @@ export const DIGEST_SCRIPT = [
   'process.stdout.write(out.join("\\n"))',
 ].join('');
 
-export const PROBE_SCRIPT = [
+const LOCAL_PROBE = [
   'k(){ printf "%s\\0" "$1"; }',
   'e(){ printf "\\0"; }',
   'for t in gh vercel supabase trello; do',
@@ -190,6 +199,9 @@ export const PROBE_SCRIPT = [
   // `vercelWhoami` / `supabaseProjects` already treats an empty string as
   // "not logged in", not as a crash or a false positive.
   'k probe:complete;    printf ok; e',
+];
+
+const LOGIN_PROBE = [
   'k gh:status;         gh auth status 2>&1 || true; e',
   // The exit status is emitted with the text ("rc=<n>" on a last line): a logged-out CLI
   // prints a hint on stdout and, depending on its version, exits 0 or not, so the text
@@ -203,8 +215,10 @@ export const PROBE_SCRIPT = [
   'sbout=$(supabase projects list --output json 2>&1); sbrc=$?',
   'k supabase:projects; printf %s "$sbout"; e',
   'k supabase:rc;       printf %s "$sbrc"; e',
-  'exit 0',
-].join('\n');
+];
+
+export const LIGHT_PROBE_SCRIPT = [...LOCAL_PROBE, 'exit 0'].join('\n');
+export const PROBE_SCRIPT = [...LOCAL_PROBE, ...LOGIN_PROBE, 'exit 0'].join('\n');
 
 /**
  * The signed-in Vercel username out of the probe's `vercel whoami` record, or ''.
@@ -258,14 +272,17 @@ export function parseDigests(raw: string): ProbeDigests {
       case 'vercel': d.vercel = hashOrEmpty(a); break;
       case 'mongosh': d.mongoshVersion = /^\d+\.\d+\.\d+[\w.+-]{0,30}$/.test(a ?? '') ? a : ''; break;
       case 'mongosh-foreign': d.mongoshForeign = a === '1'; break;
+      case 'cloudflare':
+        if (a === '0' || a === '1') d.cloudflare = { exists: a === '1', url: a === '1' && cloudflareProxyProfileId(b) ? b : null };
+        break;
     }
   }
   return d;
 }
 
-export async function probeContainer(container: string): Promise<ContainerProbe> {
-  const raw = await dockerExecShellNoFail(container, PROBE_SCRIPT, {
-    timeoutMs: 25_000,
+export async function probeContainer(container: string, logins = true): Promise<ContainerProbe> {
+  const raw = await dockerExecShellNoFail(container, logins ? PROBE_SCRIPT : LIGHT_PROBE_SCRIPT, {
+    timeoutMs: logins ? 25_000 : 15_000,
     partialOnTimeout: true,
     maxBuffer: 4 * 1024 * 1024,
   });

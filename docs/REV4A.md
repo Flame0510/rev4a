@@ -13,6 +13,8 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
 ## Unreleased
 
+- **PERF-22** — The Credentials page is much faster. The cards appear as soon as the saved credentials are read, running agents show "Checking…" while Rev4a reads what they hold, and that check no longer calls GitHub, Vercel and Supabase in every agent, nor starts the OpenClaw CLI (only an agent whose OpenClaw config uses includes or is not plain JSON still needs it, and only when a Cloudflare profile exists). You can switch credentials on or off for up to three different agents at the same time (one change at a time on each agent), and after a switch Rev4a checks only that agent again.
+
 ## 1.51.1 — A clearer Subscriptions widget
 
 - The Subscriptions widget on the Dashboard draws a thin line between accounts, so the usage lines of one account no longer run into the next.
