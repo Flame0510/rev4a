@@ -34,6 +34,10 @@ function hasInclude(config: Record<string, unknown>): boolean {
 
 function needsDefault(config: Record<string, unknown>): boolean {
   if (hasInclude(config)) return false;
+  const { plugins } = config;
+  // Without the Browser plugin, the Gateway can restart instead of hot-reloading this change.
+  if (isPlainObject(plugins) && isPlainObject(plugins.entries)
+    && isPlainObject(plugins.entries.browser) && plugins.entries.browser.enabled === false) return false;
   if (!Object.hasOwn(config, 'browser')) return true;
   const { browser } = config;
   // Never patch over a shape we do not understand or an operator's explicit value.
@@ -89,7 +93,7 @@ export async function ensureBrowserNoSandbox(container: string, agentId = contai
   return result;
 }
 
-const BUSY_RETRY_MS = 10 * 60_000;
+const STARTUP_RETRY_MS = 10 * 60_000;
 const BUSY_POLL_MS = 15_000;
 const BUSY_LIMIT_MS = 10 * 60_000;
 
@@ -125,37 +129,37 @@ export async function ensureBrowserNoSandboxWhenReady(container: string, agentId
 
 /**
  * One non-blocking startup pass in the dashboard process, where the config lock lives. Running agents
- * only, one at a time; a busy one is tried once more after ten minutes. A stopped agent gets the default
- * when it is next started, restarted, recreated, updated or edited while running from Rev4a.
+ * only, one at a time; busy and failed agents are retried once, ten minutes after the first pass.
+ * A stopped agent gets the default when it is next started, restarted, recreated, updated or edited while running from Rev4a.
  */
-export async function repairBrowserNoSandboxAtStartup(retryDelayMs = BUSY_RETRY_MS): Promise<number> {
+export async function repairBrowserNoSandboxAtStartup(retryDelayMs = STARTUP_RETRY_MS): Promise<number> {
   // The identity listing: busy claims are keyed by the AGENT_ID label, and a legacy container may carry
   // another name. Revalidated, so each pass reads Docker afresh.
   const { listAgentContainersCached } = await import('@/lib/agent-containers');
   const { agentBusyReason } = await import('@/lib/agent-busy');
-  const pass = async (only?: Set<string>): Promise<{ written: number; busy: Set<string> }> => {
+  const pass = async (only?: Set<string>): Promise<{ written: number; retry: Set<string> }> => {
     const rows = await listAgentContainersCached({ revalidate: true });
-    const busy = new Set<string>();
+    const retry = new Set<string>();
     let written = 0;
     for (const { name: container, agentId: labelId, running } of rows) {
       if (!running || (only && !only.has(container))) continue;
       const agentId = labelId || container;
       try {
-        if (await agentBusyReason(agentId) !== null) { busy.add(container); continue; }
+        if (await agentBusyReason(agentId) !== null) { retry.add(container); continue; }
         const result = await ensureBrowserNoSandbox(container, agentId);
         if (result === 'written') written++;
-        else if (result === 'busy') busy.add(container);
+        else if (result === 'busy' || result === 'failed') retry.add(container);
       } catch {
         console.warn(`[browser] could not check browser.noSandbox in ${container}`);
       }
     }
-    return { written, busy };
+    return { written, retry };
   };
   const first = await pass();
-  if (first.busy.size > 0) {
-    const later = first.busy;
+  if (first.retry.size > 0) {
+    const later = first.retry;
     setTimeout(() => {
-      void pass(later).catch(() => console.warn('[browser] could not retry browser.noSandbox on busy agents'));
+      void pass(later).catch(() => console.warn('[browser] could not retry the browser.noSandbox startup repair'));
     }, retryDelayMs).unref?.();
   }
   return first.written;

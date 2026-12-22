@@ -760,17 +760,24 @@ OpenClaw passes `--no-sandbox`, which it does only when `browser.noSandbox` is `
 `browser.noSandbox: true` into `/root/.openclaw/openclaw.json` (`lib/browser-no-sandbox.ts`), regardless of model
 provider, **only when the key is absent**: any existing value, `false` included, is the operator's choice and is never
 touched; a `browser` value that is not an object, or an `$include` at the root or under `browser` (the value may live in
-another file), counts as present. Where it is written: Create puts it in its single config write
-(`withBrowserNoSandbox`); every `applyRuntimeConfig` (recreate, update, edit) and every Start or Restart from the agent
-panel queue `ensureBrowserNoSandboxWhenReady` in the background (it waits until no job holds the agent's busy claim, which
-the calling recreate, update or edit still holds at that point, checking every 15 s for up to ten minutes, then waits
-for the Gateway and takes one hold of the config lock for read, a busy re-check, patch and read-back; busy claims are
-looked up by the AGENT_ID label, Docker and the lock by the container name, which differ on some legacy containers); dashboard startup runs `repairBrowserNoSandboxAtStartup` from
-`instrumentation.ts` over running agents, one at a time, not awaited, and tries busy agents once more after ten minutes.
-So after a Rev4a update every running agent gets it at the dashboard restart, and a stopped one at its next Start or Restart from
-Rev4a, or a recreate, update or edit that leaves it running (an edit of a stopped agent does not run
-`applyRuntimeConfig`, so it waits for the next start). A failure only logs a warning; no log line carries config text. With OpenClaw's default hybrid reload the setting
-applies without a Gateway restart (`gateway/configuration/hot-reload.md`); with reload off it waits for the next restart.
+another file), counts as present. Rev4a also skips the patch if `plugins.entries.browser.enabled: false`, because
+changing `browser` with the Browser plugin disabled would restart the Gateway. The default is best-effort:
+
+- Create puts it in its single config write (`withBrowserNoSandbox`).
+- Every `applyRuntimeConfig` (recreate, update, edit) and every Start or Restart from the agent panel queue
+  `ensureBrowserNoSandboxWhenReady` in the background. It waits until no job holds the agent's busy claim, which
+  the calling recreate, update or edit still holds at that point. The ten-minute limit counts only the 15 s busy
+  polls, not the Gateway wait (up to 120 s) or the time to take and hold the config lock for read, a busy re-check,
+  patch and read-back. Busy claims use the AGENT_ID label; Docker and the lock use the container name, which
+  can differ on legacy containers. An edit of a stopped agent does not run `applyRuntimeConfig`, so it waits
+  for the next start.
+- Dashboard startup runs `repairBrowserNoSandboxAtStartup` from `instrumentation.ts` over running agents, one
+  at a time, without blocking startup. It retries busy or failed agents once, ten minutes after the whole first
+  pass finishes.
+
+A failure only logs a warning; no log line carries config text. With the Browser plugin enabled and OpenClaw's
+default hybrid reload, the setting applies without a Gateway restart (`gateway/configuration/hot-reload.md`);
+with reload off it waits for the next restart.
 It only lets Chromium start: the base image does not ship Chromium (OpenClaw uses a Playwright build under
 `/root/.cache/ms-playwright` when the agent has downloaded one), and the tool list sent to the model does not change.
 Security trade-off: `--no-sandbox` drops Chromium's own process sandbox, so the agent container is the isolation

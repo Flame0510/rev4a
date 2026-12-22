@@ -801,8 +801,51 @@ test('cards paint from profiles while assignments and one light fleet detect are
   await page.answer(page.requests(fleetDetect)[0], {}, 503);
   assert.equal(toggleFor(page.render(), mongo, 'A').disabled, true);
   assert.equal(find(page.render(), 'span', 'Checking…'), undefined);
-  assert.ok(find(page.render(), 'div', undefined, ({ children }) => children?.[0] === 'Agent status unavailable'));
+  assert.ok(find(page.render(), 'span', undefined, ({ children }) => children?.[0] === 'Agent status unavailable'));
   assert.ok(deleteFor(page.render(), profile), 'Cloudflare Delete does not wait for the agents');
+});
+
+test('an unchecked Cloudflare row can revoke access, but cannot enable access or retry pending removal', async () => {
+  const page = deferredPage();
+  await page.paint();
+  await page.answer(page.requests(`${base}/assignments`)[0], listing(
+    [visibleAgent('a', true, REASON), fleet[1], fleet[2]],
+    [setting(profile.id, 'a', true), setting(profile.id, 'c', false, true)],
+  ));
+  assert.equal(toggleFor(page.render(), profile, 'A').disabled, false, 'revocation does not wait for detect or a busy agent');
+  assert.equal(toggleFor(page.render(), profile, 'C').disabled, true, 'pending removal is not switch-off');
+  await page.answer(page.requests(fleetDetect)[0], {}, 503);
+  assert.equal(toggleFor(page.render(), profile, 'B').disabled, true, 'switch-on still needs detect');
+  const on = toggleFor(page.render(), profile, 'A');
+  assert.equal(on.checked, true);
+  assert.match(on.title, /^Proxy access stops immediately/);
+  const click = on.onChange(false);
+  const put = page.requests(`${base}/${profile.id}/assignments`, 'PUT')[0];
+  assert.deepEqual(JSON.parse(put.body), { rows: false, agent: 'a', enabled: false, mode: 'env', held: false });
+  assert.equal(toggleFor(page.render(), profile, 'A').loading, true);
+  assert.equal(find(page.render(), 'Button', 'Retry').disabled, true, 'Retry waits for the switch');
+  await page.answer(put, { results: [{ status: 'ok' }] });
+  await page.answer(page.requests(`${base}/assignments`).at(-1), listing([fleet[0], fleet[1], fleet[2]]));
+  await click;
+  assert.equal(toggleFor(page.render(), profile, 'A').disabled, true, 'switch-on stays blocked even after revocation');
+});
+
+test('without the Docker inventory an enabled Cloudflare row can still revoke access, and says its status is unknown', async () => {
+  const page = deferredPage();
+  await page.paint();
+  await page.answer(page.requests(`${base}/assignments`)[0], {
+    knownAgents: [], agents: [], agentsRead: false,
+    assignments: [setting(profile.id, 'a', true), setting(profile.id, 'c', false, false, 'old error')],
+  });
+  const before = page.render();
+  const off = toggleFor(before, profile, 'a');
+  assert.equal(off.checked, true);
+  assert.equal(off.disabled, false, 'revocation works without the inventory, as in 1.51.2');
+  assert.ok(find(before, 'span', 'status unknown'));
+  assert.equal(find(before, 'span', 'no longer exists'), undefined, 'an unread inventory is not proof the agent is gone');
+  assert.equal(find(before, 'Button', 'Forget'), undefined, 'nothing is forgotten on unknown state');
+  await page.answer(page.requests(fleetDetect)[0], {}, 503);
+  assert.equal(toggleFor(page.render(), profile, 'a').disabled, false, 'still revocable after a failed detect');
 });
 
 test('detect arriving first and a failed assignments read both withhold switches and every Delete', async () => {
@@ -1022,27 +1065,41 @@ test('a later fleet read supersedes earlier targeted reads even if their replies
   }
 });
 
-test('a targeted HTTP or container failure keeps data and locks a stored token Delete until that agent or the fleet succeeds', async () => {
+test('a targeted HTTP or container failure gates stale switches and stored token Delete until a successful check', async () => {
   for (const recoverWithFleet of [false, true]) {
     const page = deferredPage();
     const busyAgents = [fleet[0], fleet[1], visibleAgent('c', true, REASON)];
     await page.ready(busyAgents);
-    const bad = await settleSwitch(page, 'A', mongo, true, [], busyAgents);
+    const cloudflareOn = [setting(profile.id, 'a', true)];
+    const bad = await settleSwitch(page, 'A', mongo, true, cloudflareOn, busyAgents);
     if (recoverWithFleet) await page.answer(bad, { agents: [{ ...agentStatus('a'), error: 'Unreachable' }] });
     else await page.answer(bad, {}, 503);
-    assert.equal(toggleFor(page.render(), mongo, 'A').checked, true);
+    const unchecked = toggleFor(page.render(), mongo, 'A');
+    assert.equal(unchecked.checked, false, 'show assignment intent, not the stale detect row');
+    assert.equal(unchecked.disabled, true);
+    assert.equal(unchecked.title, 'Agent status unavailable');
+    assert.equal(toggleFor(page.render(), profile, 'A').disabled, false, 'Cloudflare switch-off is still allowed');
+    assert.equal(toggleFor(page.render(), mongo, 'B').disabled, false, 'other agents are not gated');
     assert.equal(deleteFor(page.render(), spare), undefined);
     assert.ok(deleteFor(page.render(), profile), 'a Cloudflare grant can be revoked while an agent does not answer');
-    const b = await settleSwitch(page, 'B', mongo, true, [], busyAgents);
+    const b = await settleSwitch(page, 'B', mongo, true, cloudflareOn, busyAgents);
+    assert.equal(find(page.render(), 'Button', 'Retry').disabled, true, 'Retry waits for the targeted refresh');
     await page.answer(b, { agents: [agentStatus('b', mongo)] });
     assert.equal(deleteFor(page.render(), spare), undefined);
     if (recoverWithFleet) {
-      page.advance(5000);
-      await page.answer(page.requests(`${base}/assignments`).at(-1), listing(fleet));
+      const retry = find(page.render(), 'Button', 'Retry');
+      assert.equal(retry.disabled, false);
+      retry.onClick();
+      retry.onClick();
+      assert.equal(page.requests(fleetDetect).length, 2, 'rapid clicks share one fleet retry');
+      assert.equal(find(page.render(), 'Button', 'Retrying…').loading, true);
+      assert.equal(find(page.render(), 'Button', 'Retrying…').disabled, true);
       await page.answer(page.requests(fleetDetect)[1], { agents: [agentStatus('a', mongo), agentStatus('b', mongo), agentStatus('c'), agentStatus('d')] });
+      assert.equal(find(page.render(), 'Button', 'Retry'), undefined);
       assert.equal(toggleFor(page.render(), mongo, 'A').checked, true);
+      assert.equal(toggleFor(page.render(), mongo, 'A').disabled, false);
     } else {
-      const newer = await settleSwitch(page, 'A', mongo, false, [], busyAgents);
+      const newer = await settleSwitch(page, 'A', profile, false, [], busyAgents);
       await page.answer(newer, {}, 404);
       assert.equal(toggleFor(page.render(), mongo, 'A'), undefined, '404 removes the entry');
       assert.equal(deleteFor(page.render(), spare), undefined, 'A still counts as running: nobody checked it');

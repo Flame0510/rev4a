@@ -626,8 +626,9 @@ export default function CredentialsPageClient() {
   const profiles = data?.profiles ?? [];
   const providers = data?.providers ?? [];
   const deletingProfile = profiles.find((p) => p.id === deleteId);
+  const checkedAgents = detectData.filter((d) => !agentDetectFailures.has(d.container));
   const uncheckedAgents = Object.values(agentInfo).filter((a) => a.running
-    && !detectData.some((d) => d.container === a.container)
+    && !checkedAgents.some((d) => d.container === a.container)
     && (!detectLoaded || detectFailed || agentDetectFailures.has(a.container) || detectRefreshing.has(a.container)));
   const isRefreshing = (container: string) => detectRefreshing.has(container)
     || ((detectRefreshing.get(null) ?? 0) > (agentSeq.current.get(container) ?? 0) && !switchKeys.has(container));
@@ -743,7 +744,7 @@ export default function CredentialsPageClient() {
                           </div>}
                         </div>
                         <div style={{ display: 'flex', gap: 4, flexShrink: 0 }}>
-                          <Button type="button" variant="ghost" size="sm" disabled={!!pageBusy}
+                          <Button type="button" variant="ghost" size="sm" disabled={!!pageBusy || detectRefreshing.has(null)}
                             onClick={() => { if (canOpenPageAction()) setEditProfile(p); }}>Edit</Button>
                           {canDelete(p) && (
                             <RemoveButton label={p.label ?? p.id} disabled={!!pageBusy}
@@ -767,9 +768,22 @@ export default function CredentialsPageClient() {
                           Silence here reads as "no agent holds this", which is
                           the one conclusion a failed probe cannot support. */}
                       {statusUnavailable && (
-                        <div style={{ marginTop: 8, fontSize: 11, color: 'var(--red)' }}>
-                          Agent status unavailable
-                          {detectData.length > 0 ? ' — showing the last known state' : ''}
+                        <div style={{ marginTop: 8, display: 'flex', alignItems: 'center', gap: 8, fontSize: 11, color: 'var(--red)' }}>
+                          <span>Agent status unavailable
+                            {detectFailed && checkedAgents.length > 0 ? ' — showing the last known state' : ''}
+                          </span>
+                          <Button
+                            type="button"
+                            variant='secondary'
+                            size='sm'
+                            loading={detectRefreshing.has(null)}
+                            disabled={detectRefreshing.size > 0 || !!pageBusy}
+                            onClick={() => {
+                              if (canOpenPageAction() && detectRequests.current.size === 0) void loadDetect(null);
+                            }}
+                          >
+                            {detectRefreshing.has(null) ? 'Retrying…' : 'Retry'}
+                          </Button>
                         </div>
                       )}
                       {assignmentsFailed && (
@@ -792,6 +806,7 @@ export default function CredentialsPageClient() {
                             const assignment = assignments.find((item) => item.profileId === p.id && item.agentId === a.container);
                             const label = a.displayName || a.container;
                             const checking = !detectFailed && !agentDetectFailures.has(a.container) && (!detectLoaded || isRefreshing(a.container));
+                            const cloudflareCanSwitchOff = isCloudflare && !!assignment?.enabled && !assignment.pendingRemoval;
                             return (
                               <div key={a.container} style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11, fontFamily: 'var(--font-mono)' }}>
                                 <span style={{ flex: 1, color: 'var(--text-dim)' }}>
@@ -800,17 +815,23 @@ export default function CredentialsPageClient() {
                                 </span>
                                 <Switch checked={!!(assignment?.enabled || (!isCloudflare && assignment?.pendingRemoval))}
                                   tone={assignment?.pendingRemoval ? 'danger' : 'default'}
-                                  disabled ariaLabel={`${p.label ?? p.id} delivered to ${label}`}
-                                  title={checking ? 'Checking…' : 'Agent status unavailable'}
-                                  onChange={() => {}} />
+                                  loading={cloudflareCanSwitchOff && switchKeys.get(a.container) === `off:${p.id}:${a.container}`}
+                                  disabled={!cloudflareCanSwitchOff || switchDisabled(a.container)}
+                                  ariaLabel={`${p.label ?? p.id} delivered to ${label}`}
+                                  title={cloudflareCanSwitchOff
+                                    ? switchTitle(a.container, `${p.id}:${a.container}`) ?? 'Proxy access stops immediately. Retry config cleanup when the agent is available.'
+                                    : checking ? 'Checking…' : 'Agent status unavailable'}
+                                  onChange={() => {
+                                    if (cloudflareCanSwitchOff) void handleToggle(p, a.container, label, false);
+                                  }} />
                               </div>
                             );
                           })}
                         </div>
                       )}
-                      {assignmentsReady && detectData.length > 0 && (
+                      {assignmentsReady && checkedAgents.length > 0 && (
                         <div style={{ marginTop: 8, display: 'flex', flexDirection: 'column', gap: 3 }}>
-                          {detectData.map((d) => {
+                          {checkedAgents.map((d) => {
                               const assignment = assignments.find((a) => a.profileId === p.id && a.agentId === d.container);
                               // Checked before anything else: on an error entry every other field is
                               // undefined, which made `cliOk` falsy and had the row announce "CLI not
@@ -1003,9 +1024,11 @@ export default function CredentialsPageClient() {
                         )}
                       {/* Assignments whose agent detect did not list: stopped (switch off is
                           disabled until start) or deleted (the row can only be forgotten). */}
-                      {assignmentsReady && inventoryLoaded && assignments
+                      {/* Cloudflare rows also show before the Docker inventory arrives (or when it failed), as in
+                          1.51.2: proxy access can be revoked without it. */}
+                      {assignmentsReady && (inventoryLoaded || isCloudflare) && assignments
                         .filter((a) => a.profileId === p.id && (a.enabled || a.pendingRemoval || a.lastError)
-                          && !detectData.some((d) => d.container === a.agentId)
+                          && !checkedAgents.some((d) => d.container === a.agentId)
                           && !uncheckedAgents.some((agent) => agent.container === a.agentId))
                         .map((a) => {
                           const exists = knownAgents.includes(a.agentId);
@@ -1030,7 +1053,7 @@ export default function CredentialsPageClient() {
                                   {name}
                                   {name !== a.agentId && <span style={{ marginLeft: 6, fontSize: 10 }}>{a.agentId}</span>}
                                   <span style={{ marginLeft: 6, fontSize: 10 }}>
-                                    {!exists ? 'no longer exists' : jobBusy ? 'busy' : 'not running'}
+                                    {!inventoryLoaded ? 'status unknown' : !exists ? 'no longer exists' : jobBusy ? 'busy' : 'not running'}
                                   </span>
                                 </span>
                                 {(exists || cloudflareCanSwitchOff) && (a.enabled || a.pendingRemoval) ? (
@@ -1062,7 +1085,7 @@ export default function CredentialsPageClient() {
                                     onClick={() => handleToggle(p, a.agentId, name, false)}>
                                     {busy === `off:${k}` ? 'Switching off…' : 'Switch off'}
                                   </Button>
-                                ) : (
+                                ) : !inventoryLoaded ? null : (
                                   <Button variant='secondary' size='sm' loading={busy === `forget:${k}`} disabled={disabled} title={limitTitle}
                                     onClick={() => handleToggle(p, a.agentId, name, false, true)}>
                                     {busy === `forget:${k}` ? 'Forgetting…' : 'Forget'}

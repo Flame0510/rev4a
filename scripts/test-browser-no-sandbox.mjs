@@ -115,6 +115,19 @@ await test('pure: existing values and non-object browser settings stay untouched
   assert.equal(withDefault(config), config);
 });
 
+await test('a disabled Browser plugin leaves config unchanged and avoids a Gateway patch', async () => {
+  const plugins = { entries: { browser: { enabled: false } } };
+  for (const config of [{ plugins }, { plugins, browser: { headless: true } }]) {
+    assert.equal(decide(JSON.stringify(config)), 'present');
+    assert.equal(withDefault(config), config);
+    const { mod, calls, logs } = load({ configs: { a: config } });
+    assert.equal(await mod.ensureBrowserNoSandbox('a'), 'present');
+    assert.deepEqual(calls.map(([op]) => op), ['lock', 'read']);
+    assert.deepEqual(logs, { log: [], warn: [] });
+  }
+  assert.equal(decide(JSON.stringify({ plugins: { entries: { browser: { enabled: true } } } })), 'write');
+});
+
 await test('pure: invalid JSON and non-object roots are invalid', () => {
   for (const text of ['{', '', 'null', '[]', '1', 'true', '"x"']) assert.equal(decide(text), 'invalid');
 });
@@ -231,9 +244,10 @@ await test('startup: a legacy container whose name differs from AGENT_ID is chec
   assert.equal(calls.some(([op]) => op === 'patch'), false);
 });
 
-await test('startup: busy agents are tried once more later, and only those', async () => {
-  const configs = { busy: {}, claimed: {}, free: {} };
-  const listing = ['busy', 'claimed', 'free'].map((container) => ({ container, running: true }));
+await test('startup: only busy or failed agents are retried, once after the first pass', async () => {
+  const configs = { busy: {}, claimed: {}, transient: new Error('read timed out'),
+    stillFailing: new Error('read timed out'), invalid: '{', present: { browser: { noSandbox: false } }, free: {} };
+  const listing = Object.keys(configs).map((container) => ({ container, running: true }));
   const busy = { busy: 'A backup of this agent is running' };
   const claimed = { claimed: 'An edit of this agent is running' };
   const { mod, calls, timers } = load({ configs, listing, busy, claimed });
@@ -242,10 +256,14 @@ await test('startup: busy agents are tried once more later, and only those', asy
   assert.equal(timers[0][1], 1234);
   delete busy.busy;
   delete claimed.claimed;
+  configs.transient = {};
+  const firstPassCalls = calls.length;
   timers[0][0]();
   await new Promise((resolve) => setImmediate(resolve));
   await new Promise((resolve) => setImmediate(resolve));
-  assert.deepEqual(calls.filter(([op]) => op === 'patch').map(([, c]) => c), ['free', 'busy', 'claimed']);
+  assert.deepEqual(calls.slice(firstPassCalls).filter(([op]) => op === 'busy').map(([, c]) => c),
+    ['busy', 'claimed', 'transient', 'stillFailing']);
+  assert.deepEqual(calls.filter(([op]) => op === 'patch').map(([, c]) => c), ['free', 'busy', 'claimed', 'transient']);
   assert.equal(timers.length, 1, 'no third pass');
 });
 
