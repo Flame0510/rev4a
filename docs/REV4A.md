@@ -1,6 +1,6 @@
 # Rev4a — VPS Dashboard
 
-> **Last updated:** 2026-12-20
+> **Last updated:** 2026-12-22
 
 A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
