@@ -13,6 +13,8 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
 ## Unreleased
 
+- **FEAT-37** — With Chromium installed, the OpenClaw browser tool can start without manual configuration. Rev4a fills in `browser.noSandbox: true` on new agents, on every running agent when the dashboard starts after the update (busy ones are retried ten minutes later), and on a stopped agent when it is next started, restarted, or recreated, updated or edited into a running state, leaving existing values unchanged. Chromium runs without its own process sandbox, relying on the agent container for isolation. Set `browser.noSandbox` to `false` to opt out.
+
 ## 1.51.2 — Safer .env and skill saves, a live event feed that starts now
 
 - **BUG-91** — Saving settings in Config, applying an access preset and setting the first password now replace `.env` in one step. A full disk or a crash during the save leaves the previous file as it was, instead of cutting it short and losing settings and secrets. What changes for unusual setups: the folder that holds `.env` (for a linked `.env`, the folder of the file it points to) must be writable by the user Rev4a runs as, a writable file is no longer enough; a `.env` mounted on its own into a container can no longer be saved from the dashboard (mount its folder); hard links to `.env` are no longer updated, and a link that points nowhere is refused. When Rev4a does not run as root, a saved `.env` belongs to its user with mode 0600: other accounts that read it through its group lose access, and making the file read-only no longer blocks a save. A crash in the middle of a save can leave a private `.env.tmp-*` file next to `.env`, safe to delete. The format does not change, and going back to 1.51.1 needs nothing.
@@ -1147,6 +1149,7 @@ latest breakdown. Update refusals also show the numbers and suggested actions.
    - `gateway.controlUi` with the browser-origin policy (`withControlUiPolicy()` in `lib/agent-setup.ts`): the Host-header fallback on, so the Control UI is accepted from the host the browser connected to — a public IP is refused without it — while pages from other origins are refused; an `allowedOrigins: ["*"]` list and the retired `dangerouslyDisableDeviceAuth` are dropped, any other allowlist is kept. Recreate re-applies the policy. Each new browser still needs a one-time device approval
    - `agents.defaults.model` with the selected primary and fallbacks, when a model was requested.
    - the system rules hook and the shared skills directory (`withGuaranteedConfig()`).
+   - `browser.noSandbox: true` when absent, so an installed Chromium can run as root. The container is the isolation boundary; set the key to `false` to opt out.
 5. `rev4a serve` generates the shared Gateway key at startup when it is missing. At create, `models.providers.rev4a` goes into the same single write of `openclaw.json` as the settings above. If the key is unavailable at create, the next successful sync after it becomes available writes the block.
 6. The agent's Control UI is reachable at `http://<host>:<port>#token=<gateway-token>` in direct mode. [Domain mode](#1300--caddy-domain-mode) manages a separate HTTPS hostname per agent. You can also configure your own reverse proxy to the published port.
 

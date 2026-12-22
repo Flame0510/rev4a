@@ -457,5 +457,10 @@ export async function applyRuntimeConfig(containerName: string): Promise<{ faile
     console.warn(`[agent-setup] credentials not re-applied on ${containerName}:`, configErrorSummary(e));
   });
   void ensureRulesDeliveryWhenReady(containerName);
+  // FEAT-37: agents stopped during the dashboard's startup pass get the browser default here. Loaded on
+  // call so this module keeps its dependency list; it only adds the key where it is absent.
+  void import('@/lib/browser-no-sandbox')
+    .then(({ ensureBrowserNoSandboxWhenReady }) => ensureBrowserNoSandboxWhenReady(containerName))
+    .catch(() => console.warn(`[browser] could not check browser.noSandbox on ${containerName}`));
   return { failed };
 }
