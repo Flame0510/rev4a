@@ -246,8 +246,10 @@ Reset the wizard so it runs again.
 
 Set the dashboard password during first-run setup.
 
-Password setup writes `.env` with mode `0600` and chmods it to `0600` after writing,
-including an existing file with broader permissions.
+Password setup replaces `.env` atomically with a mode `0600` file (see "Environment file
+permissions" in `docs/ARCHITECTURE.md`), also when the previous file had broader permissions.
+When the write fails, the previous file is left byte for byte and the password is not set; the
+`.env` folder must be writable by the user Rev4a runs as.
 It generates `REV4A_JWT_SECRET` and `REV4A_TOKEN` when their last parsed assignment is
 missing or empty (including `KEY=`, `KEY=""`, `KEY=''` and comment-only values), unless the service environment already provides a non-empty
 value for that key (the same rule as startup in `rev4a serve`).
@@ -262,7 +264,7 @@ or a value containing CR, LF or NUL (names `REV4A_PASSWORD`), or a password `.en
 hold faithfully (contains `$`, or a single quote combined with leading/trailing spaces, `#`
 or a leading quote; same rules as `PUT /api/config/env`); `403` missing/wrong setup
 code; `409` already configured, including a request paused reading its body while
-another request finished setup, or an existing `.env` with multi-line/ambiguous values; `500` the `.env` file could not be written. The file
+another request finished setup, or an existing `.env` with multi-line/ambiguous values; `500` the `.env` file could not be written (the previous file is unchanged; the server log names the cause). The file
 is freshly read and configuration synchronously rechecked immediately before writing.
 
 **Response:** `{ "status": "ok" }`
@@ -676,8 +678,11 @@ Update environment variables on the VPS host.
   so the next restart picks up the new environment. It is best effort: when it fails, for example
   because `sudo` needs a password, Rev4a logs a warning and the save still succeeds. A no-op save
   neither writes nor reloads
-- Writes with mode `0600`, then explicitly chmods `.env` to `0600`, including an
-  existing file left at `0644`. At startup the launcher independently tightens
+- Replaces `.env` atomically (temporary file in the same folder, fsync, rename) with a
+  mode `0600` file, also when the previous one was `0644`; a symlinked `.env` stays a link
+  and its target is replaced. A failed save answers `500`, leaves the previous file byte for
+  byte and reloads nothing. The folder that holds the file must be writable: otherwise the
+  error names it, and there is no in-place fallback. At startup the launcher independently tightens
   overly broad `.env` permissions and logs the repair once; no content change is
   needed for that repair
 - Only keys prefixed with `REV4A_` or `PROVIDER_` are accepted. Runtime-only keys
@@ -1016,6 +1021,33 @@ Server-Sent Events stream. It polls immediately and every 5 s. It sends `events`
 `events` table when there are any, and `costs` on each poll with today's UTC spend, the same figure
 as `GET /api/costs`.
 
+| Query parameter | Behaviour |
+|---|---|
+| `delta` | `1` asks for `sessions-delta` updates and resumable event frames. |
+| `after` | Optional. The last event checkpoint, a single non-negative safe integer written with digits only. Invalid or repeated values are ignored. |
+| `generation` | With `delta=1`, send the opaque database generation received with the checkpoint. A different generation invalidates `after`; a missing or malformed one is ignored, and `after` is then used as given. |
+
+An `events` frame carries up to 50 arrival rows in `data`, in ascending `id` order, with the same fields
+as `GET /api/events`. A normal frame carries the rows written past the checkpoint, regardless of timestamp.
+With `delta=1` it carries `cursor` and `generation`; save both from the last received frame and send
+both on reconnect. An idle poll with a valid checkpoint sends no event frame.
+
+A successful first read without a checkpoint sends an explicit resync, even when the table is empty
+(`cursor: 0`). Resync also occurs when more than 50 rows are waiting, when the database file generation
+changes, or when the highest stored ID drops below the checkpoint. A resync carries `reset: true`,
+the newest arrivals by ID in `data`, and a separate `snapshot`: the dashboard's newest 50 rows by
+`ts DESC, id DESC`, taken in the same read transaction as `cursor`. The snapshot replaces the dashboard
+list; consumers of filtered or older history restart paging from `GET /api/events` after the resync.
+Read failures emit no event frame and do not advance the checkpoint. File replacement is detected
+after reconnect or the scheduled delta handle reopen (every 60 seconds, so within about 65). Same-file changes that do
+not lower the highest ID, such as a partial deletion, do not invalidate the checkpoint.
+
+Without `delta=1`, event frames keep the original `{type, data}` shape, including on overflow, and no
+empty frame is sent. Neither mode replays the full event backlog. Older open tabs can still read
+the frames; reload them after upgrade to get gap recovery. After rollback, a new tab or an existing
+tab without a negotiated checkpoint uses the legacy frames as ordinary arrivals, not as snapshots.
+The events database, agents and `GET /api/events` contract do not change.
+
 The first `sessions` frame after each connection carries the default list from `GET /api/sessions`
 (at most 2,000 rows) and `total`, the number of matching sessions before trimming. With
 `?delta=1`, later updates use `sessions-delta`. Replace or insert each complete row in `upsert`
@@ -1039,6 +1071,10 @@ signals stay the same.
 
 **Event format:**
 ```
+data: {"type":"events","data":[{"id":1042,"ts":1749201500000,"session_id":"agent:ops:subagent:uuid","type":"subagent_spawned","data":"{\"container\":\"rev4a-agent_1\"}","session_label":"Hygiene","agent_name":"Atlas","container":"rev4a-agent_1"}]}
+
+data: {"type":"events","data":[...],"cursor":1042,"generation":"<opaque generation>","reset":true,"snapshot":[...]}
+
 data: {"type":"sessions","data":[...],"total":120}
 
 data: {"type":"sessions-delta","upsert":[],"remove":["agent_1|agent:main:session"],"total":119}
@@ -3069,7 +3105,7 @@ their browser port. Domain always requires `proxyConfirmed: true`, including HTT
 the modal explains the required loopback or Docker host bridge target. Direct is always allowed.
 The server computes edits itself, appends only missing loopback proxy entries for domain,
 and compares them with the reviewed `edits` (409 on a stale/mismatched confirmation).
-It delegates to `lib/env-edit.ts`, the same validation, line preservation and 0600 write
+It delegates to `lib/env-edit.ts`, the same validation, line preservation and atomic 0600 write
 path as Config; explicitly selected settings are persisted even if inherited values match.
 Success is `{ status: 'ok', updated: string[] }`. Malformed JSON and invalid input/guards return 400;
 ambiguous files return 409; read/write errors return 500. PUT never restarts or recreates.

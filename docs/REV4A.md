@@ -1,6 +1,6 @@
 # Rev4a — VPS Dashboard
 
-> **Last updated:** 2026-12-20
+> **Last updated:** 2026-12-22
 
 A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
@@ -14,6 +14,12 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 ## Unreleased
 
 - **PERF-22** — The Credentials page is much faster. The cards appear as soon as the saved credentials are read, running agents show "Checking…" while Rev4a reads what they hold, and that check no longer calls GitHub, Vercel and Supabase in every agent, nor starts the OpenClaw CLI (only an agent whose OpenClaw config uses includes or is not plain JSON still needs it, and only when a Cloudflare profile exists). You can switch credentials on or off for up to three different agents at the same time (one change at a time on each agent), and after a switch Rev4a checks only that agent again.
+
+## 1.51.2 — Safer .env and skill saves, a live event feed that starts now
+
+- **BUG-91** — Saving settings in Config, applying an access preset and setting the first password now replace `.env` in one step. A full disk or a crash during the save leaves the previous file as it was, instead of cutting it short and losing settings and secrets. What changes for unusual setups: the folder that holds `.env` (for a linked `.env`, the folder of the file it points to) must be writable by the user Rev4a runs as, a writable file is no longer enough; a `.env` mounted on its own into a container can no longer be saved from the dashboard (mount its folder); hard links to `.env` are no longer updated, and a link that points nowhere is refused. When Rev4a does not run as root, a saved `.env` belongs to its user with mode 0600: other accounts that read it through its group lose access, and making the file read-only no longer blocks a save. A crash in the middle of a save can leave a private `.env.tmp-*` file next to `.env`, safe to delete. The format does not change, and going back to 1.51.1 needs nothing.
+- **BUG-90** — Skills page: a `SKILL.md` can be edited only after it has been read. If the read fails or is still running, **EDIT SKILL.MD** is disabled, and a failed read says why and offers **Retry**. Before, the editor could open empty, and saving it replaced the file. A save also stays with the skill it started on: selecting another skill while it runs no longer puts the first one's text into the second.
+- **BUG-98** — The Dashboard and Lineage start with the latest events instead of replaying the backlog. Event history stays up to date across initial loading and reconnects. After a large gap or a replaced event database, Event history returns to its first page; older rows are still available through Load more. No data migration is needed. Reload any dashboard tab left open during the upgrade to get the new behavior.
 
 ## 1.51.1 — A clearer Subscriptions widget
 
@@ -517,7 +523,7 @@ When environment variables are saved via the Config page (Save & Restart):
 
 1. The client sends only values changed since the last successful load or save.
    The data directory's `.env` (`~/.config/rev4a/.env`; the `.env` in the installation
-   root is a link to it) is patched by physical line: replace the last assignment of
+   root is a link to it) is edited by physical line and replaced atomically, so its folder must be writable: replace the last assignment of
    an edited key and remove its earlier duplicates, append a new key, or remove all
    assignments of a stored non-empty value when cleared. Unchanged empty assignments stay intact.
    Other keys (including `GATEWAY_TOKEN`, `PORT` and operator-defined settings),

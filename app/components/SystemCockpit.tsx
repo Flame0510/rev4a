@@ -153,7 +153,7 @@ export default function SystemCockpit({
       </div>
 
       <div className="cockpit__row">
-        <EventHistory agent={filter.agent} agents={agents} events={events} sessions={sessions} selectSession={selectSession} />
+        <EventHistory agent={filter.agent} agents={agents} sessions={sessions} selectSession={selectSession} />
         <div className="cockpit__aside">
           <Surface as="aside">
             <div className="ui-kicker ui-kicker--accent" style={{ marginBottom: 14 }}>Recommended actions</div>

@@ -186,6 +186,16 @@ Already used:
   and sends the full resulting list to each observer. It marks cached replays so that
   observers can tell when a list arrived on the current connection. Identical live frames
   confirm freshness without delivering the same list again, including after a reconnect or rollback.
+  For events it resumes from the server's ID and database generation and forgets the checkpoint
+  when the last observer leaves. Event batches are not replayed to new subscribers. The dashboard
+  merges ordinary arrivals with its initial GET, retaining the newest 50 by timestamp and ID. An
+  explicit resync replaces them with the server's timestamp-ranked snapshot and aborts the initial
+  request if still running. A legacy event frame never replaces the list.
+  Event history subscribes directly to the same bus before reading its first filtered page. It
+  receives arrival batches independently of the dashboard cap and holds matching rows during
+  a page read, since a backdated event may fall in that page's newly loaded range. A resync or
+  a full in-flight buffer invalidates the current read and reloads page one. The existing rows
+  remain visible while loading or on failure, and Load more can retrieve older pages again.
 - **Factory**: `SessionFactory` / `EventFactory` normalize raw runtime data.
 - **Adapter**: `ApiAdapter` converts raw API payloads to domain types.
 - **Strategy + Composite**: `FilterStrategy` composes dashboard filtering.
@@ -399,6 +409,23 @@ Skills (`app/skills/PageClient.tsx`) uses its existing toast for promotion outco
 When `skippedCount > 0`, it includes the skipped-file count and `skipped` filename sample,
 with an ellipsis if the total exceeds the sample. Complete promotion keeps its existing
 success message, including the overwritten indication.
+
+The Skills editor only saves over a `SKILL.md` it has read. A file is identified by `skillMdPath`
+plus `containerName`, never by the skill name (two agents can hold the same one).
+
+- **Read.** One state holds the selected file and `loading`, `loaded` (the text, which may be empty)
+  or `failed` (a message). It is `loaded` only when the response is ok and `content` is a string;
+  anything else shows `Could not read SKILL.md: <server error or HTTP status>` (`role="alert"`) and
+  **Retry**, which reads the same file again. A new read aborts the previous one, and an aborted or
+  superseded read changes nothing. Leaving the page or deleting the selected skill aborts it.
+- **Edit.** **EDIT SKILL.MD** is disabled, and its handler refuses, unless the read is `loaded`.
+  An empty file shows "SKILL.md is empty" and can be edited (the route refuses saving empty text).
+- **Save.** The target is the file and read the text came from, fixed when EDIT is pressed. While it
+  runs, the textarea and **CANCEL** are disabled and no other save can start. A failed save (an error
+  status or no `ok`) keeps the editor open with the text. The result changes the panel only if that
+  read is still the current one; after moving to another skill, the toast names the saved skill and
+  nothing else changes. After leaving and coming back to the same file during a save, a successful
+  save reads it again and closes an editor opened on the older text.
 
 ## Login page lock
 

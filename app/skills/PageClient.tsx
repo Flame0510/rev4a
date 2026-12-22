@@ -60,6 +60,39 @@ interface Skill {
   managed?: boolean;
 }
 
+// ─── SKILL.md read and draft ─────────────────────────────────────────────────
+
+/** One SKILL.md on disk. Two agents can hold skills with the same name, so the name identifies nothing. */
+interface SkillFile {
+  path: string;
+  containerName?: string;
+}
+
+/** The read of the selected skill's SKILL.md. Only `loaded` carries text, and that text may be empty. */
+type SkillRead =
+  | { status: 'loading'; file: SkillFile }
+  | { status: 'loaded'; file: SkillFile; text: string }
+  | { status: 'failed'; file: SkillFile; message: string };
+
+/** The open editor: its text started as `source.text`, and SAVE writes to `source.file`. */
+interface SkillDraft {
+  skill: Skill;
+  source: Extract<SkillRead, { status: 'loaded' }>;
+  text: string;
+}
+
+function fileOf(skill: Skill): SkillFile | null {
+  return skill.skillMdPath ? { path: skill.skillMdPath, containerName: skill.containerName } : null;
+}
+
+function sameFile(a: SkillFile | null | undefined, b: SkillFile | null | undefined): boolean {
+  return !!a && !!b && a.path === b.path && (a.containerName || '') === (b.containerName || '');
+}
+
+function skillResponseError(message: unknown, status: number): string {
+  return typeof message === 'string' && message.trim() ? message : `HTTP ${status}`;
+}
+
 export default function SkillsPage() {
   const [skills, setSkills] = useState<Skill[]>([]);
   const [loading, setLoading] = useState(true);
@@ -67,19 +100,20 @@ export default function SkillsPage() {
   const [selected, setSelected] = useState<Skill | null>(null);
   const [filter, setFilter] = useState('all');
   const [search, setSearch] = useState('');
-  const [skillContent, setSkillContent] = useState<string | null>(null);
-  const [editMode, setEditMode] = useState(false);
-  const [editText, setEditText] = useState('');
+  const [read, setRead] = useState<SkillRead | null>(null);
+  const [draft, setDraft] = useState<SkillDraft | null>(null);
   const [saving, setSaving] = useState(false);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const isMobile = useResponsive('lg');
   const [mobileStep, setMobileStep] = useState(1);
-  const [loadingContent, setLoadingContent] = useState(false);
   const [promoting, setPromoting] = useState<string | null>(null);
   const [deleteModalSkill, setDeleteModalSkill] = useState<Skill | null>(null);
   const [deleting, setDeleting] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
-  const contentAbortRef = useRef<AbortController | null>(null);
+  const readAbortRef = useRef<AbortController | null>(null);
+  // Mirrors `read`, for the answers that arrive after the render that asked for them.
+  const readRef = useRef<SkillRead | null>(null);
+  const savingRef = useRef(false);
 
   const load = useCallback(async (signal?: AbortSignal) => {
     setLoading(true);
@@ -106,6 +140,11 @@ export default function SkillsPage() {
     return () => controller.abort();
   }, [load]);
 
+  useEffect(() => () => {
+    readAbortRef.current?.abort();
+    readRef.current = null;
+  }, []);
+
   const searchLower = search.toLowerCase();
   const filtered = skills.filter(s => {
     const typeMatch = filter === 'all' || s.type === filter;
@@ -120,61 +159,95 @@ export default function SkillsPage() {
     setTimeout(() => setToastMsg(null), 3500);
   };
 
-  const handleSelect = async (skill: Skill) => {
-    setSelected(skill);
-    setEditMode(false);
-    setSkillContent(null);
-    if (isMobile) setMobileStep(2);
-    contentAbortRef.current?.abort();
-    if (skill.skillMdPath) {
-      setLoadingContent(true);
-      const controller = new AbortController();
-      contentAbortRef.current = controller;
-      try {
-        const params = new URLSearchParams({ path: skill.skillMdPath });
-        if (skill.containerName) params.set('containerName', skill.containerName);
-        const res = await fetch(`/api/skills/save?${params.toString()}`, {
-          credentials: 'same-origin',
-          signal: controller.signal,
-        });
-        const data = await res.json();
-        setSkillContent(data.content || null);
-      } catch {
-        setSkillContent(null);
-      } finally {
-        setLoadingContent(false);
-      }
+  const showRead = (next: SkillRead | null) => {
+    readRef.current = next;
+    setRead(next);
+  };
+
+  // Every read goes through here: it closes the editor and supersedes the read in flight.
+  const startRead = async (file: SkillFile | null) => {
+    readAbortRef.current?.abort();
+    const controller = new AbortController();
+    readAbortRef.current = controller;
+    setDraft(null);
+    showRead(file ? { status: 'loading', file } : null);
+    if (!file) return;
+
+    let result: SkillRead;
+    try {
+      const params = new URLSearchParams({ path: file.path });
+      if (file.containerName) params.set('containerName', file.containerName);
+      const res = await fetch(`/api/skills/save?${params.toString()}`, {
+        credentials: 'same-origin',
+        signal: controller.signal,
+      });
+      const data = await res.json().catch(() => null);
+      result = res.ok && typeof data?.content === 'string'
+        ? { status: 'loaded', file, text: data.content }
+        : { status: 'failed', file, message: skillResponseError(data?.error, res.status) };
+    } catch (e) {
+      result = { status: 'failed', file, message: (e as Error).message };
     }
+    // A superseded or aborted read changes nothing.
+    if (readAbortRef.current !== controller || controller.signal.aborted) return;
+    showRead(result);
+  };
+
+  const handleSelect = (skill: Skill) => {
+    setSelected(skill);
+    if (isMobile) setMobileStep(2);
+    startRead(fileOf(skill));
+  };
+
+  const handleRetry = () => {
+    if (readRef.current?.status === 'failed') startRead(readRef.current.file);
+  };
+
+  const handleEdit = () => {
+    const current = readRef.current;
+    if (!selected || selected.type === 'bundled' || selected.managed) return;
+    if (current?.status !== 'loaded' || !sameFile(current.file, fileOf(selected))) return;
+    setDraft({ skill: selected, source: current, text: current.text });
   };
 
   const handleSave = async () => {
-    if (!selected?.skillMdPath) return;
-    if (selected.type === 'bundled') {
-      showToast('Read-only: bundled skills cannot be edited');
-      return;
-    }
+    if (!draft || savingRef.current) return;
+    const { skill, source, text } = draft;
+    savingRef.current = true;
     setSaving(true);
+    let failure: string | null = null;
     try {
-      const body: { skillPath: string; content: string; containerName?: string } = { skillPath: selected.skillMdPath, content: editText };
-      if (selected.containerName) body.containerName = selected.containerName;
+      const body: { skillPath: string; content: string; containerName?: string } = { skillPath: source.file.path, content: text };
+      if (source.file.containerName) body.containerName = source.file.containerName;
       const res = await fetch('/api/skills/save', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         credentials: 'same-origin',
         body: JSON.stringify(body),
       });
-      const data = await res.json();
-      if (data.ok) {
-        setSkillContent(editText);
-        setEditMode(false);
-        showToast('SKILL.md saved');
-      } else {
-        showToast(`Error: ${data.error}`);
-      }
+      const data = await res.json().catch(() => null);
+      if (!res.ok || data?.ok !== true) failure = skillResponseError(data?.error, res.status);
     } catch (e) {
-      showToast(`Error: ${(e as Error).message}`);
-    } finally {
-      setSaving(false);
+      failure = (e as Error).message;
+    }
+    savingRef.current = false;
+    setSaving(false);
+
+    // The operator may have moved on while the save ran: only the file and read it started from are updated.
+    const current = readRef.current;
+    const onScreen = sameFile(current?.file, source.file);
+    const label = `SKILL.md of "${skill.name}" (${typeLabel(skill)})`;
+    if (failure !== null) {
+      showToast(onScreen ? `Error: ${failure}` : `Error saving ${label}: ${failure}`);
+      return;
+    }
+    showToast(onScreen ? 'SKILL.md saved' : `${label} saved`);
+    if (current === source) {
+      setDraft(null);
+      showRead({ status: 'loaded', file: source.file, text });
+    } else if (onScreen) {
+      // Left and came back during the save: what was read meanwhile may be older than it.
+      startRead(source.file);
     }
   };
 
@@ -196,7 +269,9 @@ export default function SkillsPage() {
       if (data.ok) {
         const label = deleteModalSkill.type === 'workspace' ? 'agent workspace' : 'shared skills';
         showToast(`Deleted "${deleteModalSkill.name}" from ${label}`);
-        if (selected?.name === deleteModalSkill.name) setSelected(null);
+        const gone = fileOf(deleteModalSkill);
+        setSelected(current => current && (current === deleteModalSkill || sameFile(fileOf(current), gone)) ? null : current);
+        if (sameFile(readRef.current?.file, gone)) startRead(null);
         await load();
       } else {
         showToast(`Error: ${data.error}`);
@@ -395,17 +470,17 @@ export default function SkillsPage() {
                   )}
 
                   <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                    {!editMode && selected.skillMdPath && selected.type !== 'bundled' && !selected.managed && (
-                      <Button variant="secondary" size="sm" onClick={() => { setEditText(skillContent || ''); setEditMode(true); }}>
+                    {!draft && selected.skillMdPath && selected.type !== 'bundled' && !selected.managed && (
+                      <Button variant="secondary" size="sm" disabled={read?.status !== 'loaded'} onClick={handleEdit}>
                         EDIT SKILL.MD
                       </Button>
                     )}
-                    {editMode && (
+                    {draft && (
                       <>
                         <Button variant="primary" size="sm" loading={saving} onClick={handleSave}>
                           {saving ? 'SAVING…' : 'SAVE'}
                         </Button>
-                        <Button variant="secondary" size="sm" onClick={() => setEditMode(false)}>
+                        <Button variant="secondary" size="sm" disabled={saving} onClick={() => setDraft(null)}>
                           CANCEL
                         </Button>
                       </>
@@ -413,7 +488,7 @@ export default function SkillsPage() {
                     {selected.type === 'bundled' && selected.skillMdPath && (
                       <Badge color="gray">read-only (bundled)</Badge>
                     )}
-                    {(selected.type === 'shared' || (selected.type === 'workspace' && selected.containerName)) && !selected.managed && !editMode && (
+                    {(selected.type === 'shared' || (selected.type === 'workspace' && selected.containerName)) && !selected.managed && !draft && (
                       <Button
                         variant="danger"
                         size="sm"
@@ -422,7 +497,7 @@ export default function SkillsPage() {
                         DELETE
                       </Button>
                     )}
-                    {selected.type === 'workspace' && selected.containerName && !editMode && (
+                    {selected.type === 'workspace' && selected.containerName && !draft && (
                       <Button
                         variant="primary"
                         size="sm"
@@ -447,11 +522,20 @@ export default function SkillsPage() {
                 />
 
                 <div style={{ flex: 1, overflow: 'hidden', display: 'flex', flexDirection: 'column' }}>
-                  {loadingContent && <LoadingState />}
-                  {!loadingContent && editMode && (
+                  {read?.status === 'loading' && <LoadingState />}
+                  {read?.status === 'failed' && (
+                    <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 8, padding: 16, overflowWrap: 'anywhere' }}>
+                      <div role="alert">
+                        <ErrorState message={`Could not read SKILL.md: ${read.message}`} />
+                      </div>
+                      <Button type="button" variant="secondary" size="sm" onClick={handleRetry}>Retry</Button>
+                    </div>
+                  )}
+                  {draft && (
                     <textarea
-                      value={editText}
-                      onChange={e => setEditText(e.target.value)}
+                      value={draft.text}
+                      onChange={e => setDraft({ ...draft, text: e.target.value })}
+                      disabled={saving}
                       spellCheck={false}
                       style={{
                         flex: 1,
@@ -467,7 +551,7 @@ export default function SkillsPage() {
                       }}
                     />
                   )}
-                  {!loadingContent && !editMode && skillContent && (
+                  {!draft && read?.status === 'loaded' && read.text !== '' && (
                     <pre style={{
                       flex: 1,
                       overflowY: 'auto',
@@ -480,13 +564,13 @@ export default function SkillsPage() {
                       whiteSpace: 'pre-wrap',
                       wordBreak: 'break-word',
                     }}>
-                      {skillContent}
+                      {read.text}
                     </pre>
                   )}
-                  {!loadingContent && !editMode && !skillContent && selected.skillMdPath && (
-                    <EmptyState message="could not load SKILL.md" />
+                  {!draft && read?.status === 'loaded' && read.text === '' && (
+                    <EmptyState message="SKILL.md is empty" />
                   )}
-                  {!loadingContent && !editMode && !selected.skillMdPath && (
+                  {!selected.skillMdPath && (
                     <EmptyState message="no SKILL.md found for this skill" />
                   )}
                 </div>
