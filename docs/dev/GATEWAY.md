@@ -755,6 +755,29 @@ The operator signs in with the affected account at claude.ai and accepts there.
 
 **Lean tools on Claude runs (FEAT-27.1).** On `claude-cli` turns OpenClaw sends every tool definition on every turn (measured 78.0k prompt tokens for a fresh Sonnet session answering "OK", 61.7k with the list below); Codex and embedded runtimes already defer tools. Rev4a therefore writes a default list of switched-off tools into `tools.byProvider.anthropic.deny` of `/root/.openclaw/openclaw.json`; it affects only runs whose provider is `anthropic` (the Claude plan), never other models. The list (`CLAUDE_LEAN_TOOLS_DENY` in `lib/claude-lean-tools.ts`): devices and screens an agent container does not have (`computer, mobile_ui, nodes, node_inference, presence, screen, talk_voice`), OpenClaw UI pieces (`canvas, theme, dashboard, portal, terminal, show_widget`), duplicates of Claude Code's own file tools (`file_fetch, file_write, dir_fetch, dir_list`), Codex-only goal and plugin features (`create_goal, get_goal, update_goal, intent, codex_plugins`), and meeting transcripts plus the OpenClaw setup helper (`transcripts, openclaw`). Everything else stays on on purpose (exec/process/fs, message, automations/cron, sessions/subagents/agents, web, memory, browser, pdf, tts, image tools, progress_card, skill_workshop, gateway, secrets, conversations). It is written **only when the key is absent**: any existing value, even `[]`, is an operator's or agent's choice and is never touched (`decideLeanTools` is the pure decision; a `tools` shape it does not understand counts as present). Connect runs it right after the IS_SANDBOX step (`ensureLeanClaudeTools`, one hold of the config lock for read, patch and read-back, 150 s patch timeout, the read-back decides); a failure only logs a warning. Agents connected earlier get it once at dashboard startup from `instrumentation.ts` (`repairLeanClaudeToolsAtStartup`: running agents only, one at a time, not awaited; it runs in the Next.js server because the config lock lives there, not in the daemon). An agent stopped during that pass gets the default at a later dashboard start while running, or at Claude connect; starting the agent alone does not run this repair. The agent may switch a tool on (and off again) itself: its Rev4a rules (`rev4a-rules/AGENTS.md`) name this list as the one part of the config it may change, and a patch takes effect from its next turn with no restart. Disconnect leaves the list in place (it applies only to anthropic runs). To remove it: the agent, or `openclaw config patch` with `deny` set to `[]`; older Rev4a versions ignore the key and OpenClaw keeps honouring it.
 
+**Browser tool in agent containers (FEAT-37).** Chromium refuses to start as root inside a container unless
+OpenClaw passes `--no-sandbox`, which it does only when `browser.noSandbox` is `true`. Rev4a writes
+`browser.noSandbox: true` into `/root/.openclaw/openclaw.json` (`lib/browser-no-sandbox.ts`), regardless of model
+provider, **only when the key is absent**: any existing value, `false` included, is the operator's choice and is never
+touched; a `browser` value that is not an object, or an `$include` at the root or under `browser` (the value may live in
+another file), counts as present. Where it is written: Create puts it in its single config write
+(`withBrowserNoSandbox`); every `applyRuntimeConfig` (recreate, update, edit) and every Start or Restart from the agent
+panel queue `ensureBrowserNoSandboxWhenReady` in the background (it waits until no job holds the agent's busy claim, which
+the calling recreate, update or edit still holds at that point, checking every 15 s for up to ten minutes, then waits
+for the Gateway and takes one hold of the config lock for read, a busy re-check, patch and read-back; busy claims are
+looked up by the AGENT_ID label, Docker and the lock by the container name, which differ on some legacy containers); dashboard startup runs `repairBrowserNoSandboxAtStartup` from
+`instrumentation.ts` over running agents, one at a time, not awaited, and tries busy agents once more after ten minutes.
+So after a Rev4a update every running agent gets it at the dashboard restart, and a stopped one at its next Start or Restart from
+Rev4a, or a recreate, update or edit that leaves it running (an edit of a stopped agent does not run
+`applyRuntimeConfig`, so it waits for the next start). A failure only logs a warning; no log line carries config text. With OpenClaw's default hybrid reload the setting
+applies without a Gateway restart (`gateway/configuration/hot-reload.md`); with reload off it waits for the next restart.
+It only lets Chromium start: the base image does not ship Chromium (OpenClaw uses a Playwright build under
+`/root/.cache/ms-playwright` when the agent has downloaded one), and the tool list sent to the model does not change.
+Security trade-off: `--no-sandbox` drops Chromium's own process sandbox, so the agent container is the isolation
+boundary, as in OpenClaw's own sandbox browser image. To opt out set `browser.noSandbox` to `false`. Older Rev4a
+versions ignore the key and OpenClaw keeps honouring it. The config is read with `JSON.parse` like the other Rev4a
+config steps: a hand-edited JSON5 file is skipped, never rewritten.
+
 **Manual compaction (BUG-22).** OpenClaw runs a manual compaction ("Compact" in the Control UI,
 `openclaw sessions compact <key>`) of a Claude Code session as a one-shot Claude Code run with
 bypassPermissions, and Claude Code refuses that as root unless `IS_SANDBOX=1` is in its environment

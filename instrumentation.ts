@@ -186,6 +186,10 @@ export async function register() {
     import('./lib/claude-lean-tools')
       .then(({ repairLeanClaudeToolsAtStartup }) => repairLeanClaudeToolsAtStartup())
       .catch((e) => console.warn(`[rev4a] Could not check Claude tools on startup: ${(e as Error)?.message ?? e}`));
+    // Let Chromium start as root where no browser sandbox setting exists. Skip busy agents.
+    void import('./lib/browser-no-sandbox')
+      .then(({ repairBrowserNoSandboxAtStartup }) => repairBrowserNoSandboxAtStartup())
+      .catch(() => console.warn('[rev4a] Could not check browser.noSandbox on startup'));
     void import('./lib/claude-context-cap')
       .then(({ repairClaudeContextCapAtStartup }) => repairClaudeContextCapAtStartup())
       .catch(() => console.warn('[claude] could not check context caps on startup'));

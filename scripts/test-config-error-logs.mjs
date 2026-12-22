@@ -84,6 +84,7 @@ const { applyRuntimeConfig } = load('lib/agent-setup.ts', {
   '@/lib/redact-secret': redactor,
   '@/lib/config-values': configValues,
   '@/lib/rules-delivery': rulesDelivery,
+  '@/lib/browser-no-sandbox': { withBrowserNoSandbox: (config) => config, async ensureBrowserNoSandboxWhenReady() { return 'present'; } },
 }, capturedConsole);
 
 await applyRuntimeConfig('agent_fixture');
@@ -125,6 +126,7 @@ const retrySetup = load('lib/agent-setup.ts', {
   '@/lib/redact-secret': redactor,
   '@/lib/config-values': configValues,
   '@/lib/rules-delivery': rulesDelivery,
+  '@/lib/browser-no-sandbox': { withBrowserNoSandbox: (config) => config, async ensureBrowserNoSandboxWhenReady() { return 'present'; } },
   '@/lib/agent-readiness': { async waitForGatewayReady() { return gatewayReady; } },
   '@/lib/agent-busy': {
     async agentBusyReason() { return busyReason; },

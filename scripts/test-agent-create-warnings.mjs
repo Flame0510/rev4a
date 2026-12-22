@@ -209,6 +209,7 @@ function createRoute({
     '@/app/api/provider/upstream': { extractProviderAndModel: () => ({ provider: 'deepseek', model: 'deepseek-flash' }) },
     '@/lib/rev4a-paths': { AGENTS_TOKEN_FILE: tokenFile, templatesDir: () => '/fixture/templates' },
     '@/lib/agent-setup': setup,
+    '@/lib/browser-no-sandbox': { withBrowserNoSandbox: (config) => config, async ensureBrowserNoSandboxWhenReady() { return 'present'; } },
     '@/lib/agent-images': {
       listLocalAgentImages: async () => [],
       newestLocalSupportedVersion: () => '2026.10.10',
