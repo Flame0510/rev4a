@@ -1025,7 +1025,7 @@ as `GET /api/costs`.
 |---|---|
 | `delta` | `1` asks for `sessions-delta` updates and resumable event frames. |
 | `after` | Optional. The last event checkpoint, a single non-negative safe integer written with digits only. Invalid or repeated values are ignored. |
-| `generation` | With `delta=1`, send the opaque database generation received with the checkpoint. A different generation invalidates `after`. |
+| `generation` | With `delta=1`, send the opaque database generation received with the checkpoint. A different generation invalidates `after`; a missing or malformed one is ignored, and `after` is then used as given. |
 
 An `events` frame carries up to 50 arrival rows in `data`, in ascending `id` order, with the same fields
 as `GET /api/events`. A normal frame carries the rows written past the checkpoint, regardless of timestamp.
@@ -1039,7 +1039,7 @@ the newest arrivals by ID in `data`, and a separate `snapshot`: the dashboard's 
 `ts DESC, id DESC`, taken in the same read transaction as `cursor`. The snapshot replaces the dashboard
 list; consumers of filtered or older history restart paging from `GET /api/events` after the resync.
 Read failures emit no event frame and do not advance the checkpoint. File replacement is detected
-after reconnect or the scheduled delta handle reopen (within 60 seconds). Same-file changes that do
+after reconnect or the scheduled delta handle reopen (every 60 seconds, so within about 65). Same-file changes that do
 not lower the highest ID, such as a partial deletion, do not invalidate the checkpoint.
 
 Without `delta=1`, event frames keep the original `{type, data}` shape, including on overflow, and no

@@ -17,8 +17,7 @@ function compareEvents(a: SessionEvent, b: SessionEvent): number {
 
 /**
  * A stream event belongs in the list only inside the stretch already loaded: newer than (or level
- * with) the last loaded row. The stream replays retained rows on connect, and an old one (or a newer
- * id carrying a backdated ts) must wait for Load more to bring it in its place, never sit on top.
+ * with) the last loaded row. An arrival older than that (a newer id can carry a backdated ts) must wait for Load more to bring it in its place, never sit on top.
  * With every page loaded (no cursor) the whole history is on screen and any event fits.
  */
 function inLoadedWindow(event: SessionEvent, cursor: Cursor | null): boolean {

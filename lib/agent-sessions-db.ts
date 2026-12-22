@@ -384,8 +384,8 @@ export function recentEvents(db: Database.Database, opts: {
   container?: string;
   before?: { ts: number; id: number };
 }): Record<string, unknown>[] {
-  // The stream reads ascending after its last id, so it must page by id: events can carry a
-  // backdated ts, and a ts order would skip a newer event behind older-dated ones.
+  // The stream reads by id past its cursor (`newest`: highest ids first), never by ts: events can
+  // carry a backdated ts, and a ts order would skip a newer event behind older-dated ones.
   const sort = opts.newest ? 'e.id DESC' : opts.ascending ? 'e.id ASC' : 'e.ts DESC, e.id DESC';
   const hasTable = hasSessionsTable(db);
   const container = "CASE WHEN json_valid(e.data) THEN json_extract(e.data, '$.container') END";

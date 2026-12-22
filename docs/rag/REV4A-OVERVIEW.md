@@ -254,7 +254,7 @@ Skill registry showing all skills across three sources:
 - **Per-agent** — skills in each agent's workspace (`<workspace>/skills`), shown with agent label
 - **Bundled** — skills shipped with OpenClaw (read-only)
 
-Filter by source, view and edit SKILL.md content, and **promote** agent-local skills to shared with one click. A partial promotion reports the skipped-file count and returned filename sample in its toast, with an ellipsis when more were skipped. Skills whose name starts with `rev4a-` are Rev4a's own: they show "Managed by Rev4a" and are read-only (no Edit, no Delete, and a workspace skill cannot be promoted under such a name).
+Filter by source, view and edit SKILL.md content (EDIT is available only after the file has been read; a failed read shows the reason and **Retry**), and **promote** agent-local skills to shared with one click. A partial promotion reports the skipped-file count and returned filename sample in its toast, with an ellipsis when more were skipped. Skills whose name starts with `rev4a-` are Rev4a's own: they show "Managed by Rev4a" and are read-only (no Edit, no Delete, and a workspace skill cannot be promoted under such a name).
 
 ### Setup (`/setup`)
 First-run password setup. Enter the **Setup code** printed by `rev4a serve` in its
