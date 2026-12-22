@@ -12,6 +12,7 @@ import { dockerExec, dockerExecWithInput } from '@/lib/docker-exec';
 import { extractProviderAndModel } from '@/app/api/provider/upstream';
 import { DB_FILE, AGENTS_TOKEN_FILE, PROVIDER_KEYS_FILE, templatesDir } from '@/lib/rev4a-paths';
 import { getMountFlags, applyRuntimeConfig, withGuaranteedConfig } from '@/lib/agent-setup';
+import { withBrowserNoSandbox } from '@/lib/browser-no-sandbox';
 import { listLocalAgentImages, runDocker, newestLocalSupportedVersion } from '@/lib/agent-images';
 import { localImageRef } from '@/lib/agent-versions';
 import { isModelOffered } from '@/lib/model-catalogue';
@@ -421,6 +422,8 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
         // whatever host the agent is reached on). Keeps what the image and OpenClaw wrote.
         // Recreate applies the same settings through applyRuntimeConfig.
         config = withGuaranteedConfig(config);
+        // Default Chromium to running without its own sandbox inside the agent container.
+        config = withBrowserNoSandbox(config);
         if (provider) config = mergeConfigValues(config, { models: { providers: { rev4a: provider.rev4a } } });
 
         const agents = (config.agents || {}) as Record<string, unknown>;

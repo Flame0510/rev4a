@@ -62,6 +62,7 @@ for (const outcome of [true, false, 'throw']) {
       'node:child_process': { execFile: () => assert.fail('Unexpected Docker invocation') },
       './lib/claude-lean-tools': { repairLeanClaudeToolsAtStartup: async () => {} },
       './lib/claude-context-cap': { repairClaudeContextCapAtStartup: async () => {} },
+      './lib/browser-no-sandbox': { repairBrowserNoSandboxAtStartup: async () => 0 },
       './lib/agent-jobs-maintenance': { pruneLifecycleRows: () => { events.push('prune'); return []; } },
     }, {
       process: { env: { NEXT_RUNTIME: 'nodejs' } },

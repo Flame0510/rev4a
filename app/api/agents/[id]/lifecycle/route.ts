@@ -139,6 +139,10 @@ export async function POST(
           void import('@/lib/rules-delivery')
             .then(({ ensureRulesDeliveryWhenReady }) => ensureRulesDeliveryWhenReady(containerName, id))
             .catch(() => console.warn('[rules-delivery] could not queue rules delivery after start or restart'));
+          // FEAT-37: an agent that was stopped during the dashboard's startup pass gets the browser default now.
+          void import('@/lib/browser-no-sandbox')
+            .then(({ ensureBrowserNoSandboxWhenReady }) => ensureBrowserNoSandboxWhenReady(containerName, id))
+            .catch(() => console.warn('[browser] could not check browser.noSandbox after start or restart'));
         }
       };
       try {
