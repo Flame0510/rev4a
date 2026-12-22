@@ -28,16 +28,16 @@ interface DetectedStatus {
   container: string;
   agentId: string;
   displayName?: string;
-  githubLoggedIn: boolean;
-  githubUser: string;
+  githubLoggedIn?: boolean;
+  githubUser?: string;
   githubCliInstalled: boolean;
-  vercelLoggedIn: boolean;
-  vercelUser: string;
-  vercelTeam: string;
+  vercelLoggedIn?: boolean;
+  vercelUser?: string;
+  vercelTeam?: string;
   vercelCliInstalled: boolean;
-  supabaseLoggedIn: boolean;
-  supabaseLinked: boolean;
-  supabaseProjectRef: string;
+  supabaseLoggedIn?: boolean;
+  supabaseLinked?: boolean;
+  supabaseProjectRef?: string;
   supabaseCliInstalled: boolean;
   trelloLoggedIn: boolean;
   /** Legacy trello-cli probe; false on the 2026.9.9 image, whose bundled skill uses curl and jq. */
@@ -120,7 +120,7 @@ function loadHashedProfiles(profiles: ReturnType<typeof listProfiles>): HashedPr
 
 function shape(
   container: string, agentId: string, probe: ContainerProbe, profiles: HashedProfile[], codex: boolean,
-  cloudflare: DetectedCredential, cloudflareProfiles: ProfileMatch[],
+  cloudflare: DetectedCredential, cloudflareProfiles: ProfileMatch[], logins: boolean,
 ): DetectedStatus {
   const credentials = [...resolveCredentials(detectHoldings(probe), profiles, probe.digests), cloudflare];
   const held = (providerId: string) => credentials.find((c) => c.providerId === providerId);
@@ -141,21 +141,27 @@ function shape(
   // token and an unreachable network both printed something else and passed.
   const supabaseLoggedIn = probe.cli.supabase && probe.supabaseRc === 0 && !!projects;
   const projectRef = supabaseLoggedIn ? supabaseProjectRef(probe) : '';
+  const github = held('github-pat');
 
   return {
     container,
     agentId,
     displayName: probe.agentName || undefined,
-    githubLoggedIn: githubLoggedIn || !!held('github-pat')?.present,
-    githubUser: ghMatch?.[1] ?? held('github-pat')?.login ?? '',
+    ...(logins ? {
+      githubLoggedIn: githubLoggedIn || !!github?.present,
+      githubUser: ghMatch?.[1] ?? github?.login ?? '',
+      vercelLoggedIn,
+      vercelUser: vercelLoggedIn ? extractUsername(probe.vercelWhoami) : '',
+      vercelTeam: vercelLoggedIn ? vercelCurrentTeam(probe) : '',
+      supabaseLoggedIn,
+      supabaseLinked: !!projectRef,
+      supabaseProjectRef: projectRef,
+    } : github?.present ? {
+      githubLoggedIn: true,
+      ...(github.login ? { githubUser: github.login } : {}),
+    } : {}),
     githubCliInstalled: probe.cli.gh,
-    vercelLoggedIn,
-    vercelUser: vercelLoggedIn ? extractUsername(probe.vercelWhoami) : '',
-    vercelTeam: vercelLoggedIn ? vercelCurrentTeam(probe) : '',
     vercelCliInstalled: probe.cli.vercel,
-    supabaseLoggedIn,
-    supabaseLinked: !!projectRef,
-    supabaseProjectRef: projectRef,
     supabaseCliInstalled: probe.cli.supabase,
     // Neither ships a status command, so the flags reflect the secret store.
     trelloLoggedIn: !!held('trello')?.present,
@@ -178,6 +184,7 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
   try {
     const url = new URL(request.url);
     const filterAgent = url.searchParams.get('agent');
+    const logins = url.searchParams.get('logins') !== '0';
 
     let containers = await listAgentContainers();
     if (filterAgent) {
@@ -201,14 +208,18 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
       AGENT_QUERY_CONCURRENCY,
       async ({ name, agentId }) => {
         try {
-          const [probe, codex, oauth] = await Promise.all([
-            probeContainer(name), agentUsesCodex(name), cloudflareProfiles.length ? detectCloudflareForAgent(name, request.signal).catch(() => null) : null,
+          const [probe, codex] = await Promise.all([
+            probeContainer(name, logins), agentUsesCodex(name),
           ]);
           if (!probe.ok) {
             return { container: name, agentId, error: 'Container did not respond' };
           }
+          const oauth = cloudflareProfileIds.length
+            ? (probe.digests.digestOk ? probe.digests.cloudflare : null)
+              ?? await detectCloudflareForAgent(name, request.signal).catch(() => null)
+            : null;
           const cloudflare = detectCloudflareCredential(oauth, cloudflareProfileIds);
-          return shape(name, agentId, probe, profiles, codex, cloudflare, cloudflareProfiles);
+          return shape(name, agentId, probe, profiles, codex, cloudflare, cloudflareProfiles, logins);
         } catch (e: unknown) {
           return { container: name, agentId, error: (e as Error).message };
         }

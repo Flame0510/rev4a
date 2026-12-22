@@ -21,11 +21,27 @@ interface ApiData {
 interface AgentInfo { container: string; displayName: string | null; running: boolean; busy: string | null }
 
 interface AssignmentsResponse {
-  assignments?: CredentialAssignment[];
+  assignments: CredentialAssignment[];
   /** False when Docker did not answer: the lists of agents are then empty and mean nothing. */
   agentsRead?: boolean;
   knownAgents?: string[];
   agents?: AgentInfo[];
+}
+
+interface DetectedAgent {
+  container: string;
+  agentId: string;
+  displayName?: string;
+  githubCliInstalled?: boolean;
+  vercelCliInstalled?: boolean;
+  supabaseCliInstalled?: boolean;
+  mongoshVersion?: string;
+  mongoshForeign?: boolean;
+  codex?: boolean;
+  matchedProfiles?: { profileId: string; providerId: string; label: string }[];
+  installedProviders?: string[];
+  credentials?: { providerId: string; present: boolean | null; profileId: string | null; profileIds: string[]; method: string | null; login?: string }[];
+  error?: string;
 }
 
 type FieldValues = Record<string, string>;
@@ -34,6 +50,7 @@ type FieldValues = Record<string, string>;
 const BUSY_POLL_MS = 5_000;
 /** Answers in a row (about two minutes) that may miss a busy agent before it counts as gone. */
 const MAX_MISSING_READS = 24;
+const MAX_SWITCHES = 3;
 
 const busyNote = (reason: string) => `Busy: ${reason} — updates by itself when it finishes`;
 
@@ -84,59 +101,21 @@ export default function CredentialsPageClient() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  // What is switched on for which agent. Read from the vault database, so it is instant
-  // and never waits for detect.
+  // What is switched on for which agent. The assignments read also supplies the agent inventory.
   const [assignments, setAssignments] = useState<CredentialAssignment[]>([]);
+  const [assignmentsLoaded, setAssignmentsLoaded] = useState(false);
   // Containers that exist (running or stopped): tells a stopped agent from a missing one.
   const [knownAgents, setKnownAgents] = useState<string[]>([]);
+  const [inventoryLoaded, setInventoryLoaded] = useState(false);
   // Per agent container: display name, running flag and the job (if any) that owns it.
   const [agentInfo, setAgentInfo] = useState<Record<string, AgentInfo>>({});
 
-  const [detectData, setDetectData] = useState<{
-    container: string;
-    agentId: string;
-    displayName?: string;
-    githubLoggedIn: boolean;
-    githubUser: string;
-    githubCliInstalled: boolean;
-    vercelLoggedIn: boolean;
-    vercelUser: string;
-    vercelTeam: string;
-    vercelCliInstalled: boolean;
-    supabaseLoggedIn: boolean;
-    supabaseLinked: boolean;
-    supabaseProjectRef: string;
-    supabaseCliInstalled: boolean;
-    trelloLoggedIn: boolean;
-    trelloCliInstalled: boolean;
-    notionLoggedIn: boolean;
-    /** Managed mongosh version in the agent ('' when none). */
-    mongoshVersion?: string;
-    mongoshForeign?: boolean;
-    /** The agent's default model runs on the ChatGPT (Codex) runtime. */
-    codex?: boolean;
-    matchedProfiles?: { profileId: string; providerId: string; label: string }[];
-    installedProviders?: string[];
-    /** What the container really holds per provider: the switches' state (the container is the source of truth). */
-    credentials?: { providerId: string; present: boolean | null; profileId: string | null; profileIds: string[]; method: string | null; login?: string }[];
-    /** Present instead of the fields above when the probe failed for this
-     *  container. Every other property is absent, so it must be checked first. */
-    error?: string;
-  }[]>([]);
+  const [detectData, setDetectData] = useState<DetectedAgent[]>([]);
 
   const [configureProviderId, setConfigureProviderId] = useState<string | null>(null);
   const [editProfile, setEditProfile] = useState<CredentialProfile | null>(null);
   const [deleteId, setDeleteId] = useState<string | null>(null);
-  const [detectRefreshing, setDetectRefreshing] = useState(false);
-  const toggleAbortRef = useRef<AbortController | null>(null);
-  useEffect(() => () => {
-    toggleAbortRef.current?.abort();
-  }, []);
-
-  // Whether detect has ever answered, success or failure. A one-way latch, and
-  // deliberately not reset per call: every mutation fires a single page-wide
-  // `loadDetect()`, so clearing it each time would hide every delete button on
-  // the page for the duration of any one switch.
+  // Whether a fleet detect has answered, including failure.
   const [detectLoaded, setDetectLoaded] = useState(false);
 
   // Distinct from `detectLoaded`, which only records that the call finished.
@@ -144,6 +123,7 @@ export default function CredentialsPageClient() {
   // from a fleet that genuinely holds nothing, which is what unlocked Delete on
   // every credential the moment the session expired or Docker went down.
   const [detectFailed, setDetectFailed] = useState(false);
+  const [agentDetectFailures, setAgentDetectFailures] = useState<Set<string>>(new Set());
 
   // The assignments read failed (network, session, server). Without this flag every switch read
   // "off", which is a claim about the agents the page cannot make. While it is set the switches
@@ -151,21 +131,25 @@ export default function CredentialsPageClient() {
   const [assignmentsFailed, setAssignmentsFailed] = useState(false);
   const [assignmentsRetrying, setAssignmentsRetrying] = useState(false);
 
-  // One key identifies the single mutation allowed in flight, e.g.
-  // 'delete:cred_123' or 'on:cred_123:agent_ab'. Replaces the scattered
-  // per-action booleans: the previous `syncingContainer` held only a container
-  // name, but the per-agent rows are rendered once per profile, so syncing one
-  // profile put every other profile's button for that container into a
-  // spinner too. Including the profile id in the key removes that entirely.
+  // Page actions are exclusive. Switch keys include the profile so only the acting row spins.
   const [busy, setBusy] = useState<string | null>(null);
+  const [switchKeys, setSwitchKeys] = useState<Map<string, string>>(new Map());
+  const switches = useRef(new Map<string, { key: string; controller: AbortController }>());
+  const updateSwitchKeys = () => setSwitchKeys(new Map([...switches.current].map(([container, action]) => [container, action.key])));
+  useEffect(() => () => {
+    for (const { controller } of switches.current.values()) controller.abort();
+    switches.current.clear();
+  }, []);
 
   // The ref is the authoritative guard, the state only drives rendering.
   // `busy` is read from the render that produced the click, so two clicks
   // landing before React commits the disabled button would both see null and
   // both fire. A ref is updated synchronously, so the second one cannot.
   const busyRef = useRef<string | null>(null);
+  const pageBusy = busy ?? (switchKeys.size ? 'switch' : null);
+  const canOpenPageAction = () => !busyRef.current && !switches.current.size;
   const claimBusy = (key: string): boolean => {
-    if (busyRef.current) return false;
+    if (!canOpenPageAction()) return false;
     busyRef.current = key;
     setBusy(key);
     return true;
@@ -173,6 +157,12 @@ export default function CredentialsPageClient() {
   const releaseBusy = () => {
     busyRef.current = null;
     setBusy(null);
+  };
+  const switchDisabled = (container: string) => !!busy || switchKeys.has(container) || switchKeys.size >= MAX_SWITCHES;
+  const switchTitle = (container: string, key: string) => {
+    const active = switchKeys.get(container);
+    if (active) return active.endsWith(`:${key}`) ? undefined : 'Another change on this agent is running';
+    if (switchKeys.size >= MAX_SWITCHES) return 'Up to 3 changes can run at once';
   };
 
   const updateCloudflareProfile = useCallback((id: string, oauth: CloudflareProfile) => {
@@ -238,16 +228,6 @@ export default function CredentialsPageClient() {
   };
 
   /**
-   * The two endpoints are split because they cost wildly different amounts and
-   * carry different things. /api/credentials is a single SQLite read (~3ms) and
-   * holds everything the cards need; /api/credentials/detect shells into every
-   * agent container and takes seconds, and only feeds the per-agent rows.
-   *
-   * Keeping them apart is what lets a create or a delete show up immediately:
-   * the mutation paths refresh the cheap one and let the expensive one catch up
-   * behind, instead of making the user wait on work their change did not need.
-   */
-  /**
    * Show one answer. Returns whether an agent is still busy.
    *
    * When Docker did not answer, what is known about the agents stays. A busy agent
@@ -257,9 +237,11 @@ export default function CredentialsPageClient() {
   const agentsRef = useRef<AgentInfo[]>([]);
   const missingReads = useRef(0);
   const applyAssignments = useCallback((json: AssignmentsResponse): boolean => {
-    setAssignments(json.assignments ?? []);
+    setAssignments(json.assignments);
+    setAssignmentsLoaded(true);
     setAssignmentsFailed(false);
     if (json.agentsRead !== false) {
+      setInventoryLoaded(true);
       const listed = json.agents ?? [];
       const missing = agentsRef.current.filter((a) => a.busy && !listed.some((x) => x.container === a.container));
       missingReads.current = missing.length ? missingReads.current + 1 : 0;
@@ -277,21 +259,44 @@ export default function CredentialsPageClient() {
   // applies one when a read started after it.
   const assignmentsSeq = useRef(0);
   const assignmentsPending = useRef(false); // the newest read has not settled
-  const loadAssignments = useCallback(async (signal?: AbortSignal) => {
+  const assignmentsLatest = useRef<Promise<void> | null>(null);
+  const assignmentsAbort = useRef<AbortController | null>(null);
+  useEffect(() => () => assignmentsAbort.current?.abort(), []);
+  const readAssignments = useCallback(async (signal?: AbortSignal) => {
+    signal?.throwIfAborted();
+    assignmentsAbort.current?.abort();
+    const controller = new AbortController();
+    assignmentsAbort.current = controller;
+    const abort = () => controller.abort();
+    signal?.addEventListener('abort', abort);
     const seq = ++assignmentsSeq.current;
     assignmentsPending.current = true;
     try {
-      const a = await fetch('/api/credentials/assignments', { signal });
+      const a = await fetch('/api/credentials/assignments', { signal: controller.signal });
       if (!a.ok) throw new Error(`HTTP ${a.status}`);
       const json = await a.json() as AssignmentsResponse;
-      if (seq === assignmentsSeq.current && !signal?.aborted) applyAssignments(json);
-    } catch (e: unknown) {
-      if ((e as Error)?.name === 'AbortError') throw e;
-      if (seq === assignmentsSeq.current) setAssignmentsFailed(true);
+      if (!Array.isArray(json?.assignments)) throw new Error('Invalid assignments response');
+      if (seq === assignmentsSeq.current && !controller.signal.aborted) applyAssignments(json);
+    } catch {
+      signal?.throwIfAborted();
+      if (seq === assignmentsSeq.current && !controller.signal.aborted) setAssignmentsFailed(true);
     } finally {
+      signal?.removeEventListener('abort', abort);
       if (seq === assignmentsSeq.current) assignmentsPending.current = false;
     }
   }, [applyAssignments]);
+
+  /** Settles once the newest read has: a caller superseded by another one still sees its own change. */
+  const loadAssignments = useCallback(async (signal?: AbortSignal) => {
+    let latest = readAssignments(signal);
+    assignmentsLatest.current = latest;
+    await latest;
+    while (assignmentsLatest.current && assignmentsLatest.current !== latest) {
+      latest = assignmentsLatest.current;
+      await latest.catch(() => { /* reported to its own caller */ });
+    }
+    signal?.throwIfAborted();
+  }, [readAssignments]);
 
   const retryAssignments = async () => {
     setAssignmentsRetrying(true);
@@ -305,58 +310,104 @@ export default function CredentialsPageClient() {
   const loadProfiles = useCallback(async (signal?: AbortSignal) => {
     const res = await fetch('/api/credentials', { signal });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    setData(await res.json() as ApiData);
-    await loadAssignments(signal);
-  }, [loadAssignments]);
+    const profiles = await res.json() as ApiData;
+    signal?.throwIfAborted();
+    setData(profiles);
+  }, []);
 
-  // Only the most recently started detect may apply its answer. Two can easily
-  // overlap: a mutation fires one without awaiting it, then releases the lock
-  // within milliseconds, so a second mutation starts another while the first is
-  // still running. Whichever returned last used to win — often the older one,
-  // which knows nothing of the newer change.
+  // A fleet read can be current for one agent and stale for another. Use the same
+  // sequence for reads and switch claims so an older answer cannot undo a write.
   const detectSeq = useRef(0);
-  const detectAbortRef = useRef<AbortController | null>(null);
-  useEffect(() => () => detectAbortRef.current?.abort(), []);
+  const agentSeq = useRef(new Map<string, number>());
+  // Agents already asked for on their own because no fleet answer listed them (see below).
+  const extraChecks = useRef(new Set<string>());
+  const detectRequests = useRef(new Map<string | null, AbortController>());
+  const [detectRefreshing, setDetectRefreshing] = useState<Map<string | null, number>>(new Map());
+  useEffect(() => () => {
+    for (const controller of detectRequests.current.values()) controller.abort();
+    detectRequests.current.clear();
+  }, []);
 
-  const loadDetect = useCallback(async (signal?: AbortSignal) => {
-    // Cancel any detect still running: it costs seconds of work inside every
-    // agent container, and its answer would be discarded by the sequence guard
-    // below anyway. The guard stays — abortion frees the work, the guard is what
-    // makes a late reply harmless.
-    detectAbortRef.current?.abort();
+  const loadDetect = useCallback(async (container: string | null = null, signal?: AbortSignal) => {
+    if (signal?.aborted) return;
     const controller = new AbortController();
-    detectAbortRef.current = controller;
-    signal?.addEventListener('abort', () => controller.abort(), { once: true });
-
+    const abort = () => controller.abort();
+    signal?.addEventListener('abort', abort);
     const seq = ++detectSeq.current;
-    setDetectRefreshing(true);
+    const requests = detectRequests.current;
+    if (container === null) {
+      for (const previous of requests.values()) previous.abort();
+      requests.clear();
+    } else {
+      requests.get(container)?.abort();
+      agentSeq.current.set(container, seq);
+    }
+    requests.set(container, controller);
+    setDetectRefreshing((prev) => new Map([
+      ...(container === null ? [] : prev),
+      [container, seq],
+    ]));
+
     try {
-      const res = await fetch('/api/credentials/detect', { signal: controller.signal });
-      // An error response is still valid JSON, so without this check a 401 or a
-      // 500 body flowed through `json.agents ?? []` and became an empty fleet —
-      // reported as success. The page then stated, as fact, that no agent holds
-      // any credential. Throwing here keeps whatever data was already on screen.
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const json = await res.json() as { agents?: typeof detectData };
-      if (seq === detectSeq.current && !controller.signal.aborted) {
-        const agents = json.agents ?? [];
-        setDetectData(agents);
+      const query = container === null ? 'logins=0' : `agent=${encodeURIComponent(container)}&logins=0`;
+      const res = await fetch(`/api/credentials/detect?${query}`, { signal: controller.signal });
+      const gone = container !== null && res.status === 404;
+      if (!res.ok && !gone) throw new Error(`HTTP ${res.status}`);
+      const json = gone ? { agents: [] } : await res.json() as { agents?: DetectedAgent[] };
+      if (controller.signal.aborted) return;
+      if (!Array.isArray(json.agents)) throw new Error('Invalid agent status');
+      if (container !== null) {
+        const agent = json.agents.find((entry) => entry.container === container);
+        if (gone) extraChecks.current.add(container);
+        if (!gone && (!agent || agent.error)) throw new Error('Agent status unavailable');
+        setDetectData((prev) => {
+          if (!agent) return prev.filter((entry) => entry.container !== container);
+          if (!prev.some((entry) => entry.container === container)) return [...prev, agent];
+          return prev.map((entry) => entry.container === container ? agent : entry);
+        });
+        setAgentDetectFailures((prev) => {
+          const next = new Set(prev);
+          next.delete(container);
+          return next;
+        });
+        // Stopped or deleted since the inventory was read: read it again, so its row says so.
+        if (gone) void loadAssignments(signal).catch(() => { /* aborted */ });
+      } else {
+        const excluded = new Set(switches.current.keys());
+        for (const [agent, latest] of agentSeq.current) if (latest > seq) excluded.add(agent);
+        const reported = json.agents;
+        const agents = reported.filter((entry) => !excluded.has(entry.container));
+        const failed = new Set(agents.filter((entry) => entry.error).map((entry) => entry.container));
+        setDetectData((prev) => {
+          const retained = new Map(prev.filter((entry) => excluded.has(entry.container)).map((entry) => [entry.container, entry]));
+          const merged = reported.flatMap((entry) => {
+            if (!excluded.has(entry.container)) return [entry];
+            const previous = retained.get(entry.container);
+            retained.delete(entry.container);
+            return previous ? [previous] : [];
+          });
+          return [...merged, ...retained.values()];
+        });
+        setAgentDetectFailures((prev) => new Set([...prev].filter((agent) => excluded.has(agent) || failed.has(agent))));
         setDetectFailed(false);
       }
     } catch {
-      // Only the newest call may report; a superseded one losing is not a
-      // failure, and an abort is our own doing.
-      if (seq === detectSeq.current && !controller.signal.aborted) setDetectFailed(true);
-      // Best-effort: every card renders without this. Detect used to be awaited
-      // inside the page-wide try, so one failure there blanked a page whose real
-      // data had already arrived.
+      if (controller.signal.aborted) return;
+      if (container === null) setDetectFailed(true);
+      else setAgentDetectFailures((prev) => new Set(prev).add(container));
     } finally {
-      if (!controller.signal.aborted) setDetectLoaded(true);
-      // A superseded call must not clear the flag — the newer one is still
-      // running, and the rows it feeds are still stale.
-      if (seq === detectSeq.current && !controller.signal.aborted) setDetectRefreshing(false);
+      signal?.removeEventListener('abort', abort);
+      if (requests.get(container) === controller) {
+        requests.delete(container);
+        if (container === null && !controller.signal.aborted) setDetectLoaded(true);
+        setDetectRefreshing((prev) => {
+          const next = new Map(prev);
+          next.delete(container);
+          return next;
+        });
+      }
     }
-  }, []);
+  }, [loadAssignments]);
 
   /**
    * The busy flag is a snapshot, so while a job owns an agent the assignments are read again
@@ -377,7 +428,7 @@ export default function CredentialsPageClient() {
       const res = await fetch('/api/credentials/assignments', { signal: controller.signal });
       if (!res.ok) return false;
       const json = await res.json() as AssignmentsResponse;
-      if (controller.signal.aborted || seq !== assignmentsSeq.current) return false;
+      if (!Array.isArray(json?.assignments) || controller.signal.aborted || seq !== assignmentsSeq.current) return false;
       return !applyAssignments(json);
     } catch {
       return false;
@@ -390,60 +441,75 @@ export default function CredentialsPageClient() {
    * probe of every container on each flap would keep a loaded host loaded.
    */
   const anyBusy = Object.values(agentInfo).some((a) => a.busy);
-  useVisiblePolling(async () => {
-    if (await refreshBusy()) void loadDetect();
-  }, BUSY_POLL_MS, { enabled: anyBusy, immediate: false, gapAfterSettle: true });
+  useVisiblePolling(async () => { await refreshBusy(); }, BUSY_POLL_MS, { enabled: anyBusy, immediate: false, gapAfterSettle: true });
+  // Any read can be the one that sees the job end (a poll, or the read after a switch).
+  const wasBusy = useRef(false);
+  useEffect(() => {
+    const ended = wasBusy.current && !anyBusy;
+    wasBusy.current = anyBusy;
+    if (ended) void loadDetect();
+  }, [anyBusy, loadDetect]);
+
+  // An agent that started between the inventory read and the fleet detect is checked once on its
+  // own. Without an answer it stays unchecked and Delete stays locked. While a job runs nothing is
+  // asked: the fleet read at its end covers every agent.
+  useEffect(() => {
+    if (anyBusy || !detectLoaded || detectFailed || detectRequests.current.has(null)) return;
+    for (const { container, running } of Object.values(agentInfo)) {
+      if (!running || detectData.some((d) => d.container === container)) extraChecks.current.delete(container);
+      else if (!extraChecks.current.has(container) && !switches.current.has(container)) {
+        extraChecks.current.add(container);
+        void loadDetect(container);
+      }
+    }
+  }, [agentInfo, anyBusy, detectData, detectLoaded, detectFailed, detectRefreshing, loadDetect]);
 
   const refreshCloudflareAgents = useCallback(async (signal: AbortSignal) => {
     await loadAssignments(signal);
-    if (!signal.aborted) void loadDetect(signal);
+    if (!signal.aborted) void loadDetect(null, signal);
   }, [loadAssignments, loadDetect]);
 
-  /**
-   * Only the cheap call gates the first paint. Detect shells into every agent
-   * container and takes seconds; awaiting it here held back the whole page —
-   * cards, stored profiles, the Add buttons — for work none of them need. It is
-   * started without being awaited, and the per-agent rows show a skeleton until
-   * it lands.
-   */
+  // Profiles alone gate first paint. Assignments and detect populate the rows independently.
   const load = useCallback(async (signal?: AbortSignal) => {
     try {
       await loadProfiles(signal);
       setError(null);
     } catch (e: unknown) {
-      if ((e as Error)?.name === 'AbortError') return;
+      if (signal?.aborted || (e as Error)?.name === 'AbortError') return;
       setError((e as Error).message);
     } finally {
       if (!signal?.aborted) setLoading(false);
     }
-    void loadDetect(signal);
-  }, [loadProfiles, loadDetect]);
+  }, [loadProfiles]);
 
   /**
    * Refresh after a create, edit or delete.
    *
-   * Awaits only the cheap call, so the caller can keep its button spinning for
-   * the few milliseconds until the change is actually on screen, then closes.
-   * Detect is deliberately not awaited.
+   * Await the profiles and assignments so the change is visible when the dialog
+   * closes. Detect runs in the background.
    *
    * Never rejects. The mutation has already succeeded by the time this runs, so
    * letting a failed re-read propagate would surface as "save failed" on a saved
    * credential — and invite the user to create it a second time.
    */
   const refreshAfterChange = useCallback(async () => {
+    const assignmentsRead = loadAssignments();
     try {
       await loadProfiles();
     } catch (e: unknown) {
       showToast(`Saved, but the list could not be refreshed: ${(e as Error).message}`);
     }
+    await assignmentsRead;
     void loadDetect();
-  }, [loadProfiles, loadDetect]);
+  }, [loadProfiles, loadAssignments, loadDetect]);
 
   useEffect(() => {
     const controller = new AbortController();
     void load(controller.signal);
+    void loadAssignments(controller.signal).catch(() => { /* unmounted */ });
+    void loadDetect(null, controller.signal);
     return () => controller.abort();
-  }, [load]);
+  }, [load, loadAssignments, loadDetect]);
 
   /**
    * Switch a credential on or off for one agent. One busy key per switch, e.g.
@@ -451,25 +517,26 @@ export default function CredentialsPageClient() {
    * has confirmed it, and the detect refresh that follows only corroborates it.
    */
   const handleToggle = async (profile: CredentialProfile, container: string, label: string, enable: boolean, forget = false, held?: boolean, intentOnly = false) => {
-    if (!claimBusy(`${forget ? 'forget' : enable ? 'on' : 'off'}:${profile.id}:${container}`)) return;
-    toggleAbortRef.current?.abort();
+    if (busyRef.current || switches.current.has(container) || switches.current.size >= MAX_SWITCHES) return;
     const controller = new AbortController();
-    toggleAbortRef.current = controller;
-    let refused = false;
+    const key = `${forget ? 'forget' : enable ? 'on' : 'off'}:${profile.id}:${container}`;
+    switches.current.set(container, { key, controller });
+    agentSeq.current.set(container, ++detectSeq.current);
+    detectRequests.current.get(container)?.abort();
+    updateSwitchKeys();
     try {
       const res = await fetch(`/api/credentials/${profile.id}/assignments`, {
         method: 'PUT',
         signal: controller.signal,
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(forget ? { agent: container, forget: true }
+        body: JSON.stringify({ rows: false, ...(forget ? { agent: container, forget: true }
           : enable ? { agent: container, enabled: true, mode: 'env' }
           // `held`: the page saw this token in the container, so the removal runs even without an enabled row.
           // `intentOnly`: the agent holds ANOTHER credential of this provider; only Rev4a's setting is cleared.
-          : { agent: container, enabled: false, mode: 'env', held: held ?? false, ...(intentOnly ? { intentOnly: true } : {}) }),
+          : { agent: container, enabled: false, mode: 'env', held: held ?? false, ...(intentOnly ? { intentOnly: true } : {}) }) }),
       });
       const json = await readMutation<{
-        results?: { container: string; status: string; error?: string; warning?: string; keptOther?: boolean }[];
-        agents?: { container: string; assignment: CredentialAssignment | null }[];
+        results?: { container: string; status: string; error?: string; warning?: string; keptOther?: boolean; skipped?: boolean }[];
       }>(res);
       const result = json.results?.[0];
       // Every profile of the provider is re-read, not only this one: switching one on replaces
@@ -480,38 +547,53 @@ export default function CredentialsPageClient() {
         // The server confirmed the change: the container now holds this credential (on) or none (off).
         // An intent-only clear changed nothing in the container: detect will say what it holds.
         // `keptOther`: the agent holds another credential of this provider, nothing was removed.
-        if (!intentOnly && !result.keptOther) applyMatchLocally(profile, container, enable);
+        if (!forget && !intentOnly && !result.keptOther && !result.skipped) applyMatchLocally(profile, container, enable);
         const done = forget ? `Forgot ${label}` : enable ? `Switched on for ${label}` : `Switched off for ${label}`;
         showToast(result.warning ? `${done} — ${result.warning}` : done);
       } else {
         showToast(result?.error ?? 'Failed');
       }
     } catch (e: unknown) {
-      if ((e as Error)?.name !== 'AbortError') {
+      if (!controller.signal.aborted) {
         showToast((e as Error).message);
-        refused = !controller.signal.aborted;
+        // A job that started after the last read can refuse the write. Read its reason first.
+        await refreshBusy();
       }
     } finally {
-      releaseBusy();
+      if (!controller.signal.aborted) {
+        switches.current.delete(container);
+        updateSwitchKeys();
+        void loadDetect(container);
+      }
     }
-    // A job that started after the last read refuses the change: show its reason on the row.
-    // Before detect, so what detect finds is never older than the busy state shown with it.
-    if (refused) await refreshBusy();
-    // Outside the busy window, as before: detect takes seconds.
-    if (!controller.signal.aborted) void loadDetect();
   };
+
+  const assignmentsReady = assignmentsLoaded && !assignmentsFailed;
+  const statusUnavailable = detectFailed || agentDetectFailures.size > 0;
+  // Deleting a Cloudflare profile revokes the grant and cuts the proxy, so it never depends on
+  // the agents answering. A stored token stays in the agents: every one of them must be known.
+  const canDelete = (profile: CredentialProfile) => assignmentsReady
+    && (profile.providerId === CLOUDFLARE_PROVIDER_ID || (!statusUnavailable && detectLoaded && inventoryLoaded
+      // The two startup reads can disagree: an agent that started in between was never checked.
+      && !Object.values(agentInfo).some((a) => a.running && !detectData.some((d) => d.container === a.container))
+      && !detectData.some((d) => d.error
+        || d.matchedProfiles?.some((m) => m.profileId === profile.id)
+        || !d.credentials?.some((c) => c.providerId === profile.providerId
+          && c.present !== null && !c.profileIds.includes(profile.id)))
+      && !assignments.some((a) => a.profileId === profile.id && (a.enabled || a.pendingRemoval))));
 
   const handleDelete = async (id: string) => {
     // Without this the confirm dialog stayed open and clickable for the whole
     // request — `setDeleteId(null)` ran only after the await — so the button
     // could be pressed repeatedly, firing a DELETE, a toast and a full reload
     // each time.
-    if (!claimBusy(`delete:${id}`)) return;
+    const profile = data?.profiles.find((p) => p.id === id);
+    if (!profile || !canDelete(profile) || !claimBusy(`delete:${id}`)) return;
     try {
       const res = await fetch(`/api/credentials/${id}`, { method: 'DELETE' });
       const result = await readMutation<{ warning?: string }>(res);
       setDeleteId(null);
-      if (data?.profiles.find((p) => p.id === id)?.providerId === CLOUDFLARE_PROVIDER_ID) {
+      if (profile.providerId === CLOUDFLARE_PROVIDER_ID) {
         if (!result.warning?.startsWith(CLOUDFLARE_REVOKE_WARNING)) showToast(CLOUDFLARE_REMOVED_NOTICE, 'info');
         if (result.warning) showToast(result.warning, 'error');
       } else {
@@ -543,6 +625,12 @@ export default function CredentialsPageClient() {
 
   const profiles = data?.profiles ?? [];
   const providers = data?.providers ?? [];
+  const deletingProfile = profiles.find((p) => p.id === deleteId);
+  const uncheckedAgents = Object.values(agentInfo).filter((a) => a.running
+    && !detectData.some((d) => d.container === a.container)
+    && (!detectLoaded || detectFailed || agentDetectFailures.has(a.container) || detectRefreshing.has(a.container)));
+  const isRefreshing = (container: string) => detectRefreshing.has(container)
+    || ((detectRefreshing.get(null) ?? 0) > (agentSeq.current.get(container) ?? 0) && !switchKeys.has(container));
 
   // Group profiles by provider
   const profilesByProvider = providers.reduce<Record<string, CredentialProfile[]>>((acc, prov) => {
@@ -655,30 +743,16 @@ export default function CredentialsPageClient() {
                           </div>}
                         </div>
                         <div style={{ display: 'flex', gap: 4, flexShrink: 0 }}>
-                          <Button type="button" variant="ghost" size="sm" disabled={!!busy} onClick={() => setEditProfile(p)}>Edit</Button>
-                          {/* Shown only once detect has actually answered AND reports no
-                              match. `.some()` on an empty array is false, so before this
-                              guard a fleet we simply had not heard from yet — or an error
-                              response — read as "synced nowhere", offering a delete the UI
-                              means to withhold for a credential that is in use. */}
-                          {/* Withheld unless detect has answered for *every* agent and
-                              none of them holds this credential. A container whose probe
-                              failed reports no `matchedProfiles` at all, which read as
-                              "not installed here" — so one unreachable agent was enough
-                              to offer deleting a credential that may well be installed
-                              on it, leaving it live in a container with no vault record. */}
-                          {((isCloudflare && !assignmentsFailed) || (detectLoaded
-                            && !detectFailed
-                            && !detectData.some((d) => d.error)
-                            && !detectData.some((d) => d.matchedProfiles?.some((m) => m.profileId === p.id))
-                            && !detectData.some((d) => !d.credentials || d.credentials.some((c) => c.providerId === p.providerId && c.present === null))
-                            && !assignments.some((a) => a.profileId === p.id && (a.enabled || a.pendingRemoval)))) && (
-                            <RemoveButton label={p.label ?? p.id} disabled={!!busy} onClick={() => setDeleteId(p.id)} />
+                          <Button type="button" variant="ghost" size="sm" disabled={!!pageBusy}
+                            onClick={() => { if (canOpenPageAction()) setEditProfile(p); }}>Edit</Button>
+                          {canDelete(p) && (
+                            <RemoveButton label={p.label ?? p.id} disabled={!!pageBusy}
+                              onClick={() => { if (canOpenPageAction()) setDeleteId(p.id); }} />
                           )}
                         </div>
                       </div>
                       {isCloudflare && (
-                        <CloudflareProfileControls id={p.id} profile={p.oauth} busy={busy}
+                        <CloudflareProfileControls id={p.id} profile={p.oauth} busy={pageBusy}
                           claimBusy={claimBusy} releaseBusy={releaseBusy} updateProfile={updateCloudflareProfile}
                           refreshAgents={refreshCloudflareAgents} />
                       )}
@@ -688,16 +762,11 @@ export default function CredentialsPageClient() {
                         <Button type="button" variant="ghost" size="sm" disabled title="Coming later">Protected — coming later</Button>
                       </div>}
                       {/* Agent detect status — all containers shown for every provider */}
-                      {/* Three states, kept distinct on purpose: not answered
-                          yet (skeleton), answered with no agents (nothing), and
-                          answered with agents (the rows). Collapsing the first
-                          two would present "no agent holds this credential" as
-                          fact while we are still asking. */}
-                      {!detectLoaded && <AgentSyncRowsSkeleton />}
+                      {!assignmentsLoaded && !assignmentsFailed && <AgentSyncRowsSkeleton />}
                       {/* Said out loud rather than rendered as an empty fleet.
                           Silence here reads as "no agent holds this", which is
                           the one conclusion a failed probe cannot support. */}
-                      {detectLoaded && detectFailed && (
+                      {statusUnavailable && (
                         <div style={{ marginTop: 8, fontSize: 11, color: 'var(--red)' }}>
                           Agent status unavailable
                           {detectData.length > 0 ? ' — showing the last known state' : ''}
@@ -710,14 +779,36 @@ export default function CredentialsPageClient() {
                             variant='secondary'
                             size='sm'
                             loading={assignmentsRetrying}
-                            disabled={assignmentsRetrying || !!busy}
+                            disabled={assignmentsRetrying || !!pageBusy}
                             onClick={() => void retryAssignments()}
                           >
                             {assignmentsRetrying ? 'Retrying…' : 'Retry'}
                           </Button>
                         </div>
                       )}
-                      {detectLoaded && detectData.length > 0 && (
+                      {assignmentsReady && uncheckedAgents.length > 0 && (
+                        <div style={{ marginTop: 8, display: 'flex', flexDirection: 'column', gap: 3 }}>
+                          {uncheckedAgents.map((a) => {
+                            const assignment = assignments.find((item) => item.profileId === p.id && item.agentId === a.container);
+                            const label = a.displayName || a.container;
+                            const checking = !detectFailed && !agentDetectFailures.has(a.container) && (!detectLoaded || isRefreshing(a.container));
+                            return (
+                              <div key={a.container} style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11, fontFamily: 'var(--font-mono)' }}>
+                                <span style={{ flex: 1, color: 'var(--text-dim)' }}>
+                                  {label}
+                                  {checking && <span style={{ marginLeft: 6 }}>Checking…</span>}
+                                </span>
+                                <Switch checked={!!(assignment?.enabled || (!isCloudflare && assignment?.pendingRemoval))}
+                                  tone={assignment?.pendingRemoval ? 'danger' : 'default'}
+                                  disabled ariaLabel={`${p.label ?? p.id} delivered to ${label}`}
+                                  title={checking ? 'Checking…' : 'Agent status unavailable'}
+                                  onChange={() => {}} />
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                      {assignmentsReady && detectData.length > 0 && (
                         <div style={{ marginTop: 8, display: 'flex', flexDirection: 'column', gap: 3 }}>
                           {detectData.map((d) => {
                               const assignment = assignments.find((a) => a.profileId === p.id && a.agentId === d.container);
@@ -767,13 +858,16 @@ export default function CredentialsPageClient() {
                                 || (isVercel && !d.vercelCliInstalled)
                                 || (isSupabase && !d.supabaseCliInstalled);
                               const key = `${p.id}:${d.container}`;
+                              const busy = switchKeys.get(d.container);
+                              const disabled = switchDisabled(d.container);
+                              const limitTitle = switchTitle(d.container, key);
                               // The switch spins only when no button beside it already carries this action's spinner.
                               const switchLoading = (busy === `on:${key}` && !missing) ||
                                 (busy === `off:${key}` && (native || ((isCloudflare || unknown) && intentOn)) && !pending);
                               const label = d.displayName || d.agentId;
                               // An update, recreate, edit or backup owns this agent: its switch waits for the job.
                               const jobBusy = agentInfo[d.container]?.busy ?? null;
-                              const dim = { opacity: detectRefreshing ? 0.4 : 1, transition: 'opacity 0.15s' } as const;
+                              const dim = { opacity: isRefreshing(d.container) ? 0.4 : 1, transition: 'opacity 0.15s' } as const;
 
                               return (
                                 <div key={d.container || d.agentId} style={{ display: 'flex', flexDirection: 'column', gap: 2, fontSize: 11, fontFamily: 'var(--font-mono)' }}>
@@ -808,7 +902,8 @@ export default function CredentialsPageClient() {
                                           variant='danger'
                                           size='sm'
                                           loading={busy === `off:${key}`}
-                                          disabled={!!busy || !!jobBusy}
+                                          disabled={disabled || !!jobBusy}
+                                          title={jobBusy ? busyNote(jobBusy) : limitTitle}
                                           onClick={() => handleToggle(p, d.container, label, false)}
                                         >
                                           {busy === `off:${key}` ? 'Retrying…' : 'Retry removal'}
@@ -820,7 +915,8 @@ export default function CredentialsPageClient() {
                                           variant='primary'
                                           size='sm'
                                           loading={busy === `on:${key}`}
-                                          disabled={!!busy || !!jobBusy || !!d.error || connectFirst}
+                                          disabled={disabled || !!jobBusy || !!d.error || connectFirst}
+                                          title={jobBusy ? busyNote(jobBusy) : connectFirst ? 'Connect the profile first' : limitTitle}
                                           onClick={() => handleToggle(p, d.container, label, true)}
                                         >
                                           {busy === `on:${key}` ? 'Redelivering…' : 'Redeliver'}
@@ -831,21 +927,20 @@ export default function CredentialsPageClient() {
                                           variant='danger'
                                           size='sm'
                                           loading={busy === `off:${key}`}
-                                          disabled={!!busy || !!jobBusy}
+                                          disabled={disabled || !!jobBusy}
                                           title={otherHeld
                                             ? `Clears Rev4a's setting only; the agent keeps ${otherLabel}`
-                                            : undefined}
+                                            : jobBusy ? busyNote(jobBusy) : limitTitle}
                                           onClick={() => handleToggle(p, d.container, label, false, false, false, otherHeld)}
                                         >
                                           {busy === `off:${key}` ? 'Switching off…' : 'Remove'}
                                         </Button>
                                       )}
-                                      {!assignmentsFailed && (
                                       <Switch
                                         checked={isCloudflare ? intentOn : native || pending || (unknown && intentOn)}
                                         tone={pending ? 'danger' : 'default'}
                                         loading={switchLoading}
-                                        disabled={!!busy || (isCloudflare
+                                        disabled={disabled || (isCloudflare
                                           ? !intentOn && (!!jobBusy || connectFirst || pending || !!heldByOther || !!d.error)
                                           : !!jobBusy)}
                                         ariaLabel={`${p.label ?? p.id} delivered to ${label}`}
@@ -856,10 +951,9 @@ export default function CredentialsPageClient() {
                                           : heldByOther
                                           ? isCloudflare ? 'Switch off the other Cloudflare profile first.'
                                             : `Replaces the credential from “${heldByOther.label}” on this agent`
-                                          : undefined}
+                                          : limitTitle}
                                         onChange={(next) => handleToggle(p, d.container, label, next, false, native)}
                                       />
-                                      )}
                                     </div>
                                   </div>
                                   {jobBusy && (
@@ -909,9 +1003,10 @@ export default function CredentialsPageClient() {
                         )}
                       {/* Assignments whose agent detect did not list: stopped (switch off is
                           disabled until start) or deleted (the row can only be forgotten). */}
-                      {(detectLoaded || isCloudflare) && assignments
+                      {assignmentsReady && inventoryLoaded && assignments
                         .filter((a) => a.profileId === p.id && (a.enabled || a.pendingRemoval || a.lastError)
-                          && !detectData.some((d) => d.container === a.agentId))
+                          && !detectData.some((d) => d.container === a.agentId)
+                          && !uncheckedAgents.some((agent) => agent.container === a.agentId))
                         .map((a) => {
                           const exists = knownAgents.includes(a.agentId);
                           const info = agentInfo[a.agentId];
@@ -924,6 +1019,9 @@ export default function CredentialsPageClient() {
                           const locked = !!why;
                           const cloudflareCanSwitchOff = isCloudflare && a.enabled && !a.pendingRemoval;
                           const k = `${p.id}:${a.agentId}`;
+                          const busy = switchKeys.get(a.agentId);
+                          const disabled = switchDisabled(a.agentId);
+                          const limitTitle = switchTitle(a.agentId, k);
                           return (
                             <div key={a.agentId} style={{ marginTop: 6, display: 'flex', flexDirection: 'column', gap: 2, fontSize: 11, fontFamily: 'var(--font-mono)' }}>
                               <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
@@ -941,7 +1039,8 @@ export default function CredentialsPageClient() {
                                       <span style={{ color: 'var(--text-dim)', fontSize: 10 }}>Switching off…</span>
                                     )}
                                     {a.pendingRemoval && (
-                                      <Button variant='danger' size='sm' loading={busy === `off:${k}`} disabled={!!busy || locked}
+                                      <Button variant='danger' size='sm' loading={busy === `off:${k}`} disabled={disabled || locked}
+                                        title={why ?? limitTitle}
                                         onClick={() => handleToggle(p, a.agentId, name, false)}>
                                         {busy === `off:${k}` ? 'Retrying…' : 'Retry removal'}
                                       </Button>
@@ -950,20 +1049,21 @@ export default function CredentialsPageClient() {
                                       checked={!isCloudflare || a.enabled}
                                       tone={a.pendingRemoval ? 'danger' : 'default'}
                                       loading={busy === `off:${k}` && !a.pendingRemoval}
-                                      disabled={!!busy || (isCloudflare ? !cloudflareCanSwitchOff : locked)}
+                                      disabled={disabled || (isCloudflare ? !cloudflareCanSwitchOff : locked)}
                                       title={cloudflareCanSwitchOff && locked
-                                        ? 'Proxy access stops immediately. Retry config cleanup when the agent is available.' : why}
+                                        ? 'Proxy access stops immediately. Retry config cleanup when the agent is available.' : why ?? limitTitle}
                                       ariaLabel={`${p.label ?? p.id} delivered to ${name}`}
                                       onChange={() => handleToggle(p, a.agentId, name, false)}
                                     />
                                   </>
                                 ) : exists ? (
-                                  <Button variant='danger' size='sm' loading={busy === `off:${k}`} disabled={!!busy || locked}
+                                  <Button variant='danger' size='sm' loading={busy === `off:${k}`} disabled={disabled || locked}
+                                    title={why ?? limitTitle}
                                     onClick={() => handleToggle(p, a.agentId, name, false)}>
                                     {busy === `off:${k}` ? 'Switching off…' : 'Switch off'}
                                   </Button>
                                 ) : (
-                                  <Button variant='secondary' size='sm' loading={busy === `forget:${k}`} disabled={!!busy}
+                                  <Button variant='secondary' size='sm' loading={busy === `forget:${k}`} disabled={disabled} title={limitTitle}
                                     onClick={() => handleToggle(p, a.agentId, name, false, true)}>
                                     {busy === `forget:${k}` ? 'Forgetting…' : 'Forget'}
                                   </Button>
@@ -992,8 +1092,8 @@ export default function CredentialsPageClient() {
                   type="button"
                   variant={isConfigured ? 'ghost' : 'primary'}
                   size="sm"
-                  disabled={!!busy}
-                  onClick={() => setConfigureProviderId(provider.id)}
+                  disabled={!!pageBusy}
+                  onClick={() => { if (canOpenPageAction()) setConfigureProviderId(provider.id); }}
                 >
                   {isConfigured ? '+ Add another' : 'Configure'}
                 </Button>
@@ -1008,6 +1108,9 @@ export default function CredentialsPageClient() {
         open={!!configureProviderId}
         providers={providers}
         initialProviderId={configureProviderId ?? undefined}
+        busy={pageBusy}
+        claimBusy={claimBusy}
+        releaseBusy={releaseBusy}
         onClose={() => setConfigureProviderId(null)}
         onSaved={async () => { await refreshAfterChange(); setConfigureProviderId(null); showToast('Credential saved'); }}
       />
@@ -1018,6 +1121,9 @@ export default function CredentialsPageClient() {
           open
           providers={providers}
           editProfile={editProfile}
+          busy={pageBusy}
+          claimBusy={claimBusy}
+          releaseBusy={releaseBusy}
           onClose={() => setEditProfile(null)}
           onSaved={async (failed) => {
             await refreshAfterChange();
@@ -1028,20 +1134,20 @@ export default function CredentialsPageClient() {
       )}
 
       {/* Delete Confirm Modal */}
-      <Modal open={!!deleteId} onClose={() => { if (!busy) setDeleteId(null); }} title="Delete Credential" maxWidth={440}>
+      <Modal open={!!deleteId} onClose={() => { if (!pageBusy) setDeleteId(null); }} title="Delete Credential" maxWidth={440}>
         <p style={{ fontSize: 13, color: 'var(--text)', marginBottom: 20 }}>
           {profiles.find((p) => p.id === deleteId)?.providerId === CLOUDFLARE_PROVIDER_ID
             ? `Rev4a revokes its access to Cloudflare and switches Cloudflare off on ${assignments.filter((a) => a.profileId === deleteId && (a.enabled || a.pendingRemoval)).length} agents.`
             : 'This will permanently delete the credential and its secret. This cannot be undone.'}
         </p>
         <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
-          <Button type="button" variant="secondary" size="sm" disabled={!!busy} onClick={() => setDeleteId(null)}>Cancel</Button>
+          <Button type="button" variant="secondary" size="sm" disabled={!!pageBusy} onClick={() => setDeleteId(null)}>Cancel</Button>
           <Button
             type="button"
             variant="danger"
             size="sm"
             loading={busy === `delete:${deleteId}`}
-            disabled={!!busy}
+            disabled={!!pageBusy || !deletingProfile || !canDelete(deletingProfile)}
             onClick={() => { if (deleteId) void handleDelete(deleteId); }}
           >
             {busy === `delete:${deleteId}` ? 'Deleting…' : 'Delete'}
@@ -1058,21 +1164,20 @@ interface AddEditModalProps {
   providers: CredentialProviderDef[];
   initialProviderId?: string;
   editProfile?: CredentialProfile | null;
+  busy: string | null;
+  claimBusy: (key: string) => boolean;
+  releaseBusy: () => void;
   onClose: () => void;
   /** May be async: the modal keeps its Save button spinning until it settles,
    *  so the dialog closes once the new data is on screen, not before. */
   onSaved: (redeliveryFailed?: string[]) => void | Promise<void>;
 }
 
-function AddEditModal({ open, providers, initialProviderId, editProfile, onClose, onSaved }: AddEditModalProps) {
+function AddEditModal({ open, providers, initialProviderId, editProfile, busy, claimBusy, releaseBusy, onClose, onSaved }: AddEditModalProps) {
   const isEdit = !!editProfile;
   const [label, setLabel] = useState(editProfile?.label ?? '');
   const [fields, setFields] = useState<FieldValues>({});
   const [saving, setSaving] = useState(false);
-  // Rule 6a: `saving` is read from the render that produced the click, so two
-  // clicks landing before React commits the disabled button both see false and
-  // both POST — and `createProfile` mints a fresh id each time, so both persist.
-  const savingRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
   const providerId = editProfile?.providerId ?? initialProviderId ?? providers[0]?.id ?? '';
   const provider = providers.find((p) => p.id === providerId);
@@ -1096,8 +1201,7 @@ function AddEditModal({ open, providers, initialProviderId, editProfile, onClose
       if (missingField) { setError(`${missingField.label} is required`); return; }
     }
 
-    if (savingRef.current) return;
-    savingRef.current = true;
+    if (!claimBusy(isEdit ? `edit:${editProfile.id}` : `add:${providerId}`)) return;
     setSaving(true);
     setError(null);
     let failedAgents: string[] | undefined;
@@ -1122,7 +1226,7 @@ function AddEditModal({ open, providers, initialProviderId, editProfile, onClose
     } catch (e: unknown) {
       setError((e as Error).message);
     } finally {
-      savingRef.current = false;
+      releaseBusy();
       setSaving(false);
     }
   };
@@ -1220,7 +1324,7 @@ function AddEditModal({ open, providers, initialProviderId, editProfile, onClose
 
         <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
           <Button type="button" variant="secondary" size="sm" disabled={saving} onClick={onClose}>Cancel</Button>
-          <Button type="button" variant="primary" size="sm" loading={saving} onClick={() => void handleSave()}>
+          <Button type="button" variant="primary" size="sm" loading={saving} disabled={!!busy} onClick={() => void handleSave()}>
             {saving ? 'Saving…' : (isEdit ? 'Save Changes' : 'Save')}
           </Button>
         </div>

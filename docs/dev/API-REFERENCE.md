@@ -3829,6 +3829,9 @@ Switch the credential on or off for agents.
 
 **Response:** `{ results: { container, status: 'ok'|'error', error?: string, warning?: string, keptOther?: boolean, skipped?: boolean }[], agents: [...] }` (same `agents` as GET). When the changes were made but only the final read of the rows failed, the answer is still 200 with `{ results, refreshFailed: true }` and no `agents`; the caller re-reads with GET. A delivery failure is a per-agent result and the assignment's `lastError`, not an HTTP error. 404 for an unknown credential or, when enabling, an unknown agent. Errors never contain secret values.
 
+Set top-level `"rows": false` on either body form to skip building the agent rows and return only
+`{ results }`. Omit `rows` or send `true` for the default response. A non-boolean value returns 400.
+
 Delivery and removal errors omit CLI stderr from both the per-agent result and
 `lastError`. A token mismatch is reported with the fixed text
 `gateway token mismatch`, a timeout the CLI reports itself with `command timed out`, and any
@@ -3997,13 +4000,19 @@ Live-detect which credentials are actually present inside agent containers.
 
 **Auth:** browser cookie or bearer token
 
-**Query params (optional):** `?agent=prometheus` — filter to a single container.
+**Optional query parameters**
 
-The stored-token probe uses one `docker exec` per container, measured at ~6.5s each. Almost all of
-that is the three CLI calls reaching the network from inside the container, so
-the figure is largely platform-independent — the `docker exec` itself is ~90ms,
-and the local file reads another ~100ms. When Cloudflare profiles exist, a separate
-effective-config URL probe runs per container. Callers should run detection in the background.
+- `agent=prometheus` filters to a single running container. An unknown or stopped container returns 404.
+- `logins=0` skips `gh auth status`, `vercel whoami` and `supabase projects list`. The response
+  omits `vercelLoggedIn`, `vercelUser`, `vercelTeam`, `supabaseLoggedIn`, `supabaseLinked`
+  and `supabaseProjectRef`. It includes `githubLoggedIn` only when a managed identity proves it,
+  and `githubUser` only when that identity supplies a login. Omission means the login was not
+  checked. Omitting `logins` keeps the full probe and response.
+
+On the production host the local probe took 1.8–2.0 seconds per container. The three
+login CLI calls added 5–7 seconds and the old Cloudflare CLI read took 10–17 seconds
+per container. These timings vary by host. The local-only probe allows 15 seconds per
+container, and the full probe allows 25 seconds. Callers should run detection in the background.
 
 **Response:**
 ```json
@@ -4057,7 +4066,16 @@ is the stored credential whose token hash equals the one the agent holds (`profi
 null with `present: true` means the agent holds a token no stored credential accounts for. `login` is
 the GitHub login when known. The response never contains a token or a hash.
 
-For Cloudflare (`method: "oauth-mcp"`), `present` indicates that the effective `mcp.servers.cloudflare.url` matches a profile's Rev4a proxy URL on any port. Detection uses the URL to find the profile ID and populate `matchedProfiles` alongside stored-token matches. The Cloudflare switch uses assignment intent, so a stale configured entry can be detected while its switch is off.
+For Cloudflare (`method: "oauth-mcp"`), `present` indicates that `mcp.servers.cloudflare.url`
+matches a profile's Rev4a proxy URL on any port. Both probe modes read the authored entry
+from `/root/.openclaw/openclaw.json` and emit a URL only when it matches the Rev4a proxy
+pattern. A missing or null entry counts as absent. An unreadable file, invalid strict JSON
+(including JSON5 syntax), a `$include` key anywhere or a Cloudflare URL containing
+`${` requires an effective-config read. When Cloudflare profiles exist, Rev4a falls back
+to `openclaw config get` for that agent (up to 20 seconds). If the fallback fails,
+`present` is null. Detection uses the matched profile ID in `matchedProfiles`.
+The Cloudflare switch uses assignment intent, so a stale configured entry can be detected
+while its switch is off.
 
 An agent whose probe failed is returned in its place as
 `{ "container", "agentId", "error" }` — none of the fields above are present, so

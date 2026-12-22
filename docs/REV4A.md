@@ -13,6 +13,7 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
 ## Unreleased
 
+- **PERF-22** — The Credentials page is much faster. The cards appear as soon as the saved credentials are read, running agents show "Checking…" while Rev4a reads what they hold, and that check no longer calls GitHub, Vercel and Supabase in every agent, nor starts the OpenClaw CLI (only an agent whose OpenClaw config uses includes or is not plain JSON still needs it, and only when a Cloudflare profile exists). You can switch credentials on or off for up to three different agents at the same time (one change at a time on each agent), and after a switch Rev4a checks only that agent again.
 - **FEAT-37** — With Chromium installed, the OpenClaw browser tool can start without manual configuration. Rev4a fills in `browser.noSandbox: true` on new agents, on every running agent when the dashboard starts after the update (busy ones are retried ten minutes later), and on a stopped agent when it is next started, restarted, or recreated, updated or edited into a running state, leaving existing values unchanged. Chromium runs without its own process sandbox, relying on the agent container for isolation. Set `browser.noSandbox` to `false` to opt out.
 
 ## 1.51.2 — Safer .env and skill saves, a live event feed that starts now

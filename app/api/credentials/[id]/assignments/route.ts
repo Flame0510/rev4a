@@ -70,6 +70,7 @@ interface PutItem { agent?: unknown; enabled?: unknown; mode?: unknown; forget?:
 /**
  * PUT /api/credentials/[id]/assignments
  * Body: { agent, enabled, mode? } or { assignments: [{ agent, enabled, mode? }] }.
+ * Top-level rows: false returns only results, skipping the final agent read.
  * Enabling writes the secret store entries and the skill config on that agent;
  * disabling removes them (never the CLI logins the agent made itself). Per-agent failures
  * come back in `results` and in the assignment's `lastError`; the call itself is 200, also when
@@ -96,7 +97,10 @@ export async function PUT(request: Request,
     const profile = getProfile(id);
     if (!profile) return NextResponse.json({ error: 'Not found' }, { status: 404 });
 
-    const body = await request.json().catch(() => ({})) as PutItem & { assignments?: PutItem[] };
+    const body = await request.json().catch(() => ({})) as PutItem & { assignments?: PutItem[]; rows?: unknown };
+    if (body.rows !== undefined && typeof body.rows !== 'boolean') {
+      return NextResponse.json({ error: '"rows" must be a boolean' }, { status: 400 });
+    }
     const items: PutItem[] = Array.isArray(body.assignments) ? body.assignments : [body];
     if (items.length === 0 || items.length > 100) {
       return NextResponse.json({ error: 'assignments must hold 1 to 100 items' }, { status: 400 });
@@ -139,6 +143,7 @@ export async function PUT(request: Request,
       }
       return p.enabled ? enableAssignment(id, p.agent, p.mode, { requestedAt }) : disableAssignment(id, p.agent, { held: p.held, intentOnly: p.intentOnly });
     });
+    if (body.rows === false) return NextResponse.json({ results }, { headers: { 'Cache-Control': 'no-store' } });
     // The changes are done and recorded. Only the read that builds the answer can fail now, and
     // that must not turn a committed switch into a 500: answer with the results and let the
     // page re-read.

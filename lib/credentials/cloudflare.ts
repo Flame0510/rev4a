@@ -5,7 +5,7 @@ import { CONFIG_PATCH_ARGV, OPENCLAW_RELOAD_TIMEOUT_MS, type NativeExec } from '
 export const CLOUDFLARE_SKILL = 'rev4a-cloudflare';
 export const CLOUDFLARE_CHANGED_NOTICE = "The agent's cloudflare MCP server was changed outside Rev4a; Rev4a left it as it is.";
 const PROXY_PATH = '/api/provider/mcp/cloudflare/';
-const PROXY_URL = /^http:\/\/host\.docker\.internal:\d+\/api\/provider\/mcp\/cloudflare\/([a-zA-Z0-9_-]+)$/;
+export const PROXY_URL = /^http:\/\/host\.docker\.internal:\d+\/api\/provider\/mcp\/cloudflare\/([a-zA-Z0-9_-]+)$/;
 const SERVER_PATH = 'mcp.servers.cloudflare';
 
 export function cloudflareProxyUrl(profileId: string): string {
