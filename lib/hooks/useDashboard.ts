@@ -23,12 +23,16 @@ import {
   resolveDashboardOptions,
   filterToParams,
   startPeriod,
+  parseStoredFilter,
+  storedFilterValue,
   type DashboardOptions,
 } from '../patterns/sessionPresentation';
 import { adaptCosts } from '../patterns/ApiAdapter';
 import { apiFetch } from '../apiFetch';
 
 const PERIOD_STORAGE_KEY = 'rev4a.lineage.period';
+/** Every filter of the home page's Lineage widget, so it survives a move to another page and back. */
+const FILTER_STORAGE_KEY = 'rev4a.home.filter';
 
 function filterFromParams(params: URLSearchParams, pathname: string): Partial<FilterConfig> {
   const patch: Partial<FilterConfig> = {};
@@ -111,15 +115,15 @@ interface UseDashboardOptions extends DashboardOptions {
   initialCosts?: Partial<Costs>;
 }
 
-export function useDashboard({ initialCosts, defaultPeriod: wantedDefault, rememberPeriod: wantRemember }: UseDashboardOptions = {}) {
-  const { defaultPeriod, rememberPeriod } = resolveDashboardOptions({ defaultPeriod: wantedDefault, rememberPeriod: wantRemember });
+export function useDashboard({ initialCosts, ...options }: UseDashboardOptions = {}) {
+  const { defaultPeriod, rememberPeriod, rememberFilter, defaultActive } = resolveDashboardOptions(options);
   const router = useRouter();
   const pathname = usePathname();
   const searchParams = useSearchParams();
 
   const initialFilter: FilterConfig = {
     agent: 'all',
-    showOnlyActive: false,
+    showOnlyActive: defaultActive,
     showCron: true,
     period: defaultPeriod,
     ...filterFromParams(searchParams, pathname),
@@ -263,6 +267,18 @@ export function useDashboard({ initialCosts, defaultPeriod: wantedDefault, remem
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // The remembered filters (home page), read once on mount, after hydration like the period above.
+  // What the URL names wins field by field over what was stored.
+  useEffect(() => {
+    if (!rememberFilter) return;
+    let raw: string | null = null;
+    try { raw = window.localStorage.getItem(FILTER_STORAGE_KEY); } catch {}
+    const stored = parseStoredFilter(raw);
+    if (!Object.keys(stored).length) return;
+    dispatch({ type: 'SET_FILTER', patch: { ...stored, ...filterFromParams(searchParams, pathname) } });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   // A period longer than the stream's 7 days is read from the API (and re-read, since the stream does not carry it).
   const { period } = state.filter;
   const historyEnabled = period === 'all' || period === '30d';
@@ -341,9 +357,12 @@ export function useDashboard({ initialCosts, defaultPeriod: wantedDefault, remem
     // Until /api/agents answers, keep the agent as the URL named it: the early fallback to 'all'
     // (sessions loaded first) must not be written back to the URL by an unrelated filter change.
     const next: FilterConfig = { ...filter, agent: agentsLoaded ? filter.agent : state.filter.agent, ...patch };
-    const qs = filterToParams(next, defaultPeriod).toString();
+    if (rememberFilter) {
+      try { window.localStorage.setItem(FILTER_STORAGE_KEY, storedFilterValue(next)); } catch {}
+    }
+    const qs = filterToParams(next, defaultPeriod, defaultActive).toString();
     router.replace(`${pathname}${qs ? `?${qs}` : ''}`, { scroll: false });
-  }, [filter, agentsLoaded, state.filter.agent, router, pathname, rememberPeriod, defaultPeriod]);
+  }, [filter, agentsLoaded, state.filter.agent, router, pathname, rememberPeriod, rememberFilter, defaultPeriod, defaultActive]);
 
   const selectSession = useCallback((id: string | null) => {
     dispatch({ type: 'SELECT_SESSION', id });
