@@ -395,8 +395,12 @@ test('periods: parsing, old links, garbage, default, remembered value', () => {
   assert.equal(P.resolvePeriod('garbage', '1h'), '1h');
 });
 
-test('options: the 1d dashboard options (as DashboardLayout passes them) store nothing; Lineage defaults to 1d and remembers', () => {
-  assert.deepEqual(P.resolveDashboardOptions(), { defaultPeriod: '7d', rememberPeriod: false });
+test('options: the home 1d options never read the period key; Lineage defaults to 1d and remembers its period', () => {
+  assert.deepEqual(P.resolveDashboardOptions(), { defaultPeriod: '7d', rememberPeriod: false, rememberFilter: false, defaultActive: false });
+  assert.deepEqual(
+    P.resolveDashboardOptions({ defaultPeriod: '1d', rememberFilter: true, defaultActive: true }),
+    { defaultPeriod: '1d', rememberPeriod: false, rememberFilter: true, defaultActive: true },
+  );
   let reads = 0;
   const spy = () => { reads++; return '6h'; };
   assert.equal(P.startPeriod(null, spy), '7d');
@@ -429,6 +433,23 @@ test('options: URLs omit the default period unless a link needs to carry the exa
     P.filterToParams(cfg({ agent: 'c2', period: '5m', showCron: false, showOnlyActive: true }), '1d').toString(),
     'agent=c2&period=5m&active=1&cron=0',
   );
+});
+
+test('home filter: what is stored comes back field by field; junk, old shapes and Lineage-only periods fall back', () => {
+  const chosen = cfg({ agent: 'c2', period: '7d', showOnlyActive: false, showCron: false });
+  assert.deepEqual(P.parseStoredFilter(P.storedFilterValue(chosen)), { agent: 'c2', period: '7d', showOnlyActive: false, showCron: false });
+  assert.deepEqual(JSON.parse(P.storedFilterValue({ ...chosen, extra: 1 })), { agent: 'c2', period: '7d', showOnlyActive: false, showCron: false });
+  for (const raw of [null, undefined, '', 'junk', '[]', 'null', '42', '"1d"']) assert.deepEqual(P.parseStoredFilter(raw), {}, String(raw));
+  assert.deepEqual(P.parseStoredFilter('{"period":"5m","showOnlyActive":"yes","agent":"  ","showCron":0}'), {});
+  assert.deepEqual(P.parseStoredFilter('{"period":"3d","showOnlyActive":true}'), { period: '7d', showOnlyActive: true });
+  assert.deepEqual(P.parseStoredFilter('{"period":"1h"}'), { period: '1h' });
+});
+
+test('home filter: with Active only on by default, the URL writes active=0 when it is off and nothing when on', () => {
+  assert.equal(P.filterToParams(cfg({ period: '1d', showOnlyActive: true }), '1d', true).toString(), '');
+  assert.equal(P.filterToParams(cfg({ period: '1d', showOnlyActive: false }), '1d', true).toString(), 'active=0');
+  assert.equal(P.filterToParams(cfg({ period: '1h', showOnlyActive: true }), '1d', true).toString(), 'period=1h');
+  assert.equal(P.filterToParams(cfg({ showOnlyActive: false }), null).toString(), 'period=7d', 'the Open in Lineage link is unchanged');
 });
 
 test('clock: a 10-minute-old session is in 15m at T and out at T+6min with the same data', () => {

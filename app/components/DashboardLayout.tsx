@@ -25,7 +25,7 @@ export default function DashboardLayout({ initialCosts }: DashboardLayoutProps) 
     selectSession,
     hasSessionsLoaded,
     hasCostLoaded,
-  } = useDashboard({ initialCosts, defaultPeriod: '1d' });
+  } = useDashboard({ initialCosts, defaultPeriod: '1d', rememberFilter: true, defaultActive: true });
 
   const { loading: screenshotLoading, takeScreenshot } = useScreenshot();
 

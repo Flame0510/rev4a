@@ -57,15 +57,52 @@ export function isShortPeriod(period: Period): boolean {
   return period !== 'all' && PERIOD_MS[period] < PERIOD_MS['1d'];
 }
 
-/** How a page uses the dashboard hook: which period it starts on and whether the choice is remembered. */
+/**
+ * How a page uses the dashboard hook: which period it starts on, whether the period is remembered
+ * (Lineage), whether every filter is remembered (the home page's Lineage widget) and whether
+ * "Active only" starts on.
+ */
 export interface DashboardOptions {
   defaultPeriod?: Period;
   rememberPeriod?: boolean;
+  rememberFilter?: boolean;
+  defaultActive?: boolean;
 }
 
-/** Home and Lineage both pass a 1d default. Only Lineage opts into persistence. */
+/** Home and Lineage both pass a 1d default. Lineage remembers its period; the home page remembers all its filters. */
 export function resolveDashboardOptions(opts: DashboardOptions = {}): Required<DashboardOptions> {
-  return { defaultPeriod: opts.defaultPeriod ?? '7d', rememberPeriod: opts.rememberPeriod === true };
+  return {
+    defaultPeriod: opts.defaultPeriod ?? '7d',
+    rememberPeriod: opts.rememberPeriod === true,
+    rememberFilter: opts.rememberFilter === true,
+    defaultActive: opts.defaultActive === true,
+  };
+}
+
+/**
+ * A stored filter (JSON written by `storedFilterValue`) back to the fields that are valid; anything
+ * else is dropped, so a damaged or old value falls back to the defaults field by field. Periods under
+ * 15 minutes are Lineage-only and are dropped here, as the home page drops them from its URL.
+ */
+export function parseStoredFilter(raw: string | null | undefined): Partial<FilterConfig> {
+  if (!raw) return {};
+  let value: unknown;
+  try { value = JSON.parse(raw); } catch { return {}; }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+  const v = value as Record<string, unknown>;
+  const patch: Partial<FilterConfig> = {};
+  if (typeof v.agent === 'string' && v.agent.trim()) patch.agent = v.agent;
+  const period = typeof v.period === 'string' ? parsePeriod(v.period) : null;
+  if (period && !isFinePeriod(period)) patch.period = period;
+  if (typeof v.showOnlyActive === 'boolean') patch.showOnlyActive = v.showOnlyActive;
+  if (typeof v.showCron === 'boolean') patch.showCron = v.showCron;
+  return patch;
+}
+
+/** The value `parseStoredFilter` reads back: only the four filter fields. */
+export function storedFilterValue(filter: FilterConfig): string {
+  const { agent, period, showOnlyActive, showCron } = filter;
+  return JSON.stringify({ agent, period, showOnlyActive, showCron });
 }
 
 /**
@@ -84,12 +121,15 @@ export function startPeriod(
   return parsePeriod(readStored()) ?? defaultPeriod;
 }
 
-/** Omit default values. Pass null for defaultPeriod to carry the period in a link between pages. */
-export function filterToParams(filter: FilterConfig, defaultPeriod: Period | null = '7d'): URLSearchParams {
+/**
+ * Omit default values. Pass null for defaultPeriod to carry the period in a link between pages.
+ * `defaultActive` is the page's "Active only" default: a page where it starts on writes `active=0` when off.
+ */
+export function filterToParams(filter: FilterConfig, defaultPeriod: Period | null = '7d', defaultActive = false): URLSearchParams {
   const p = new URLSearchParams();
   if (filter.agent !== 'all') p.set('agent', filter.agent);
   if (filter.period !== defaultPeriod) p.set('period', filter.period);
-  if (filter.showOnlyActive) p.set('active', '1');
+  if (filter.showOnlyActive !== defaultActive) p.set('active', filter.showOnlyActive ? '1' : '0');
   if (!filter.showCron) p.set('cron', '0');
   return p;
 }
