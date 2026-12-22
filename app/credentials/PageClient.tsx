@@ -744,7 +744,7 @@ export default function CredentialsPageClient() {
                           </div>}
                         </div>
                         <div style={{ display: 'flex', gap: 4, flexShrink: 0 }}>
-                          <Button type="button" variant="ghost" size="sm" disabled={!!pageBusy}
+                          <Button type="button" variant="ghost" size="sm" disabled={!!pageBusy || detectRefreshing.has(null)}
                             onClick={() => { if (canOpenPageAction()) setEditProfile(p); }}>Edit</Button>
                           {canDelete(p) && (
                             <RemoveButton label={p.label ?? p.id} disabled={!!pageBusy}
@@ -773,6 +773,7 @@ export default function CredentialsPageClient() {
                             {detectFailed && checkedAgents.length > 0 ? ' — showing the last known state' : ''}
                           </span>
                           <Button
+                            type="button"
                             variant='secondary'
                             size='sm'
                             loading={detectRefreshing.has(null)}
@@ -1023,7 +1024,9 @@ export default function CredentialsPageClient() {
                         )}
                       {/* Assignments whose agent detect did not list: stopped (switch off is
                           disabled until start) or deleted (the row can only be forgotten). */}
-                      {assignmentsReady && inventoryLoaded && assignments
+                      {/* Cloudflare rows also show before the Docker inventory arrives (or when it failed), as in
+                          1.51.2: proxy access can be revoked without it. */}
+                      {assignmentsReady && (inventoryLoaded || isCloudflare) && assignments
                         .filter((a) => a.profileId === p.id && (a.enabled || a.pendingRemoval || a.lastError)
                           && !checkedAgents.some((d) => d.container === a.agentId)
                           && !uncheckedAgents.some((agent) => agent.container === a.agentId))
@@ -1050,7 +1053,7 @@ export default function CredentialsPageClient() {
                                   {name}
                                   {name !== a.agentId && <span style={{ marginLeft: 6, fontSize: 10 }}>{a.agentId}</span>}
                                   <span style={{ marginLeft: 6, fontSize: 10 }}>
-                                    {!exists ? 'no longer exists' : jobBusy ? 'busy' : 'not running'}
+                                    {!inventoryLoaded ? 'status unknown' : !exists ? 'no longer exists' : jobBusy ? 'busy' : 'not running'}
                                   </span>
                                 </span>
                                 {(exists || cloudflareCanSwitchOff) && (a.enabled || a.pendingRemoval) ? (
@@ -1082,7 +1085,7 @@ export default function CredentialsPageClient() {
                                     onClick={() => handleToggle(p, a.agentId, name, false)}>
                                     {busy === `off:${k}` ? 'Switching off…' : 'Switch off'}
                                   </Button>
-                                ) : (
+                                ) : !inventoryLoaded ? null : (
                                   <Button variant='secondary' size='sm' loading={busy === `forget:${k}`} disabled={disabled} title={limitTitle}
                                     onClick={() => handleToggle(p, a.agentId, name, false, true)}>
                                     {busy === `forget:${k}` ? 'Forgetting…' : 'Forget'}

@@ -830,6 +830,24 @@ test('an unchecked Cloudflare row can revoke access, but cannot enable access or
   assert.equal(toggleFor(page.render(), profile, 'A').disabled, true, 'switch-on stays blocked even after revocation');
 });
 
+test('without the Docker inventory an enabled Cloudflare row can still revoke access, and says its status is unknown', async () => {
+  const page = deferredPage();
+  await page.paint();
+  await page.answer(page.requests(`${base}/assignments`)[0], {
+    knownAgents: [], agents: [], agentsRead: false,
+    assignments: [setting(profile.id, 'a', true), setting(profile.id, 'c', false, false, 'old error')],
+  });
+  const before = page.render();
+  const off = toggleFor(before, profile, 'a');
+  assert.equal(off.checked, true);
+  assert.equal(off.disabled, false, 'revocation works without the inventory, as in 1.51.2');
+  assert.ok(find(before, 'span', 'status unknown'));
+  assert.equal(find(before, 'span', 'no longer exists'), undefined, 'an unread inventory is not proof the agent is gone');
+  assert.equal(find(before, 'Button', 'Forget'), undefined, 'nothing is forgotten on unknown state');
+  await page.answer(page.requests(fleetDetect)[0], {}, 503);
+  assert.equal(toggleFor(page.render(), profile, 'a').disabled, false, 'still revocable after a failed detect');
+});
+
 test('detect arriving first and a failed assignments read both withhold switches and every Delete', async () => {
   const page = deferredPage();
   await page.paint();
