@@ -760,7 +760,8 @@ provider. Add new tool defaults to the single list in `lib/openclaw-defaults.ts`
 config `path` (array of keys), a JSON `value` (no nulls, which a merge patch interprets as deletion), and a `why`.
 Optional `openclaw: { since, until }` bounds are inclusive and exclusive, respectively. Optional `when(config)`
 guards the write. Rev4a uses the container's `org.opencontainers.image.version` label and logs skips on unknown or
-out-of-range versions without recording those rows. The image entrypoint still owns image defaults such as DuckDuckGo,
+out-of-range versions without recording those rows. The label must be a whole OpenClaw version (`2026.12.3`, optionally
+`-N`); a label with other text around it (`ThirdParty/2026.12.3`, `2026.9.3-beta.1`) counts as unknown (`labelVersion`). The image entrypoint still owns image defaults such as DuckDuckGo,
 compaction, pruning and heartbeat. Claude lean tools, the Claude context cap and Create wizard resource prefills are separate.
 
 Rev4a keeps existing values. A non-object parent or an `$include` along the path makes the row opaque: another file

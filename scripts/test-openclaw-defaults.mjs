@@ -282,6 +282,21 @@ test('a plugin policy that keeps the Browser plugin from loading suppresses writ
   }
 });
 
+test('the image label must be a whole OpenClaw version (DEBT-14)', async () => {
+  const configs = { vendor: {}, beta: {}, plain: {} };
+  const f = fixture({ configs, listing: [{ container: 'vendor', version: 'ThirdParty/2026.12.3' },
+    { container: 'beta', version: '2026.9.3-beta.1' }, { container: 'plain', version: '2026.12.3' }] });
+  for (const [label, want] of [['2026.12.3', '2026.12.3'], ['2026.10.10', '2026.10.10'], [' 2026.9.3 ', '2026.9.3'],
+    ['2026.9.3-2', '2026.9.3-2'], ['2026.09.03', '2026.9.3']]) assert.equal(f.mod.labelVersion(label), want, label);
+  for (const label of ['ThirdParty/2026.12.3', '2026.9.3-beta.1', 'v2026.12.3', '2026.12.3 custom', 'OpenClaw 2026.12.3 (abc)',
+    '2026.12', '', null, undefined]) assert.equal(f.mod.labelVersion(label), null, String(label));
+  assert.equal(await f.mod.ensureOpenClawDefaults('vendor'), 'present');
+  assert.equal(await f.mod.ensureOpenClawDefaults('beta'), 'present');
+  assert.equal(await f.mod.ensureOpenClawDefaults('plain'), 'written');
+  assert.deepEqual(namesFor(f, 'patch'), ['plain']);
+  assert.ok(f.logs.warn.filter((log) => /unknown-version/.test(log)).length === 2);
+});
+
 test('version range and image label gate writes, without recording skipped rows', async () => {
   assert.deepEqual(decision({}, null, 'OpenClaw 2026.09.03 (fixture)').write, [browserId]);
   const configs = { old: {}, unknown: {}, noLabel: {}, broken: {} };

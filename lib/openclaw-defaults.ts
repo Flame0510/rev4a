@@ -65,6 +65,14 @@ const CONFIG_PATH = '/root/.openclaw/openclaw.json';
 const MARKER_PATH = '/root/.rev4a/openclaw-defaults.json';
 // Match the OCI image label read by lib/agent-images.ts. Do not infer this from a mutable image tag.
 const VERSION_LABEL = 'org.opencontainers.image.version';
+/** A whole OpenClaw version, as Rev4a's agent image writes its label. Text around it (a vendor prefix, a prerelease) is unknown. */
+const LABEL_VERSION_RE = /^\d{4}\.\d{1,2}\.\d{1,2}(?:-\d+)?$/;
+
+/** The image label's version, or null when the label is not exactly an OpenClaw version. */
+export function labelVersion(label: string | null | undefined): string | null {
+  const text = (label ?? '').trim();
+  return LABEL_VERSION_RE.test(text) ? parseOpenClawVersion(text) : null;
+}
 const DOCKER_TIMEOUT_MS = 5_000;
 const FILE_OPTIONS = { timeoutMs: 15_000, rejectOnHostTimeout: true };
 const STARTUP_RETRY_MS = 10 * 60_000;
@@ -306,7 +314,7 @@ async function inspectIdentity(container: string, agentId?: string): Promise<Con
   });
   const [id, label, version] = (lines[0] ?? '').trim().split('|');
   if (!id) throw new Error('no container id');
-  return { id, agentId: label || agentId || container, version: parseOpenClawVersion(version) };
+  return { id, agentId: label || agentId || container, version: labelVersion(version) };
 }
 
 /** Only used for Create's single config write; an unreadable label must never block Create. */
