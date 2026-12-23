@@ -206,7 +206,8 @@ function fixture({ configs = {}, markers = {}, listing = [], busy = {}, claimed 
     '@/lib/agent-readiness': {
       async waitForGatewayReady(container, timeoutMs) {
         calls.push(['ready', container, timeoutMs]);
-        return ready;
+        await flush();
+        return typeof ready === 'function' ? ready() : ready;
       },
     },
   }, {
@@ -586,8 +587,7 @@ test('overlapping ready hooks on one container share one wait; a call during the
   const a = f.mod.ensureOpenClawDefaultsWhenReady('box', 'box');
   const b = f.mod.ensureOpenClawDefaultsWhenReady('box', 'box');
   const c = f.mod.ensureOpenClawDefaultsWhenReady('box');
-  assert.equal(a, b);
-  assert.equal(a, c);
+  assert.equal(b, c, 'joiners share one promise');
   release();
   assert.deepEqual(await Promise.all([a, b, c]), ['written', 'written', 'written']);
   assert.deepEqual(callsFor(f, 'ready').length, 1, 'one Gateway wait');
@@ -607,6 +607,26 @@ test('overlapping ready hooks on one container share one wait; a call during the
   // Settled: the next call starts a new wait.
   assert.equal(await g.mod.ensureOpenClawDefaultsWhenReady('box', 'box'), 'present');
   assert.deepEqual(namesFor(g, 'lock'), ['box', 'box', 'box']);
+});
+
+test('a hook that joins a wait which then fails gets one shared fresh attempt (dr-1521)', async () => {
+  // The first wait's Gateway window runs out; a restart that joined it near the end must still be checked.
+  let readyCalls = 0;
+  const f = fixture({ configs: { box: {} }, listing: [{ container: 'box', agentId: 'box', version }], ready: () => ++readyCalls > 1 });
+  const first = f.mod.ensureOpenClawDefaultsWhenReady('box', 'box');
+  const joined = f.mod.ensureOpenClawDefaultsWhenReady('box', 'box');
+  const joined2 = f.mod.ensureOpenClawDefaultsWhenReady('box', 'box');
+  assert.equal(joined, joined2, 'joiners share one fresh attempt');
+  assert.equal(await first, 'failed');
+  assert.equal(await joined, 'written');
+  assert.equal(readyCalls, 2);
+  assert.deepEqual(namesFor(f, 'patch'), ['box']);
+  // A wait that succeeds does not trigger the extra attempt.
+  const g = fixture({ configs: { box: {} }, listing: [{ container: 'box', agentId: 'box', version }] });
+  const a = g.mod.ensureOpenClawDefaultsWhenReady('box', 'box');
+  const b = g.mod.ensureOpenClawDefaultsWhenReady('box', 'box');
+  assert.deepEqual(await Promise.all([a, b]), ['written', 'written']);
+  assert.deepEqual(namesFor(g, 'lock'), ['box']);
 });
 
 test('the ready hook deadline is wall clock: slow Gateway waits count (DEBT-13)', async () => {
