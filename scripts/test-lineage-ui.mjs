@@ -455,7 +455,29 @@ test('home filter: the home page keeps filters out of its URL and drops the filt
   const hook = readFileSync(new URL('../lib/hooks/useDashboard.ts', import.meta.url), 'utf8');
   assert.match(hook, /rememberFilter \? \{\} : filterFromParams\(searchParams, pathname\)/, 'the initial filter ignores the URL at home');
   assert.match(hook, /dispatch\(\{ type: 'SET_FILTER', patch: stored \}\)/, 'the stored filter is not overridden by the URL');
-  assert.match(hook, /storedFilterValue\(next\)\); \} catch \{\}\n      return;/, 'a home filter change writes storage, not the URL');
+  assert.match(hook, /getItem\(FILTER_STORAGE_KEY\);\n\s*window\.localStorage\.setItem\(FILTER_STORAGE_KEY, mergedStoredFilterValue\(latest, next, patch\)\);\n\s*\} catch \{\}\n\s*return;/,
+    'a home filter change re-reads storage, writes only its own field, and never the URL');
+});
+
+test('home filter: two tabs changing different filters keep both changes (BUG-106)', () => {
+  const start = cfg({ agent: 'all', period: '1d', showOnlyActive: true });
+  const storage = { value: P.storedFilterValue(start) };
+  // Both tabs loaded `start`. Tab A picks 7d, then tab B (still holding 1d in memory) turns Active only off.
+  const tabA = { ...start, period: '7d' };
+  storage.value = P.mergedStoredFilterValue(storage.value, tabA, { period: '7d' });
+  const tabB = { ...start, showOnlyActive: false };
+  storage.value = P.mergedStoredFilterValue(storage.value, tabB, { showOnlyActive: false });
+  assert.deepEqual(P.parseStoredFilter(storage.value), { agent: 'all', period: '7d', showOnlyActive: false });
+  // The same filter changed in both tabs: the last change wins.
+  storage.value = P.mergedStoredFilterValue(storage.value, { ...tabA, period: '30d' }, { period: '30d' });
+  storage.value = P.mergedStoredFilterValue(storage.value, { ...tabB, period: '1h' }, { period: '1h' });
+  assert.equal(P.parseStoredFilter(storage.value).period, '1h');
+  // Empty, damaged or partial storage: the missing fields come from this tab.
+  for (const raw of [null, '', 'junk', '{"period":"5m"}']) {
+    assert.deepEqual(JSON.parse(P.mergedStoredFilterValue(raw, tabB, { showOnlyActive: false })), { agent: 'all', period: '1d', showOnlyActive: false }, String(raw));
+  }
+  // Fields outside the home filters (showCron) are never stored.
+  assert.deepEqual(Object.keys(JSON.parse(P.mergedStoredFilterValue(null, start, { showCron: false }))).sort(), ['agent', 'period', 'showOnlyActive']);
 });
 
 test('filterToParams: a page where Active only starts on writes active=0 when it is off and nothing when on', () => {

@@ -106,6 +106,19 @@ export function storedFilterValue(filter: FilterConfig): string {
 }
 
 /**
+ * The value to store after a home filter change. Another tab may have saved since this one read storage:
+ * its fields are kept, and only the fields of this change (`patch`) are taken from this tab, so two tabs
+ * changing different filters never undo each other. A field missing from storage comes from `next`.
+ */
+export function mergedStoredFilterValue(latestRaw: string | null | undefined, next: FilterConfig, patch: Partial<FilterConfig>): string {
+  const changed: Partial<FilterConfig> = {};
+  if ('agent' in patch) changed.agent = next.agent;
+  if ('period' in patch) changed.period = next.period;
+  if ('showOnlyActive' in patch) changed.showOnlyActive = next.showOnlyActive;
+  return storedFilterValue({ ...next, ...parseStoredFilter(latestRaw), ...changed });
+}
+
+/**
  * The period to start on: the URL wins over the remembered one, which wins over the default.
  * `readStored` is only called when the page remembers its period.
  */

@@ -13,6 +13,8 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
 ## Unreleased
 
+- **BUG-106** — Two Dashboard tabs open at the same time no longer undo each other's saved Lineage filters. Changing the period in one tab and **Active only** in the other used to keep only the last tab's whole view; now each change saves only the filter it touched, and both are there on the next reload. Nothing to migrate.
+
 ## 1.52.0 — A faster Credentials page, a working browser in every agent, Lineage filters that stay
 
 - **UX-33** — The Dashboard's Lineage widget remembers its filters (period, agent, Active only) in this browser, so they stay set when you open another page and come back, not only on reload. **Active only** now starts on. The Dashboard keeps these filters out of its address: an old link with filters in it opens on the saved filters. Going back to an earlier version needs nothing: the saved choice is simply ignored.

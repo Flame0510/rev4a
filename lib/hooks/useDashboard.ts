@@ -26,7 +26,7 @@ import {
   withoutFilterParams,
   startPeriod,
   parseStoredFilter,
-  storedFilterValue,
+  mergedStoredFilterValue,
   type DashboardOptions,
 } from '../patterns/sessionPresentation';
 import { adaptCosts } from '../patterns/ApiAdapter';
@@ -365,7 +365,11 @@ export function useDashboard({ initialCosts, ...options }: UseDashboardOptions =
     // (sessions loaded first) must not be written back to the URL by an unrelated filter change.
     const next: FilterConfig = { ...filter, agent: agentsLoaded ? filter.agent : state.filter.agent, ...patch };
     if (rememberFilter) {
-      try { window.localStorage.setItem(FILTER_STORAGE_KEY, storedFilterValue(next)); } catch {}
+      // Re-read first: another Home tab may have saved a different filter since this one loaded.
+      try {
+        const latest = window.localStorage.getItem(FILTER_STORAGE_KEY);
+        window.localStorage.setItem(FILTER_STORAGE_KEY, mergedStoredFilterValue(latest, next, patch));
+      } catch {}
       return;
     }
     const qs = filterToParams(next, defaultPeriod, defaultActive).toString();
