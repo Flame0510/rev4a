@@ -121,6 +121,16 @@ export function startPeriod(
   return parsePeriod(readStored()) ?? defaultPeriod;
 }
 
+/** The query keys that carry filters. The home page keeps its filters in `localStorage` only and drops these. */
+export const FILTER_PARAM_KEYS = ['agent', 'period', 'active', 'cron'] as const;
+
+/** The query string without the filter keys (no leading `?`), so the home page can clean an old link. */
+export function withoutFilterParams(params: URLSearchParams): string {
+  const rest = new URLSearchParams(params);
+  for (const key of FILTER_PARAM_KEYS) rest.delete(key);
+  return rest.toString();
+}
+
 /**
  * Omit default values. Pass null for defaultPeriod to carry the period in a link between pages.
  * `defaultActive` is the page's "Active only" default: a page where it starts on writes `active=0` when off.

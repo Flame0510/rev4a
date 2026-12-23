@@ -22,6 +22,8 @@ import {
   parsePeriod,
   resolveDashboardOptions,
   filterToParams,
+  FILTER_PARAM_KEYS,
+  withoutFilterParams,
   startPeriod,
   parseStoredFilter,
   storedFilterValue,
@@ -126,7 +128,8 @@ export function useDashboard({ initialCosts, ...options }: UseDashboardOptions =
     showOnlyActive: defaultActive,
     showCron: true,
     period: defaultPeriod,
-    ...filterFromParams(searchParams, pathname),
+    // The home page (rememberFilter) keeps its filters out of the URL: storage only.
+    ...(rememberFilter ? {} : filterFromParams(searchParams, pathname)),
   };
 
   const [state, dispatch] = useReducer(reducer, {
@@ -268,14 +271,18 @@ export function useDashboard({ initialCosts, ...options }: UseDashboardOptions =
   }, []);
 
   // The remembered filters (home page), read once on mount, after hydration like the period above.
-  // What the URL names wins field by field over what was stored.
+  // The home page never reads or writes filters in its URL; an old link's filter keys are dropped from the address bar.
   useEffect(() => {
     if (!rememberFilter) return;
+    if (FILTER_PARAM_KEYS.some((key) => searchParams.has(key))) {
+      const rest = withoutFilterParams(searchParams);
+      router.replace(`${pathname}${rest ? `?${rest}` : ''}`, { scroll: false });
+    }
     let raw: string | null = null;
     try { raw = window.localStorage.getItem(FILTER_STORAGE_KEY); } catch {}
     const stored = parseStoredFilter(raw);
     if (!Object.keys(stored).length) return;
-    dispatch({ type: 'SET_FILTER', patch: { ...stored, ...filterFromParams(searchParams, pathname) } });
+    dispatch({ type: 'SET_FILTER', patch: stored });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -359,6 +366,7 @@ export function useDashboard({ initialCosts, ...options }: UseDashboardOptions =
     const next: FilterConfig = { ...filter, agent: agentsLoaded ? filter.agent : state.filter.agent, ...patch };
     if (rememberFilter) {
       try { window.localStorage.setItem(FILTER_STORAGE_KEY, storedFilterValue(next)); } catch {}
+      return;
     }
     const qs = filterToParams(next, defaultPeriod, defaultActive).toString();
     router.replace(`${pathname}${qs ? `?${qs}` : ''}`, { scroll: false });
