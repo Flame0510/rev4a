@@ -139,7 +139,7 @@ function harness({
     },
     '@/lib/redact-secret': redactor,
     '@/lib/config-values': configValues,
-    '@/lib/browser-no-sandbox': { withBrowserNoSandbox: (config) => config, async ensureBrowserNoSandboxWhenReady() { return 'present'; } },
+    '@/lib/openclaw-defaults': { withOpenClawDefaults: (config) => config, async ensureOpenClawDefaultsWhenReady() { return 'present'; } },
     '@/lib/rules-delivery': {
       ...rulesDelivery,
       async ensureRulesDeliveryWhenReady(container) { assert.equal(container, agentName); rulesCalls++; },

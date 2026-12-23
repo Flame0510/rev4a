@@ -84,6 +84,7 @@ function loadAgentSetup({ calls, logs, saved, failedPatches = [] }) {
     '@/lib/agent-config-lock': configLock,
     '@/lib/redact-secret': redactor,
     '@/lib/config-values': configValues,
+    '@/lib/openclaw-defaults': { async ensureOpenClawDefaultsWhenReady() { return 'present'; } },
     '@/lib/rules-delivery': {
       RULES_DIRECTORY: '/root/.openclaw/workspace/.rev4a',
       RULES_HOOK: 'bootstrap-extra-files', RULES_PLUGIN: 'agent-guidance', SYSTEM_RULES_GLOB: '.rev4a/*.md',
@@ -103,6 +104,7 @@ function createRoute({
   containerMissing = false, removeFails = false, authorized = true,
   networks = [], networkMissing = false, nameTaken = false, templates = [], volumeRemoveFails = false,
   savedDuring, tokenWriteFails = false, shared = {}, portReads, atReadiness, atRollback, duringBlock,
+  defaultVersion = '2026.10.10', defaultMarker = null, withDefaults = (config) => config,
 } = {}) {
   const calls = [];
   const dockerCalls = [];
@@ -203,13 +205,26 @@ function createRoute({
         await new Promise((resolve) => setImmediate(resolve));
         calls.push('config');
         if (failConfig) throw failure;
-        saved.config = content;
+        saved.config = content; saved.writes = (saved.writes ?? 0) + 1;
       },
     },
     '@/app/api/provider/upstream': { extractProviderAndModel: () => ({ provider: 'deepseek', model: 'deepseek-flash' }) },
     '@/lib/rev4a-paths': { AGENTS_TOKEN_FILE: tokenFile, templatesDir: () => '/fixture/templates' },
     '@/lib/agent-setup': setup,
-    '@/lib/browser-no-sandbox': { withBrowserNoSandbox: (config) => config, async ensureBrowserNoSandboxWhenReady() { return 'present'; } },
+    '@/lib/openclaw-defaults': {
+      async inspectOpenClawDefaultsVersion(container) {
+        assert.equal(container, id);
+        assert.equal(lockHeld, true);
+        return defaultVersion;
+      },
+      readOpenClawDefaultsMarker: async (container) => { assert.equal(container, id); return defaultMarker; },
+      seedOpenClawDefaults: (config, version, marker) => ({ config: withDefaults(config, version, marker), record: ['browser-no-sandbox'] }),
+      async recordOpenClawDefaults(container, marker, ids) {
+        assert.equal(container, id);
+        assert.equal(lockHeld, true);
+        (saved.records ??= []).push({ marker, ids, afterWrite: saved.writes === 1 });
+      },
+    },
     '@/lib/agent-images': {
       listLocalAgentImages: async () => [],
       newestLocalSupportedVersion: () => '2026.10.10',
@@ -347,6 +362,22 @@ await test('the single write carries the model, the guaranteed settings and the 
   assert.deepEqual(config.models.providers.rev4a, { stale: true, ...providerBlock });
   assert.ok(config.agents.defaults.model.primary.startsWith('rev4a/'));
   assert.equal(config.update.checkOnStart, false);
+});
+
+await test('Create includes tool defaults in its single write and forwards a pre-existing marker', async () => {
+  for (const volumeExisted of [false, true]) {
+    const defaultMarker = '{"applied":{"browser-no-sandbox":"2026-12-22T00:00:00.000Z"}}';
+    const { route, calls, saved } = createRoute({ volumeExisted, defaultMarker, withDefaults(config, version, marker) {
+      assert.equal(version, '2026.10.10');
+      assert.equal(marker, volumeExisted ? defaultMarker : null);
+      return marker ? config : { ...config, browser: { noSandbox: true } };
+    } });
+    assert.equal((await route.POST(request)).body.success, true);
+    assert.equal(calls.filter((call) => call === 'config').length, 1);
+    assert.equal(JSON.parse(saved.config).browser?.noSandbox, volumeExisted ? undefined : true);
+    // The rows are recorded once, under the lock, after the single write and with the marker read before it.
+    assert.deepEqual(saved.records, [{ marker: volumeExisted ? defaultMarker : null, ids: ['browser-no-sandbox'], afterWrite: true }]);
+  }
 });
 
 await test('a change OpenClaw saves while the provider block is built is kept', async () => {
