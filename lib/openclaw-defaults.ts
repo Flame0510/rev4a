@@ -16,7 +16,8 @@ interface OpenClawDefault {
   path: [string, ...string[]];
   value: DefaultValue;
   openclaw?: { since?: string; until?: string }; // since inclusive, until exclusive
-  when?: (config: Config) => boolean;
+  /** false skips the row; 'opaque' skips it without recording, like an `$include` on the row's own path. */
+  when?: (config: Config) => boolean | 'opaque';
   why: string;
 }
 
@@ -26,10 +27,31 @@ const OPENCLAW_DEFAULTS: readonly OpenClawDefault[] = [
     path: ['browser', 'noSandbox'],
     value: true,
     openclaw: { since: '2026.9.3' },
-    when: (config) => valueAt(config, ['plugins', 'entries', 'browser', 'enabled']) !== false,
-    why: 'Chromium needs this to run as root in the agent container. With the Browser plugin disabled, changing browser settings can restart the Gateway.',
+    when: browserPluginMayLoad,
+    why: 'Chromium needs this to run as root in the agent container. With the Browser plugin off, changing browser settings can restart the Gateway.',
   },
 ];
+
+/**
+ * Whether OpenClaw's plugin policy can load the Browser plugin (docs/tools/plugin.md): not when all plugins are off,
+ * when `browser` is denied, when a non-empty allowlist omits it, or when its entry is disabled. An `$include` or a
+ * non-object value on the way means the policy may live elsewhere: 'opaque'.
+ */
+function browserPluginMayLoad(config: Config): boolean | 'opaque' {
+  const steps: [string, ...string[]][] = [['plugins'], ['plugins', 'entries'], ['plugins', 'entries', 'browser']];
+  for (const path of steps) {
+    if (pathState(config, path) === 'opaque') return 'opaque';
+    const value = valueAt(config, path);
+    if (value === undefined) break;
+    if (!isPlainObject(value) || Object.hasOwn(value, '$include')) return 'opaque';
+  }
+  const plugins = valueAt(config, ['plugins']);
+  if (!isPlainObject(plugins)) return true;
+  if (plugins.enabled === false) return false;
+  if (Array.isArray(plugins.deny) && plugins.deny.includes('browser')) return false;
+  if (Array.isArray(plugins.allow) && plugins.allow.length > 0 && !plugins.allow.includes('browser')) return false;
+  return valueAt(config, ['plugins', 'entries', 'browser', 'enabled']) !== false;
+}
 
 /** Row ids and paths, for the test that keeps ids unique and paths disjoint (one row never inside another). */
 export function openClawDefaultPaths(): { id: string; path: readonly string[] }[] {
@@ -66,15 +88,23 @@ function parseObject(text: string | null | undefined): Config | undefined {
 }
 
 // Only row ids and timestamps are kept, so nothing else found in a hand-edited or restored marker is carried
-// into the next write (which passes the marker to docker exec as an argument).
+// into the next write (which passes the marker to docker exec as an argument). A recorded id counts even when its
+// timestamp is damaged: the timestamp is replaced, the row stays recorded.
 const ROW_ID = /^[a-z0-9][a-z0-9-]{0,63}$/;
+const RECORDED_AT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/;
 
-function appliedRows(text: string | null | undefined): Record<string, string> {
+/** The recorded rows; undefined when a marker exists but is not one (damaged, truncated, another shape). */
+function markerRows(text: string | null | undefined): Record<string, string> | undefined {
+  if (text === null || text === undefined) return {};
   const applied = parseObject(text)?.applied;
-  return isPlainObject(applied)
-    ? Object.fromEntries(Object.entries(applied).filter((entry): entry is [string, string] =>
-      ROW_ID.test(entry[0]) && typeof entry[1] === 'string' && entry[1].length <= 40))
-    : {};
+  if (!isPlainObject(applied)) return undefined;
+  return Object.fromEntries(Object.entries(applied).filter(([id]) => ROW_ID.test(id))
+    .map(([id, at]) => [id, typeof at === 'string' && RECORDED_AT.test(at) ? at : 'unknown']));
+}
+
+/** Callers that already checked the marker with markerRows. */
+function appliedRows(text: string | null | undefined): Record<string, string> {
+  return markerRows(text) ?? {};
 }
 
 function valueAt(config: Config, path: OpenClawDefault['path']): unknown {
@@ -115,7 +145,8 @@ function decide(config: Config | undefined, applied: Record<string, string>, ver
     else if (pathState(config, path) === 'present') {
       present.push(id);
       continue;
-    } else if (when && !when(config)) reason = 'condition';
+    } else if (when && when(config) === 'opaque') reason = 'opaque';
+    else if (when && when(config) === false) reason = 'condition';
     else {
       const rowPatch = path.reduceRight<unknown>((branch, key) => ({ [key]: branch }), value) as Config;
       patch = mergeConfigValues(patch, rowPatch);
@@ -128,7 +159,9 @@ function decide(config: Config | undefined, applied: Record<string, string>, ver
 }
 
 export function decideOpenClawDefaults(configText: string, markerText: string | null | undefined, version: string | null | undefined) {
-  return decide(parseObject(configText), appliedRows(markerText), version);
+  const applied = markerRows(markerText);
+  // A damaged marker may have held an opt-out: decide nothing until it is readable again.
+  return decide(applied ? parseObject(configText) : undefined, applied ?? {}, version);
 }
 
 /** Add the defaults to Create's existing write without changing the input. */
@@ -138,7 +171,9 @@ export function withOpenClawDefaults(config: Config, version: string | null | un
 
 /** Create's single write, plus the row ids to record once that write is saved (written and already present). */
 export function seedOpenClawDefaults(config: Config, version: string | null | undefined, markerText?: string | null): { config: Config; record: string[] } {
-  const { patch, write, present } = decide(isPlainObject(config) ? config : undefined, appliedRows(markerText), version);
+  const applied = markerRows(markerText);
+  if (!applied) return { config, record: [] };
+  const { patch, write, present } = decide(isPlainObject(config) ? config : undefined, applied, version);
   return { config: write.length ? mergeConfigValues(config, patch) : config, record: [...write, ...present] };
 }
 
@@ -168,12 +203,27 @@ export async function recordOpenClawDefaults(container: string, markerText: stri
 const CONFIG_MAX_BYTES = 1024 * 1024;
 const MARKER_MAX_BYTES = 32 * 1024;
 const STATE_READ_OPTIONS = { ...FILE_OPTIONS, maxBuffer: CONFIG_MAX_BYTES + MARKER_MAX_BYTES + 64 };
-const READ_MARKER_LINES = [
+// readCapped reads at most cap + 1 bytes from an opened regular file (a FIFO or device fails, a file that grows
+// past the cap after the open fails), so the limit holds for what is read, not only for what stat reported.
+const READ_CAPPED_LINES = [
   "const fs = require('node:fs');",
+  "function readCapped(file, cap) {",
+  "  const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);",
+  "  try {",
+  "    if (!fs.fstatSync(fd).isFile()) throw Object.assign(new Error('not a regular file'), { code: 'ENOTREG' });",
+  "    const buffer = Buffer.alloc(cap + 1);",
+  "    let length = 0;",
+  "    for (let n; length < buffer.length && (n = fs.readSync(fd, buffer, length, buffer.length - length, null)) > 0;) length += n;",
+  "    if (length > cap) throw Object.assign(new Error('too large'), { code: 'EFBIG' });",
+  "    return buffer.toString('utf8', 0, length);",
+  "  } finally { fs.closeSync(fd); }",
+  "}",
+];
+const READ_MARKER_LINES = [
+  ...READ_CAPPED_LINES,
   "let markerText = null;",
   "try {",
-  "  if (fs.statSync(" + JSON.stringify(MARKER_PATH) + ").size > " + MARKER_MAX_BYTES + ") process.exitCode = 2;",
-  "  else markerText = fs.readFileSync(" + JSON.stringify(MARKER_PATH) + ", 'utf8');",
+  "  markerText = readCapped(" + JSON.stringify(MARKER_PATH) + ", " + MARKER_MAX_BYTES + ");",
   "} catch (error) {",
   "  if (!error || error.code !== 'ENOENT') process.exitCode = 2;",
   "}",
@@ -182,10 +232,15 @@ const READ_BACK_OPTIONS = { ...FILE_OPTIONS, maxBuffer: CONFIG_MAX_BYTES + 64 * 
 const READ_STATE_SCRIPT = [
   ...READ_MARKER_LINES,
   "if (!process.exitCode) {",
-  "  if (fs.statSync(" + JSON.stringify(CONFIG_PATH) + ").size > " + CONFIG_MAX_BYTES + ") process.exitCode = 1;",
-  "  else process.stdout.write((markerText === null ? '-1' : String(markerText.length)) + '\\n' + (markerText ?? '')",
-  "    + fs.readFileSync(" + JSON.stringify(CONFIG_PATH) + ", 'utf8'));",
+  "  let configText = null;",
+  "  try { configText = readCapped(" + JSON.stringify(CONFIG_PATH) + ", " + CONFIG_MAX_BYTES + "); } catch { process.exitCode = 1; }",
+  "  if (configText !== null) process.stdout.write((markerText === null ? '-1' : String(markerText.length)) + '\\n' + (markerText ?? '')",
+  "    + configText);",
   "}",
+].join('\n');
+const READ_BACK_SCRIPT = [
+  ...READ_CAPPED_LINES,
+  "try { process.stdout.write(readCapped(" + JSON.stringify(CONFIG_PATH) + ", " + (CONFIG_MAX_BYTES + 64 * 1024) + ")); } catch { process.exitCode = 1; }",
 ].join('\n');
 
 export function parseOpenClawDefaultsState(output: string): { configText: string; markerText: string | null } {
@@ -209,10 +264,12 @@ const READ_MARKER_SCRIPT = [
   "if (!process.exitCode) process.stdout.write(markerText === null ? '-1\\n' : markerText.length + '\\n' + markerText);",
 ].join('\n');
 
-/** The marker alone (null when absent; throws when unreadable), for Create on a volume that already existed. */
+/** The marker alone (null when absent; throws when unreadable or damaged), for Create on a volume that already existed. */
 export async function readOpenClawDefaultsMarker(container: string): Promise<string | null> {
   const { dockerExec } = await import('@/lib/docker-exec');
-  return parseOpenClawDefaultsState(await dockerExec(container, ['node', '-e', READ_MARKER_SCRIPT], FILE_OPTIONS)).markerText;
+  const { markerText } = parseOpenClawDefaultsState(await dockerExec(container, ['node', '-e', READ_MARKER_SCRIPT], FILE_OPTIONS));
+  if (!markerRows(markerText)) throw new Error('damaged defaults marker');
+  return markerText;
 }
 
 const WRITE_MARKER_SCRIPT = [
@@ -278,7 +335,12 @@ async function ensureForIdentity(container: string, agentIdHint?: string): Promi
       const { configText, markerText } = await readOpenClawDefaultsState(target);
       const config = parseObject(configText);
       if (!config) return 'invalid';
-      const applied = appliedRows(markerText);
+      const applied = markerRows(markerText);
+      if (!applied) {
+        // It may have recorded an opt-out (a deleted key): change nothing until the marker is readable again.
+        console.warn('[openclaw-defaults] ' + agentId + ': the defaults marker is damaged; defaults left untouched');
+        return 'invalid';
+      }
       const { patch, write, present, skipped } = decide(config, applied, version);
       const versionSkips = skipped.filter(({ reason }) => reason === 'unknown-version' || reason === 'unsupported-version' || reason === 'opaque');
       if (versionSkips.length) {
@@ -295,7 +357,7 @@ async function ensureForIdentity(container: string, agentIdHint?: string): Promi
         } catch {
           // The patch can outlast its exec while the Gateway reloads. Read-back decides.
         }
-        const readBack = parseObject(await dockerExec(target, ['cat', CONFIG_PATH], READ_BACK_OPTIONS).catch(() => undefined));
+        const readBack = parseObject(await dockerExec(target, ['node', '-e', READ_BACK_SCRIPT], READ_BACK_OPTIONS).catch(() => undefined));
         if (readBack) {
           confirmed = OPENCLAW_DEFAULTS.filter(({ id, path, value }) => write.includes(id)
             && configHasValues(valueAt(readBack, path), value)).map(({ id }) => id);
@@ -330,7 +392,8 @@ export function __setSleepForTests(fn: typeof sleep): void {
   sleep = fn;
 }
 
-/** Wait out the calling lifecycle job's claim, then the Gateway. Keep one identity lookup per hook. */
+/** Wait out the calling lifecycle job's claim, then the Gateway. Without an AGENT_ID, one lookup resolves it first; every
+ * attempt then inspects the container again under the lock. */
 export async function ensureOpenClawDefaultsWhenReady(container: string, agentId?: string): Promise<Result> {
   try {
     const { waitForGatewayReady } = await import('@/lib/agent-readiness');
@@ -399,13 +462,25 @@ export async function repairOpenClawDefaultsAtStartup(retryDelayMs = STARTUP_RET
     await Promise.all(Array.from({ length: Math.min(STARTUP_CONCURRENCY, rows.length) }, worker));
     return { written, retry };
   };
-  const first = await pass();
+  const retryLater = (only?: Set<string>) => {
+    setTimeout(() => {
+      void pass(only).catch(() => console.warn('[openclaw-defaults] could not retry defaults at dashboard startup'));
+    }, retryDelayMs).unref?.();
+  };
+  let first: Awaited<ReturnType<typeof pass>>;
+  try {
+    first = await pass();
+  } catch {
+    // Docker may still be starting: list the agents again once, later.
+    console.warn('[openclaw-defaults] could not list agents at dashboard startup: trying again in '
+      + Math.round(retryDelayMs / 60_000) + ' min');
+    retryLater();
+    return 0;
+  }
   if (first.retry.size) {
     console.log('[openclaw-defaults] ' + first.retry.size + ' agent(s) busy or not checked: trying again in '
       + Math.round(retryDelayMs / 60_000) + ' min');
-    setTimeout(() => {
-      void pass(first.retry).catch(() => console.warn('[openclaw-defaults] could not retry defaults at dashboard startup'));
-    }, retryDelayMs).unref?.();
+    retryLater(first.retry);
   }
   return first.written;
 }

@@ -95,14 +95,14 @@ export function parseStoredFilter(raw: string | null | undefined): Partial<Filte
   const period = typeof v.period === 'string' ? parsePeriod(v.period) : null;
   if (period && !isFinePeriod(period)) patch.period = period;
   if (typeof v.showOnlyActive === 'boolean') patch.showOnlyActive = v.showOnlyActive;
-  if (typeof v.showCron === 'boolean') patch.showCron = v.showCron;
+  // The home page has no "Show cron" control: a `showCron` saved by an earlier build is ignored, so cron rows stay visible.
   return patch;
 }
 
-/** The value `parseStoredFilter` reads back: only the four filter fields. */
+/** The value `parseStoredFilter` reads back: the three filters the home page offers. */
 export function storedFilterValue(filter: FilterConfig): string {
-  const { agent, period, showOnlyActive, showCron } = filter;
-  return JSON.stringify({ agent, period, showOnlyActive, showCron });
+  const { agent, period, showOnlyActive } = filter;
+  return JSON.stringify({ agent, period, showOnlyActive });
 }
 
 /**
