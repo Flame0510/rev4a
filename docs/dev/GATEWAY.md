@@ -763,17 +763,21 @@ guards the write. Rev4a uses the container's `org.opencontainers.image.version` 
 out-of-range versions without recording those rows. The image entrypoint still owns image defaults such as DuckDuckGo,
 compaction, pruning and heartbeat. Claude lean tools, the Claude context cap and Create wizard resource prefills are separate.
 
-Rev4a keeps existing values. A non-object parent or an `$include` along the path counts as present because
-another file may provide the value. Hand-edited JSON5 is skipped, not rewritten. Under the per-container config
+Rev4a keeps existing values. A non-object parent or an `$include` along the path makes the row opaque: another file
+may provide the value, so Rev4a neither writes nor records it and logs it with the version skips. Hand-edited JSON5 is
+skipped, not rewritten. Under the per-container config
 lock, Rev4a inspects the container once for its immutable id and OpenClaw version label, and every later command
 targets that id: a container recreated under the same name is judged by its own version and is never patched by a check
-that inspected the old one (that check fails and is retried). It reads the config and marker together in one exec (raw
-framing; the config limit is 1 MiB as for a plain `cat`, and the read-back allows what the patch adds; the marker is
-capped at 32 Ki characters, a larger one reads as unreadable, and a marker that would grow past it keeps only the rows
+that inspected the old one (that check fails; only the dashboard startup pass retries it). The Gateway readiness
+wait, Create and the config lock still use the container name. It reads the config and marker together in one exec (raw
+framing; the config limit is 1 MiB as for a plain `cat`, and the read-back allows what the patch adds; both sizes are checked
+with `stat` before reading; the marker is capped at 32 KiB, and a marker that would grow past it keeps only the rows
 still declared), sends at most one merged patch for missing rows, and verifies patched keys by reading back from disk. Rows already present and rows confirmed by read-back are recorded in
 `/root/.rev4a/openclaw-defaults.json`, an atomically replaced mode-0600 file in the agent volume. A recorded row is
-never re-added, even if the config key is deleted. A missing or unreadable marker is treated as empty: restoring
-an old backup without it gives missing, applicable rows their one-time defaults again. Config and marker are two
+never re-added, even if the config key is deleted. Only a missing marker reads as empty: restoring
+an old backup without it gives missing, applicable rows their one-time defaults again. An unreadable or oversized marker
+fails the check with no patch, and Create then leaves the defaults to the next check. Entries with an invalid id or
+value are dropped when the marker is read. Config and marker are two
 files, not one transaction: if the marker cannot be saved after a patch, Rev4a logs that the row was applied but not
 recorded, and the next check records it if the value is still there (a key deleted before that check gets the default
 once more). Row ids must be unique and paths disjoint (no path inside another); a test enforces it. Warnings omit config text.

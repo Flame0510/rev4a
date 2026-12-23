@@ -413,8 +413,16 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
         const version = await inspectOpenClawDefaultsVersion(containerName);
         // Read the config OpenClaw generated on first boot. If the volume already existed,
         // honor its marker too: a row could have been applied and then deliberately removed.
-        // Before the config read, so the config snapshot stays right before the write. An unreadable marker counts as none.
-        const markerText = volumeExisted ? await readOpenClawDefaultsMarker(containerName).catch(() => null) : null;
+        // Before the config read, so the config snapshot stays right before the write. An unreadable marker on a
+        // reused volume skips the defaults here (a recorded opt-out must not be lost); the runtime check retries them.
+        let markerText: string | null = null;
+        let markerReadable = true;
+        if (volumeExisted) {
+          try { markerText = await readOpenClawDefaultsMarker(containerName); } catch {
+            markerReadable = false;
+            console.warn(`[openclaw-defaults] ${containerName}: could not read the defaults marker; defaults left to the next check`);
+          }
+        }
         const raw = (await dockerExec(containerName, ['cat', '/root/.openclaw/openclaw.json'], {
           timeoutMs: 8000, rejectOnHostTimeout: true,
         })).trim();
@@ -428,7 +436,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
         // Recreate applies the same settings through applyRuntimeConfig.
         config = withGuaranteedConfig(config);
         // OpenClaw tool defaults (lib/openclaw-defaults.ts), recorded in the agent's marker right after this write.
-        const seeded = seedOpenClawDefaults(config, version, markerText);
+        const seeded = markerReadable ? seedOpenClawDefaults(config, version, markerText) : { config, record: [] };
         config = seeded.config;
         if (provider) config = mergeConfigValues(config, { models: { providers: { rev4a: provider.rev4a } } });
 

@@ -104,7 +104,7 @@ function createRoute({
   containerMissing = false, removeFails = false, authorized = true,
   networks = [], networkMissing = false, nameTaken = false, templates = [], volumeRemoveFails = false,
   savedDuring, tokenWriteFails = false, shared = {}, portReads, atReadiness, atRollback, duringBlock,
-  defaultVersion = '2026.10.10', defaultMarker = null, withDefaults = (config) => config,
+  defaultVersion = '2026.10.10', defaultMarker = null, markerFails = false, withDefaults = (config) => config,
 } = {}) {
   const calls = [];
   const dockerCalls = [];
@@ -221,6 +221,7 @@ function createRoute({
         assert.equal(container, id);
         // Read before the config, so the config snapshot stays right before the write.
         assert.equal(saved.reads ?? 0, 0);
+        if (markerFails) throw new Error('marker unreadable');
         return defaultMarker;
       },
       seedOpenClawDefaults: (config, version, marker) => ({ config: withDefaults(config, version, marker), record: ['browser-no-sandbox'] }),
@@ -383,6 +384,15 @@ await test('Create includes tool defaults in its single write and forwards a pre
     // The rows are recorded once, under the lock, after the single write and with the marker read before it.
     assert.deepEqual(saved.records, [{ marker: volumeExisted ? defaultMarker : null, ids: ['browser-no-sandbox'], afterWrite: true }]);
   }
+});
+
+await test('an unreadable marker on a reused volume leaves the defaults to the next check', async () => {
+  const { route, calls, saved, logs } = createRoute({ volumeExisted: true, markerFails: true,
+    withDefaults: (config) => ({ ...config, browser: { noSandbox: true } }) });
+  assert.equal((await route.POST(request)).body.success, true);
+  assert.equal(calls.filter((call) => call === 'config').length, 1);
+  assert.equal(JSON.parse(saved.config).browser, undefined);
+  assert.deepEqual(saved.records?.flatMap(({ ids }) => ids) ?? [], []);
 });
 
 await test('a change OpenClaw saves while the provider block is built is kept', async () => {
