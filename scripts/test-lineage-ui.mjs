@@ -7,6 +7,7 @@
  *   node scripts/test-lineage-ui.mjs
  */
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import * as P from '../lib/patterns/sessionPresentation.ts';
 import { adaptSession, adaptEvent } from '../lib/patterns/ApiAdapter.ts';
 
@@ -445,7 +446,17 @@ test('home filter: what is stored comes back field by field; junk, old shapes an
   assert.deepEqual(P.parseStoredFilter('{"period":"1h"}'), { period: '1h' });
 });
 
-test('home filter: with Active only on by default, the URL writes active=0 when it is off and nothing when on', () => {
+test('home filter: the home page keeps filters out of its URL and drops the filter keys of an old link', () => {
+  assert.equal(P.withoutFilterParams(new URLSearchParams('active=0&period=7d&agent=c1&cron=0')), '');
+  assert.equal(P.withoutFilterParams(new URLSearchParams('cron=0&session=abc')), 'session=abc');
+  assert.equal(P.withoutFilterParams(new URLSearchParams('')), '');
+  const hook = readFileSync(new URL('../lib/hooks/useDashboard.ts', import.meta.url), 'utf8');
+  assert.match(hook, /rememberFilter \? \{\} : filterFromParams\(searchParams, pathname\)/, 'the initial filter ignores the URL at home');
+  assert.match(hook, /dispatch\(\{ type: 'SET_FILTER', patch: stored \}\)/, 'the stored filter is not overridden by the URL');
+  assert.match(hook, /storedFilterValue\(next\)\); \} catch \{\}\n      return;/, 'a home filter change writes storage, not the URL');
+});
+
+test('filterToParams: a page where Active only starts on writes active=0 when it is off and nothing when on', () => {
   assert.equal(P.filterToParams(cfg({ period: '1d', showOnlyActive: true }), '1d', true).toString(), '');
   assert.equal(P.filterToParams(cfg({ period: '1d', showOnlyActive: false }), '1d', true).toString(), 'active=0');
   assert.equal(P.filterToParams(cfg({ period: '1h', showOnlyActive: true }), '1d', true).toString(), 'period=1h');
