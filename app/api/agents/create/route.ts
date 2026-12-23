@@ -413,11 +413,11 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
         const version = await inspectOpenClawDefaultsVersion(containerName);
         // Read the config OpenClaw generated on first boot. If the volume already existed,
         // honor its marker too: a row could have been applied and then deliberately removed.
+        // Before the config read, so the config snapshot stays right before the write. An unreadable marker counts as none.
+        const markerText = volumeExisted ? await readOpenClawDefaultsMarker(containerName).catch(() => null) : null;
         const raw = (await dockerExec(containerName, ['cat', '/root/.openclaw/openclaw.json'], {
           timeoutMs: 8000, rejectOnHostTimeout: true,
         })).trim();
-        // An unreadable marker counts as none, as in the runtime check.
-        const markerText = volumeExisted ? await readOpenClawDefaultsMarker(containerName).catch(() => null) : null;
         let config = JSON.parse(raw);
         if (config === null || typeof config !== 'object' || Array.isArray(config)) throw new TypeError('openclaw.json is not an object');
 

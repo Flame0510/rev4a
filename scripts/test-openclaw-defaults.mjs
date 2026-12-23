@@ -86,7 +86,7 @@ function fixture({ configs = {}, markers = {}, listing = [], busy = {}, claimed 
       },
       unlinkSync: (temp) => { temps.delete(temp); },
     };
-    vm.runInNewContext(script, { process, require: (name) => {
+    vm.runInNewContext(script, { process, Buffer, require: (name) => {
       const dep = { 'node:fs': fs, 'node:path': path, 'node:crypto': { randomUUID: () => 'fixture' } }[name];
       assert.ok(dep, 'Unexpected dependency in file helper: ' + name);
       return dep;
@@ -131,8 +131,10 @@ function fixture({ configs = {}, markers = {}, listing = [], busy = {}, claimed 
         assert.ok(locked.has(container));
         const isStateRead = argv[0] === 'node' && argv.length === 3;
         assert.deepEqual(json(options), isStateRead
-          ? { timeoutMs: 15_000, rejectOnHostTimeout: true, maxBuffer: 1024 * 1024 + 4 * 64 * 1024 + 64 }
-          : { timeoutMs: 15_000, rejectOnHostTimeout: true });
+          ? { timeoutMs: 15_000, rejectOnHostTimeout: true, maxBuffer: 1024 * 1024 + 3 * 32 * 1024 + 64 }
+          : argv[0] === 'cat'
+            ? { timeoutMs: 15_000, rejectOnHostTimeout: true, maxBuffer: 1024 * 1024 + 64 * 1024 }
+            : { timeoutMs: 15_000, rejectOnHostTimeout: true });
         if (argv[0] === 'cat') {
           assert.deepEqual(Array.from(argv), ['cat', configPath]);
           calls.push(['read-back', container]);
@@ -365,16 +367,33 @@ test('commands after the version check target the inspected container id, so a r
   assert.equal(f.markers.box, undefined);
 });
 
-test('the state header is strict and a marker over 64 KiB reads as unreadable', () => {
+test('the state header is strict and a marker over 32 Ki characters reads as unreadable', () => {
   const f = fixture();
   for (const bad of [' 0\n{}', '-0\n{}', '+0\n{}', '0x1\n{}', '1e0\n{}', '01\n{}', '-1.0\n{}']) {
     assert.throws(() => f.mod.parseOpenClawDefaultsState(bad), undefined, JSON.stringify(bad));
   }
-  const g = fixture({ configs: { a: {} }, markers: { a: JSON.stringify({ applied: { [browserId]: now }, pad: 'x'.repeat(70 * 1024) }) } });
+  const g = fixture({ configs: { a: {} }, markers: { a: JSON.stringify({ applied: { [browserId]: now }, pad: 'x'.repeat(40 * 1024) }) } });
   return g.mod.ensureOpenClawDefaults('a').then((result) => {
     assert.equal(result, 'written');
     assert.equal(g.markers.a, markerFor(browserId).replace(now, JSON.parse(g.markers.a).applied[browserId]));
   });
+});
+
+test('a config over 1 MiB fails the read as before and is never patched', async () => {
+  const f = fixture({ configs: { big: { pad: 'x'.repeat(1024 * 1024) } } });
+  assert.equal(await f.mod.ensureOpenClawDefaults('big'), 'failed');
+  assert.deepEqual(namesFor(f, 'patch'), []);
+  assert.equal(f.markers.big, undefined);
+});
+
+test('a marker that would exceed the cap keeps only declared rows', async () => {
+  // A valid marker just under the cap, full of rows no longer declared: adding one more would exceed it.
+  const rows = {};
+  for (let i = 0; JSON.stringify({ applied: rows }).length < 32 * 1024 - 60; i++) rows['old-row-' + i] = now;
+  const f = fixture({ configs: { a: { browser: { noSandbox: false } } }, markers: { a: JSON.stringify({ applied: rows }) } });
+  assert.equal(await f.mod.ensureOpenClawDefaults('a'), 'present');
+  assert.deepEqual(marked(f, 'a'), [browserId]);
+  assert.ok(f.markers.a.length <= 32 * 1024);
 });
 
 test('the state read frames the config raw, so its size limit is the same as a plain cat', () => {

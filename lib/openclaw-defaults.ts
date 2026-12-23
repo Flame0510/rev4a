@@ -140,22 +140,34 @@ export async function recordOpenClawDefaults(container: string, markerText: stri
   if (!ids.length) return;
   const { dockerExec } = await import('@/lib/docker-exec');
   const time = new Date().toISOString();
-  const marker = { applied: { ...appliedRows(markerText), ...Object.fromEntries(ids.map((id) => [id, time])) } };
-  await dockerExec(container, ['node', '-e', WRITE_MARKER_SCRIPT, JSON.stringify(marker)], FILE_OPTIONS);
+  const added = Object.fromEntries(ids.map((id) => [id, time]));
+  let text = JSON.stringify({ applied: { ...appliedRows(markerText), ...added } });
+  if (text.length > MARKER_MAX_CHARS) {
+    // Only rows still declared matter; anything else is dropped rather than writing a marker the reader would ignore.
+    const known = new Set(OPENCLAW_DEFAULTS.map(({ id }) => id));
+    const kept = Object.entries(appliedRows(markerText)).filter(([id]) => known.has(id));
+    text = JSON.stringify({ applied: { ...Object.fromEntries(kept), ...added } });
+  }
+  await dockerExec(container, ['node', '-e', WRITE_MARKER_SCRIPT, text], FILE_OPTIONS);
 }
 
-// Raw framing, not JSON: the config text is not escaped again. The marker is capped (a larger one reads as
-// unreadable, so empty), and the exec buffer is the default 1 MiB plus that cap and the header, so the config may
-// be as large as a plain `cat` allows. Output: marker length (-1 when absent), a newline, marker, config.
-const MARKER_MAX_CHARS = 64 * 1024;
-const STATE_READ_OPTIONS = { ...FILE_OPTIONS, maxBuffer: 1024 * 1024 + 4 * MARKER_MAX_CHARS + 64 };
+// Raw framing, not JSON: the config text is not escaped again. The config may be as large as a plain `cat`
+// allows (1 MiB, the docker-exec default; a larger one fails the read, as before). The marker is capped at 32 Ki
+// UTF-16 units (a larger one reads as unreadable, so empty), which also keeps the marker write's argument under the
+// kernel's per-argument limit. The read-back allows 64 KiB more than the config cap for what the patch adds.
+// Output: marker length (-1 when absent), a newline, marker, config.
+const CONFIG_MAX_BYTES = 1024 * 1024;
+const MARKER_MAX_CHARS = 32 * 1024;
+const STATE_READ_OPTIONS = { ...FILE_OPTIONS, maxBuffer: CONFIG_MAX_BYTES + 3 * MARKER_MAX_CHARS + 64 };
+const READ_BACK_OPTIONS = { ...FILE_OPTIONS, maxBuffer: CONFIG_MAX_BYTES + 64 * 1024 };
 const READ_STATE_SCRIPT = [
   "const fs = require('node:fs');",
   "let markerText = null;",
   "try { markerText = fs.readFileSync(" + JSON.stringify(MARKER_PATH) + ", 'utf8'); } catch {}",
   "if (markerText !== null && markerText.length > " + MARKER_MAX_CHARS + ") markerText = null;",
   "const configText = fs.readFileSync(" + JSON.stringify(CONFIG_PATH) + ", 'utf8');",
-  "process.stdout.write((markerText === null ? '-1' : String(markerText.length)) + '\\n' + (markerText ?? '') + configText);",
+  "if (Buffer.byteLength(configText) > " + CONFIG_MAX_BYTES + ") process.exitCode = 1;",
+  "else process.stdout.write((markerText === null ? '-1' : String(markerText.length)) + '\\n' + (markerText ?? '') + configText);",
 ].join('\n');
 
 export function parseOpenClawDefaultsState(output: string): { configText: string; markerText: string | null } {
@@ -268,7 +280,7 @@ async function ensureForIdentity(container: string, agentIdHint?: string): Promi
         } catch {
           // The patch can outlast its exec while the Gateway reloads. Read-back decides.
         }
-        const readBack = parseObject(await dockerExec(target, ['cat', CONFIG_PATH], FILE_OPTIONS).catch(() => undefined));
+        const readBack = parseObject(await dockerExec(target, ['cat', CONFIG_PATH], READ_BACK_OPTIONS).catch(() => undefined));
         if (readBack) {
           confirmed = OPENCLAW_DEFAULTS.filter(({ id, path, value }) => write.includes(id)
             && configHasValues(valueAt(readBack, path), value)).map(({ id }) => id);

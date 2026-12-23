@@ -155,7 +155,7 @@ function createRoute({
         assert.equal(opts.rejectOnHostTimeout, true);
         dockerCalls.push(['docker exec', ...argv].join(' '));
         await new Promise((resolve) => setImmediate(resolve));
-        if (argv[0] === 'cat') return saved.config;
+        if (argv[0] === 'cat') { saved.reads = (saved.reads ?? 0) + 1; return saved.config; }
         return '';
       },
       async dockerExecWithInput(container, argv, input) {
@@ -217,7 +217,12 @@ function createRoute({
         assert.equal(lockHeld, true);
         return defaultVersion;
       },
-      readOpenClawDefaultsMarker: async (container) => { assert.equal(container, id); return defaultMarker; },
+      readOpenClawDefaultsMarker: async (container) => {
+        assert.equal(container, id);
+        // Read before the config, so the config snapshot stays right before the write.
+        assert.equal(saved.reads ?? 0, 0);
+        return defaultMarker;
+      },
       seedOpenClawDefaults: (config, version, marker) => ({ config: withDefaults(config, version, marker), record: ['browser-no-sandbox'] }),
       async recordOpenClawDefaults(container, marker, ids) {
         assert.equal(container, id);

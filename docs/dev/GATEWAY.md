@@ -768,8 +768,9 @@ another file may provide the value. Hand-edited JSON5 is skipped, not rewritten.
 lock, Rev4a inspects the container once for its immutable id and OpenClaw version label, and every later command
 targets that id: a container recreated under the same name is judged by its own version and is never patched by a check
 that inspected the old one (that check fails and is retried). It reads the config and marker together in one exec (raw
-framing; the marker is capped at 64 KiB, a larger one reads as unreadable, and the buffer allows a config as large as a
-plain `cat` does), sends at most one merged patch for missing rows, and verifies patched keys by reading back from disk. Rows already present and rows confirmed by read-back are recorded in
+framing; the config limit is 1 MiB as for a plain `cat`, and the read-back allows what the patch adds; the marker is
+capped at 32 Ki characters, a larger one reads as unreadable, and a marker that would grow past it keeps only the rows
+still declared), sends at most one merged patch for missing rows, and verifies patched keys by reading back from disk. Rows already present and rows confirmed by read-back are recorded in
 `/root/.rev4a/openclaw-defaults.json`, an atomically replaced mode-0600 file in the agent volume. A recorded row is
 never re-added, even if the config key is deleted. A missing or unreadable marker is treated as empty: restoring
 an old backup without it gives missing, applicable rows their one-time defaults again. Config and marker are two
