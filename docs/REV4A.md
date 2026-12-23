@@ -15,6 +15,7 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
 - **BUG-106** — Two Dashboard tabs open at the same time no longer undo each other's saved Lineage filters. Changing the period in one tab and **Active only** in the other used to keep only the last tab's whole view; now each change saves only the filter it touched, and both are there on the next reload. Nothing to migrate.
 - **DEBT-14** — The OpenClaw defaults (for now `browser.noSandbox`) are applied only when the agent image's version label is exactly an OpenClaw version. A custom image labelled, for example, `ThirdParty/2026.12.3` or `2026.9.3-beta.1` is now skipped as an unknown version instead of being patched. Rev4a's own images are not affected.
+- **DEBT-13** — When several starts or restarts of the same agent land together, Rev4a waits for its Gateway once and checks the OpenClaw defaults once, plus one more check if a restart lands during it, instead of once per action. That wait now ends ten minutes after it started, whatever it was waiting on. After a dashboard update the log names the agents whose defaults check is retried ten minutes later. Measured on a test fleet: the startup check takes about 4 seconds per agent that needs the default, two agents at a time, and the dashboard stays responsive.
 
 ## 1.52.0 — A faster Credentials page, a working browser in every agent, Lineage filters that stay
 

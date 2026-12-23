@@ -395,29 +395,65 @@ export async function ensureOpenClawDefaults(container: string, agentId?: string
 }
 
 let sleep = (ms: number) => new Promise<void>((resolve) => { setTimeout(resolve, ms); });
+let now = () => Date.now();
 
-export function __setSleepForTests(fn: typeof sleep): void {
-  sleep = fn;
+/** Tests: replace the poll sleep; without a clock, time advances only by the slept amounts. */
+export function __setSleepForTests(fn: typeof sleep, clock?: () => number): void {
+  if (clock) {
+    sleep = fn;
+    now = clock;
+    return;
+  }
+  let elapsed = 0;
+  sleep = async (ms) => { await fn(ms); elapsed += ms; };
+  now = () => elapsed;
 }
 
+// One wait per container at a time, shared by every Next.js route bundle in this process: a Start, a Restart and a
+// runtime repair landing together join the wait already running instead of each polling and queueing on the lock.
+// A call that lands while that wait is already checking (it may have read the config before this caller's restart)
+// gets one follow-up check after it, shared by every such caller.
+interface ReadyWait { promise: Promise<Result>; checking: boolean; next?: Promise<Result> }
+const readyState = globalThis as typeof globalThis & { __rev4aOpenClawDefaultsReady?: Map<string, ReadyWait> };
+const readyWaits = (readyState.__rev4aOpenClawDefaultsReady ??= new Map());
+
 /** Wait out the calling lifecycle job's claim, then the Gateway. Without an AGENT_ID, one lookup resolves it first; every
- * attempt then inspects the container again under the lock. */
-export async function ensureOpenClawDefaultsWhenReady(container: string, agentId?: string): Promise<Result> {
+ * attempt then inspects the container again under the lock. A call while one runs for the same container joins it. */
+export function ensureOpenClawDefaultsWhenReady(container: string, agentId?: string): Promise<Result> {
+  const running = readyWaits.get(container);
+  if (running) {
+    if (!running.checking) return running.promise;
+    running.next ??= running.promise.then(() => ensureOpenClawDefaultsWhenReady(container, agentId));
+    return running.next;
+  }
+  const wait: ReadyWait = { promise: Promise.resolve<Result>('failed'), checking: false };
+  wait.promise = waitThenEnsure(container, agentId, (checking) => { wait.checking = checking; }).finally(() => {
+    if (readyWaits.get(container) === wait) readyWaits.delete(container);
+  });
+  readyWaits.set(container, wait);
+  return wait.promise;
+}
+
+async function waitThenEnsure(container: string, agentId: string | undefined, setChecking: (checking: boolean) => void): Promise<Result> {
   try {
     const { waitForGatewayReady } = await import('@/lib/agent-readiness');
     const { currentBusyReason } = await import('@/lib/agent-busy');
     // Runtime setup only has the container name. Resolve the real AGENT_ID (claims use it) before polling.
     const id = agentId ?? (await inspectIdentity(container)).agentId;
-    for (let waited = 0; ; waited += BUSY_POLL_MS) {
+    // Wall clock: the Gateway readiness waits and the checks count too, not only the busy polls.
+    const deadline = now() + BUSY_LIMIT_MS;
+    for (;;) {
       if (currentBusyReason(id, { includePreparing: true }) === null) {
         if (!(await waitForGatewayReady(container, 120_000))) {
           console.warn('[openclaw-defaults] ' + id + ': Gateway not ready, defaults not checked');
           return 'failed';
         }
+        setChecking(true);
         const result = await ensureForIdentity(container, id);
+        setChecking(false);
         if (result !== 'busy') return result;
       }
-      if (waited >= BUSY_LIMIT_MS) {
+      if (now() >= deadline) {
         console.warn('[openclaw-defaults] ' + id + ': gave up waiting (busy)');
         return 'busy';
       }
@@ -486,7 +522,8 @@ export async function repairOpenClawDefaultsAtStartup(retryDelayMs = STARTUP_RET
     return 0;
   }
   if (first.retry.size) {
-    console.log('[openclaw-defaults] ' + first.retry.size + ' agent(s) busy or not checked: trying again in '
+    console.log('[openclaw-defaults] ' + first.retry.size + ' agent(s) busy or not checked (' + [...first.retry].join(', ')
+      + '): trying again in '
       + Math.round(retryDelayMs / 60_000) + ' min');
     retryLater(first.retry);
   }

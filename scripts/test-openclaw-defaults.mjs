@@ -48,7 +48,7 @@ const callsFor = (f, op) => f.calls.filter(([name]) => name === op);
 const namesFor = (f, op) => callsFor(f, op).map(([, name]) => name).sort();
 const marked = (f, name) => Object.keys(JSON.parse(f.markers[name]).applied).sort();
 
-function fixture({ configs = {}, markers = {}, listing = [], busy = {}, claimed = {}, ready = true,
+function fixture({ configs = {}, markers = {}, listing = [], busy = {}, claimed = {}, ready = true, onLock = null,
   apply = true, patchFails = false, writeFails = {}, multi = false, afterList, special = {}, listFails = false } = {}) {
   const calls = [];
   const logs = { log: [], warn: [] };
@@ -184,6 +184,7 @@ function fixture({ configs = {}, markers = {}, listing = [], busy = {}, claimed 
       async withAgentConfigLock(container, callback) {
         assert.ok(!locked.has(container), 'lock must not be reentered');
         calls.push(['lock', container]);
+        onLock?.(container);
         locked.add(container);
         peak = Math.max(peak, locked.size);
         await flush();
@@ -576,6 +577,47 @@ test('ready hook gives up after ten minutes of busy without a patch', async () =
   assert.ok(ops(f).every((op) => op === 'claimed'));
 });
 
+test('overlapping ready hooks on one container share one wait; a call during the check gets one follow-up (DEBT-13)', async () => {
+  const claimed = { box: 'restart' };
+  const f = fixture({ configs: { box: {} }, claimed, listing: [{ container: 'box', agentId: 'box', version }] });
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  f.mod.__setSleepForTests(async () => { await gate; delete claimed.box; });
+  const a = f.mod.ensureOpenClawDefaultsWhenReady('box', 'box');
+  const b = f.mod.ensureOpenClawDefaultsWhenReady('box', 'box');
+  const c = f.mod.ensureOpenClawDefaultsWhenReady('box');
+  assert.equal(a, b);
+  assert.equal(a, c);
+  release();
+  assert.deepEqual(await Promise.all([a, b, c]), ['written', 'written', 'written']);
+  assert.deepEqual(callsFor(f, 'ready').length, 1, 'one Gateway wait');
+  assert.deepEqual(namesFor(f, 'lock'), ['box'], 'one lock hold');
+  // A call while the check runs (lock taken): it waits for that check, then checks once more; callers share it.
+  let during = [];
+  let onLock = () => {};
+  const g = fixture({ configs: { box: {} }, listing: [{ container: 'box', agentId: 'box', version }], onLock: () => onLock() });
+  let first;
+  onLock = () => { if (!during.length) during = [g.mod.ensureOpenClawDefaultsWhenReady('box', 'box'), g.mod.ensureOpenClawDefaultsWhenReady('box', 'box')]; };
+  first = g.mod.ensureOpenClawDefaultsWhenReady('box', 'box');
+  assert.equal(await first, 'written');
+  assert.equal(during.length, 2);
+  assert.equal(during[0], during[1]);
+  assert.equal(await during[0], 'present');
+  assert.deepEqual(namesFor(g, 'lock'), ['box', 'box']);
+  // Settled: the next call starts a new wait.
+  assert.equal(await g.mod.ensureOpenClawDefaultsWhenReady('box', 'box'), 'present');
+  assert.deepEqual(namesFor(g, 'lock'), ['box', 'box', 'box']);
+});
+
+test('the ready hook deadline is wall clock: slow Gateway waits count (DEBT-13)', async () => {
+  let clock = 0;
+  const f = fixture({ configs: { a: {} }, claimed: { a: 'backup' } });
+  let sleeps = 0;
+  f.mod.__setSleepForTests(async (ms) => { sleeps++; clock += ms + 60_000; }, () => clock);
+  assert.equal(await f.mod.ensureOpenClawDefaultsWhenReady('a', 'a'), 'busy');
+  assert.equal(sleeps, 8, '8 polls of 15 s plus 60 s elsewhere each reach ten minutes');
+});
+
 test('startup lists once per pass, checks two agents at a time, and retries only busy/failed running agents once', async () => {
   const configs = { 'legacy-box': {}, claimed: {}, transient: new Error('read timed out'),
     stillFailing: new Error('read timed out'), badBusy: {}, invalid: '{', present: { browser: { noSandbox: false } },
@@ -595,7 +637,10 @@ test('startup lists once per pass, checks two agents at a time, and retries only
   assert.deepEqual(namesFor(f, 'patch'), ['first', 'last']);
   assert.equal(f.timers.length, 1);
   assert.equal(f.timers[0].ms, 10 * 60_000);
-  assert.ok(f.logs.log.some((line) => /agent\(s\) busy or not checked: trying again in 10 min/.test(line)));
+  const retryLine = f.logs.log.find((line) => /agent\(s\) busy or not checked \(.*\): trying again in 10 min/.test(line));
+  assert.ok(retryLine, 'the retry line names the agents');
+  for (const name of ['legacy-box', 'transient', 'stillFailing']) assert.ok(retryLine.includes(name), name);
+  assert.ok(!retryLine.includes('first') && !retryLine.includes('present'));
   assert.ok(namesFor(f, 'busy').includes('legacy-id'));
   assert.ok(!namesFor(f, 'busy').includes('legacy-box'));
   assert.deepEqual(marked(f, 'present'), [browserId]);
