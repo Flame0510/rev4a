@@ -36,7 +36,7 @@ export function openClawDefaultPaths(): { id: string; path: readonly string[] }[
   return OPENCLAW_DEFAULTS.map(({ id, path }) => ({ id, path }));
 }
 
-type SkipReason = 'applied' | 'unknown-version' | 'unsupported-version' | 'condition' | 'invalid-config';
+type SkipReason = 'applied' | 'unknown-version' | 'unsupported-version' | 'condition' | 'invalid-config' | 'opaque';
 type Result = 'written' | 'present' | 'invalid' | 'busy' | 'failed';
 
 const CONFIG_PATH = '/root/.openclaw/openclaw.json';
@@ -65,10 +65,15 @@ function parseObject(text: string | null | undefined): Config | undefined {
   }
 }
 
+// Only row ids and timestamps are kept, so nothing else found in a hand-edited or restored marker is carried
+// into the next write (which passes the marker to docker exec as an argument).
+const ROW_ID = /^[a-z0-9][a-z0-9-]{0,63}$/;
+
 function appliedRows(text: string | null | undefined): Record<string, string> {
   const applied = parseObject(text)?.applied;
   return isPlainObject(applied)
-    ? Object.fromEntries(Object.entries(applied).filter((entry): entry is [string, string] => typeof entry[1] === 'string'))
+    ? Object.fromEntries(Object.entries(applied).filter((entry): entry is [string, string] =>
+      ROW_ID.test(entry[0]) && typeof entry[1] === 'string' && entry[1].length <= 40))
     : {};
 }
 
@@ -81,15 +86,16 @@ function valueAt(config: Config, path: OpenClawDefault['path']): unknown {
   return value;
 }
 
-function isMissing(config: Config, path: OpenClawDefault['path']): boolean {
+/** 'opaque': an `$include` or a non-object parent on the path, so the value may live elsewhere or the shape is
+ * unknown. Never patched and never recorded, so the row still applies once the config is plain again. */
+function pathState(config: Config, path: OpenClawDefault['path']): 'missing' | 'present' | 'opaque' {
   let value: unknown = config;
   for (const key of path) {
-    // Never patch through another file or a shape we do not understand.
-    if (!isPlainObject(value) || Object.hasOwn(value, '$include')) return false;
-    if (!Object.hasOwn(value, key)) return true;
+    if (!isPlainObject(value) || Object.hasOwn(value, '$include')) return 'opaque';
+    if (!Object.hasOwn(value, key)) return 'missing';
     value = value[key];
   }
-  return false;
+  return 'present';
 }
 
 function decide(config: Config | undefined, applied: Record<string, string>, versionText: string | null | undefined) {
@@ -105,7 +111,8 @@ function decide(config: Config | undefined, applied: Record<string, string>, ver
     else if (!version) reason = 'unknown-version';
     else if ((openclaw?.since && compareVersions(version, openclaw.since) < 0)
       || (openclaw?.until && compareVersions(version, openclaw.until) >= 0)) reason = 'unsupported-version';
-    else if (!isMissing(config, path)) {
+    else if (pathState(config, path) === 'opaque') reason = 'opaque';
+    else if (pathState(config, path) === 'present') {
       present.push(id);
       continue;
     } else if (when && !when(config)) reason = 'condition';
@@ -142,7 +149,7 @@ export async function recordOpenClawDefaults(container: string, markerText: stri
   const time = new Date().toISOString();
   const added = Object.fromEntries(ids.map((id) => [id, time]));
   let text = JSON.stringify({ applied: { ...appliedRows(markerText), ...added } });
-  if (text.length > MARKER_MAX_CHARS) {
+  if (Buffer.byteLength(text) > MARKER_MAX_BYTES) {
     // Only rows still declared matter; anything else is dropped rather than writing a marker the reader would ignore.
     const known = new Set(OPENCLAW_DEFAULTS.map(({ id }) => id));
     const kept = Object.entries(appliedRows(markerText)).filter(([id]) => known.has(id));
@@ -151,23 +158,34 @@ export async function recordOpenClawDefaults(container: string, markerText: stri
   await dockerExec(container, ['node', '-e', WRITE_MARKER_SCRIPT, text], FILE_OPTIONS);
 }
 
-// Raw framing, not JSON: the config text is not escaped again. The config may be as large as a plain `cat`
-// allows (1 MiB, the docker-exec default; a larger one fails the read, as before). The marker is capped at 32 Ki
-// UTF-16 units (a larger one reads as unreadable, so empty), which also keeps the marker write's argument under the
-// kernel's per-argument limit. The read-back allows 64 KiB more than the config cap for what the patch adds.
+// Raw framing, not JSON: the config text is not escaped again. Sizes are checked with stat before any read, so an
+// oversized file is never loaded inside the agent. The config may be as large as a plain `cat` allows (1 MiB, the
+// docker-exec default; a larger one fails the read, as before). The marker is capped at 32 KiB, which also keeps the
+// marker write's argument under the kernel's per-argument limit. Only a missing marker (ENOENT) reads as none: an
+// unreadable or oversized one fails the check (exit 2), so a recorded opt-out is never lost to a read error.
+// The read-back allows 64 KiB more than the config cap for what the patch adds.
 // Output: marker length (-1 when absent), a newline, marker, config.
 const CONFIG_MAX_BYTES = 1024 * 1024;
-const MARKER_MAX_CHARS = 32 * 1024;
-const STATE_READ_OPTIONS = { ...FILE_OPTIONS, maxBuffer: CONFIG_MAX_BYTES + 3 * MARKER_MAX_CHARS + 64 };
-const READ_BACK_OPTIONS = { ...FILE_OPTIONS, maxBuffer: CONFIG_MAX_BYTES + 64 * 1024 };
-const READ_STATE_SCRIPT = [
+const MARKER_MAX_BYTES = 32 * 1024;
+const STATE_READ_OPTIONS = { ...FILE_OPTIONS, maxBuffer: CONFIG_MAX_BYTES + MARKER_MAX_BYTES + 64 };
+const READ_MARKER_LINES = [
   "const fs = require('node:fs');",
   "let markerText = null;",
-  "try { markerText = fs.readFileSync(" + JSON.stringify(MARKER_PATH) + ", 'utf8'); } catch {}",
-  "if (markerText !== null && markerText.length > " + MARKER_MAX_CHARS + ") markerText = null;",
-  "const configText = fs.readFileSync(" + JSON.stringify(CONFIG_PATH) + ", 'utf8');",
-  "if (Buffer.byteLength(configText) > " + CONFIG_MAX_BYTES + ") process.exitCode = 1;",
-  "else process.stdout.write((markerText === null ? '-1' : String(markerText.length)) + '\\n' + (markerText ?? '') + configText);",
+  "try {",
+  "  if (fs.statSync(" + JSON.stringify(MARKER_PATH) + ").size > " + MARKER_MAX_BYTES + ") process.exitCode = 2;",
+  "  else markerText = fs.readFileSync(" + JSON.stringify(MARKER_PATH) + ", 'utf8');",
+  "} catch (error) {",
+  "  if (!error || error.code !== 'ENOENT') process.exitCode = 2;",
+  "}",
+];
+const READ_BACK_OPTIONS = { ...FILE_OPTIONS, maxBuffer: CONFIG_MAX_BYTES + 64 * 1024 };
+const READ_STATE_SCRIPT = [
+  ...READ_MARKER_LINES,
+  "if (!process.exitCode) {",
+  "  if (fs.statSync(" + JSON.stringify(CONFIG_PATH) + ").size > " + CONFIG_MAX_BYTES + ") process.exitCode = 1;",
+  "  else process.stdout.write((markerText === null ? '-1' : String(markerText.length)) + '\\n' + (markerText ?? '')",
+  "    + fs.readFileSync(" + JSON.stringify(CONFIG_PATH) + ", 'utf8'));",
+  "}",
 ].join('\n');
 
 export function parseOpenClawDefaultsState(output: string): { configText: string; markerText: string | null } {
@@ -187,14 +205,11 @@ export async function readOpenClawDefaultsState(container: string): Promise<{ co
 }
 
 const READ_MARKER_SCRIPT = [
-  "const fs = require('node:fs');",
-  "let markerText = null;",
-  "try { markerText = fs.readFileSync(" + JSON.stringify(MARKER_PATH) + ", 'utf8'); } catch {}",
-  "if (markerText !== null && markerText.length > " + MARKER_MAX_CHARS + ") markerText = null;",
-  "process.stdout.write(markerText === null ? '-1\\n' : markerText.length + '\\n' + markerText);",
+  ...READ_MARKER_LINES,
+  "if (!process.exitCode) process.stdout.write(markerText === null ? '-1\\n' : markerText.length + '\\n' + markerText);",
 ].join('\n');
 
-/** The marker alone (null when absent or unreadable), for Create on a volume that already existed. */
+/** The marker alone (null when absent; throws when unreadable), for Create on a volume that already existed. */
 export async function readOpenClawDefaultsMarker(container: string): Promise<string | null> {
   const { dockerExec } = await import('@/lib/docker-exec');
   return parseOpenClawDefaultsState(await dockerExec(container, ['node', '-e', READ_MARKER_SCRIPT], FILE_OPTIONS)).markerText;
@@ -265,9 +280,9 @@ async function ensureForIdentity(container: string, agentIdHint?: string): Promi
       if (!config) return 'invalid';
       const applied = appliedRows(markerText);
       const { patch, write, present, skipped } = decide(config, applied, version);
-      const versionSkips = skipped.filter(({ reason }) => reason === 'unknown-version' || reason === 'unsupported-version');
+      const versionSkips = skipped.filter(({ reason }) => reason === 'unknown-version' || reason === 'unsupported-version' || reason === 'opaque');
       if (versionSkips.length) {
-        console.warn('[openclaw-defaults] ' + agentId + ': skipped for OpenClaw version: '
+        console.warn('[openclaw-defaults] ' + agentId + ': skipped: '
           + versionSkips.map(({ id, reason }) => id + ' (' + reason + ')').join(', '));
       }
       if (!write.length && !present.length) return 'present';

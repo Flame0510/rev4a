@@ -49,7 +49,7 @@ const namesFor = (f, op) => callsFor(f, op).map(([, name]) => name).sort();
 const marked = (f, name) => Object.keys(JSON.parse(f.markers[name]).applied).sort();
 
 function fixture({ configs = {}, markers = {}, listing = [], busy = {}, claimed = {}, ready = true,
-  apply = true, patchFails = false, writeFails = {}, multi = false } = {}) {
+  apply = true, patchFails = false, writeFails = {}, multi = false, afterList } = {}) {
   const calls = [];
   const logs = { log: [], warn: [] };
   const timers = [];
@@ -60,6 +60,13 @@ function fixture({ configs = {}, markers = {}, listing = [], busy = {}, claimed 
     if (config instanceof Error) throw config;
     return typeof config === 'string' ? config : JSON.stringify(config);
   };
+  // A marker that is an Error models an unreadable file; undefined models a missing one (ENOENT).
+  const markerFile = (container) => {
+    const marker = markers[container];
+    if (marker instanceof Error) throw marker;
+    if (typeof marker !== 'string') throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    return marker;
+  };
   function inside(container, script, input) {
     let output;
     const temps = new Map();
@@ -68,8 +75,12 @@ function fixture({ configs = {}, markers = {}, listing = [], busy = {}, claimed 
       readFileSync(name) {
         if (name === configPath) return rawConfig(container);
         assert.equal(name, markerPath);
-        if (typeof markers[container] !== 'string') throw new Error('marker missing or unreadable');
-        return markers[container];
+        return markerFile(container);
+      },
+      statSync(name) {
+        if (name === configPath) return { size: Buffer.byteLength(rawConfig(container)) };
+        assert.equal(name, markerPath);
+        return { size: Buffer.byteLength(markerFile(container)) };
       },
       mkdirSync: (dir, opts) => { assert.equal(dir, path.dirname(markerPath)); assert.deepEqual(json(opts), { recursive: true }); },
       writeFileSync: (name, data, opts) => {
@@ -120,6 +131,7 @@ function fixture({ configs = {}, markers = {}, listing = [], busy = {}, claimed 
           for (const { container, agentId, running } of listing) {
             if (running) opts.onStdout(container + '|' + (agentId ?? container));
           }
+          afterList?.();
         }
       },
     },
@@ -131,7 +143,7 @@ function fixture({ configs = {}, markers = {}, listing = [], busy = {}, claimed 
         assert.ok(locked.has(container));
         const isStateRead = argv[0] === 'node' && argv.length === 3;
         assert.deepEqual(json(options), isStateRead
-          ? { timeoutMs: 15_000, rejectOnHostTimeout: true, maxBuffer: 1024 * 1024 + 3 * 32 * 1024 + 64 }
+          ? { timeoutMs: 15_000, rejectOnHostTimeout: true, maxBuffer: 1024 * 1024 + 32 * 1024 + 64 }
           : argv[0] === 'cat'
             ? { timeoutMs: 15_000, rejectOnHostTimeout: true, maxBuffer: 1024 * 1024 + 64 * 1024 }
             : { timeoutMs: 15_000, rejectOnHostTimeout: true });
@@ -185,7 +197,7 @@ function fixture({ configs = {}, markers = {}, listing = [], busy = {}, claimed 
     },
   }, {
     setTimeout: (fn, ms) => { timers.push({ fn, ms }); return {}; },
-    console: { log: (msg) => logs.log.push(msg), warn: (msg) => logs.warn.push(msg) },
+    console: { log: (msg) => logs.log.push(msg), warn: (msg) => logs.warn.push(msg) }, Buffer,
     Date: class extends Date { constructor() { super(now); } },
   });
   return { mod, calls, logs, timers, markers, peak: () => peak };
@@ -203,10 +215,14 @@ test('pure: only missing keys, input unchanged, sibling keys kept', () => {
   }
 });
 
-test('pure: explicit values, non-object parents and includes along the path count as present', () => {
-  for (const config of [null, [], 'x', { noSandbox: true }, { noSandbox: false }, { noSandbox: null }, { noSandbox: 'x' },
-    { $include: './browser.json5' }].map((browser) => ({ browser })).concat({ $include: './settings.json5' })) {
+test('pure: explicit values count as present; non-object parents and includes are opaque: no write, no record', () => {
+  for (const config of [{ noSandbox: true }, { noSandbox: false }, { noSandbox: null }, { noSandbox: 'x' }].map((browser) => ({ browser }))) {
     assert.deepEqual(decision(config).present, [browserId]);
+    assert.equal(withDefaults(config, version), config);
+  }
+  for (const config of [null, [], 'x', { $include: './browser.json5' }].map((browser) => ({ browser }))
+    .concat({ $include: './settings.json5' })) {
+    assert.deepEqual(decision(config), { patch: {}, write: [], present: [], skipped: [{ id: browserId, reason: 'opaque' }] });
     assert.equal(withDefaults(config, version), config);
   }
   const config = { browser: { noSandbox: undefined } };
@@ -273,8 +289,8 @@ test('fake rows obey independent ranges, conditions and nested parent protection
   assert.deepEqual(choose({ enabled: true }, '2026.10.1').write, ['tool-mode', browserId]);
   assert.deepEqual(choose({}, '2026.10.10').skipped, [{ id: 'tool-list', reason: 'condition' }]);
   assert.deepEqual(choose({ enabled: true }, '2026.12.1').write, ['tool-list', browserId]);
-  assert.deepEqual(choose({ enabled: true, tools: { test: { $include: './test.json5' } } }, version).present, ['tool-mode', 'tool-list']);
-  assert.deepEqual(choose({ enabled: true, tools: { test: [] } }, version).present, ['tool-mode', 'tool-list']);
+  assert.deepEqual(choose({ enabled: true, tools: { test: { $include: './test.json5' } } }, version).skipped.map(({ reason }) => reason), ['opaque', 'opaque']);
+  assert.deepEqual(choose({ enabled: true, tools: { test: [] } }, version).skipped.map(({ reason }) => reason), ['opaque', 'opaque']);
 });
 
 test('present rows are recorded once, false stays false, deletion is never undone', async () => {
@@ -294,12 +310,29 @@ test('present rows are recorded once, false stays false, deletion is never undon
   assert.deepEqual(f.logs, { warn: [], log: [] });
 });
 
-test('missing, unreadable and malformed markers behave as empty; other ids survive a rewrite', async () => {
-  const configs = { a: {}, b: {}, c: {}, d: {} };
-  const markers = { b: new Error('unreadable'), c: '{', d: markerFor('another-default') };
+test('missing and malformed markers behave as empty; other ids survive a rewrite', async () => {
+  const configs = { a: {}, c: {}, d: {} };
+  const markers = { c: '{', d: markerFor('another-default') };
   const f = fixture({ configs, markers });
   for (const name of Object.keys(configs)) assert.equal(await f.mod.ensureOpenClawDefaults(name), 'written');
   assert.deepEqual(marked(f, 'd'), ['another-default', browserId]);
+});
+
+test('an unreadable or oversized marker fails the check: a recorded opt-out is never lost to a read error', async () => {
+  // The user deleted the key after it was recorded; the marker cannot be read this time.
+  const markers = { b: new Error('EIO'), big: markerFor(browserId) + ' '.repeat(33 * 1024) };
+  const f = fixture({ configs: { b: {}, big: {} }, markers });
+  assert.equal(await f.mod.ensureOpenClawDefaults('b'), 'failed');
+  assert.equal(await f.mod.ensureOpenClawDefaults('big'), 'failed');
+  assert.deepEqual(namesFor(f, 'patch'), []);
+  assert.ok(markers.b instanceof Error);
+});
+
+test('marker entries other than row ids with short string values are dropped on rewrite', async () => {
+  const marker = JSON.stringify({ applied: { 'another-default': now, 'Bad Key': now, 'secret-ish': 'x'.repeat(41), n: 5 } });
+  const f = fixture({ configs: { a: {} }, markers: { a: marker } });
+  assert.equal(await f.mod.ensureOpenClawDefaults('a'), 'written');
+  assert.deepEqual(marked(f, 'a'), ['another-default', browserId]);
 });
 
 test('read-back decides after a patch timeout or a nominally successful no-op', async () => {
@@ -351,10 +384,9 @@ test('a container replaced under the same name is judged by its own version, rea
   assert.equal(await f.mod.ensureOpenClawDefaultsWhenReady('box', 'box'), 'present');
   assert.deepEqual(namesFor(f, 'patch'), []);
   assert.equal(f.markers.box, undefined);
-  // Startup: listed on a supported version, replaced before its turn.
+  // Startup: listed while on a supported version, recreated on an older one right after the listing.
   listing[0].version = version;
-  const g = fixture({ configs: { box: {} }, listing });
-  listing[0].version = '2026.9.2';
+  const g = fixture({ configs: { box: {} }, listing, afterList: () => { listing[0].version = '2026.9.2'; } });
   await g.mod.repairOpenClawDefaultsAtStartup();
   assert.deepEqual(namesFor(g, 'patch'), []);
 });
@@ -367,16 +399,11 @@ test('commands after the version check target the inspected container id, so a r
   assert.equal(f.markers.box, undefined);
 });
 
-test('the state header is strict and a marker over 32 Ki characters reads as unreadable', () => {
+test('the state header is strict', () => {
   const f = fixture();
   for (const bad of [' 0\n{}', '-0\n{}', '+0\n{}', '0x1\n{}', '1e0\n{}', '01\n{}', '-1.0\n{}']) {
     assert.throws(() => f.mod.parseOpenClawDefaultsState(bad), undefined, JSON.stringify(bad));
   }
-  const g = fixture({ configs: { a: {} }, markers: { a: JSON.stringify({ applied: { [browserId]: now }, pad: 'x'.repeat(40 * 1024) }) } });
-  return g.mod.ensureOpenClawDefaults('a').then((result) => {
-    assert.equal(result, 'written');
-    assert.equal(g.markers.a, markerFor(browserId).replace(now, JSON.parse(g.markers.a).applied[browserId]));
-  });
 });
 
 test('a config over 1 MiB fails the read as before and is never patched', async () => {
