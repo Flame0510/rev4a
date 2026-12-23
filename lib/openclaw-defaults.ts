@@ -412,8 +412,10 @@ export function __setSleepForTests(fn: typeof sleep, clock?: () => number): void
 // One wait per container at a time, shared by every Next.js route bundle in this process: a Start, a Restart and a
 // runtime repair landing together join the wait already running instead of each polling and queueing on the lock.
 // A call that lands while that wait is already checking (it may have read the config before this caller's restart)
-// gets one follow-up check after it, shared by every such caller.
-interface ReadyWait { promise: Promise<Result>; checking: boolean; next?: Promise<Result> }
+// gets one follow-up check after it, shared by every such caller. A call that joins before the check also gets one
+// shared fresh attempt if the wait ends without checking (its Gateway wait ran out, or busy for ten minutes): the joined
+// caller's own restart may have started a Gateway that the expiring wait never saw ready.
+interface ReadyWait { promise: Promise<Result>; checking: boolean; next?: Promise<Result>; retryUnchecked?: Promise<Result> }
 const readyState = globalThis as typeof globalThis & { __rev4aOpenClawDefaultsReady?: Map<string, ReadyWait> };
 const readyWaits = (readyState.__rev4aOpenClawDefaultsReady ??= new Map());
 
@@ -422,7 +424,11 @@ const readyWaits = (readyState.__rev4aOpenClawDefaultsReady ??= new Map());
 export function ensureOpenClawDefaultsWhenReady(container: string, agentId?: string): Promise<Result> {
   const running = readyWaits.get(container);
   if (running) {
-    if (!running.checking) return running.promise;
+    if (!running.checking) {
+      running.retryUnchecked ??= running.promise.then((result: Result) => (result === 'failed' || result === 'busy'
+        ? ensureOpenClawDefaultsWhenReady(container, agentId) : result));
+      return running.retryUnchecked;
+    }
     running.next ??= running.promise.then(() => ensureOpenClawDefaultsWhenReady(container, agentId));
     return running.next;
   }

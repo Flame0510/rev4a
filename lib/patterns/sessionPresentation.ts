@@ -108,7 +108,8 @@ export function storedFilterValue(filter: FilterConfig): string {
 /**
  * The value to store after a home filter change. Another tab may have saved since this one read storage:
  * its fields are kept, and only the fields of this change (`patch`) are taken from this tab, so two tabs
- * changing different filters never undo each other. A field missing from storage comes from `next`.
+ * changing different filters one after the other keep both. A field missing from storage comes from `next`.
+ * The read and the write are separate steps, not an atomic merge.
  */
 export function mergedStoredFilterValue(latestRaw: string | null | undefined, next: FilterConfig, patch: Partial<FilterConfig>): string {
   const changed: Partial<FilterConfig> = {};
