@@ -788,13 +788,16 @@ once more). Row ids must be unique and paths disjoint (no path inside another); 
 - Create puts all applicable defaults in its single config write and records them in the marker right after it, under
   the same lock (best-effort: if that fails, the post-create runtime hook records what it still finds).
 - Recreate, update and edit while running queue the `applyRuntimeConfig` follow-up; Start and Restart queue it
-  directly. It polls the busy claim every 15 seconds; the ten-minute limit counts only those polls, not the Gateway
-  wait (up to 120 seconds, repeated if a new claim appears) or the config lock wait. It rechecks for claims just
-  before patching. A Start or Restart that answers 200 does not mean the default was delivered; failures, including a
+  directly. It polls the busy claim every 15 seconds and gives up ten minutes after it started, wall clock: the Gateway
+  wait (up to 120 seconds, repeated if a new claim appears) and the config lock wait count too. It rechecks for claims
+  just before patching. One wait runs per container: a Start, a Restart or a runtime follow-up that lands while it waits
+  joins it; one that lands while it is already checking (config lock taken) gets one follow-up check after it, shared
+  by every such caller. A Start or Restart that answers 200 does not mean the default was delivered; failures, including a
   Gateway that never gets ready, only log a warning. Claims use the AGENT_ID label; the readiness wait and the
   config lock use the container name, which can differ on legacy agents; the check itself runs on the inspected id.
-- Dashboard startup queues a background pass over running agents, two at a time. Ten minutes after the first pass
-  finishes it checks once more the agents that were busy or whose check failed; an invalid config or marker, an
+- Dashboard startup queues a background pass over running agents, two at a time (measured: about 4 seconds per agent
+  that needs a patch, so 25 agents in under a minute). Ten minutes after the first pass finishes it checks once more
+  the agents that were busy or whose check failed, named in the log line; an invalid config or marker, an
   unsupported version or an opaque row is not retried there (the next Start, Restart, recreate or dashboard start checks
   again). If Docker cannot list the agents at startup, one full pass runs ten minutes later. Stopped agents get new
   defaults when they start from Rev4a.
