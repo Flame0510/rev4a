@@ -770,14 +770,16 @@ lock, Rev4a inspects the container once for its immutable id and OpenClaw versio
 targets that id: a container recreated under the same name is judged by its own version and is never patched by a check
 that inspected the old one (that check fails; only the dashboard startup pass retries it). The Gateway readiness
 wait, Create and the config lock still use the container name. It reads the config and marker together in one exec (raw
-framing; the config limit is 1 MiB as for a plain `cat`, and the read-back allows what the patch adds; both sizes are checked
-with `stat` before reading; the marker is capped at 32 KiB, and a marker that would grow past it keeps only the rows
+framing; the config limit is 1 MiB as for a plain `cat`, and the read-back allows what the patch adds; each file is opened
+once and at most its limit plus one byte is read, and a FIFO, directory or device fails the read; the marker is capped at 32 KiB, and a marker that would grow past it keeps only the rows
 still declared), sends at most one merged patch for missing rows, and verifies patched keys by reading back from disk. Rows already present and rows confirmed by read-back are recorded in
 `/root/.rev4a/openclaw-defaults.json`, an atomically replaced mode-0600 file in the agent volume. A recorded row is
 never re-added, even if the config key is deleted. Only a missing marker reads as empty: restoring
-an old backup without it gives missing, applicable rows their one-time defaults again. An unreadable or oversized marker
-fails the check with no patch, and Create then leaves the defaults to the next check. Entries with an invalid id or
-value are dropped when the marker is read. Config and marker are two
+an old backup without it gives missing, applicable rows their one-time defaults again. An unreadable or oversized marker,
+or one that is not a JSON object with an `applied` object (empty, truncated, another shape), fails the check with no patch
+and no marker write, since it may hold an opt-out; Create then leaves the defaults to the next check. Entries with an
+invalid id are dropped when the marker is read; a recorded id with an odd timestamp stays recorded and its timestamp is
+replaced by `unknown`. Config and marker are two
 files, not one transaction: if the marker cannot be saved after a patch, Rev4a logs that the row was applied but not
 recorded, and the next check records it if the value is still there (a key deleted before that check gets the default
 once more). Row ids must be unique and paths disjoint (no path inside another); a test enforces it. Warnings omit config text.
@@ -788,14 +790,19 @@ once more). Row ids must be unique and paths disjoint (no path inside another); 
   directly. It polls the busy claim every 15 seconds; the ten-minute limit counts only those polls, not the Gateway
   wait (up to 120 seconds, repeated if a new claim appears) or the config lock wait. It rechecks for claims just
   before patching. A Start or Restart that answers 200 does not mean the default was delivered; failures, including a
-  Gateway that never gets ready, only log a warning. Claims use the AGENT_ID label; Docker exec and the
-  config lock use the container name, which can differ on legacy agents.
-- Dashboard startup queues a background pass over running agents, two at a time, and retries busy or failed
-  agents once, ten minutes after the first pass finishes. Stopped agents get new defaults when they start from Rev4a.
+  Gateway that never gets ready, only log a warning. Claims use the AGENT_ID label; the readiness wait and the
+  config lock use the container name, which can differ on legacy agents; the check itself runs on the inspected id.
+- Dashboard startup queues a background pass over running agents, two at a time. Ten minutes after the first pass
+  finishes it checks once more the agents that were busy or whose check failed; an invalid config or marker, an
+  unsupported version or an opaque row is not retried there (the next Start, Restart, recreate or dashboard start checks
+  again). If Docker cannot list the agents at startup, one full pass runs ten minutes later. Stopped agents get new
+  defaults when they start from Rev4a.
 
 The first row is `browser.noSandbox: true` (OpenClaw `2026.9.3` or newer). It lets Chromium run as root when installed;
-the image does not ship Chromium. Rev4a skips the write when `plugins.entries.browser.enabled: false`, since it could
-restart the Gateway. With the plugin enabled and hybrid reload the change applies without restarting; with reload off
+the image does not ship Chromium. Rev4a skips the write when OpenClaw's plugin policy keeps the Browser plugin from
+loading (`plugins.enabled: false`, `browser` in `plugins.deny`, a non-empty `plugins.allow` without `browser`, or
+`plugins.entries.browser.enabled: false`), since the change could restart the Gateway; an `$include` or a non-object
+value on that policy makes the row opaque. With the plugin enabled and hybrid reload the change applies without restarting; with reload off
 it waits for a restart. This default disables Chromium's own process sandbox, so the agent container is the isolation
 boundary. To opt out, set `browser.noSandbox` to `false`, or delete the key after the row is recorded. Released Rev4a versions
 ignore the marker and the key, and OpenClaw still honors the config value. Only `false` is an opt-out that every Rev4a

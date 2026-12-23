@@ -438,8 +438,10 @@ test('options: URLs omit the default period unless a link needs to carry the exa
 
 test('home filter: what is stored comes back field by field; junk, old shapes and Lineage-only periods fall back', () => {
   const chosen = cfg({ agent: 'c2', period: '7d', showOnlyActive: false, showCron: false });
-  assert.deepEqual(P.parseStoredFilter(P.storedFilterValue(chosen)), { agent: 'c2', period: '7d', showOnlyActive: false, showCron: false });
-  assert.deepEqual(JSON.parse(P.storedFilterValue({ ...chosen, extra: 1 })), { agent: 'c2', period: '7d', showOnlyActive: false, showCron: false });
+  assert.deepEqual(P.parseStoredFilter(P.storedFilterValue(chosen)), { agent: 'c2', period: '7d', showOnlyActive: false });
+  assert.deepEqual(JSON.parse(P.storedFilterValue({ ...chosen, extra: 1 })), { agent: 'c2', period: '7d', showOnlyActive: false });
+  // A hidden showCron saved by an earlier build (BUG-105) is ignored: the home page has no control to undo it.
+  assert.deepEqual(P.parseStoredFilter('{"agent":"c2","showCron":false}'), { agent: 'c2' });
   for (const raw of [null, undefined, '', 'junk', '[]', 'null', '42', '"1d"']) assert.deepEqual(P.parseStoredFilter(raw), {}, String(raw));
   assert.deepEqual(P.parseStoredFilter('{"period":"5m","showOnlyActive":"yes","agent":"  ","showCron":0}'), {});
   assert.deepEqual(P.parseStoredFilter('{"period":"3d","showOnlyActive":true}'), { period: '7d', showOnlyActive: true });
