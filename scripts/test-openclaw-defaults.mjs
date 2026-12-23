@@ -1,0 +1,508 @@
+/** FEAT-37b: compiled production logic with Docker, agent claims and marker I/O stubbed. */
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import test from 'node:test';
+import vm from 'node:vm';
+import ts from 'typescript';
+import { configHasValues, mergeConfigValues } from '../lib/config-values.ts';
+import { gatewayCliArgv } from '../lib/gateway-cli.ts';
+
+const source = (file) => readFileSync(new URL('../lib/' + file, import.meta.url), 'utf8');
+const compile = (text) => ts.transpileModule(text, {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
+}).outputText;
+const json = (value) => JSON.parse(JSON.stringify(value));
+function load(text, deps, globals = {}) {
+  const exports = {};
+  vm.runInNewContext(text, { exports, Object, JSON, ...globals, require: (id) => {
+    assert.ok(Object.hasOwn(deps, id), 'Unexpected dependency: ' + id);
+    return deps[id];
+  } });
+  return exports;
+}
+const versions = load(compile(source('agent-versions.ts')), {
+  './agent-versions.json': JSON.parse(source('agent-versions.json')), './image-revision': {},
+});
+const defaults = source('openclaw-defaults.ts');
+const list = 'const OPENCLAW_DEFAULTS: readonly OpenClawDefault[] = [';
+assert.ok(defaults.includes(list));
+const productionCode = compile(defaults);
+const multipleRowsCode = compile(defaults.replace(list, list + [
+  "{ id: 'tool-mode', path: ['tools', 'test', 'mode'], value: 'quiet', openclaw: { since: '2026.10.1', until: '2026.12.1' }, why: 'test only' },",
+  "{ id: 'tool-list', path: ['tools', 'test', 'items'], value: ['one', 'two'], openclaw: { since: '2026.10.10' }, when: (config) => config.enabled === true, why: 'test only' },",
+].join('\n')));
+const configPath = '/root/.openclaw/openclaw.json';
+const markerPath = '/root/.rev4a/openclaw-defaults.json';
+const versionLabel = 'org.opencontainers.image.version';
+const version = '2026.10.10';
+const reloadTimeoutMs = 150_000;
+const browserId = 'browser-no-sandbox';
+const browserPatch = { browser: { noSandbox: true } };
+const whenDisabled = { plugins: { entries: { browser: { enabled: false } } } };
+const now = '2026-12-23T00:00:00.000Z';
+const markerFor = (...ids) => JSON.stringify({ applied: Object.fromEntries(ids.map((id) => [id, now])) });
+const flush = () => new Promise(setImmediate);
+const ops = (f) => f.calls.map(([op]) => op);
+const callsFor = (f, op) => f.calls.filter(([name]) => name === op);
+const namesFor = (f, op) => callsFor(f, op).map(([, name]) => name).sort();
+const marked = (f, name) => Object.keys(JSON.parse(f.markers[name]).applied).sort();
+
+function fixture({ configs = {}, markers = {}, listing = [], busy = {}, claimed = {}, ready = true,
+  apply = true, patchFails = false, writeFails = {}, multi = false } = {}) {
+  const calls = [];
+  const logs = { log: [], warn: [] };
+  const timers = [];
+  const locked = new Set();
+  let peak = 0;
+  const rawConfig = (container) => {
+    const config = configs[container];
+    if (config instanceof Error) throw config;
+    return typeof config === 'string' ? config : JSON.stringify(config);
+  };
+  function inside(container, script, input) {
+    let output;
+    const temps = new Map();
+    const process = { argv: ['node', input], stdout: { write: (text) => { output = text; } } };
+    const fs = {
+      readFileSync(name) {
+        if (name === configPath) return rawConfig(container);
+        assert.equal(name, markerPath);
+        if (typeof markers[container] !== 'string') throw new Error('marker missing or unreadable');
+        return markers[container];
+      },
+      mkdirSync: (dir, opts) => { assert.equal(dir, path.dirname(markerPath)); assert.deepEqual(json(opts), { recursive: true }); },
+      writeFileSync: (name, data, opts) => {
+        assert.match(name, /^\/root\/\.rev4a\/openclaw-defaults-.+\.tmp$/);
+        assert.deepEqual(json(opts), { flag: 'wx', mode: 0o600 });
+        temps.set(name, data);
+      },
+      renameSync: (temp, target) => {
+        assert.ok(temps.has(temp));
+        assert.equal(target, markerPath);
+        if (writeFails[container]) throw new Error('fixture marker rename error');
+        markers[container] = temps.get(temp);
+        temps.delete(temp);
+      },
+      unlinkSync: (temp) => { temps.delete(temp); },
+    };
+    vm.runInNewContext(script, { process, Buffer, require: (name) => {
+      const dep = { 'node:fs': fs, 'node:path': path, 'node:crypto': { randomUUID: () => 'fixture' } }[name];
+      assert.ok(dep, 'Unexpected dependency in file helper: ' + name);
+      return dep;
+    } });
+    assert.equal(temps.size, 0, 'marker temp files must not leak');
+    if (process.exitCode) throw new Error('fixture marker error');
+    return output;
+  }
+  const mod = load(multi ? multipleRowsCode : productionCode, {
+    fs: {}, path,
+    '@/lib/rev4a-paths': {}, '@/lib/agent-memory-limit': {}, '@/lib/agent-cpu-limit': {},
+    '@/lib/config-values': { configHasValues, mergeConfigValues },
+    '@/lib/agent-versions': versions,
+    '@/lib/gateway-cli': { gatewayCliArgv },
+    '@/lib/credentials/native': { OPENCLAW_RELOAD_TIMEOUT_MS: reloadTimeoutMs },
+    '@/lib/agent-images': {
+      async runDocker(argv, opts) {
+        assert.equal(opts.timeoutMs, 5000);
+        if (argv[0] === 'inspect') {
+          const container = argv.at(-1);
+          calls.push(['inspect', container]);
+          assert.deepEqual(Array.from(argv), ['inspect', '--type', 'container', '--format',
+            '{{.Id}}|{{index .Config.Labels "AGENT_ID"}}|{{index .Config.Labels "' + versionLabel + '"}}', '--', container]);
+          const row = listing.find((item) => item.container === container);
+          if (row?.version instanceof Error) throw row.version;
+          opts.onStdout((row?.id ?? container) + '|' + (row?.agentId ?? '') + '|' + (row ? row.version ?? '' : version));
+        } else {
+          calls.push(['ps']);
+          assert.deepEqual(Array.from(argv), ['ps', '--filter', 'label=AGENT_ID', '--filter', 'status=running', '--format',
+            '{{.Names}}|{{.Label "AGENT_ID"}}']);
+          for (const { container, agentId, running } of listing) {
+            if (running) opts.onStdout(container + '|' + (agentId ?? container));
+          }
+        }
+      },
+    },
+    '@/lib/docker-exec': {
+      async dockerExec(target, argv, options) {
+        // Commands target the immutable id; an id of a container replaced since the inspect no longer exists.
+        if (target.startsWith('gone:')) { calls.push(['gone', target]); throw new Error('No such container'); }
+        const container = target;
+        assert.ok(locked.has(container));
+        const isStateRead = argv[0] === 'node' && argv.length === 3;
+        assert.deepEqual(json(options), isStateRead
+          ? { timeoutMs: 15_000, rejectOnHostTimeout: true, maxBuffer: 1024 * 1024 + 3 * 32 * 1024 + 64 }
+          : argv[0] === 'cat'
+            ? { timeoutMs: 15_000, rejectOnHostTimeout: true, maxBuffer: 1024 * 1024 + 64 * 1024 }
+            : { timeoutMs: 15_000, rejectOnHostTimeout: true });
+        if (argv[0] === 'cat') {
+          assert.deepEqual(Array.from(argv), ['cat', configPath]);
+          calls.push(['read-back', container]);
+          return rawConfig(container);
+        }
+        assert.deepEqual(Array.from(argv.slice(0, 2)), ['node', '-e']);
+        calls.push([argv.length === 4 ? 'marker' : 'read', container]);
+        return inside(container, argv[2], argv[3]);
+      },
+      async dockerExecWithInput(container, argv, input, options) {
+        assert.ok(locked.has(container));
+        assert.deepEqual(Array.from(argv), gatewayCliArgv(['config', 'patch', '--stdin']));
+        assert.deepEqual(json(options), { timeoutMs: reloadTimeoutMs });
+        assert.equal(calls.at(-1)[0], 'claimed');
+        const patch = JSON.parse(input);
+        calls.push(['patch', container, patch]);
+        if (apply) configs[container] = mergeConfigValues(configs[container], typeof apply === 'function' ? apply(patch) : patch);
+        if (patchFails) throw new Error('fixture patch timeout with sensitive stderr');
+      },
+    },
+    '@/lib/agent-config-lock': {
+      async withAgentConfigLock(container, callback) {
+        assert.ok(!locked.has(container), 'lock must not be reentered');
+        calls.push(['lock', container]);
+        locked.add(container);
+        peak = Math.max(peak, locked.size);
+        await flush();
+        try { return await callback(); } finally { locked.delete(container); }
+      },
+    },
+    '@/lib/agent-busy': {
+      async agentBusyReason(id) {
+        calls.push(['busy', id]);
+        if (busy[id] instanceof Error) throw busy[id];
+        return busy[id] ?? null;
+      },
+      currentBusyReason(id, options) {
+        assert.equal(options?.includePreparing, true);
+        calls.push(['claimed', id, Array.from(locked)]);
+        return claimed[id] ?? null;
+      },
+    },
+    '@/lib/agent-readiness': {
+      async waitForGatewayReady(container, timeoutMs) {
+        calls.push(['ready', container, timeoutMs]);
+        return ready;
+      },
+    },
+  }, {
+    setTimeout: (fn, ms) => { timers.push({ fn, ms }); return {}; },
+    console: { log: (msg) => logs.log.push(msg), warn: (msg) => logs.warn.push(msg) },
+    Date: class extends Date { constructor() { super(now); } },
+  });
+  return { mod, calls, logs, timers, markers, peak: () => peak };
+}
+
+const { decideOpenClawDefaults: decide, withOpenClawDefaults: withDefaults } = fixture().mod;
+const decision = (config, marker = null, tag = version) => json(decide(JSON.stringify(config), marker, tag));
+
+test('pure: only missing keys, input unchanged, sibling keys kept', () => {
+  for (const config of [{}, { browser: {} }, { browser: { headless: true }, agents: {} }]) {
+    const before = json(config);
+    assert.deepEqual(decision(config), { patch: browserPatch, write: [browserId], present: [], skipped: [] });
+    assert.deepEqual(json(withDefaults(config, version)), { ...before, browser: { ...before.browser, noSandbox: true } });
+    assert.deepEqual(config, before);
+  }
+});
+
+test('pure: explicit values, non-object parents and includes along the path count as present', () => {
+  for (const config of [null, [], 'x', { noSandbox: true }, { noSandbox: false }, { noSandbox: null }, { noSandbox: 'x' },
+    { $include: './browser.json5' }].map((browser) => ({ browser })).concat({ $include: './settings.json5' })) {
+    assert.deepEqual(decision(config).present, [browserId]);
+    assert.equal(withDefaults(config, version), config);
+  }
+  const config = { browser: { noSandbox: undefined } };
+  assert.equal(withDefaults(config, version), config);
+  assert.deepEqual(decision({ agents: { $include: './agents.json5' } }).write, [browserId]);
+});
+
+test('pure: invalid JSON and non-object roots never produce a patch', () => {
+  for (const text of ['{', '', 'null', '[]', '1', 'true', '"x"']) {
+    assert.deepEqual(json(decide(text, null, version)), {
+      patch: {}, write: [], present: [], skipped: [{ id: browserId, reason: 'invalid-config' }],
+    });
+  }
+});
+
+test('disabled Browser plugin suppresses writes and rows stay eligible if it is re-enabled', async () => {
+  for (const config of [whenDisabled, { ...whenDisabled, browser: { headless: true } }]) {
+    const configs = { a: config };
+    const f = fixture({ configs });
+    assert.deepEqual(decision(config).skipped, [{ id: browserId, reason: 'condition' }]);
+    assert.equal(withDefaults(config, version), config);
+    assert.equal(await f.mod.ensureOpenClawDefaults('a'), 'present');
+    assert.deepEqual(ops(f), ['lock', 'inspect', 'read']);
+    assert.deepEqual(f.logs, { warn: [], log: [] });
+    configs.a = { plugins: { entries: { browser: { enabled: true } } } };
+    assert.equal(await f.mod.ensureOpenClawDefaults('a'), 'written');
+  }
+});
+
+test('version range and image label gate writes, without recording skipped rows', async () => {
+  assert.deepEqual(decision({}, null, 'OpenClaw 2026.09.03 (fixture)').write, [browserId]);
+  const configs = { old: {}, unknown: {}, noLabel: {}, broken: {} };
+  const listing = [{ container: 'old', version: '2026.9.2' }, { container: 'unknown', version: 'not-a-version' },
+    { container: 'noLabel' }, { container: 'broken', version: new Error('sensitive inspect error') }];
+  const f = fixture({ configs, listing });
+  for (const container of Object.keys(configs)) {
+    assert.equal(await f.mod.ensureOpenClawDefaults(container), container === 'broken' ? 'failed' : 'present');
+  }
+  assert.equal(f.logs.warn.length, 4);
+  assert.match(f.logs.warn[0], /unsupported-version/);
+  assert.match(f.logs.warn[1], /unknown-version/);
+  assert.ok(f.logs.warn.every((log) => !log.includes('sensitive')));
+  assert.deepEqual(namesFor(f, 'patch'), []);
+  assert.deepEqual(f.markers, {});
+  assert.deepEqual(json(withDefaults({}, null)), {});
+});
+
+test('one lock across combined read, busy recheck, one merged patch, read-back and atomic marker', async () => {
+  const configs = { a: { enabled: true, browser: { headless: true }, tools: { test: { other: false } } } };
+  const f = fixture({ configs, multi: true });
+  assert.equal(await f.mod.ensureOpenClawDefaults('a'), 'written');
+  assert.deepEqual(ops(f), ['lock', 'inspect', 'read', 'claimed', 'patch', 'read-back', 'marker']);
+  assert.deepEqual(callsFor(f, 'patch')[0][2], { ...browserPatch, tools: { test: { mode: 'quiet', items: ['one', 'two'] } } });
+  assert.deepEqual(configs.a, { enabled: true, browser: { headless: true, noSandbox: true }, tools: { test: {
+    other: false, mode: 'quiet', items: ['one', 'two'],
+  } } });
+  assert.equal(f.markers.a, markerFor('tool-mode', 'tool-list', browserId));
+  assert.deepEqual(f.logs, { log: ['[openclaw-defaults] a: applied tool-mode, tool-list, browser-no-sandbox'], warn: [] });
+});
+
+test('fake rows obey independent ranges, conditions and nested parent protection', () => {
+  const f = fixture({ multi: true });
+  const choose = (config, tag) => json(f.mod.decideOpenClawDefaults(JSON.stringify(config), null, tag));
+  assert.deepEqual(choose({ enabled: true }, '2026.10.1').write, ['tool-mode', browserId]);
+  assert.deepEqual(choose({}, '2026.10.10').skipped, [{ id: 'tool-list', reason: 'condition' }]);
+  assert.deepEqual(choose({ enabled: true }, '2026.12.1').write, ['tool-list', browserId]);
+  assert.deepEqual(choose({ enabled: true, tools: { test: { $include: './test.json5' } } }, version).present, ['tool-mode', 'tool-list']);
+  assert.deepEqual(choose({ enabled: true, tools: { test: [] } }, version).present, ['tool-mode', 'tool-list']);
+});
+
+test('present rows are recorded once, false stays false, deletion is never undone', async () => {
+  const configs = { a: { browser: { noSandbox: false } }, b: browserPatch };
+  const f = fixture({ configs });
+  for (const name of ['a', 'b']) {
+    assert.equal(await f.mod.ensureOpenClawDefaults(name), 'present');
+    assert.equal(f.markers[name], markerFor(browserId));
+  }
+  assert.deepEqual(configs.a, { browser: { noSandbox: false } });
+  configs.a = {};
+  assert.equal(await f.mod.ensureOpenClawDefaults('a'), 'present');
+  assert.deepEqual(configs.a, {});
+  assert.deepEqual(json(withDefaults(configs.a, version, f.markers.a)), {});
+  assert.equal(callsFor(f, 'patch').length, 0);
+  assert.equal(callsFor(f, 'marker').length, 2);
+  assert.deepEqual(f.logs, { warn: [], log: [] });
+});
+
+test('missing, unreadable and malformed markers behave as empty; other ids survive a rewrite', async () => {
+  const configs = { a: {}, b: {}, c: {}, d: {} };
+  const markers = { b: new Error('unreadable'), c: '{', d: markerFor('another-default') };
+  const f = fixture({ configs, markers });
+  for (const name of Object.keys(configs)) assert.equal(await f.mod.ensureOpenClawDefaults(name), 'written');
+  assert.deepEqual(marked(f, 'd'), ['another-default', browserId]);
+});
+
+test('read-back decides after a patch timeout or a nominally successful no-op', async () => {
+  const matches = fixture({ configs: { a: {} }, patchFails: true });
+  assert.equal(await matches.mod.ensureOpenClawDefaults('a'), 'written');
+  assert.equal(matches.markers.a, markerFor(browserId));
+  const mismatch = fixture({ configs: { a: {} }, apply: false });
+  assert.equal(await mismatch.mod.ensureOpenClawDefaults('a'), 'failed');
+  assert.deepEqual(ops(mismatch), ['lock', 'inspect', 'read', 'claimed', 'patch', 'read-back']);
+  assert.deepEqual(mismatch.markers, {});
+});
+
+test('partial read-back records only present and verified rows and retries the remaining row', async () => {
+  const configs = { a: { enabled: true, browser: { noSandbox: false } } };
+  const f = fixture({ configs, multi: true, apply: (patch) => patch.tools.test.mode ? { tools: { test: { mode: patch.tools.test.mode } } } : {} });
+  assert.equal(await f.mod.ensureOpenClawDefaults('a'), 'failed');
+  assert.deepEqual(marked(f, 'a'), [browserId, 'tool-mode']);
+  assert.equal(await f.mod.ensureOpenClawDefaults('a'), 'failed');
+  assert.deepEqual(callsFor(f, 'patch').at(-1)[2], { tools: { test: { items: ['one', 'two'] } } });
+});
+
+test('failed atomic marker writes retry without patching over the now-present value', async () => {
+  const writeFails = { a: true };
+  const f = fixture({ configs: { a: {} }, writeFails });
+  assert.equal(await f.mod.ensureOpenClawDefaults('a'), 'failed');
+  assert.deepEqual(f.markers, {});
+  delete writeFails.a;
+  assert.equal(await f.mod.ensureOpenClawDefaults('a'), 'present');
+  assert.equal(f.markers.a, markerFor(browserId));
+  assert.equal(callsFor(f, 'patch').length, 1);
+});
+
+test('a patch whose marker cannot be saved warns instead of logging applied', async () => {
+  const f = fixture({ configs: { a: {} }, writeFails: { a: true } });
+  assert.equal(await f.mod.ensureOpenClawDefaults('a'), 'failed');
+  assert.deepEqual(f.logs.log, []);
+  assert.ok(f.logs.warn.some((line) => /applied browser-no-sandbox but could not record it/.test(line)));
+});
+
+test('a container replaced under the same name is judged by its own version, read under the lock', async () => {
+  const listing = [{ container: 'box', agentId: 'box', running: true, version }];
+  const claimed = { box: 'recreate' };
+  const f = fixture({ configs: { box: {} }, listing, claimed });
+  let sleeps = 0;
+  f.mod.__setSleepForTests(async () => {
+    // While the hook waits, the agent is recreated on an OpenClaw version without the key.
+    if (++sleeps === 1) { listing[0].version = '2026.9.2'; delete claimed.box; }
+  });
+  assert.equal(await f.mod.ensureOpenClawDefaultsWhenReady('box', 'box'), 'present');
+  assert.deepEqual(namesFor(f, 'patch'), []);
+  assert.equal(f.markers.box, undefined);
+  // Startup: listed on a supported version, replaced before its turn.
+  listing[0].version = version;
+  const g = fixture({ configs: { box: {} }, listing });
+  listing[0].version = '2026.9.2';
+  await g.mod.repairOpenClawDefaultsAtStartup();
+  assert.deepEqual(namesFor(g, 'patch'), []);
+});
+
+test('commands after the version check target the inspected container id, so a replacement is never patched', async () => {
+  const f = fixture({ configs: { box: {} }, listing: [{ container: 'box', agentId: 'box', running: true, version, id: 'gone:box' }] });
+  assert.equal(await f.mod.ensureOpenClawDefaults('box'), 'failed');
+  assert.deepEqual(ops(f), ['lock', 'inspect', 'gone']);
+  assert.deepEqual(namesFor(f, 'patch'), []);
+  assert.equal(f.markers.box, undefined);
+});
+
+test('the state header is strict and a marker over 32 Ki characters reads as unreadable', () => {
+  const f = fixture();
+  for (const bad of [' 0\n{}', '-0\n{}', '+0\n{}', '0x1\n{}', '1e0\n{}', '01\n{}', '-1.0\n{}']) {
+    assert.throws(() => f.mod.parseOpenClawDefaultsState(bad), undefined, JSON.stringify(bad));
+  }
+  const g = fixture({ configs: { a: {} }, markers: { a: JSON.stringify({ applied: { [browserId]: now }, pad: 'x'.repeat(40 * 1024) }) } });
+  return g.mod.ensureOpenClawDefaults('a').then((result) => {
+    assert.equal(result, 'written');
+    assert.equal(g.markers.a, markerFor(browserId).replace(now, JSON.parse(g.markers.a).applied[browserId]));
+  });
+});
+
+test('a config over 1 MiB fails the read as before and is never patched', async () => {
+  const f = fixture({ configs: { big: { pad: 'x'.repeat(1024 * 1024) } } });
+  assert.equal(await f.mod.ensureOpenClawDefaults('big'), 'failed');
+  assert.deepEqual(namesFor(f, 'patch'), []);
+  assert.equal(f.markers.big, undefined);
+});
+
+test('a marker that would exceed the cap keeps only declared rows', async () => {
+  // A valid marker just under the cap, full of rows no longer declared: adding one more would exceed it.
+  const rows = {};
+  for (let i = 0; JSON.stringify({ applied: rows }).length < 32 * 1024 - 60; i++) rows['old-row-' + i] = now;
+  const f = fixture({ configs: { a: { browser: { noSandbox: false } } }, markers: { a: JSON.stringify({ applied: rows }) } });
+  assert.equal(await f.mod.ensureOpenClawDefaults('a'), 'present');
+  assert.deepEqual(marked(f, 'a'), [browserId]);
+  assert.ok(f.markers.a.length <= 32 * 1024);
+});
+
+test('the state read frames the config raw, so its size limit is the same as a plain cat', () => {
+  const f = fixture();
+  const config = JSON.stringify({ x: '\n'.repeat(1000), q: '"\\' });
+  for (const marker of [null, '', markerFor(browserId), '{"a":\n"line\nbreak"}', '{"é":"日本😀"}']) {
+    const text = (marker === null ? '-1' : String(marker.length)) + '\n' + (marker ?? '') + config;
+    assert.equal(text.length, config.length + (marker ?? '').length + String(marker === null ? -1 : marker.length).length + 1);
+    assert.deepEqual(json(f.mod.parseOpenClawDefaultsState(text)), { configText: config, markerText: marker });
+  }
+  for (const bad of ['', '\n{}', 'x\n{}', '-2\n{}', '1.5\n{}', '99\n{}']) {
+    assert.throws(() => f.mod.parseOpenClawDefaultsState(bad));
+  }
+});
+
+test('declared rows have unique ids and disjoint paths', () => {
+  const rows = fixture().mod.openClawDefaultPaths();
+  assert.ok(rows.length >= 1);
+  assert.equal(new Set(rows.map(({ id }) => id)).size, rows.length);
+  for (const a of rows) for (const b of rows) {
+    if (a === b) continue;
+    const prefix = a.path.length <= b.path.length && a.path.every((key, i) => key === b.path[i]);
+    assert.ok(!prefix, a.id + ' and ' + b.id + ' overlap');
+  }
+});
+
+test('invalid and unreadable config warnings never contain config or command error text', async () => {
+  const f = fixture({ configs: { invalid: 'sensitive config', failed: new Error('sensitive read failure') } });
+  assert.equal(await f.mod.ensureOpenClawDefaults('invalid'), 'invalid');
+  assert.equal(await f.mod.ensureOpenClawDefaults('failed'), 'failed');
+  assert.deepEqual(f.logs.warn, [
+    '[openclaw-defaults] invalid: could not apply defaults (invalid)',
+    '[openclaw-defaults] failed: could not apply defaults (failed)',
+  ]);
+  assert.deepEqual(f.markers, {});
+  assert.deepEqual(namesFor(f, 'patch'), []);
+});
+
+test('a claim just before patch suppresses both patch and marker', async () => {
+  const f = fixture({ configs: { box: {} }, claimed: { 'label-id': 'edit' },
+    listing: [{ container: 'box', agentId: 'label-id', version }] });
+  assert.equal(await f.mod.ensureOpenClawDefaults('box'), 'busy');
+  assert.deepEqual(callsFor(f, 'claimed'), [['claimed', 'label-id', ['box']]]);
+  assert.deepEqual(f.markers, {});
+  assert.deepEqual(namesFor(f, 'patch'), []);
+});
+
+test('ready hook uses the label, waits for claims and the Gateway, and reads the version again under the lock', async () => {
+  const claimed = { 'label-id': 'edit' };
+  const f = fixture({ configs: { box: {} }, claimed, listing: [{ container: 'box', agentId: 'label-id', version }] });
+  let sleeps = 0;
+  f.mod.__setSleepForTests(async (ms) => { assert.equal(ms, 15_000); if (++sleeps === 3) delete claimed['label-id']; });
+  assert.equal(await f.mod.ensureOpenClawDefaultsWhenReady('box'), 'written');
+  assert.equal(sleeps, 3);
+  assert.deepEqual(namesFor(f, 'inspect'), ['box', 'box']);
+  assert.deepEqual(ops(f).slice(-7), ['lock', 'inspect', 'read', 'claimed', 'patch', 'read-back', 'marker']);
+  assert.ok(callsFor(f, 'claimed').every(([, id]) => id === 'label-id'));
+  assert.deepEqual(callsFor(f, 'ready'), [['ready', 'box', 120_000]]);
+  assert.deepEqual(namesFor(f, 'patch'), ['box']);
+  const down = fixture({ ready: false });
+  assert.equal(await down.mod.ensureOpenClawDefaultsWhenReady('box', 'label-id'), 'failed');
+  assert.deepEqual(ops(down), ['claimed', 'ready']);
+});
+
+test('ready hook gives up after ten minutes of busy without a patch', async () => {
+  const f = fixture({ configs: { a: {} }, claimed: { a: 'backup' } });
+  let sleeps = 0;
+  f.mod.__setSleepForTests(async (ms) => { assert.equal(ms, 15_000); sleeps++; });
+  assert.equal(await f.mod.ensureOpenClawDefaultsWhenReady('a', 'a'), 'busy');
+  assert.equal(sleeps, 40);
+  assert.ok(ops(f).every((op) => op === 'claimed'));
+});
+
+test('startup lists once per pass, checks two agents at a time, and retries only busy/failed running agents once', async () => {
+  const configs = { 'legacy-box': {}, claimed: {}, transient: new Error('read timed out'),
+    stillFailing: new Error('read timed out'), badBusy: {}, invalid: '{', present: { browser: { noSandbox: false } },
+    first: {}, last: {}, newer: {}, stopped: {} };
+  const listing = Object.keys(configs).map((container) => ({ container, running: container !== 'stopped', version }));
+  listing[0].agentId = 'legacy-id';
+  listing.find((row) => row.container === 'newer').version = 'unknown';
+  const busy = { 'legacy-id': 'backup', badBusy: new Error('sensitive busy failure') };
+  const claimed = { claimed: 'edit' };
+  const f = fixture({ configs, listing, busy, claimed });
+  assert.equal(await f.mod.repairOpenClawDefaultsAtStartup(), 2);
+  assert.equal(f.peak(), 2);
+  assert.equal(callsFor(f, 'ps').length, 1);
+  // The version is read per agent under its lock, never from the listing.
+  assert.deepEqual(namesFor(f, 'inspect'), namesFor(f, 'lock'));
+  assert.ok(!namesFor(f, 'lock').includes('stopped'));
+  assert.deepEqual(namesFor(f, 'patch'), ['first', 'last']);
+  assert.equal(f.timers.length, 1);
+  assert.equal(f.timers[0].ms, 10 * 60_000);
+  assert.ok(f.logs.log.some((line) => /agent\(s\) busy or not checked: trying again in 10 min/.test(line)));
+  assert.ok(namesFor(f, 'busy').includes('legacy-id'));
+  assert.ok(!namesFor(f, 'busy').includes('legacy-box'));
+  assert.deepEqual(marked(f, 'present'), [browserId]);
+  delete busy['legacy-id'];
+  delete claimed.claimed;
+  delete busy.badBusy;
+  configs.transient = {};
+  // Re-list rather than use a stale version/identity snapshot. A stopped agent is not retried.
+  listing.find((row) => row.container === 'claimed').running = false;
+  listing[0].version = '2026.9.2';
+  const firstPassCalls = f.calls.length;
+  f.timers[0].fn();
+  for (let i = 0; i < 6; i++) await flush();
+  assert.equal(callsFor(f, 'ps').length, 2);
+  assert.deepEqual(namesFor({ calls: f.calls.slice(firstPassCalls) }, 'busy'), ['badBusy', 'legacy-id', 'stillFailing', 'transient']);
+  assert.deepEqual(namesFor(f, 'patch'), ['badBusy', 'first', 'last', 'transient']);
+  assert.equal(f.timers.length, 1, 'no third pass');
+  assert.ok(f.logs.warn.every((log) => !log.includes('sensitive')));
+});

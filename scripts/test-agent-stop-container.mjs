@@ -114,3 +114,9 @@ test('the manual Stop route uses the shared matcher for the same reply', () => {
   assert.match(power, /return stopContainer\(containerId,/);
   assert.equal(pattern(lifecycleMock), pattern(images), 'the cold backup lifecycle mock keeps the real pattern');
 });
+
+test('lifecycle queues agent defaults from the non-Stop branch using name and AGENT_ID', () => {
+  const route = fs.readFileSync(new URL('../app/api/agents/[id]/lifecycle/route.ts', import.meta.url), 'utf8');
+  const hook = route.slice(route.indexOf('const afterPower ='), route.indexOf('if (action === \'stop\') await stopAgentContainer'));
+  assert.match(hook, /if \(action !== 'stop'\) \{[^]*?void import\('@\/lib\/openclaw-defaults'\)[^]*?ensureOpenClawDefaultsWhenReady\(containerName, id\)/);
+});

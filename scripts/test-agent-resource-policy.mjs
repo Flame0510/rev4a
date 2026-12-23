@@ -258,7 +258,7 @@ function createRoute(admit) {
     '@/app/api/provider/upstream': { extractProviderAndModel: () => ({ provider: 'deepseek', model: 'deepseek-flash' }) },
     '@/lib/rev4a-paths': { AGENTS_TOKEN_FILE: path.join(root, 'does-not-exist-resource-test'), templatesDir: () => path.join(root, 'agent-templates') },
     '@/lib/agent-setup': { getMountFlags: () => [] },
-    '@/lib/browser-no-sandbox': { withBrowserNoSandbox: (config) => config, async ensureBrowserNoSandboxWhenReady() { return 'present'; } },
+    '@/lib/openclaw-defaults': { withOpenClawDefaults: (config) => config, async ensureOpenClawDefaultsWhenReady() { return 'present'; } },
     '@/lib/agent-images': { listLocalAgentImages: async () => [], newestLocalSupportedVersion: () => '2026.10.10', runDocker: async (args) => {
       const cmd = ['docker', ...args].join(' ');
       calls.push(args[0] === 'ps' ? cmd : `MUTATION ${cmd}`);

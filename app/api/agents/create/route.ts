@@ -12,7 +12,7 @@ import { dockerExec, dockerExecWithInput } from '@/lib/docker-exec';
 import { extractProviderAndModel } from '@/app/api/provider/upstream';
 import { DB_FILE, AGENTS_TOKEN_FILE, PROVIDER_KEYS_FILE, templatesDir } from '@/lib/rev4a-paths';
 import { getMountFlags, applyRuntimeConfig, withGuaranteedConfig } from '@/lib/agent-setup';
-import { withBrowserNoSandbox } from '@/lib/browser-no-sandbox';
+import { inspectOpenClawDefaultsVersion, readOpenClawDefaultsMarker, recordOpenClawDefaults, seedOpenClawDefaults } from '@/lib/openclaw-defaults';
 import { listLocalAgentImages, runDocker, newestLocalSupportedVersion } from '@/lib/agent-images';
 import { localImageRef } from '@/lib/agent-versions';
 import { isModelOffered } from '@/lib/model-catalogue';
@@ -300,7 +300,8 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     });
     const volumeName = agentVolumeName(containerName);
     releaseAgent = holdAgentCreate(containerName);
-    rollbackTarget = { container: containerName, volume: volumeName, volumeExisted: await volumeExists(volumeName) };
+    const volumeExisted = await volumeExists(volumeName);
+    rollbackTarget = { container: containerName, volume: volumeName, volumeExisted };
     let runOutput = '';
     await runDocker(runArgs, {
       env: { OPENCLAW_GATEWAY_TOKEN: agentsToken },
@@ -409,7 +410,11 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
         // below, which tries once more and reports it: the rest of the config is written anyway.
         const provider = await rev4aProviderBlock(containerName).catch(() => null);
 
-        // Read the config OpenClaw generated on first boot
+        const version = await inspectOpenClawDefaultsVersion(containerName);
+        // Read the config OpenClaw generated on first boot. If the volume already existed,
+        // honor its marker too: a row could have been applied and then deliberately removed.
+        // Before the config read, so the config snapshot stays right before the write. An unreadable marker counts as none.
+        const markerText = volumeExisted ? await readOpenClawDefaultsMarker(containerName).catch(() => null) : null;
         const raw = (await dockerExec(containerName, ['cat', '/root/.openclaw/openclaw.json'], {
           timeoutMs: 8000, rejectOnHostTimeout: true,
         })).trim();
@@ -422,8 +427,9 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
         // whatever host the agent is reached on). Keeps what the image and OpenClaw wrote.
         // Recreate applies the same settings through applyRuntimeConfig.
         config = withGuaranteedConfig(config);
-        // Default Chromium to running without its own sandbox inside the agent container.
-        config = withBrowserNoSandbox(config);
+        // OpenClaw tool defaults (lib/openclaw-defaults.ts), recorded in the agent's marker right after this write.
+        const seeded = seedOpenClawDefaults(config, version, markerText);
+        config = seeded.config;
         if (provider) config = mergeConfigValues(config, { models: { providers: { rev4a: provider.rev4a } } });
 
         const agents = (config.agents || {}) as Record<string, unknown>;
@@ -454,6 +460,9 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
         await writeContainerFileAtomicAsync(containerName, '/root/.openclaw/openclaw.json', JSON.stringify(config, null, 2), { timeoutMs: 15000 });
         providerWritten = provider !== null;
         globalThis.__rev4aInvalidateAgentRead?.('model-config', containerName);
+        // Best-effort: if this fails, the post-create runtime hook records the rows it still finds in the config.
+        await recordOpenClawDefaults(containerName, markerText, seeded.record)
+          .catch(() => console.warn(`[openclaw-defaults] ${containerName}: could not record the defaults written at create`));
       });
 
       // No restart: the Gateway watches openclaw.json and reloads it by itself

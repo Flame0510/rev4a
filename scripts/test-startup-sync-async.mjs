@@ -34,6 +34,7 @@ for (const outcome of [true, false, 'throw']) {
   test(`register returns before startup sync settles (${outcome})`, async () => {
     const sync = Promise.withResolvers();
     const rules = Promise.withResolvers();
+    const defaults = Promise.withResolvers();
     const events = [];
     const logs = [];
     const { register } = load('instrumentation.ts', {
@@ -62,7 +63,7 @@ for (const outcome of [true, false, 'throw']) {
       'node:child_process': { execFile: () => assert.fail('Unexpected Docker invocation') },
       './lib/claude-lean-tools': { repairLeanClaudeToolsAtStartup: async () => {} },
       './lib/claude-context-cap': { repairClaudeContextCapAtStartup: async () => {} },
-      './lib/browser-no-sandbox': { repairBrowserNoSandboxAtStartup: async () => 0 },
+      './lib/openclaw-defaults': { repairOpenClawDefaultsAtStartup: () => { events.push('defaults'); return defaults.promise; } },
       './lib/agent-jobs-maintenance': { pruneLifecycleRows: () => { events.push('prune'); return []; } },
     }, {
       process: { env: { NEXT_RUNTIME: 'nodejs' } },
@@ -70,10 +71,11 @@ for (const outcome of [true, false, 'throw']) {
     });
 
     await register();
-    const startup = ['rules', 'vault', 'sync', 'recreate', 'restore', 'edit', 'prune'];
+    const startup = ['rules', 'vault', 'sync', 'recreate', 'restore', 'edit', 'defaults', 'prune'];
     assert.deepEqual(events, startup);
     assert.deepEqual(logs, []);
     rules.resolve();
+    defaults.resolve(0);
     if (outcome === 'throw') sync.reject(new Error('offline sync failed'));
     else sync.resolve({ ok: outcome, summary: 'fixture outcome' });
     await delay(0);
