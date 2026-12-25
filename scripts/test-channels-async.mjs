@@ -35,7 +35,7 @@ function load(path, imports, globals) {
   return exports;
 }
 
-function manager({ dockerFetch, dockerExec, withAgentConfigLock, writeContainerFileAtomicAsync } = {}) {
+function manager({ dockerFetch, dockerExec, withAgentConfigLock, writeContainerFileAtomicAsync, openclawDefaults } = {}) {
   // A fresh globalThis per manager keeps the shared in-flight pairing reads out of other tests.
   return load('lib/channelManager.ts', {
     '@/lib/docker-socket': { dockerFetch: dockerFetch ?? (async () => [{ Names: ['/' + fixtureContainer] }]) },
@@ -45,6 +45,7 @@ function manager({ dockerFetch, dockerExec, withAgentConfigLock, writeContainerF
     '@/lib/container-file-write': { writeContainerFileAtomicAsync },
     '@/lib/agent-read-cache': { invalidatePrefix() {} },
     '@/lib/channel-pairing-store': storeModule,
+    ...(openclawDefaults ? { '@/lib/openclaw-defaults': openclawDefaults } : {}),
   });
 }
 
@@ -167,6 +168,62 @@ for (const operation of ['setTelegramConfig', 'removeTelegram']) {
     }
   });
 }
+
+test('connecting Telegram queues an OpenClaw defaults check after the lock is released; failures and disconnect do not', async () => {
+  for (const [operation, failure] of [['setTelegramConfig', null], ['setTelegramConfig', new Error('write failed')], ['removeTelegram', null]]) {
+    const events = [];
+    let held = false;
+    const api = manager({
+      async withAgentConfigLock(container, fn) {
+        held = true;
+        events.push('lock');
+        try { return await fn(); } finally { held = false; events.push('unlock'); }
+      },
+      async dockerExec(container, argv) {
+        return argv[0] === 'node' ? 'pair:ok' : '{"channels":{"telegram":{"enabled":true}}}';
+      },
+      async writeContainerFileAtomicAsync() {
+        events.push('write');
+        if (failure) throw failure;
+      },
+      openclawDefaults: {
+        ensureOpenClawDefaultsWhenReady(container, agentId) {
+          assert.equal(held, false, 'the defaults check must not run inside the channel save lock');
+          events.push(['defaults', container, agentId]);
+          return Promise.resolve('written');
+        },
+      },
+    });
+    const result = await api[operation]('agent', { botToken: 'offline-fixture' }); // secret-ok: synthetic offline fixture
+    for (let i = 0; i < 4; i++) await settle();
+    const queued = events.filter(event => Array.isArray(event));
+    if (operation === 'setTelegramConfig' && !failure) {
+      assert.deepEqual(plain(result), { success: true });
+      assert.deepEqual(plain(queued), [['defaults', fixtureContainer, 'agent']]);
+      assert.ok(events.indexOf('unlock') < events.findIndex(event => Array.isArray(event)));
+    } else {
+      assert.deepEqual(queued, [], operation + (failure ? ' with a failed write' : ''));
+    }
+  }
+});
+
+test('a defaults module that cannot load never fails the Telegram save', async () => {
+  const warnings = [];
+  const originalWarn = console.warn;
+  console.warn = (line) => warnings.push(String(line));
+  try {
+    const api = manager({
+      async withAgentConfigLock(container, fn) { return fn(); },
+      async dockerExec() { return '{}'; },
+      async writeContainerFileAtomicAsync() {},
+    });
+    assert.deepEqual(plain(await api.setTelegramConfig('agent', { botToken: 'offline-fixture' })), { success: true }); // secret-ok: synthetic offline fixture
+    for (let i = 0; i < 4; i++) await settle();
+  } finally {
+    console.warn = originalWarn;
+  }
+  assert.ok(warnings.some(line => /could not queue defaults after connecting Telegram/.test(line)));
+});
 
 test('atomic async writer validates, pipes stdin, and reports exit failures and host timeouts', async () => {
   const calls = [];

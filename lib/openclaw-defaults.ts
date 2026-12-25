@@ -30,7 +30,36 @@ const OPENCLAW_DEFAULTS: readonly OpenClawDefault[] = [
     when: browserPluginMayLoad,
     why: 'Chromium needs this to run as root in the agent container. With the Browser plugin off, changing browser settings can restart the Gateway.',
   },
+  {
+    id: 'attachments-max-mb',
+    path: ['agents', 'defaults', 'mediaMaxMb'],
+    value: 100,
+    openclaw: { since: '2026.9.9' },
+    why: 'OpenClaw caps a file an agent sends at 20 MB, too small for an app build such as an APK. Channels without their own cap inherit this one; changing it restarts the channel runtimes once.',
+  },
+  {
+    id: 'telegram-attachments-max-mb',
+    path: ['channels', 'telegram', 'mediaMaxMb'],
+    value: 50,
+    openclaw: { since: '2026.9.9' },
+    when: telegramConfigured,
+    why: "Telegram's Bot API takes uploads up to 50 MB. Without its own cap Telegram would inherit 100 MB and fail late, after reading the whole file.",
+  },
 ];
+
+/**
+ * Whether the agent has a Telegram channel block. Without one the row is skipped and not recorded, so it applies
+ * once Telegram is connected. An `$include` or a non-object value on the way means the block may live elsewhere: 'opaque'.
+ */
+function telegramConfigured(config: Config): boolean | 'opaque' {
+  for (const path of [['channels'], ['channels', 'telegram']] as [string, ...string[]][]) {
+    if (pathState(config, path) === 'opaque') return 'opaque';
+    const value = valueAt(config, path);
+    if (value === undefined) return false;
+    if (!isPlainObject(value) || Object.hasOwn(value, '$include')) return 'opaque';
+  }
+  return true;
+}
 
 /**
  * Whether OpenClaw's plugin policy can load the Browser plugin (docs/tools/plugin.md): not when all plugins are off,

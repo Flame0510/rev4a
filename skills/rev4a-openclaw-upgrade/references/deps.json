@@ -12,6 +12,8 @@
  "configKeys": [
   { "id": "KW16", "mode": "write", "paths": ["plugins.entries.agent-guidance.enabled", "plugins.entries.agent-guidance.hooks.allowConversationAccess", "plugins.entries.agent-guidance.hooks.allowPromptModification", "plugins.entries.agent-guidance.config.directory", "plugins.entries.agent-guidance.config.agents[]", "plugins.entries.agent-guidance.config.prepend[]", "plugins.allow[]"], "evidence": { "file": "lib/rules-delivery.ts", "text": "allowPromptModification: true" } },
   { "id": "KW17", "mode": "write", "paths": ["browser.noSandbox"], "values": [true], "evidence": { "file": "lib/openclaw-defaults.ts", "text": "path: ['browser', 'noSandbox']" } },
+  { "id": "KW18", "mode": "write", "paths": ["agents.defaults.mediaMaxMb"], "values": [100], "evidence": { "file": "lib/openclaw-defaults.ts", "text": "path: ['agents', 'defaults', 'mediaMaxMb']" } },
+  { "id": "KW19", "mode": "write", "paths": ["channels.telegram.mediaMaxMb"], "values": [50], "evidence": { "file": "lib/openclaw-defaults.ts", "text": "path: ['channels', 'telegram', 'mediaMaxMb']" } },
   { "id": "KR15", "mode": "read", "paths": ["plugins.enabled", "plugins.deny[]", "agents.entries.<key>", "agents.list[].id"], "evidence": { "file": "lib/rules-delivery.ts", "text": "pluginsEnabled: plugins?.enabled" } },
   { "id": "KW1", "mode": "write", "paths": ["hooks.internal.entries.bootstrap-extra-files.enabled", "hooks.internal.entries.bootstrap-extra-files.paths[]"], "evidence": { "file": "lib/rules-delivery.ts", "text": "'bootstrap-extra-files'" } },
   { "id": "KW2", "mode": "write", "paths": ["skills.load.extraDirs[]"], "evidence": { "file": "lib/agent-setup.ts", "text": "extraDirs: [SHARED_SKILLS_TARGET]" } },

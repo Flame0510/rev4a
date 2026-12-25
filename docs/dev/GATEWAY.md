@@ -1,6 +1,6 @@
 # Gateway Page
 
-> **Last updated:** 2026-12-11
+> **Last updated:** 2026-12-25
 
 The Gateway page (`/gateway`) is the control panel for provider configuration:
 API keys and the model catalogue offered to every agent container. It does not
@@ -814,6 +814,23 @@ ignore the marker and the key, and OpenClaw still honors the config value; 1.52.
 keep a recorded opt-out. Only `false` is an opt-out that every Rev4a
 version respects: the unreleased FEAT-37 code on `main` before this change did not read the marker and would add a
 deleted key back.
+
+Two more rows (FEAT-38) raise OpenClaw's attachment caps so agents can send build outputs such as an Android APK, both on
+OpenClaw `2026.9.9` or newer (the keys are in that version's schema): `agents.defaults.mediaMaxMb: 100` (OpenClaw's
+default is 20 MB; channels without their own cap inherit it) and `channels.telegram.mediaMaxMb: 50`, Telegram's Bot API
+upload limit, so a bigger file fails at once with a clear error instead of after a 100 MB upload. The Telegram row
+applies only when `channels.telegram` is an object; without it the row is skipped and not recorded, and connecting
+Telegram from Rev4a (`setTelegramConfig` in `lib/channelManager.ts`) queues `ensureOpenClawDefaultsWhenReady` after the
+config lock is released, so the cap arrives without a restart. Changing `mediaMaxMb` restarts the channel runtimes once
+(Telegram reconnects in a few seconds). Measured on 2026.12.3: a 56 MB zip reached the dashboard chat with the 100 MB cap
+and is downloaded over HTTP, not through the WebSocket. What the caps do not change, both hardcoded in OpenClaw: a file
+the user uploads in the dashboard chat travels base64 in a WebSocket frame capped at 25 MiB (about 19 MB of file), and
+local files an agent sends must sniff as an image, audio, video, PDF, Office document, archive or plain text, so a raw
+`.apk` is always refused (`HostReadMediaTypeError`); the system rules (`rev4a-rules/AGENTS.md`, "Sending Files to the
+User") tell agents to zip packages and share a link for anything over the caps. Telegram bots also cannot download user
+files over 20 MB. The same `agents.defaults.mediaMaxMb` also raises the staging limit for files that come in (OpenClaw's
+sandbox docs), and OpenClaw reads a file it sends fully into memory, so a send near the cap needs that much memory for a
+moment: on a 2 GB agent already near its limit a 100 MB send can run out. To opt out, set either key to another value, or delete it after the row is recorded.
 
 **Manual compaction (BUG-22).** OpenClaw runs a manual compaction ("Compact" in the Control UI,
 `openclaw sessions compact <key>`) of a Claude Code session as a one-shot Claude Code run with

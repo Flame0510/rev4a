@@ -1,6 +1,6 @@
 # Rev4a — VPS Dashboard
 
-> **Last updated:** 2026-12-22
+> **Last updated:** 2026-12-25
 
 A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
@@ -12,6 +12,8 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 ---
 
 ## Unreleased
+
+- **FEAT-38** — Agents can send bigger files. Rev4a raises OpenClaw's attachment cap once per agent to 100 MB (it was 20 MB), and to 50 MB on Telegram, which is Telegram's own upload limit, so an agent can deliver an app build such as an Android APK in the dashboard chat or on Telegram. Values you already set are kept. Running agents get it after the update, stopped agents when they next start, and Telegram's cap arrives when you connect Telegram. Applying it reconnects Telegram once. The agent rules now say to send app packages inside a `.zip`: OpenClaw refuses a raw `.apk` whatever the cap. Files you upload in the dashboard chat are still limited to about 19 MB by OpenClaw.
 
 ## 1.52.1 — Home tabs keep each other's filters, safer OpenClaw defaults checks
 
@@ -1160,6 +1162,7 @@ latest breakdown. Update refusals also show the numbers and suggested actions.
    - `agents.defaults.model` with the selected primary and fallbacks, when a model was requested.
    - the system rules hook and the shared skills directory (`withGuaranteedConfig()`).
    - `browser.noSandbox: true` when absent, on OpenClaw `2026.9.3` or newer (image version label), unless the plugin settings keep the Browser plugin from loading, so an installed Chromium can run as root. On a reused volume an unreadable or damaged defaults marker skips it, and a row the marker already records is not written again (see OpenClaw config defaults in [GATEWAY.md](dev/GATEWAY.md)). The container is the isolation boundary; set the key to `false` to opt out.
+   - `agents.defaults.mediaMaxMb: 100` and, when Telegram is configured, `channels.telegram.mediaMaxMb: 50` when absent, on OpenClaw `2026.9.9` or newer, so agents can send files such as app builds (same defaults marker; see [GATEWAY.md](dev/GATEWAY.md)).
 5. `rev4a serve` generates the shared Gateway key at startup when it is missing. At create, `models.providers.rev4a` goes into the same single write of `openclaw.json` as the settings above. If the key is unavailable at create, the next successful sync after it becomes available writes the block.
 6. The agent's Control UI is reachable at `http://<host>:<port>#token=<gateway-token>` in direct mode. [Domain mode](#1300--caddy-domain-mode) manages a separate HTTPS hostname per agent. You can also configure your own reverse proxy to the published port.
 

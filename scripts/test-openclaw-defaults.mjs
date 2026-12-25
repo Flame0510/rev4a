@@ -28,7 +28,21 @@ const defaults = source('openclaw-defaults.ts');
 const list = 'const OPENCLAW_DEFAULTS: readonly OpenClawDefault[] = [';
 assert.ok(defaults.includes(list));
 const productionCode = compile(defaults);
-const multipleRowsCode = compile(defaults.replace(list, list + [
+// The mechanism tests below were written against the single browser row: they run on the list with only that row,
+// so every exact patch, marker and log stays meaningful. The production rows have their own tests (FEAT-38).
+const attachmentsId = 'attachments-max-mb';
+const telegramId = 'telegram-attachments-max-mb';
+function withoutRows(text, ids) {
+  for (const id of ids) {
+    const row = new RegExp("\\n  \\{\\n    id: '" + id + "',[\\s\\S]*?\\n  \\},");
+    assert.match(text, row, 'row ' + id + ' not found');
+    text = text.replace(row, '');
+  }
+  return text;
+}
+const browserOnly = withoutRows(defaults, [attachmentsId, telegramId]);
+const browserOnlyCode = compile(browserOnly);
+const multipleRowsCode = compile(browserOnly.replace(list, list + [
   "{ id: 'tool-mode', path: ['tools', 'test', 'mode'], value: 'quiet', openclaw: { since: '2026.10.1', until: '2026.12.1' }, why: 'test only' },",
   "{ id: 'tool-list', path: ['tools', 'test', 'items'], value: ['one', 'two'], openclaw: { since: '2026.10.10' }, when: (config) => config.enabled === true, why: 'test only' },",
 ].join('\n')));
@@ -49,7 +63,7 @@ const namesFor = (f, op) => callsFor(f, op).map(([, name]) => name).sort();
 const marked = (f, name) => Object.keys(JSON.parse(f.markers[name]).applied).sort();
 
 function fixture({ configs = {}, markers = {}, listing = [], busy = {}, claimed = {}, ready = true, onLock = null,
-  apply = true, patchFails = false, writeFails = {}, multi = false, afterList, special = {}, listFails = false } = {}) {
+  apply = true, patchFails = false, writeFails = {}, multi = false, full = false, afterList, special = {}, listFails = false } = {}) {
   const calls = [];
   const logs = { log: [], warn: [] };
   const timers = [];
@@ -118,7 +132,7 @@ function fixture({ configs = {}, markers = {}, listing = [], busy = {}, claimed 
     if (process.exitCode) throw new Error('fixture marker error');
     return output;
   }
-  const mod = load(multi ? multipleRowsCode : productionCode, {
+  const mod = load(multi ? multipleRowsCode : full ? productionCode : browserOnlyCode, {
     fs: {}, path,
     '@/lib/rev4a-paths': {}, '@/lib/agent-memory-limit': {}, '@/lib/agent-cpu-limit': {},
     '@/lib/config-values': { configHasValues, mergeConfigValues },
@@ -521,7 +535,8 @@ test('the state read frames the config raw, so its size limit is the same as a p
 });
 
 test('declared rows have unique ids and disjoint paths', () => {
-  const rows = fixture().mod.openClawDefaultPaths();
+  const rows = fixture({ full: true }).mod.openClawDefaultPaths();
+  assert.deepEqual(json(rows.map(({ id }) => id)), [browserId, attachmentsId, telegramId]);
   assert.ok(rows.length >= 1);
   assert.equal(new Set(rows.map(({ id }) => id)).size, rows.length);
   for (const a of rows) for (const b of rows) {
@@ -690,4 +705,114 @@ test('a failed first agent listing at startup schedules one fresh pass later', a
   assert.equal(f.timers[0].ms, 1234);
   assert.ok(f.logs.warn.some((log) => /could not list agents/.test(log)));
   assert.ok(f.logs.warn.every((log) => !log.includes('Docker daemon')));
+});
+
+// FEAT-38: attachment size caps, on the production list.
+const full = fixture({ full: true }).mod;
+const fullDecision = (config, marker = null, tag = version) => json(full.decideOpenClawDefaults(JSON.stringify(config), marker, tag));
+const attachmentsPatch = { agents: { defaults: { mediaMaxMb: 100 } } };
+const telegramPatch = { channels: { telegram: { mediaMaxMb: 50 } } };
+
+test('attachment cap: written when absent, kept when set, the Telegram cap only with a Telegram block', () => {
+  assert.deepEqual(fullDecision({}), {
+    patch: { ...browserPatch, ...attachmentsPatch }, write: [browserId, attachmentsId], present: [],
+    skipped: [{ id: telegramId, reason: 'condition' }],
+  });
+  const telegram = { channels: { telegram: { enabled: true, botToken: 'x', dmPolicy: 'pairing' } }, agents: { defaults: { model: 'm' } } };
+  const before = json(telegram);
+  assert.deepEqual(fullDecision(telegram).patch, {
+    ...browserPatch, agents: { defaults: { mediaMaxMb: 100 } }, channels: { telegram: { mediaMaxMb: 50 } },
+  });
+  assert.deepEqual(json(full.withOpenClawDefaults(telegram, version)), {
+    ...before, browser: { noSandbox: true },
+    agents: { defaults: { model: 'm', mediaMaxMb: 100 } },
+    channels: { telegram: { ...before.channels.telegram, mediaMaxMb: 50 } },
+  });
+  assert.deepEqual(telegram, before);
+  // A disabled channel block (Telegram disconnected from Rev4a) still counts: the cap is harmless there.
+  assert.deepEqual(fullDecision({ channels: { telegram: { enabled: false } } }).write, [browserId, attachmentsId, telegramId]);
+  // Values set by anyone, including lower ones and odd types, are present and never replaced.
+  for (const value of [5, 20, 100, 500, 0.5, '20', null]) {
+    const d = fullDecision({ agents: { defaults: { mediaMaxMb: value } }, channels: { telegram: { mediaMaxMb: value } } });
+    assert.deepEqual(d.present, [attachmentsId, telegramId], String(value));
+    assert.deepEqual(d.patch, browserPatch);
+  }
+  // A Telegram block without channels, or channels without Telegram, skips the row without recording it.
+  for (const config of [{ channels: {} }, { channels: { discord: { enabled: true } } }]) {
+    assert.deepEqual(fullDecision(config).skipped, [{ id: telegramId, reason: 'condition' }]);
+  }
+});
+
+test('attachment cap: includes and non-object parents are opaque, never written or recorded', () => {
+  for (const config of [{ agents: { $include: './agents.json5' } }, { agents: { defaults: { $include: './d.json5' } } },
+    { agents: [] }, { agents: { defaults: 'x' } }]) {
+    const d = fullDecision(config);
+    assert.ok(!d.write.includes(attachmentsId) && !d.present.includes(attachmentsId), JSON.stringify(config));
+    assert.ok(d.skipped.some(({ id, reason }) => id === attachmentsId && reason === 'opaque'), JSON.stringify(config));
+  }
+  for (const config of [{ channels: { $include: './channels.json5' } }, { channels: { telegram: { $include: './t.json5' } } },
+    { channels: { telegram: 'x' } }, { channels: { telegram: [] } }, { channels: 'x' }]) {
+    const d = fullDecision(config);
+    assert.ok(!d.write.includes(telegramId) && !d.present.includes(telegramId), JSON.stringify(config));
+    assert.deepEqual(d.skipped.filter(({ id }) => id === telegramId), [{ id: telegramId, reason: 'opaque' }], JSON.stringify(config));
+  }
+});
+
+test('attachment cap: OpenClaw 2026.9.9 or newer; older and unknown versions skip both rows', () => {
+  const config = { channels: { telegram: { enabled: true } } };
+  for (const tag of ['2026.9.9', '2026.9.10', '2026.12.3']) {
+    assert.deepEqual(fullDecision(config, null, tag).write.filter((id) => id !== browserId), [attachmentsId, telegramId], tag);
+  }
+  for (const tag of ['2026.9.3', '2026.9.8']) {
+    const d = fullDecision(config, null, tag);
+    assert.deepEqual(d.write, [browserId], tag);
+    assert.deepEqual(d.skipped, [{ id: attachmentsId, reason: 'unsupported-version' }, { id: telegramId, reason: 'unsupported-version' }]);
+  }
+  assert.deepEqual(fullDecision(config, null, null).write, []);
+});
+
+test('attachment cap: a recorded row is never written again, also after the key is deleted', () => {
+  const marker = markerFor(browserId, attachmentsId, telegramId);
+  assert.deepEqual(fullDecision({ channels: { telegram: {} } }, marker), {
+    patch: {}, write: [], present: [],
+    skipped: [browserId, attachmentsId, telegramId].map((id) => ({ id, reason: 'applied' })),
+  });
+});
+
+test('attachment cap: one merged patch, read back and recorded; Telegram connected later gets its cap on the next check', async () => {
+  const configs = { a: { agents: { defaults: { model: 'm' } } } };
+  const f = fixture({ configs, full: true });
+  assert.equal(await f.mod.ensureOpenClawDefaults('a'), 'written');
+  assert.deepEqual(callsFor(f, 'patch').map(([, , patch]) => patch), [{ ...browserPatch, ...attachmentsPatch }]);
+  assert.deepEqual(marked(f, 'a'), [attachmentsId, browserId]);
+  assert.equal(configs.a.agents.defaults.mediaMaxMb, 100);
+  assert.equal(configs.a.agents.defaults.model, 'm');
+  // Nothing more to do until Telegram exists: no patch, no marker change.
+  const marker = f.markers.a;
+  assert.equal(await f.mod.ensureOpenClawDefaults('a'), 'present');
+  assert.equal(callsFor(f, 'patch').length, 1);
+  assert.equal(f.markers.a, marker);
+  // Telegram connected (as setTelegramConfig writes it): the next check adds only the Telegram cap.
+  configs.a.channels = { telegram: { enabled: true, botToken: 'x', dmPolicy: 'pairing' } };
+  assert.equal(await f.mod.ensureOpenClawDefaults('a'), 'written');
+  assert.deepEqual(callsFor(f, 'patch').at(-1)[2], telegramPatch);
+  assert.deepEqual(marked(f, 'a'), [attachmentsId, browserId, telegramId]);
+  assert.equal(configs.a.channels.telegram.mediaMaxMb, 50);
+  assert.equal(configs.a.channels.telegram.botToken, 'x');
+  // An operator who later lowers or deletes a cap keeps that choice.
+  delete configs.a.agents.defaults.mediaMaxMb;
+  configs.a.channels.telegram.mediaMaxMb = 10;
+  assert.equal(await f.mod.ensureOpenClawDefaults('a'), 'present');
+  assert.equal(callsFor(f, 'patch').length, 2);
+  assert.equal(configs.a.agents.defaults.mediaMaxMb, undefined);
+  assert.equal(configs.a.channels.telegram.mediaMaxMb, 10);
+});
+
+test('attachment cap: an agent with its own caps is recorded, not patched', async () => {
+  const configs = { a: { browser: { noSandbox: false }, agents: { defaults: { mediaMaxMb: 20 } }, channels: { telegram: { mediaMaxMb: 20 } } } };
+  const f = fixture({ configs, full: true });
+  assert.equal(await f.mod.ensureOpenClawDefaults('a'), 'present');
+  assert.deepEqual(namesFor(f, 'patch'), []);
+  assert.deepEqual(marked(f, 'a'), [attachmentsId, browserId, telegramId]);
+  assert.equal(configs.a.agents.defaults.mediaMaxMb, 20);
 });
