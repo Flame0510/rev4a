@@ -44,6 +44,18 @@ retrying it in a loop.
   For Astro, use `astro dev --host 0.0.0.0 --port <port>` and configure `server.allowedHosts`.
 - Tell the user to find the public URL in the agent panel's **Ports** list.
 
+## Sending Files to the User
+
+- Send files with the `message` tool (`media` = the file path, inside your workspace: a file in `/tmp` is refused).
+  OpenClaw sends local files only when their content is an image, audio, video, PDF, Office document, archive or plain
+  text; it checks the bytes, so renaming does not help. Put an app package (`.apk`, `.ipa`, `.aab`) or any other binary
+  inside a `.zip` first.
+- Size caps: `agents.defaults.mediaMaxMb` (usually 100 MB, set by Rev4a) and `channels.telegram.mediaMaxMb` (usually
+  50 MB, Telegram's own upload limit). Read the real values with `openclaw config get`. For a bigger file, share a link
+  instead (a GitHub release, for example) and say why.
+- Never call a channel's API directly (for example `curl` to the Telegram Bot API with the bot token) to get around
+  these checks.
+
 ## Tools Switched Off on Claude Runs
 
 On Claude runs (the Claude plan through Claude Code) some tools are off to save tokens. The

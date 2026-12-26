@@ -139,7 +139,7 @@ export async function setTelegramConfig(
 
   try {
     // Read and write inside one lock: another writer on this agent between them would be lost.
-    return await withAgentConfigLock(container, async () => {
+    const result = await withAgentConfigLock(container, async () => {
     // A failed read is not an empty config: writing `{}` back would replace the agent's
     // whole openclaw.json with the channel block (the historical defect this route had).
     const config = await readConfigJson(container);
@@ -182,6 +182,14 @@ export async function setTelegramConfig(
     forgetPairingReads(container);
     return { success: true };
     });
+    // A channel default (the Telegram attachment cap) applies only once the channel exists: check now, not at the
+    // next start. Queued after the lock is released; it waits for the Gateway and never fails the save.
+    if (result.success) {
+      void import('@/lib/openclaw-defaults')
+        .then(({ ensureOpenClawDefaultsWhenReady }) => ensureOpenClawDefaultsWhenReady(container, agentId))
+        .catch(() => console.warn('[openclaw-defaults] could not queue defaults after connecting Telegram'));
+    }
+    return result;
   } catch (e) {
     return { success: false, error: (e as Error).message };
   }

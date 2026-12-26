@@ -1,6 +1,6 @@
 # Rev4a ↔ OpenClaw dependency inventory
 
-> **Last updated:** 2026-12-12
+> **Last updated:** 2026-12-25
 
 Everything in Rev4a that depends on OpenClaw, with its call sites. An evaluation checks the target
 release against every row.
@@ -186,6 +186,7 @@ Rev4a's Gateway CLI calls use `gatewayCliArgv` or `gatewayShellScript` (`lib/gat
 | KW15 | `skills.entries.rev4a-cloudflare`: `{ enabled: true }` or `null` | `lib/credentials/cloudflare.ts` via C6 | Enables the shared skill on assignment and removes it with Rev4a-owned config. | Failed enable is recorded on the assignment. A failed removal can be retried. | test-credentials-cloudflare.mjs | — |
 | KW16 | `plugins.entries.agent-guidance.{enabled,hooks.*,config.*}`, `plugins.allow[]` | `lib/rules-delivery.ts` | Enables prompt modification and conversation access. Uses the shared rules directory, exact agent IDs, and prepends AGENTS.md. Extends a non-empty allowlist when needed. | Config or load failure keeps or restores the hook | test-rules-delivery.mjs | Measured on 2026.12.3 |
 | KW17 | Agent tool defaults: `browser.noSandbox: true` (OpenClaw `2026.9.3` and later, no upper bound; skips writes when `plugins.entries.browser.enabled: false`) | `lib/openclaw-defaults.ts` (`OPENCLAW_DEFAULTS`); Create, lifecycle and dashboard startup | Applies only if missing; the agent volume records each compatible row once in `/root/.rev4a/openclaw-defaults.json`. Reads `plugins.entries.browser.enabled`; an `$include` on the path skips the row. Review every row in `OPENCLAW_DEFAULTS` on an OpenClaw upgrade. | Unknown or out-of-range versions skip the row without recording it. Check the key and its hot-reload behavior, including when the Browser plugin is disabled. | test-openclaw-defaults.mjs | Container OCI image version label gates compatibility; no CLI version probe |
+| KW18–KW19 | Attachment caps: `agents.defaults.mediaMaxMb: 100` and `channels.telegram.mediaMaxMb: 50` (OpenClaw `2026.9.9` and later, both keys verified in the 2026.9.9 schema; the Telegram row only when `channels.telegram` is an object) | `lib/openclaw-defaults.ts` (`OPENCLAW_DEFAULTS`); same hooks as KW17, plus a check queued after Telegram is connected (`lib/channelManager.ts`) | Lets agents send build outputs up to 100 MB (50 MB on Telegram, the Bot API upload limit). Applied once per agent, only if missing; existing values are kept. | A renamed or removed key fails config patch validation; read-back then leaves the row unrecorded. Changing `mediaMaxMb` restarts channel runtimes once (Telegram reconnects). OpenClaw's hardcoded outbound type allowlist (raw `.apk` rejected) is not configurable: the rules tell agents to zip packages. | test-openclaw-defaults.mjs, test-channels-async.mjs | Live on 2026.12.3: 56 MB zip delivered in webchat with 100; Telegram refused it at 50 with a clear error |
 
 ## 6. File / directory paths (volume or image)
 
