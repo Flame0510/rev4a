@@ -170,7 +170,8 @@ for (const operation of ['setTelegramConfig', 'removeTelegram']) {
 }
 
 test('connecting Telegram queues an OpenClaw defaults check after the lock is released; failures and disconnect do not', async () => {
-  for (const [operation, failure] of [['setTelegramConfig', null], ['setTelegramConfig', new Error('write failed')], ['removeTelegram', null]]) {
+  for (const [operation, failure] of [['setTelegramConfig', null], ['setTelegramConfig', new Error('write failed')],
+    ['setTelegramConfig', 'unreadable'], ['removeTelegram', null]]) {
     const events = [];
     let held = false;
     const api = manager({
@@ -180,11 +181,13 @@ test('connecting Telegram queues an OpenClaw defaults check after the lock is re
         try { return await fn(); } finally { held = false; events.push('unlock'); }
       },
       async dockerExec(container, argv) {
-        return argv[0] === 'node' ? 'pair:ok' : '{"channels":{"telegram":{"enabled":true}}}';
+        if (argv[0] === 'node') return 'pair:ok';
+        // An unreadable config is a failed save that returns { success: false } without throwing.
+        return failure === 'unreadable' ? '' : '{"channels":{"telegram":{"enabled":true}}}';
       },
       async writeContainerFileAtomicAsync() {
         events.push('write');
-        if (failure) throw failure;
+        if (failure instanceof Error) throw failure;
       },
       openclawDefaults: {
         ensureOpenClawDefaultsWhenReady(container, agentId) {
@@ -202,7 +205,8 @@ test('connecting Telegram queues an OpenClaw defaults check after the lock is re
       assert.deepEqual(plain(queued), [['defaults', fixtureContainer, 'agent']]);
       assert.ok(events.indexOf('unlock') < events.findIndex(event => Array.isArray(event)));
     } else {
-      assert.deepEqual(queued, [], operation + (failure ? ' with a failed write' : ''));
+      if (failure === 'unreadable') assert.equal(plain(result).success, false);
+      assert.deepEqual(queued, [], operation + (failure ? ' with a failed save (' + failure + ')' : ''));
     }
   }
 });

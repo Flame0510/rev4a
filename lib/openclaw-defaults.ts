@@ -42,21 +42,34 @@ const OPENCLAW_DEFAULTS: readonly OpenClawDefault[] = [
     path: ['channels', 'telegram', 'mediaMaxMb'],
     value: 50,
     openclaw: { since: '2026.9.9' },
-    when: telegramConfigured,
+    when: telegramCapUseful,
     why: "Telegram's Bot API takes uploads up to 50 MB. Without its own cap Telegram would inherit 100 MB and fail late, after reading the whole file.",
   },
 ];
 
 /**
- * Whether the agent has a Telegram channel block. Without one the row is skipped and not recorded, so it applies
- * once Telegram is connected. An `$include` or a non-object value on the way means the block may live elsewhere: 'opaque'.
+ * Whether the Telegram cap should be written. Not without a Telegram channel block (skipped and not recorded, so it
+ * applies once Telegram is connected); not when the agent's own global cap is below 50 MB (the Telegram key would raise
+ * it for Telegram); not with a self-hosted Bot API server (`apiRoot`, at the channel or on an account), which takes
+ * files far above 50 MB. An `$include` or a non-object value on the way means the value may live elsewhere: 'opaque'.
  */
-function telegramConfigured(config: Config): boolean | 'opaque' {
+function telegramCapUseful(config: Config): boolean | 'opaque' {
   for (const path of [['channels'], ['channels', 'telegram']] as [string, ...string[]][]) {
     if (pathState(config, path) === 'opaque') return 'opaque';
     const value = valueAt(config, path);
     if (value === undefined) return false;
     if (!isPlainObject(value) || Object.hasOwn(value, '$include')) return 'opaque';
+  }
+  if (pathState(config, ['agents', 'defaults', 'mediaMaxMb']) === 'opaque') return 'opaque';
+  const globalCap = valueAt(config, ['agents', 'defaults', 'mediaMaxMb']);
+  if (typeof globalCap === 'number' && globalCap < 50) return false;
+  const telegram = valueAt(config, ['channels', 'telegram']) as Record<string, unknown>;
+  const selfHosted = (block: unknown) => isPlainObject(block) && typeof block.apiRoot === 'string' && block.apiRoot.trim() !== '';
+  if (selfHosted(telegram)) return false;
+  const accounts = telegram.accounts;
+  if (accounts !== undefined) {
+    if (!isPlainObject(accounts) || Object.hasOwn(accounts, '$include')) return 'opaque';
+    if (Object.values(accounts).some(selfHosted)) return false;
   }
   return true;
 }
@@ -379,7 +392,12 @@ async function ensureForIdentity(container: string, agentIdHint?: string): Promi
         return 'invalid';
       }
       const { patch, write, present, skipped } = decide(config, applied, version);
-      const versionSkips = skipped.filter(({ reason }) => reason === 'unknown-version' || reason === 'unsupported-version' || reason === 'opaque');
+      // An older OpenClaw is expected and stays older until the agent is updated: report it, without a warning on every pass.
+      const tooOld = skipped.filter(({ reason }) => reason === 'unsupported-version');
+      if (tooOld.length) {
+        console.log('[openclaw-defaults] ' + agentId + ': not for this OpenClaw version: ' + tooOld.map(({ id }) => id).join(', '));
+      }
+      const versionSkips = skipped.filter(({ reason }) => reason === 'unknown-version' || reason === 'opaque');
       if (versionSkips.length) {
         console.warn('[openclaw-defaults] ' + agentId + ': skipped: '
           + versionSkips.map(({ id, reason }) => id + ' (' + reason + ')').join(', '));
