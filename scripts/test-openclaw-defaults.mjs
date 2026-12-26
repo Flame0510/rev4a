@@ -322,9 +322,11 @@ test('version range and image label gate writes, without recording skipped rows'
   for (const container of Object.keys(configs)) {
     assert.equal(await f.mod.ensureOpenClawDefaults(container), container === 'broken' ? 'failed' : 'present');
   }
-  assert.equal(f.logs.warn.length, 4);
-  assert.match(f.logs.warn[0], /unsupported-version/);
-  assert.match(f.logs.warn[1], /unknown-version/);
+  // An older OpenClaw is an info line, not a warning on every pass.
+  assert.equal(f.logs.warn.length, 3);
+  assert.ok(f.logs.warn.every((log) => !/unsupported-version/.test(log)));
+  assert.match(f.logs.warn[0], /unknown-version/);
+  assert.ok(f.logs.log.some((log) => /old: not for this OpenClaw version: browser-no-sandbox/.test(log)));
   assert.ok(f.logs.warn.every((log) => !log.includes('sensitive')));
   assert.deepEqual(namesFor(f, 'patch'), []);
   assert.deepEqual(f.markers, {});
@@ -740,6 +742,32 @@ test('attachment cap: written when absent, kept when set, the Telegram cap only 
   // A Telegram block without channels, or channels without Telegram, skips the row without recording it.
   for (const config of [{ channels: {} }, { channels: { discord: { enabled: true } } }]) {
     assert.deepEqual(fullDecision(config).skipped, [{ id: telegramId, reason: 'condition' }]);
+  }
+});
+
+test('attachment cap: the Telegram cap never raises a lower global cap and never caps a self-hosted Bot API server', () => {
+  const tg = (extra = {}) => ({ enabled: true, ...extra });
+  // The agent's own global cap below 50 MB: the Telegram key would raise it for Telegram. Skipped, not recorded.
+  for (const value of [5, 20, 49.5]) {
+    const d = fullDecision({ agents: { defaults: { mediaMaxMb: value } }, channels: { telegram: tg() } });
+    assert.deepEqual(d.present, [attachmentsId], String(value));
+    assert.deepEqual(d.skipped, [{ id: telegramId, reason: 'condition' }], String(value));
+  }
+  // 50 MB or more, or a value Rev4a writes in the same pass: the Telegram cap applies.
+  for (const config of [{ agents: { defaults: { mediaMaxMb: 50 } } }, { agents: { defaults: { mediaMaxMb: 500 } } }, {}]) {
+    assert.ok(fullDecision({ ...config, channels: { telegram: tg() } }).write.includes(telegramId), JSON.stringify(config));
+  }
+  // A self-hosted Bot API server takes far bigger files: at the channel or on any account.
+  for (const telegram of [tg({ apiRoot: 'http://bot-api:8081' }), tg({ accounts: { work: { apiRoot: 'http://bot-api:8081' } } })]) {
+    assert.deepEqual(fullDecision({ channels: { telegram } }).skipped, [{ id: telegramId, reason: 'condition' }]);
+  }
+  for (const telegram of [tg({ apiRoot: '' }), tg({ accounts: { work: { botToken: 'x' } } })]) {
+    assert.ok(fullDecision({ channels: { telegram } }).write.includes(telegramId));
+  }
+  // Accounts or the global cap from another file: unknown, so nothing is written or recorded for Telegram.
+  for (const config of [{ channels: { telegram: tg({ accounts: { $include: './a.json' } }) } },
+    { agents: { defaults: { $include: './d.json' } }, channels: { telegram: tg() } }]) {
+    assert.ok(!fullDecision(config).write.includes(telegramId), JSON.stringify(config));
   }
 });
 
