@@ -13,6 +13,8 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
 ## Unreleased
 
+## 1.53.0 — Agents can send files up to 100 MB
+
 - **FEAT-38** — Agents can send bigger files. On OpenClaw 2026.9.9 or newer, Rev4a raises OpenClaw's attachment cap once per agent to 100 MB (it was 20 MB in the dashboard chat), and caps Telegram at 50 MB, Telegram's own upload limit (OpenClaw's Telegram default was 100 MB, so a bigger file failed late), so an agent can deliver an app build such as an Android APK in the dashboard chat or on Telegram. Values you already set are kept; the Telegram cap is not written when your own global cap is below 50 MB or Telegram uses a self-hosted Bot API server. Channels without their own cap, such as Mattermost, also accept incoming files up to 100 MB. Running agents get it after the update, stopped agents when they next start, and Telegram's cap arrives when you connect Telegram. Applying it reconnects Telegram once. The agent rules now say to send app packages inside a `.zip`: OpenClaw refuses a raw `.apk` whatever the cap. Files you upload in the dashboard chat are still limited to about 19 MB by OpenClaw.
 
 ## 1.52.1 — Home tabs keep each other's filters, safer OpenClaw defaults checks
