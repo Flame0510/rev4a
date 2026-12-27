@@ -14,6 +14,7 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 ## Unreleased
 
 - **BUG-107** — A GitHub credential is no longer delivered again when the agent already uses that exact token. Until now every agent start, restart, update, recreate, restore and edit, and every automatic retry made OpenClaw write one more private GitHub profile on the agent and keep the previous one until the agent's next Gateway restart. Now these automatic deliveries check the agent's active GitHub identity first and write no new GitHub profile when it already holds the token; a new or different token is delivered as before. Switching a credential on, **Redeliver** and the legacy `POST /api/credentials/[id]/sync` still always write a fresh profile, so they keep repairing a damaged one. A replaced or switched-off GitHub token still stays on the agent volume until the agent restarts: revoke it on GitHub to cut it off at once. Nothing to migrate.
+- **BUG-108** — The GitHub field on the Credentials page now recommends a fine-grained token, which can be limited to the repositories an agent needs, and links to GitHub's fine-grained token page. A classic token still needs the `repo` and `read:org` scopes.
 
 ## 1.53.0 — Agents can send files up to 100 MB
 
@@ -971,6 +972,14 @@ Store third-party service credentials and install them into agent containers.
   switch-on for GitHub) so it turns eligible by itself. Rev4a writes no TOOLS.md row; the
   agent finds the service available from its environment and its skills. `supabase` reads
   its variable natively.
+- **GitHub takes a fine-grained or a classic personal access token.** A fine-grained token
+  (`github_pat_…`) is the safer choice: select only the repositories the agent needs and give
+  it Contents (read, or read and write to push), plus Pull requests or Issues if the agent uses
+  them (Workflows to change `.github/workflows`); GitHub adds Metadata read. A fine-grained token
+  covers one owner, your account or one organization, which may have to approve it. A classic
+  token (`ghp_…`) must have the `repo` and `read:org` scopes: OpenClaw checks the scopes GitHub
+  reports and refuses a classic token without them; `repo` reaches every repository you can access.
+  Fine-grained tokens report no scopes, so that check does not apply to them.
 - **Cloudflare connects once per profile.** Add a label, select **Connect**, and open **Open Cloudflare**. Cloudflare shows Rev4a as an unverified client and offers Minimal, Read only, Full access and Advanced permission choices. The profile card shows the grant summary and lists the granted permissions. While sign-in is pending, the card offers **Open Cloudflare** or **Start again**, plus **Cancel** and, in paste-back mode, **Finish**. Cancel applies to the attempt shown on the card. If the attempt already connected, Rev4a tells you and keeps the grant. Select **Reconnect** to change the grant.
   HTTPS and loopback HTTP return to Rev4a automatically. When you reach Rev4a over plain HTTP at a non-local address, the callback page will fail to load. Copy its full address, paste it into the profile card, and select **Finish**.
   Each agent gets access through its **Switch**, with one Cloudflare profile per agent. Switching off cuts proxy access and closes open streams immediately, even when the agent is busy or unreachable. **Disconnect** and **Delete** revoke Rev4a's grant and switch off all assigned agents. Rev4a cleans up any remaining server entries when agents next start or reapply their credentials. If cleanup is pending after Delete, the disconnected profile stays available. Select **Delete** again after cleanup to finish removing it.
