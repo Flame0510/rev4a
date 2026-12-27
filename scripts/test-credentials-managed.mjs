@@ -291,10 +291,13 @@ function failedConfigure(reads, readHash = (call) => runProfileHash(call, [hosts
     if (input && JSON.parse(input).method === 'tools.github.configure') {
       throw new Error(`Configure client failed: ${TOKEN}`);
     }
-    if (argv[0] === 'node') return readHash(call);
+    // The pre-check of the previous profile finds nothing there, so the delivery goes ahead.
+    if (argv[0] === 'node') return argv[4] === OLD_PROFILE ? '' : readHash(call);
     return '';
   });
 }
+const profileHashReads = (exec, profileId) => exec.calls.filter(({ argv }) => argv[0] === 'node'
+  && (profileId === undefined || argv[4] === profileId));
 
 test('configure client failure recovers a changed profile, including when there was no previous profile', async () => {
   const log = console.log;
@@ -311,9 +314,10 @@ test('configure client failure recovers a changed profile, including when there 
       return digest;
     });
     await Promise.all([enableGithub(existing), enableGithub(missing)]);
-    for (const [exec, count] of [[existing, 4], [missing, 2]]) {
+    for (const [exec, count, preChecks] of [[existing, 4, 1], [missing, 2, 0]]) {
       assert.equal(configReads(exec).length, count);
-      assert.equal(exec.calls.length, count + 3, 'one digest read and no handoff removal after a confirmed write');
+      assert.equal(profileHashReads(exec, OLD_PROFILE).length, preChecks, 'pre-check only with a previous profile');
+      assert.equal(exec.calls.length, count + preChecks + 3, 'one digest read and no handoff removal after a confirmed write');
       assertNoTokenInExec(exec.calls);
     }
     const expected = `[credentials] GitHub identity applied on ${AGENT} after a slow Gateway answer`;
@@ -336,7 +340,8 @@ for (const [label, files] of [
     await assert.rejects(enableGithub(exec), { message: 'Configure client failed: ***' });
     const name = JSON.parse(rpcCalls(exec)[0].input).params.name;
     assert.deepEqual(exec.calls.at(-1).argv, gw.gatewayCliArgv(['secrets', 'store', 'rm', '--yes', name]));
-    assert.equal(exec.calls.filter(({ argv }) => argv[0] === 'node').length, 3);
+    assert.equal(profileHashReads(exec, NEW_PROFILE).length, 3);
+    assert.equal(profileHashReads(exec, OLD_PROFILE).length, 1);
     assertNoTokenInExec(exec.calls);
   });
 }
@@ -378,6 +383,111 @@ for (const [reason, after] of [
     assertNoTokenInExec(exec.calls);
   });
 }
+
+// BUG-107: every configure call writes a new profile directory, so a token the active
+// profile already holds is not delivered again.
+// These capture console.log, so they run one by one after the concurrent tests above.
+const serial = [];
+const later = (name, fn) => serial.push([name, fn]);
+
+function preCheckExec(config, onHash) {
+  return fakeExec((call) => {
+    if (call.argv[0] === 'cat') {
+      if (config instanceof Error) throw config;
+      return config;
+    }
+    if (call.argv[0] === 'node') return onHash(call);
+    return '';
+  });
+}
+
+function assertPreCheckCarriesProfileIdOnly(exec, profileId) {
+  const reads = profileHashReads(exec);
+  assert.equal(reads.length, 1);
+  const [{ argv, env, input, opts }] = reads;
+  assert.deepEqual(argv.slice(0, 2), ['node', '-e']);
+  assert.deepEqual(argv.slice(3), ['--', profileId]);
+  assert.deepEqual(env, {});
+  assert.equal(input, undefined);
+  assert.equal(opts.timeoutMs, 5000);
+  assert.equal(opts.maxBuffer, 1024);
+  for (const secret of [TOKEN, hashToken(TOKEN)]) {
+    for (const value of [...argv, ...Object.keys(env), ...Object.values(env)]) {
+      assert.ok(!value.includes(secret), 'token or its digest passed into the container');
+    }
+  }
+}
+
+async function captureLogs(fn) {
+  const log = console.log;
+  const lines = [];
+  console.log = (...args) => lines.push(args.join(' '));
+  try { return [await fn(), lines]; } finally { console.log = log; }
+}
+
+later('BUG-107: the active profile already holding the token makes no RPC call at all', async () => {
+  for (const padding of ['', '\n']) {
+    const exec = preCheckExec(profileConfig(NEW_PROFILE), (call) => runProfileHash(call, [hosts(TOKEN)]) + padding);
+    const [result, lines] = await captureLogs(() => enableGithub(exec));
+    assert.equal(result, 'unchanged');
+    assert.equal(rpcCalls(exec).length, 0, 'no handoff, no configure');
+    assert.equal(exec.calls.length, 2, 'one config read and one digest read, no handoff removal');
+    assertPreCheckCarriesProfileIdOnly(exec, NEW_PROFILE);
+    assert.deepEqual(lines, [`[credentials] GitHub identity on ${AGENT} already holds this token; nothing delivered`]);
+    for (const secret of [TOKEN, hashToken(TOKEN), NEW_PROFILE]) assert.ok(!lines[0].includes(secret));
+  }
+});
+
+later('BUG-107: force (Switch, Redeliver) delivers even when the active profile holds the token', async () => {
+  const exec = preCheckExec(profileConfig(NEW_PROFILE), (call) => runProfileHash(call, [hosts(TOKEN)]));
+  const [result, lines] = await captureLogs(() => m.githubEnable(exec, TOKEN, AGENT, { force: true }));
+  assert.equal(result, 'applied');
+  assert.deepEqual(rpcCalls(exec).map((c) => JSON.parse(c.input).method), ['secrets.store.set', 'tools.github.configure']);
+  assert.ok(!lines.some((l) => l.includes('already holds')), 'no skip line');
+  assertNoTokenInExec(exec.calls);
+});
+
+later('BUG-107: a different token in the active profile is delivered as before', async () => {
+  const exec = preCheckExec(profileConfig(NEW_PROFILE), (call) => runProfileHash(call, [hosts('different-fixture-token')]));
+  const [result, lines] = await captureLogs(() => enableGithub(exec));
+  assert.equal(result, 'applied');
+  assert.deepEqual(rpcCalls(exec).map((c) => JSON.parse(c.input).method), ['secrets.store.set', 'tools.github.configure']);
+  assertPreCheckCarriesProfileIdOnly(exec, NEW_PROFILE);
+  assertNoTokenInExec(exec.calls);
+  assert.deepEqual(lines, []);
+});
+
+later('BUG-107: no managed identity or an unreadable config delivers without a digest read', async () => {
+  for (const config of ['{}', profileConfig(undefined), profileConfig('../invalid'), new Error('Read failed'), 'not json']) {
+    const exec = preCheckExec(config, () => { throw new Error('digest read must not run'); });
+    assert.equal(await enableGithub(exec), 'applied');
+    assert.equal(profileHashReads(exec).length, 0);
+    assert.deepEqual(rpcCalls(exec).map((c) => JSON.parse(c.input).method), ['secrets.store.set', 'tools.github.configure']);
+    assertNoTokenInExec(exec.calls);
+  }
+});
+
+later('BUG-107: a failed, empty, malformed or hung digest read delivers as before', async () => {
+  const failures = [
+    () => Promise.reject(new Error(`exit 1 ${TOKEN}`)),
+    () => { throw new Error('synchronous failure'); },
+    () => '',
+    () => '   ',
+    () => hashToken(TOKEN).slice(0, 11),
+    () => undefined,
+    () => new Promise(() => {}), // the transport ignores its timeout: the 5-second bound applies
+  ];
+  await Promise.all(failures.map(async (onHash) => {
+    const exec = preCheckExec(profileConfig(OLD_PROFILE), onHash);
+    assert.equal(await enableGithub(exec), 'applied');
+    assertPreCheckCarriesProfileIdOnly(exec, OLD_PROFILE);
+    assert.deepEqual(rpcCalls(exec).map((c) => JSON.parse(c.input).method), ['secrets.store.set', 'tools.github.configure']);
+    assertNoTokenInExec(exec.calls);
+  }));
+  const hung = preCheckExec(profileConfig(OLD_PROFILE), () => new Promise(() => {}));
+  await enableGithub(hung);
+  assert.equal(profileHashReads(hung)[0].opts.signal.aborted, true, 'the hung read is aborted');
+});
 
 test('SDK import unavailability selects legacy fallback with one token-free warning per enable', async () => {
   const originalWarn = console.warn;
@@ -525,6 +635,11 @@ await import('./test-credentials-detect.mjs');
 await import('./test-credentials-intent.mjs');
 
 await Promise.all(pending);
+for (const [name, fn] of serial) {
+  await fn();
+  passed++;
+  console.log(`ok   ${name}`);
+}
 
 await (async function testConfirmationDeadline() {
   const { performance, setTimeout, clearTimeout } = globalThis;
@@ -550,6 +665,7 @@ await (async function testConfirmationDeadline() {
         return profileConfig(OLD_PROFILE);
       }
       if (input && JSON.parse(input).method === 'tools.github.configure') throw new Error('Configure client failed');
+      if (argv[0] === 'node' && argv[4] === OLD_PROFILE) return ''; // pre-check: no match, deliver
       if (argv[0] === 'node') {
         hashCall = { started: now, ...opts };
         // Even a matching digest that arrives too late cannot confirm this write.
@@ -570,7 +686,7 @@ await (async function testConfirmationDeadline() {
     }
     await outcome;
     assert.deepEqual(readStarts, [0, 0, 5000, 10000]);
-    assert.equal(exec.calls[3].opts.signal.aborted, true);
+    assert.equal(exec.calls[4].opts.signal.aborted, true);
     assert.equal(hashCall.started, 14000);
     assert.equal(hashCall.timeoutMs, 1000);
     assert.equal(hashCall.signal.aborted, true);

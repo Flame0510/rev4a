@@ -195,6 +195,52 @@ try {
 } catch { process.exitCode = 1; }
 `;
 
+/**
+ * Run one container read with a hard deadline: `null` when it fails, times out or the exec
+ * transport ignores its own timeout (the signal aborts it then).
+ */
+async function boundedRead<T>(
+  timeoutMs: number,
+  run: (timeoutMs: number, signal: AbortSignal) => Promise<T>,
+): Promise<T | null> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const expired = new Promise<null>((resolve) => {
+      timer = setTimeout(() => {
+        resolve(null);
+        controller.abort();
+      }, timeoutMs);
+    });
+    return await Promise.race([expired, run(timeoutMs, controller.signal)]);
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** The truncated token digest of one profile, read inside the container; `null` when unknown. */
+function readGithubProfileHash(exec: NativeExec, profileId: string, timeoutMs: number): Promise<string | null> {
+  return boundedRead(timeoutMs, (ms, signal) => exec.run(
+    ['node', '-e', GITHUB_PROFILE_HASH_SCRIPT, '--', profileId], undefined, { timeoutMs: ms, maxBuffer: 1024, signal },
+  ));
+}
+
+/**
+ * True only when the agent's active managed profile provably holds this token: digest against
+ * digest on the host, the token never enters the container. Any doubt delivers as before.
+ */
+async function githubProfileHoldsToken(
+  exec: NativeExec,
+  previous: string | undefined | null,
+  expectedHash: string,
+): Promise<boolean> {
+  if (typeof previous !== 'string' || !expectedHash) return false;
+  const hash = await readGithubProfileHash(exec, previous, GITHUB_PROFILE_READ_TIMEOUT_MS);
+  return typeof hash === 'string' && hash.trim() === expectedHash;
+}
+
 /** OpenClaw can write a fresh profile even when the configure client loses the answer. */
 async function githubProfileChanged(
   exec: NativeExec,
@@ -208,21 +254,7 @@ async function githubProfileChanged(
   const read = async <T>(run: (timeoutMs: number, signal: AbortSignal) => Promise<T>): Promise<T | null> => {
     const timeoutMs = Math.min(GITHUB_PROFILE_READ_TIMEOUT_MS, Math.floor(deadline - performance.now()));
     if (timeoutMs <= 0) return null;
-    const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      const expired = new Promise<null>((resolve) => {
-        timer = setTimeout(() => {
-          resolve(null);
-          controller.abort();
-        }, timeoutMs);
-      });
-      return await Promise.race([expired, run(timeoutMs, controller.signal)]);
-    } catch {
-      return null;
-    } finally {
-      clearTimeout(timer);
-    }
+    return boundedRead(timeoutMs, run);
   };
   for (const offset of GITHUB_PROFILE_CHECK_OFFSETS_MS) {
     const wait = started + offset - performance.now();
@@ -238,11 +270,30 @@ async function githubProfileChanged(
   return false;
 }
 
-/** Place the handoff and bind the managed identity. Throws a message free of the token. */
-export async function githubEnable(exec: NativeExec, token: string, agent: string): Promise<void> {
+/** `unchanged` = the active managed identity already holds this token, so nothing was written. */
+export type GithubEnableResult = 'applied' | 'unchanged';
+
+/**
+ * Place the handoff and bind the managed identity. Throws a message free of the token.
+ * Every configure call makes OpenClaw write a new profile directory (the previous one stays
+ * on the volume until the next Gateway restart), so a token the active profile already
+ * holds is not delivered again, unless `force` (a delivery the user asked for).
+ */
+export async function githubEnable(
+  exec: NativeExec,
+  token: string,
+  agent: string,
+  opts: { force?: boolean } = {},
+): Promise<GithubEnableResult> {
+  const previous = await readGithubProfileId(exec);
+  // `force`: the user asked for this delivery (Switch, Redeliver). A profile OpenClaw finds
+  // corrupt or insecure can still hold the same token, and only a fresh profile repairs it.
+  if (!opts.force && await githubProfileHoldsToken(exec, previous, hashToken(token))) {
+    console.log(`[credentials] GitHub identity on ${agent} already holds this token; nothing delivered`);
+    return 'unchanged';
+  }
   const name = githubHandoffName();
   const call = githubRpc(exec);
-  const previous = await readGithubProfileId(exec);
   try {
     await call('secrets.store.set', githubStoreParams(name, token));
     try {
@@ -256,6 +307,7 @@ export async function githubEnable(exec: NativeExec, token: string, agent: strin
     try { await exec.run(handoffRmArgv(name)); } catch { /* the enable error below is the one to report */ }
     throw new Error(redact(e instanceof Error ? e.message : String(e), [token]));
   }
+  return 'applied';
 }
 
 /**

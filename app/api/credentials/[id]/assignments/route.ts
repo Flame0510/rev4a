@@ -141,7 +141,7 @@ export async function PUT(request: Request,
         deleteAssignment(id, p.agent);
         return { container: p.agent, status: 'ok' as const };
       }
-      return p.enabled ? enableAssignment(id, p.agent, p.mode, { requestedAt }) : disableAssignment(id, p.agent, { held: p.held, intentOnly: p.intentOnly });
+      return p.enabled ? enableAssignment(id, p.agent, p.mode, { requestedAt, userRequested: true }) : disableAssignment(id, p.agent, { held: p.held, intentOnly: p.intentOnly });
     });
     if (body.rows === false) return NextResponse.json({ results }, { headers: { 'Cache-Control': 'no-store' } });
     // The changes are done and recorded. Only the read that builds the answer can fail now, and

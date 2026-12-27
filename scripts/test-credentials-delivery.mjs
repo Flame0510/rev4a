@@ -464,6 +464,50 @@ try {
     assert.equal(state.assignment.ok, true);
     assert.ok(state.calls.some((c) => c.input?.includes('tools.github.configure')));
   });
+  await test('BUG-107: re-apply with the token the active GitHub identity already holds makes no configure call', async () => {
+    reset();
+    const token = 'ghp_offline_test_secret'; // secret-ok: the vault fixture default
+    const { hashToken } = await import('../lib/credentials/hash.ts');
+    const base = state.onExec;
+    const hashReads = [];
+    state.onExec = (call) => {
+      if (call.argv[0] === 'node' && call.argv[3] === '--') { hashReads.push(call.argv.at(-1)); return hashToken(token); }
+      if (call.argv[0] === 'cat') {
+        const config = JSON.parse(base(call));
+        return JSON.stringify({ ...config, agents: { entries: { main: { tools: { github: { profileId: 'fixture_profile' } } } } } });
+      }
+      return base(call);
+    };
+    state.assignment = { profileId: 'profile', enabled: true, mode: 'env', ok: false, error: 'old timeout' };
+    const log = console.log;
+    const lines = [];
+    console.log = (line) => lines.push(line);
+    try { await d.reapplyAssignments('agent-test'); } finally { console.log = log; }
+    assert.equal(state.assignment.ok, true);
+    assert.deepEqual(hashReads, ['fixture_profile']);
+    assert.ok(!state.calls.some((c) => c.input?.includes('tools.github.configure')), 'no configure call');
+    assert.ok(!state.calls.some((c) => c.input?.includes('secrets.store.set')), 'no handoff');
+    assert.ok(!state.calls.some((c) => [...c.argv, c.input ?? ''].some((v) => v.includes(token))), 'token in an exec call');
+    assert.ok(lines.includes('[credentials] GitHub identity on agent-test already holds this token; nothing delivered'));
+  });
+  await test('BUG-107: a user switch-on or Redeliver with the same GitHub token still writes a fresh profile', async () => {
+    reset();
+    const token = 'ghp_offline_test_secret'; // secret-ok: the vault fixture default
+    const { hashToken } = await import('../lib/credentials/hash.ts');
+    const base = state.onExec;
+    state.onExec = (call) => {
+      if (call.argv[0] === 'node' && call.argv[3] === '--') return hashToken(token);
+      if (call.argv[0] === 'cat') {
+        const config = JSON.parse(base(call));
+        return JSON.stringify({ ...config, agents: { entries: { main: { tools: { github: { profileId: 'fixture_profile' } } } } } });
+      }
+      return base(call);
+    };
+    state.assignment = { profileId: 'profile', enabled: true, mode: 'env', ok: true };
+    const result = await d.enableAssignment('profile', 'agent-test', 'env', { userRequested: true });
+    assert.equal(result.status, 'ok');
+    assert.ok(state.calls.some((c) => c.input?.includes('tools.github.configure')), 'configure called');
+  });
   await test('GitHub switch-off preserves native reload failures as pending removal', async () => {
     reset({ failReload: true });
     state.assignment = { enabled: true };
