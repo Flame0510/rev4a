@@ -970,7 +970,9 @@ export async function reapplyWhenReady(container: string, timeoutMs = REAPPLY_RE
 /**
  * Enable a credential on the given containers (every agent when none are given).
  * This is what the legacy sync route now means. The profile's status and audit entry are
- * written per container by {@link enableAssignment}.
+ * written per container by {@link enableAssignment}. The route is always an explicit request,
+ * so it delivers like the dashboard Switch: a GitHub token the agent already holds is
+ * written again, never skipped.
  */
 export async function syncProfileToAgents(
   profileId: string,
@@ -979,5 +981,5 @@ export async function syncProfileToAgents(
 ): Promise<SyncResult[]> {
   if (!getProvider(providerId)) throw new Error(`Unknown provider: ${providerId}`);
   const targets = [...new Set(containers ?? await listAgentContainers())].map(safeName).filter(Boolean);
-  return mapWithConcurrency(targets, AGENT_WRITE_CONCURRENCY, (c) => enableAssignment(profileId, c));
+  return mapWithConcurrency(targets, AGENT_WRITE_CONCURRENCY, (c) => enableAssignment(profileId, c, undefined, { userRequested: true }));
 }

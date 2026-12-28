@@ -229,7 +229,8 @@ function readGithubProfileHash(exec: NativeExec, profileId: string, timeoutMs: n
 
 /**
  * True only when the agent's active managed profile provably holds this token: digest against
- * digest on the host, the token never enters the container. Any doubt delivers as before.
+ * digest on the host: the comparison never sends the token into the container (a delivery
+ * that follows still uses the usual handoff). Any doubt delivers as before.
  */
 async function githubProfileHoldsToken(
   exec: NativeExec,

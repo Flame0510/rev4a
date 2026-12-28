@@ -1132,7 +1132,7 @@ Two providers skip the environment entry, because it cannot work
   with `mode: inherit`. The bundled `github` skill is still switched on.
   Every configure call makes OpenClaw write a new profile, so an automatic delivery
   (lifecycle re-apply, retry, startup repair, secret edit) whose token is already the agent's
-  active managed identity is skipped; the Switch and Redeliver pass `userRequested` (`force`
+  active managed identity is skipped; the Switch, Redeliver and the legacy sync route pass `userRequested` (`force`
   for `githubEnable`) and always deliver, so they can replace a profile OpenClaw finds corrupt or
   insecure. For the skip, Rev4a reads the current
   `profileId`, runs the profile digest script inside the container (it prints only the first

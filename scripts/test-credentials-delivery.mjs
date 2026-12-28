@@ -508,6 +508,24 @@ try {
     assert.equal(result.status, 'ok');
     assert.ok(state.calls.some((c) => c.input?.includes('tools.github.configure')), 'configure called');
   });
+  await test('BUG-107: the legacy sync route with the same GitHub token still writes a fresh profile', async () => {
+    reset();
+    const token = 'ghp_offline_test_secret'; // secret-ok: the vault fixture default
+    const { hashToken } = await import('../lib/credentials/hash.ts');
+    const base = state.onExec;
+    state.onExec = (call) => {
+      if (call.argv[0] === 'node' && call.argv[3] === '--') return hashToken(token);
+      if (call.argv[0] === 'cat') {
+        const config = JSON.parse(base(call));
+        return JSON.stringify({ ...config, agents: { entries: { main: { tools: { github: { profileId: 'fixture_profile' } } } } } });
+      }
+      return base(call);
+    };
+    state.assignment = { profileId: 'profile', enabled: true, mode: 'env', ok: true };
+    const results = await d.syncProfileToAgents('profile', 'github-pat', ['agent-test']);
+    assert.deepEqual(results.map((r) => r.status), ['ok']);
+    assert.ok(state.calls.some((c) => c.input?.includes('tools.github.configure')), 'configure called');
+  });
   await test('GitHub switch-off preserves native reload failures as pending removal', async () => {
     reset({ failReload: true });
     state.assignment = { enabled: true };
