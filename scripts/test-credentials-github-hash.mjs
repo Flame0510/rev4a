@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -15,11 +15,14 @@ const digest = (t) => createHash('sha256').update(t, 'utf8').digest('hex').slice
 
 const root = mkdtempSync(join(tmpdir(), 'rev4a-gh-hash-'));
 let passed = 0;
-function run(files, profileId = 'ghp_profile1') {
+// OpenClaw's profile id shape; directories 0700 and hosts.yml 0600, as OpenClaw writes them.
+const PROFILE = 'ghp_' + '0123456789abcdef'.repeat(2);
+function run(files, profileId = PROFILE) {
   const base = join(root, String(passed), 'agents');
   for (const [dir, text] of Object.entries(files)) {
-    mkdirSync(join(base, dir, profileId), { recursive: true });
-    if (text !== null) writeFileSync(join(base, dir, profileId, 'hosts.yml'), text);
+    mkdirSync(join(base, dir, profileId), { recursive: true, mode: 0o700 });
+    chmodSync(join(base, dir, profileId), 0o700);
+    if (text !== null) writeFileSync(join(base, dir, profileId, 'hosts.yml'), text, { mode: 0o600 });
   }
   const code = script.replace("'/root/.openclaw/credentials/github/agents'", JSON.stringify(base));
   try { return execFileSync(process.execPath, ['-e', code, '--', profileId], { encoding: 'utf8' }); }
@@ -44,5 +47,27 @@ try {
   check('profile dir without hosts.yml', { a: null }, 'EXIT!=0');
   check('no agents dir at all (no digest)', {}, 'EXIT!=0');
   check('invalid profile id', { a: gh }, 'EXIT!=0', '../evil');
+  // REG (2026-12-28): damaged profiles. Any doubt must print no digest, so the caller delivers.
+  check('REG damaged: empty hosts.yml', { a: '' }, 'EXIT!=0');
+  check('REG damaged: github.com key with no token', { a: 'github.com:\n    user: bot\n' }, 'EXIT!=0');
+  check('REG damaged: empty oauth_token value', { a: 'github.com:\n    oauth_token: ""\n' }, 'EXIT!=0');
+  check('REG damaged: binary garbage', { a: '\u0000\u0001\uFFFD' }, 'EXIT!=0');
+  {
+    const name = 'REG damaged: hosts.yml is a directory';
+    const base = join(root, 'dir-case', 'agents');
+    mkdirSync(join(base, 'a', PROFILE, 'hosts.yml'), { recursive: true, mode: 0o700 });
+    chmodSync(join(base, 'a', PROFILE), 0o700);
+    const code = script.replace("'/root/.openclaw/credentials/github/agents'", JSON.stringify(base));
+    let out; try { out = execFileSync(process.execPath, ['-e', code, '--', PROFILE], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }); } catch { out = 'EXIT!=0'; }
+    assert.equal(out, 'EXIT!=0', name); console.log(`ok   ${name}`); passed++;
+  }
+  // A truncated token gives a different digest, so the caller delivers a fresh profile.
+  assert.equal(run({ a: gh.replace('ghp_SECRET', 'ghp_SEC') }), digest('ghp_SEC'));
+  assert.notEqual(digest('ghp_SEC'), digest('ghp_SECRET'));
+  console.log('ok   REG damaged: truncated token never matches the stored token'); passed++;
+  // OpenClaw's exec launcher reads only hosts.yml (dist/agents/github-exec-launcher.js), so a
+  // profile without config.yml is usable and skipping it is correct. Permission, link and YAML
+  // damage is NOT covered here: see test-credentials-github-unusable-profile.mjs.
+  check('REG: config.yml is not read; hosts.yml alone gives the digest', { a: gh }, digest('ghp_SECRET'));
   console.log(`${passed} passed`);
 } finally { rmSync(root, { recursive: true, force: true }); }

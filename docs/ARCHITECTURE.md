@@ -1130,6 +1130,19 @@ Two providers skip the environment entry, because it cannot work
   profile under its own credentials directory and keeps only `tools.github.profileId` in
   config (which sets `GH_CONFIG_DIR` on each Gateway exec). Disabling calls the same RPC
   with `mode: inherit`. The bundled `github` skill is still switched on.
+  Every configure call makes OpenClaw write a new profile, so an automatic delivery
+  (lifecycle re-apply, retry, startup repair, secret edit) whose token is already the agent's
+  active managed identity is skipped; the Switch, Redeliver and the legacy sync route pass `userRequested` (`force`
+  for `githubEnable`) and always deliver, so they can replace a profile OpenClaw finds corrupt or
+  insecure. For the skip, Rev4a reads the current
+  `profileId`, runs the profile digest script inside the container (it prints only the first
+  12 hex characters of the token's SHA-256) and compares that with `hashToken(token)` on the
+  host. A match writes no handoff and calls no RPC (`githubEnable` returns `unchanged` and
+  logs one line); an unreadable config, no profile, a failed, empty or slow read (5 s) or a
+  different digest delivers as before. The skill switch and the stale `env` entry removal
+  still run. A replaced or switched-off token's profile stays on the agent volume until that
+  agent's next Gateway restart (OpenClaw removes retired profiles then; an agent restart
+  does it); only revoking the token on GitHub revokes it at once.
 - **Vercel**: the CLI resolves its scope from the account default team and, for a
   `northstar` account, forces it even when `config.json` names another team, so a
   `VERCEL_TOKEN`-only environment inherits a default team the token may not reach and every

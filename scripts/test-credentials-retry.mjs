@@ -394,3 +394,26 @@ test('SQLite candidate filtering and update-only writes use existing assignment 
     assert.equal(getAssignment('candidate', 'agent'), null);
   } finally { db.close(); }
 });
+
+// REG (BUG-107): the timer is an automatic delivery, so it must never force a GitHub profile.
+test('REG: retry attempts never pass userRequested, so the same-token skip applies', async (t) => {
+  const row = assignment({ lastError: 'timed out' });
+  const seen = [];
+  const loop = retryLoop(t, [row], {
+    probeGateway: async () => 'ready',
+    enableAssignment: async (_p, _a, _m, opts) => {
+      seen.push(opts);
+      row.lastError = null;
+      return { status: 'ok' };
+    },
+  });
+  loop.startCredentialRetry();
+  for (let i = 0; i < 10; i++) await loop.advance(2);
+  loop.stopCredentialRetry();
+  assert.ok(seen.length >= 1, 'at least one attempt ran');
+  for (const opts of seen) {
+    assert.notEqual(opts.userRequested, true);
+    assert.equal(opts.onlyIfEnabled, true);
+    assert.equal(typeof opts.stillEligible, 'function');
+  }
+});

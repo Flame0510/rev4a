@@ -464,6 +464,212 @@ try {
     assert.equal(state.assignment.ok, true);
     assert.ok(state.calls.some((c) => c.input?.includes('tools.github.configure')));
   });
+  await test('BUG-107: re-apply with the token the active GitHub identity already holds makes no configure call', async () => {
+    reset();
+    const token = 'ghp_offline_test_secret'; // secret-ok: the vault fixture default
+    const { hashToken } = await import('../lib/credentials/hash.ts');
+    const base = state.onExec;
+    const hashReads = [];
+    state.onExec = (call) => {
+      if (call.argv[0] === 'node' && call.argv[3] === '--') { hashReads.push(call.argv.at(-1)); return hashToken(token); }
+      if (call.argv[0] === 'cat') {
+        const config = JSON.parse(base(call));
+        return JSON.stringify({ ...config, agents: { entries: { main: { tools: { github: { profileId: 'fixture_profile' } } } } } });
+      }
+      return base(call);
+    };
+    state.assignment = { profileId: 'profile', enabled: true, mode: 'env', ok: false, error: 'old timeout' };
+    const log = console.log;
+    const lines = [];
+    console.log = (line) => lines.push(line);
+    try { await d.reapplyAssignments('agent-test'); } finally { console.log = log; }
+    assert.equal(state.assignment.ok, true);
+    assert.deepEqual(hashReads, ['fixture_profile']);
+    assert.ok(!state.calls.some((c) => c.input?.includes('tools.github.configure')), 'no configure call');
+    assert.ok(!state.calls.some((c) => c.input?.includes('secrets.store.set')), 'no handoff');
+    assert.ok(!state.calls.some((c) => [...c.argv, c.input ?? ''].some((v) => v.includes(token))), 'token in an exec call');
+    assert.ok(lines.includes('[credentials] GitHub identity on agent-test already holds this token; nothing delivered'));
+  });
+  await test('BUG-107: a user switch-on or Redeliver with the same GitHub token still writes a fresh profile', async () => {
+    reset();
+    const token = 'ghp_offline_test_secret'; // secret-ok: the vault fixture default
+    const { hashToken } = await import('../lib/credentials/hash.ts');
+    const base = state.onExec;
+    state.onExec = (call) => {
+      if (call.argv[0] === 'node' && call.argv[3] === '--') return hashToken(token);
+      if (call.argv[0] === 'cat') {
+        const config = JSON.parse(base(call));
+        return JSON.stringify({ ...config, agents: { entries: { main: { tools: { github: { profileId: 'fixture_profile' } } } } } });
+      }
+      return base(call);
+    };
+    state.assignment = { profileId: 'profile', enabled: true, mode: 'env', ok: true };
+    const result = await d.enableAssignment('profile', 'agent-test', 'env', { userRequested: true });
+    assert.equal(result.status, 'ok');
+    assert.ok(state.calls.some((c) => c.input?.includes('tools.github.configure')), 'configure called');
+  });
+  await test('BUG-107: the legacy sync route with the same GitHub token still writes a fresh profile', async () => {
+    reset();
+    const token = 'ghp_offline_test_secret'; // secret-ok: the vault fixture default
+    const { hashToken } = await import('../lib/credentials/hash.ts');
+    const base = state.onExec;
+    state.onExec = (call) => {
+      if (call.argv[0] === 'node' && call.argv[3] === '--') return hashToken(token);
+      if (call.argv[0] === 'cat') {
+        const config = JSON.parse(base(call));
+        return JSON.stringify({ ...config, agents: { entries: { main: { tools: { github: { profileId: 'fixture_profile' } } } } } });
+      }
+      return base(call);
+    };
+    state.assignment = { profileId: 'profile', enabled: true, mode: 'env', ok: true };
+    const results = await d.syncProfileToAgents('profile', 'github-pat', ['agent-test']);
+    assert.deepEqual(results.map((r) => r.status), ['ok']);
+    assert.ok(state.calls.some((c) => c.input?.includes('tools.github.configure')), 'configure called');
+  });
+  // ── Regression set (2026-12-28): every delivery path against the BUG-107 skip. ──
+  const holdingExec = (token, { digest } = {}) => {
+    const base = state.onExec;
+    const reads = [];
+    state.onExec = (call) => {
+      if (call.argv[0] === 'node' && call.argv[3] === '--') {
+        reads.push(call.argv.at(-1));
+        if (digest instanceof Error) throw digest;
+        return digest ?? hashTokenFn(token);
+      }
+      if (call.argv[0] === 'cat') {
+        const config = JSON.parse(base(call));
+        return JSON.stringify({ ...config, agents: { entries: { main: { tools: { github: { profileId: 'fixture_profile' } } } } } });
+      }
+      return base(call);
+    };
+    return reads;
+  };
+  const configured = () => state.calls.filter((c) => c.input?.includes('tools.github.configure')).length;
+  const handoffs = () => state.calls.filter((c) => c.input?.includes('secrets.store.set')).length;
+  const { hashToken: hashTokenFn } = await import('../lib/credentials/hash.ts');
+  const FIXTURE = 'ghp_offline_test_secret'; // secret-ok: the vault fixture default
+  await test('REG: secret edit (onlyIfEnabled) with the same token makes no configure call', async () => {
+    reset(); holdingExec(FIXTURE);
+    state.assignment = { profileId: 'profile', enabled: true, mode: 'env', ok: true };
+    const r = await d.enableAssignment('profile', 'agent-test', 'env', { onlyIfEnabled: true });
+    assert.equal(r.status, 'ok');
+    assert.equal(configured(), 0); assert.equal(handoffs(), 0);
+  });
+  await test('REG: secret edit (onlyIfEnabled) with a different token configures once', async () => {
+    reset(); holdingExec('ghp_some_other_fixture'); // secret-ok: fixture
+    state.assignment = { profileId: 'profile', enabled: true, mode: 'env', ok: true };
+    const r = await d.enableAssignment('profile', 'agent-test', 'env', { onlyIfEnabled: true });
+    assert.equal(r.status, 'ok');
+    assert.equal(configured(), 1); assert.equal(handoffs(), 1);
+  });
+  await test('REG: a retry-shaped call (onlyIfEnabled + stillEligible) with the same token is skipped and clears the error', async () => {
+    reset();
+    const reads = holdingExec(FIXTURE);
+    state.assignment = { profileId: 'profile', enabled: true, mode: 'env', ok: false, syncedAt: null, lastError: 'Gateway not ready — credentials not re-applied' };
+    let eligibleAsked = 0;
+    const r = await d.enableAssignment('profile', 'agent-test', 'env', { onlyIfEnabled: true, stillEligible: () => { eligibleAsked++; return true; } });
+    assert.equal(r.status, 'ok');
+    assert.ok(eligibleAsked >= 1, 'stillEligible consulted');
+    assert.deepEqual(reads, ['fixture_profile'], 'the digest of the active profile was read');
+    assert.equal(configured(), 0); assert.equal(handoffs(), 0);
+    assert.equal(state.assignment.lastError, null);
+    assert.equal(state.assignment.syncedAt, 1, 'success persisted');
+  });
+  await test('REG: repeated automatic re-apply with the same token never configures (5 passes)', async () => {
+    reset(); const reads = holdingExec(FIXTURE);
+    state.assignment = { profileId: 'profile', enabled: true, mode: 'env', ok: true };
+    for (let i = 0; i < 5; i++) await d.reapplyAssignments('agent-test');
+    assert.equal(configured(), 0); assert.equal(handoffs(), 0);
+    assert.deepEqual(reads, Array(5).fill('fixture_profile'), 'one digest read per pass, always the active profile');
+  });
+  await test('REG: Redeliver twice with the same token configures twice (forced by design)', async () => {
+    reset(); holdingExec(FIXTURE);
+    state.assignment = { profileId: 'profile', enabled: true, mode: 'env', ok: true };
+    for (let i = 0; i < 2; i++) assert.equal((await d.enableAssignment('profile', 'agent-test', 'env', { userRequested: true })).status, 'ok');
+    assert.equal(configured(), 2); assert.equal(handoffs(), 2);
+  });
+  for (const [label, digest] of [
+    ['a failed digest read', new Error('docker exec failed')],
+    ['an empty digest', ''],
+    ['a malformed digest', 'not-hex!'],
+    ['a digest of the wrong length', 'abc'],
+  ]) {
+    await test(`REG: uncertain comparison (${label}) on re-apply delivers as before`, async () => {
+      reset(); const reads = holdingExec(FIXTURE, { digest });
+      state.assignment = { profileId: 'profile', enabled: true, mode: 'env', ok: false, lastError: 'old timeout' };
+      await d.reapplyAssignments('agent-test');
+      assert.deepEqual(reads, ['fixture_profile'], 'the uncertain read really ran');
+      assert.equal(configured(), 1); assert.equal(handoffs(), 1);
+      assert.equal(state.assignment.lastError, null, 'delivery succeeded');
+    });
+  }
+  await test('REG: the legacy sync route, called twice, configures twice and never skips', async () => {
+    reset(); holdingExec(FIXTURE);
+    state.assignment = { profileId: 'profile', enabled: true, mode: 'env', ok: true };
+    for (let i = 0; i < 2; i++) assert.deepEqual((await d.syncProfileToAgents('profile', 'github-pat', ['agent-test'])).map((r) => r.status), ['ok']);
+    assert.equal(configured(), 2); assert.equal(handoffs(), 2);
+  });
+  // Other providers: a repeated delivery must reuse the same store names or files, never add new ones.
+  const nativeCases = [
+    ['supabase', { accessToken: 'fixture-supabase' }, ['SUPABASE_ACCESS_TOKEN']], // secret-ok: fixture
+    ['trello', { apiKey: 'fixture-key', token: 'fixture-trello' }, ['TRELLO_API_KEY', 'TRELLO_TOKEN']], // secret-ok: fixture
+    ['notion', { token: 'fixture-notion' }, ['NOTION_API_TOKEN']], // secret-ok: fixture
+  ];
+  const storeSetNames = () => state.calls
+    .filter((c) => c.argv.includes('store') && c.argv.includes('set'))
+    .map((c) => c.argv.find((a) => /^[A-Z][A-Z0-9_]+$/.test(a)));
+  for (const [providerId, secret, names] of nativeCases) {
+    await test(`REG: ${providerId} delivered 3 times (switch-on, re-apply, Redeliver) writes only ${names.join(', ')}`, async () => {
+      reset();
+      state.providers = { profile: providerId };
+      state.secrets = { profile: secret };
+      const passes = [];
+      const pass = async (fn) => { state.calls.length = 0; await fn(); passes.push({ names: storeSetNames().sort(), calls: [...state.calls] }); };
+      await pass(async () => assert.equal((await d.enableAssignment('profile', 'agent-test')).status, 'ok'));
+      await pass(() => d.reapplyAssignments('agent-test'));
+      await pass(async () => assert.equal((await d.enableAssignment('profile', 'agent-test', 'env', { userRequested: true })).status, 'ok'));
+      assert.equal(state.assignment.lastError, null);
+      for (const [i, p] of passes.entries()) {
+        assert.deepEqual(p.names, [...names].sort(), `pass ${i}: exactly these store entries, once each`);
+        for (const c of p.calls) {
+          assert.ok(!c.input?.includes('tools.github.configure'), `pass ${i}: no GitHub RPC`);
+          assert.ok(c.argv[0] !== 'sh' || !/>\s*\S/.test(String(c.argv[2] ?? '')), `pass ${i}: no file write`);
+          const storeSet = c.argv.includes('store') && c.argv.includes('set');
+          if (storeSet) assert.ok(names.some((nm) => c.argv.includes(nm)), `pass ${i}: unexpected store entry`);
+        }
+      }
+      for (const c of state.calls) for (const v of Object.values(secret)) assert.ok(!c.argv.join(' ').includes(v), 'secret in argv');
+    });
+  }
+  await test('REG: vercel delivered 3 times rewrites the same two files once per pass', async () => {
+    reset();
+    state.providers = { profile: 'vercel' };
+    state.secrets = { profile: { token: 'fixture-vercel' } }; // secret-ok: fixture
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = async (url) => ({
+      ok: true,
+      json: async () => (String(url).endsWith('/v2/user') ? { user: { id: 'u1' } } : { teams: [] }),
+    });
+    const passes = [];
+    const pass = async (fn) => { state.calls.length = 0; await fn(); passes.push([...state.calls]); };
+    try {
+      await pass(async () => assert.equal((await d.enableAssignment('profile', 'agent-test')).status, 'ok'));
+      await pass(() => d.reapplyAssignments('agent-test'));
+      await pass(async () => assert.equal((await d.enableAssignment('profile', 'agent-test', 'env', { userRequested: true })).status, 'ok'));
+    } finally { globalThis.fetch = realFetch; }
+    assert.equal(passes.length, 3);
+    for (const [i, calls] of passes.entries()) {
+      const writers = calls.filter((c) => c.argv[0] === 'sh' && /(^|[^2])>\s*\S/.test(String(c.argv[2] ?? '')));
+      assert.equal(writers.length, 1, `pass ${i}: exactly one writing script, no other file writes`);
+      const written = [...String(writers[0].argv[2]).matchAll(/> (\S+)/g)].map((m) => m[1]);
+      assert.deepEqual(written, ['/root/.local/share/com.vercel.cli/auth.json', '/root/.local/share/com.vercel.cli/config.json'], `pass ${i}: the same two files`);
+      assert.equal(calls.filter((c) => c.argv.includes('store') && c.argv.includes('set')).length, 0, `pass ${i}: no store entries`);
+      assert.ok(calls.every((c) => !c.input?.includes('tools.github.configure')), `pass ${i}: no GitHub RPC`);
+      for (const c of calls) assert.ok(!c.argv.join(' ').includes('fixture-vercel'), `pass ${i}: secret in argv`);
+    }
+    assert.equal(state.assignment.lastError, null);
+    assert.equal(configured(), 0);
+  });
   await test('GitHub switch-off preserves native reload failures as pending removal', async () => {
     reset({ failReload: true });
     state.assignment = { enabled: true };
@@ -1010,6 +1216,61 @@ try {
       assert.equal(state.rows.get('exit-137').get('p2').lastError, null);
     } finally { console.log = log; }
     console.log(JSON.stringify({ unrelatedRows: 100000, repaired: ['old-kill', 'exit-137'], maxActive, secondStartExecs: 0, lines }));
+  });
+  for (const [label, lastError] of [
+    ['a timed-out switch-on', 'docker exec timed out or was killed after 30000ms'],
+    ['a legacy hidden-output GitHub error', 'docker exec agent-test: failed — command output hidden'],
+  ]) {
+    for (const same of [true, false]) {
+      await test(`REG: startup repair of ${label} with ${same ? 'the same' : 'a different'} token ${same ? 'skips configure' : 'configures once'} and clears the error`, async () => {
+        reset();
+        holdingExec(same ? FIXTURE : 'ghp_some_other_fixture'); // secret-ok: fixture
+        state.agents = [{ container: 'agent-test', agentId: 'agent-test', running: true }];
+        state.rows = new Map([['agent-test', new Map([['profile', { profileId: 'profile', enabled: true, mode: 'env', pendingRemoval: false, lastError }]])]]);
+        const log = console.log; const warn = console.warn; const lines = [];
+        console.log = console.warn = (line) => lines.push(String(line));
+        try { await d.repairCredentialTimeoutsAtStartup(); } finally { console.log = log; console.warn = warn; }
+        assert.equal(configured(), same ? 0 : 1);
+        assert.equal(state.rows.get('agent-test').get('profile').lastError, null);
+        const before = state.calls.length;
+        await d.repairCredentialTimeoutsAtStartup();
+        assert.equal(state.calls.length, before, 'a second start finds nothing to repair');
+      });
+    }
+  }
+  // The profile script prints nothing when the profile on disk is not usable (open modes,
+  // symlink, hard link, other owner, unparseable hosts.yml): that persisted error must be repaired.
+  for (const [label, lastError] of [
+    ['a timed-out switch-on', 'docker exec timed out or was killed after 30000ms'],
+    ['a legacy hidden-output GitHub error', 'docker exec agent-test: failed — command output hidden'],
+  ]) {
+    await test(`REG: startup repair of ${label} with an unusable profile (same token) configures once and clears the error`, async () => {
+      reset();
+      const reads = holdingExec(FIXTURE, { digest: '' });
+      state.agents = [{ container: 'agent-test', agentId: 'agent-test', running: true }];
+      state.rows = new Map([['agent-test', new Map([['profile', { profileId: 'profile', enabled: true, mode: 'env', pendingRemoval: false, lastError }]])]]);
+      const log = console.log; const warn = console.warn;
+      console.log = console.warn = () => {};
+      try { await d.repairCredentialTimeoutsAtStartup(); } finally { console.log = log; console.warn = warn; }
+      assert.ok(reads.length >= 1, 'the profile was checked');
+      assert.equal(configured(), 1);
+      assert.equal(handoffs(), 1);
+      assert.equal(state.rows.get('agent-test').get('profile').lastError, null);
+      const before = state.calls.length;
+      await d.repairCredentialTimeoutsAtStartup();
+      assert.equal(state.calls.length, before, 'a second start finds nothing to repair');
+    });
+  }
+  await test('REG: automatic re-apply with an unusable profile (same token) configures once per pass', async () => {
+    reset(); const reads = holdingExec(FIXTURE, { digest: '' });
+    state.assignment = { profileId: 'profile', enabled: true, mode: 'env', ok: true };
+    await d.reapplyAssignments('agent-test');
+    assert.equal(configured(), 1);
+    await d.reapplyAssignments('agent-test');
+    assert.equal(configured(), 2, 'the fake RPC never writes a usable profile, so each pass delivers again');
+    assert.equal(handoffs(), 2);
+    assert.ok(reads.length >= 2, 'the profile was checked on each pass');
+    assert.ok(!state.assignment.lastError, 'no error persisted');
   });
   await test('startup repairs only the timed-out switch-on, which supersedes the older credential', async () => {
     reset();

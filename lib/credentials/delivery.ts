@@ -112,13 +112,21 @@ const STALE_ENV_ENTRIES: Record<string, readonly string[]> = {
 };
 
 /** Deliver one provider, including the two the secret store cannot carry (see managed.ts). */
-async function applyEnable(exec: NativeExec, name: string, providerId: string, secret: Record<string, string>): Promise<string | undefined> {
+async function applyEnable(
+  exec: NativeExec,
+  name: string,
+  providerId: string,
+  secret: Record<string, string>,
+  opts: { userRequested?: boolean } = {},
+): Promise<string | undefined> {
   if (providerId === 'github-pat') {
     const token = (secret.token ?? '').trim();
     if (!token) throw new Error('Missing token in the stored credential');
     await runEnable(exec, providerId, secret); // switch the bundled github skill on
     await removeStoreEntries(exec, STALE_ENV_ENTRIES['github-pat']);
-    await githubEnable(exec, token, name);
+    // 'unchanged' (the active identity already holds this token: no new profile, logged by
+    // githubEnable) and 'applied' both leave the agent delivered.
+    await githubEnable(exec, token, name, { force: opts.userRequested === true });
     return;
   }
   if (providerId === 'vercel') {
@@ -426,6 +434,8 @@ export async function enableAssignment(
     stillEligible?: () => boolean;
     /** When the user request began: a Cloudflare switch-off after this moment wins. */
     requestedAt?: number;
+    /** The user switched this on or chose Redeliver: GitHub writes a fresh profile even for the same token. */
+    userRequested?: boolean;
   } = {},
 ): Promise<SyncResult> {
   const name = safeName(container);
@@ -459,6 +469,7 @@ export async function enableAssignment(
     }
     return deliverEnabledAssignment(name, profileId, profile.providerId, mode, {
       updateOnly: opts.updateOnly || !!opts.stillEligible,
+      userRequested: opts.userRequested === true,
     });
   });
 }
@@ -469,7 +480,7 @@ async function deliverEnabledAssignment(
   profileId: string,
   providerId: string,
   mode: AssignmentMode,
-  opts: { retryingLegacyGithubError?: boolean; updateOnly?: boolean } = {},
+  opts: { retryingLegacyGithubError?: boolean; updateOnly?: boolean; userRequested?: boolean } = {},
 ): Promise<SyncResult> {
   const exec = execFor(name);
   let note: string | undefined;
@@ -477,7 +488,7 @@ async function deliverEnabledAssignment(
   try {
     const secret = getSecret(profileId);
     values = stringValues(secret);
-    note = await applyEnable(exec, name, providerId, secret);
+    note = await applyEnable(exec, name, providerId, secret, { userRequested: opts.userRequested });
   } catch (e) {
     const message = (e as Error).message;
     const error = redact(opts.retryingLegacyGithubError ? GITHUB_STARTUP_RETRY_FAILURE_PREFIX + message : message, values);
@@ -959,7 +970,9 @@ export async function reapplyWhenReady(container: string, timeoutMs = REAPPLY_RE
 /**
  * Enable a credential on the given containers (every agent when none are given).
  * This is what the legacy sync route now means. The profile's status and audit entry are
- * written per container by {@link enableAssignment}.
+ * written per container by {@link enableAssignment}. The route is always an explicit request,
+ * so it delivers like the dashboard Switch: a GitHub token the agent already holds is
+ * written again, never skipped.
  */
 export async function syncProfileToAgents(
   profileId: string,
@@ -968,5 +981,5 @@ export async function syncProfileToAgents(
 ): Promise<SyncResult[]> {
   if (!getProvider(providerId)) throw new Error(`Unknown provider: ${providerId}`);
   const targets = [...new Set(containers ?? await listAgentContainers())].map(safeName).filter(Boolean);
-  return mapWithConcurrency(targets, AGENT_WRITE_CONCURRENCY, (c) => enableAssignment(profileId, c));
+  return mapWithConcurrency(targets, AGENT_WRITE_CONCURRENCY, (c) => enableAssignment(profileId, c, undefined, { userRequested: true }));
 }

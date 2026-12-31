@@ -163,37 +163,160 @@ const fs = require('node:fs');
 const { createHash } = require('node:crypto');
 const base = '/root/.openclaw/credentials/github/agents';
 const profileId = process.argv[1];
-if (!/^[A-Za-z0-9_-]{1,80}$/.test(profileId || '')) process.exit(1);
+// OpenClaw's own profile id shape (MANAGED_GITHUB_PROFILE_ID_PATTERN): anything else it refuses.
+if (!/^ghp_[a-f0-9]{32}$/.test(profileId || '')) process.exit(1);
+const uid = typeof process.getuid === 'function' ? process.getuid() : -1;
+// The checks OpenClaw's exec launcher makes before it uses a profile (agents/github-exec-launcher.js):
+// a real, private directory and hosts.yml owned by this user, no links, at most 64 KiB.
+const privateEntry = (stat, kind) => stat && (kind === 'dir' ? stat.isDirectory() : stat.isFile())
+  && !stat.isSymbolicLink() && (stat.mode & 0o77) === 0 && stat.uid === uid
+  && (kind === 'dir' || (stat.nlink === 1 && stat.size <= 65536));
+// Quoted values may carry spaces (trimmed, as the launcher does); no escapes, no quotes inside.
+const STRING = /^(?:[A-Za-z0-9][A-Za-z0-9_.@-]*|"[A-Za-z0-9_.@ -]+"|'[A-Za-z0-9_.@ -]+')$/;
+const KEY = /^(?:[A-Za-z0-9][A-Za-z0-9_.-]*|"[A-Za-z0-9_.@-]+"|'[A-Za-z0-9_.@-]+')$/;
+const unquote = (s) => /^(["'])(.*)\1$/.exec(s)?.[2] ?? s;
+// Keys a plain JavaScript object treats specially: never accepted, whatever their quoting.
+const RESERVED = new Set(['__proto__', 'constructor', 'prototype']);
+// A plain scalar YAML would not read as a string (null, booleans, numbers).
+const plainNonString = (s) => !/^["']/.test(s) && (/^(?:true|false|null|yes|no|on|off|y|n)$/i.test(s) || /^[0-9]/.test(s));
+/**
+ * The token of the top-level github.com entry, or null. Strict on purpose: it accepts only the
+ * nested "key: value" mappings OpenClaw writes (any consistent space indent, CRLF tolerated),
+ * where every accepted file is valid YAML with this one meaning. Tabs, comments, anchors,
+ * flow or block scalars, blank lines, duplicate keys or anything else are doubt: null.
+ */
+function githubToken(text) {
+  if (/\r(?!\n)/.test(text)) return null;
+  const lines = text.replace(/\r\n/g, '\n').split('\n');
+  if (lines.at(-1) === '') lines.pop();
+  // Null-prototype maps and own-property lookups: nothing can be inherited.
+  const root = Object.create(null);
+  const maps = [root]; // maps[level]: the mapping that keys at that level belong to
+  let unit = 0;
+  let opened = -1; // level of a "key:" line whose child mapping needs its first entry
+  for (const line of lines) {
+    const m = /^( *)([^ :][^:]*):(?: (.+))?$/.exec(line);
+    if (!m || !KEY.test(m[2]) || plainNonString(m[2])) return null;
+    const spaces = m[1].length;
+    if (spaces && !unit) unit = spaces;
+    if (unit && spaces % unit) return null;
+    const level = unit ? spaces / unit : 0;
+    if (opened >= 0) {
+      if (level !== opened + 1) return null;
+      opened = -1;
+    } else if (level > maps.length - 1) return null;
+    maps.length = level + 1;
+    const parent = maps[level];
+    const key = unquote(m[2]);
+    if (RESERVED.has(key) || Object.hasOwn(parent, key)) return null;
+    const value = m[3];
+    if (value === undefined) {
+      parent[key] = Object.create(null);
+      maps.push(parent[key]);
+      opened = level;
+    } else if (value === '{}') {
+      parent[key] = Object.create(null);
+    } else {
+      if (!STRING.test(value)) return null;
+      parent[key] = plainNonString(value) ? null : unquote(value);
+    }
+  }
+  if (opened >= 0) return null;
+  const host = Object.hasOwn(root, 'github.com') ? root['github.com'] : null;
+  const raw = host && typeof host === 'object' && Object.hasOwn(host, 'oauth_token') ? host.oauth_token : null;
+  const token = typeof raw === 'string' ? raw.trim() : '';
+  return token || null;
+}
 let token;
 try {
   for (const agent of fs.readdirSync(base, { withFileTypes: true })) {
     if (!agent.isDirectory() && !agent.isSymbolicLink()) continue;
     const dir = base + '/' + agent.name + '/' + profileId;
-    try { fs.lstatSync(dir); } catch (e) {
+    let dirStat;
+    try { dirStat = fs.lstatSync(dir); } catch (e) {
       if (e.code === 'ENOENT') continue;
       throw e;
     }
-    const file = fs.readFileSync(dir + '/hosts.yml', 'utf8');
-    let found = false;
-    let host = '';
-    for (const line of file.replace(/\r/g, '').split('\n')) {
-      // gh's hosts.yml: top-level host keys, the token indented under github.com.
-      const top = /^([^\s#][^:]*):\s*$/.exec(line);
-      if (top) { host = top[1].trim().replace(/^(["'])(.*)\1$/, '$2'); continue; }
-      const match = /^\s+oauth_token:\s*(.+?)\s*$/.exec(line);
-      if (!match) continue;
-      if (host !== 'github.com') process.exit(1);
-      const value = match[1];
-      const current = (/^(["'])(.*)\1$/.exec(value)?.[2] ?? value).trim();
-      if (!current || (token && token !== current)) process.exit(1);
-      token = current;
-      found = true;
-    }
-    if (!found) process.exit(1);
+    if (!privateEntry(dirStat, 'dir')) process.exit(1);
+    const file = dir + '/hosts.yml';
+    const named = fs.lstatSync(file);
+    if (!privateEntry(named, 'file')) process.exit(1);
+    // Check and read the same open file, then confirm the names still point at what was checked.
+    const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    let text;
+    try {
+      const opened = fs.fstatSync(fd);
+      if (!privateEntry(opened, 'file') || opened.dev !== named.dev || opened.ino !== named.ino) process.exit(1);
+      const buffer = Buffer.alloc(opened.size + 1);
+      let size = 0;
+      for (let got; size < buffer.length && (got = fs.readSync(fd, buffer, size, buffer.length - size, size)) > 0;) size += got;
+      if (size !== opened.size) process.exit(1);
+      // Every predicate again on both the descriptor and the name, plus unchanged content and
+      // inode metadata (size, mtime, ctime: a chmod, chown or link changes ctime).
+      const dirAfter = fs.lstatSync(dir);
+      const fileAfter = fs.lstatSync(file);
+      const after = fs.fstatSync(fd);
+      const same = (s) => s.dev === opened.dev && s.ino === opened.ino && s.size === opened.size
+        && s.mtimeMs === opened.mtimeMs && s.ctimeMs === opened.ctimeMs;
+      if (!privateEntry(after, 'file') || !same(after) || !privateEntry(fileAfter, 'file') || !same(fileAfter)
+        || !privateEntry(dirAfter, 'dir') || dirAfter.dev !== dirStat.dev || dirAfter.ino !== dirStat.ino) process.exit(1);
+      text = buffer.subarray(0, size).toString('utf8');
+      buffer.fill(0);
+    } finally { fs.closeSync(fd); }
+    const current = githubToken(text);
+    if (!current || (token && token !== current)) process.exit(1);
+    token = current;
   }
   if (token) process.stdout.write(createHash('sha256').update(token, 'utf8').digest('hex').slice(0, 12));
 } catch { process.exitCode = 1; }
 `;
+
+/**
+ * Run one container read with a hard deadline: `null` when it fails, times out or the exec
+ * transport ignores its own timeout (the signal aborts it then).
+ */
+async function boundedRead<T>(
+  timeoutMs: number,
+  run: (timeoutMs: number, signal: AbortSignal) => Promise<T>,
+): Promise<T | null> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const expired = new Promise<null>((resolve) => {
+      timer = setTimeout(() => {
+        resolve(null);
+        controller.abort();
+      }, timeoutMs);
+    });
+    return await Promise.race([expired, run(timeoutMs, controller.signal)]);
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** The truncated token digest of one profile, read inside the container; `null` when unknown. */
+function readGithubProfileHash(exec: NativeExec, profileId: string, timeoutMs: number): Promise<string | null> {
+  return boundedRead(timeoutMs, (ms, signal) => exec.run(
+    ['node', '-e', GITHUB_PROFILE_HASH_SCRIPT, '--', profileId], undefined, { timeoutMs: ms, maxBuffer: 1024, signal },
+  ));
+}
+
+/**
+ * True only when the agent's active managed profile provably holds this token: digest against
+ * digest on the host: the comparison never sends the token into the container (a delivery
+ * that follows still uses the usual handoff). Any doubt delivers as before.
+ */
+async function githubProfileHoldsToken(
+  exec: NativeExec,
+  previous: string | undefined | null,
+  expectedHash: string,
+): Promise<boolean> {
+  if (typeof previous !== 'string' || !expectedHash) return false;
+  const hash = await readGithubProfileHash(exec, previous, GITHUB_PROFILE_READ_TIMEOUT_MS);
+  return typeof hash === 'string' && hash.trim() === expectedHash;
+}
 
 /** OpenClaw can write a fresh profile even when the configure client loses the answer. */
 async function githubProfileChanged(
@@ -208,21 +331,7 @@ async function githubProfileChanged(
   const read = async <T>(run: (timeoutMs: number, signal: AbortSignal) => Promise<T>): Promise<T | null> => {
     const timeoutMs = Math.min(GITHUB_PROFILE_READ_TIMEOUT_MS, Math.floor(deadline - performance.now()));
     if (timeoutMs <= 0) return null;
-    const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      const expired = new Promise<null>((resolve) => {
-        timer = setTimeout(() => {
-          resolve(null);
-          controller.abort();
-        }, timeoutMs);
-      });
-      return await Promise.race([expired, run(timeoutMs, controller.signal)]);
-    } catch {
-      return null;
-    } finally {
-      clearTimeout(timer);
-    }
+    return boundedRead(timeoutMs, run);
   };
   for (const offset of GITHUB_PROFILE_CHECK_OFFSETS_MS) {
     const wait = started + offset - performance.now();
@@ -238,11 +347,30 @@ async function githubProfileChanged(
   return false;
 }
 
-/** Place the handoff and bind the managed identity. Throws a message free of the token. */
-export async function githubEnable(exec: NativeExec, token: string, agent: string): Promise<void> {
+/** `unchanged` = the active managed identity already holds this token, so nothing was written. */
+export type GithubEnableResult = 'applied' | 'unchanged';
+
+/**
+ * Place the handoff and bind the managed identity. Throws a message free of the token.
+ * Every configure call makes OpenClaw write a new profile directory (the previous one stays
+ * on the volume until the next Gateway restart), so a token the active profile already
+ * holds is not delivered again, unless `force` (a delivery the user asked for).
+ */
+export async function githubEnable(
+  exec: NativeExec,
+  token: string,
+  agent: string,
+  opts: { force?: boolean } = {},
+): Promise<GithubEnableResult> {
+  const previous = await readGithubProfileId(exec);
+  // `force`: the user asked for this delivery (Switch, Redeliver). A profile OpenClaw finds
+  // corrupt or insecure can still hold the same token, and only a fresh profile repairs it.
+  if (!opts.force && await githubProfileHoldsToken(exec, previous, hashToken(token))) {
+    console.log(`[credentials] GitHub identity on ${agent} already holds this token; nothing delivered`);
+    return 'unchanged';
+  }
   const name = githubHandoffName();
   const call = githubRpc(exec);
-  const previous = await readGithubProfileId(exec);
   try {
     await call('secrets.store.set', githubStoreParams(name, token));
     try {
@@ -256,6 +384,7 @@ export async function githubEnable(exec: NativeExec, token: string, agent: strin
     try { await exec.run(handoffRmArgv(name)); } catch { /* the enable error below is the one to report */ }
     throw new Error(redact(e instanceof Error ? e.message : String(e), [token]));
   }
+  return 'applied';
 }
 
 /**

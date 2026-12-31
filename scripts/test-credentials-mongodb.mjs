@@ -391,6 +391,20 @@ test('a re-apply (same path) with mongosh on the volume skips the install and re
   assert.ok(!exec.labels().includes('install'));
 });
 
+test('REG: three MongoDB deliveries on the same volume write only REV4A_MONGODB_URI, once per pass, and install once at most', async () => {
+  const exec = mockExec({ installed: '2.13.0' });
+  const perPass = [];
+  for (let i = 0; i < 3; i++) {
+    const before = exec.calls.length;
+    await m.enableMongodb(exec, SECRET, deps());
+    const pass = exec.calls.slice(before);
+    perPass.push(pass.filter((c) => c.label === 'store-set').map((c) => c.argv.find((a) => /^[A-Z][A-Z0-9_]+$/.test(a))));
+    assert.ok(!pass.some((c) => c.label === 'install'), `pass ${i}: no reinstall`);
+    assert.ok(!pass.some((c) => c.label === 'store-rm'), `pass ${i}: nothing removed`);
+  }
+  assert.deepEqual(perPass, [['REV4A_MONGODB_URI'], ['REV4A_MONGODB_URI'], ['REV4A_MONGODB_URI']]);
+});
+
 test('MongoDB enable and rollback patches/reloads get the longer deadline', async () => {
   const raw = mockExec({ installed: '2.13.0', skillInfo: '{"eligible":false}' });
   const exec = raw;
