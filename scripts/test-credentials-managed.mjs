@@ -255,19 +255,41 @@ function runProfileHash({ argv, env }, files) {
       return [...files, undefined].map((_, index) => ({ name: `agent-${index}`, isDirectory: () => true }));
     },
     lstatSync(path) {
-      if (!files.some((_, index) => path === `${base}/agent-${index}/${profileId}`)) throw fileError('ENOENT');
+      // A healthy private profile, as OpenClaw writes it: 0700 directory, 0600 hosts.yml, one link.
+      const index = files.findIndex((_, i) => path === `${base}/agent-${i}/${profileId}`
+        || path === `${base}/agent-${i}/${profileId}/hosts.yml`);
+      if (index < 0) throw fileError('ENOENT');
+      const isDir = !path.endsWith('/hosts.yml');
+      return { isDirectory: () => isDir, isFile: () => !isDir, isSymbolicLink: () => false,
+        mode: isDir ? 0o40700 : 0o100600, uid: 0, nlink: 1, dev: 1, ino: index * 2 + (isDir ? 1 : 2), mtimeMs: 1, ctimeMs: 1,
+        // The name and the descriptor describe the same file: same size as the bytes read.
+        size: isDir ? 4096 : typeof files[index] === 'string' ? Buffer.byteLength(files[index]) : 100 };
     },
-    readFileSync(path) {
-      const file = files.find((_, index) => path === `${base}/agent-${index}/${profileId}/hosts.yml`);
-      if (file instanceof Error) throw file;
-      return file;
+    // hosts.yml is read through one open descriptor; the fake fd is the agent index.
+    constants: { O_RDONLY: 0, O_NOFOLLOW: 0o400000, O_NONBLOCK: 0o4000 },
+    openSync(path) {
+      const index = files.findIndex((_, i) => path === `${base}/agent-${i}/${profileId}/hosts.yml`);
+      if (index < 0) throw fileError('ENOENT');
+      if (files[index] instanceof Error) throw files[index];
+      return index;
     },
+    fstatSync(fd) {
+      return { isDirectory: () => false, isFile: () => true, isSymbolicLink: () => false,
+        mode: 0o100600, uid: 0, nlink: 1, size: Buffer.byteLength(files[fd]), dev: 1, ino: fd * 2 + 2, mtimeMs: 1, ctimeMs: 1 };
+    },
+    readSync(fd, buffer, offset, length, position) {
+      const bytes = Buffer.from(files[fd]).subarray(position, position + length);
+      bytes.copy(buffer, offset);
+      return bytes.length;
+    },
+    closeSync() {},
   };
   let stdout = '';
-  const process = { argv: ['node', profileId], stdout: { write: (value) => { stdout += value; } },
+  const process = { argv: ['node', profileId], getuid: () => 0, stdout: { write: (value) => { stdout += value; } },
     exit: () => { throw new Error('Rejected profile'); } };
   runInNewContext(script, {
     process,
+    Buffer,
     require(id) {
       if (id === 'node:fs') return fs;
       assert.equal(id, 'node:crypto');
