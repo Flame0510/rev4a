@@ -1500,6 +1500,13 @@ the merge fails. If the main Caddyfile was edited after setup wrote it,
 setup keeps the current file and reports the edit.
 
 The generated import contains a dashboard site and a wildcard site with explicit host matchers and a final 404.
+On Caddy 2.7 and later, Rev4a adds `stream_close_delay 5m` to each agent and dev-port proxy so a reload does not
+wait for a stalled WebSocket client to accept a close frame. Existing streams can stay open for five minutes after reload.
+Older or unrecognized Caddy versions keep the previous syntax. When Caddy was found but the version probe that
+picks the syntax fails, the current file keeps its choice. The dashboard proxy stays on one line so older Rev4a
+versions can still read its port after rollback; the dashboard terminal WebSocket is not covered by this delay. The first sync
+after updating rewrites the generated file once, and that reload may still hit the old issue because it unloads handlers
+that do not yet have the delay.
 On-demand TLS issues a certificate only when Caddy needs it for a named route. Eager certificates would exceed the
 Let’s Encrypt limit of 50 new certificates per registered domain per week with 13 agents publishing ten names each.
 Caddy asks the dashboard over IPv4 loopback. The API requires a loopback socket peer, a loopback resolved client address, and

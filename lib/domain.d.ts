@@ -56,7 +56,8 @@ export function readRouteReservations(content: string): {
   routes: Map<string, number>;
   dashboardPort: number | null;
 };
-export function renderCaddyfile(config: DomainConfig, table: DomainNameTable, hash?: string): string;
+export function supportsStreamCloseDelay(version: string): boolean;
+export function renderCaddyfile(config: DomainConfig, table: DomainNameTable, hash?: string, options?: { streamCloseDelay?: boolean }): string;
 export interface DomainRouteCheck {
   container: string;
   base: string;

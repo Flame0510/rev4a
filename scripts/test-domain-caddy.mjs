@@ -10,10 +10,10 @@ import ts from 'typescript';
 
 const require = createRequire(import.meta.url);
 const domain = require('../lib/domain.js');
-const { ASK_PATH, RELOAD_UNCONFIRMED, agentBase, agentHostPort, buildNameTable, domainConfig, normalizeDomain, readAssignments, readManagedRouteAuth, readManagedRoutes, readRouteReservations, renderCaddyfile } = domain;
+const { ASK_PATH, RELOAD_UNCONFIRMED, agentBase, agentHostPort, buildNameTable, domainConfig, normalizeDomain, readAssignments, readManagedRouteAuth, readManagedRoutes, readRouteReservations, renderCaddyfile, supportsStreamCloseDelay } = domain;
 const { CLIENT_IP_HEADER, SOCKET_PEER_HEADER, parseTrustedProxies, setClientAddressHeaders } = require('../lib/client-address.js');
 const envEditor = require('../lib/env-file.js');
-const { caddyDependencies, checkAgentRoute, syncCaddy, updateDomainPortSignIn } = require('../lib/caddy.js');
+const { applyCaddyfile, caddyDependencies, checkAgentRoute, syncCaddy, updateDomainPortSignIn } = require('../lib/caddy.js');
 const { setDomainPortSignIn } = require('../lib/domain-public-ports.js');
 const { planCaddyfile, setupDomain } = require('../lib/caddy-setup.js');
 const { sessionCookieOptions } = await import('../lib/session-cookie.ts');
@@ -183,6 +183,51 @@ test('golden generated Caddyfiles for 0, 1, and 3 agents', () => {
   for (const n of [0, 1, 3]) {
     assert.equal(renderCaddyfile(config, buildNameTable(fleet.slice(0, n)), hash), golden(n));
   }
+});
+
+const withStreamCloseDelay = content =>
+  content.replace(/^(\t\treverse_proxy 127\.0\.0\.1:\d+ \{\n)/gm, '$1\t\t\tstream_close_delay 5m\n');
+
+test('stream close delay changes only agent and dev proxy blocks, not their legacy parsing', () => {
+  const table = buildNameTable(fleet);
+  const legacy = renderCaddyfile(config, table, hash);
+  const delayed = renderCaddyfile(config, table, hash, { streamCloseDelay: true });
+  assert.equal(legacy, golden(3));
+  assert.equal(delayed, withStreamCloseDelay(legacy));
+  assert.equal(delayed.match(/stream_close_delay 5m/g)?.length, table.routes.length);
+  assert.deepEqual(readManagedRoutes(delayed, config.domain), readManagedRoutes(legacy, config.domain));
+  const auth = readManagedRouteAuth(delayed, config.domain);
+  assert.equal(auth.get('atlas'), 'public');
+  assert.equal(auth.get('atlas-3001'), 'basic');
+  assert.deepEqual(auth, readManagedRouteAuth(legacy, config.domain));
+  const reservations = readRouteReservations(delayed);
+  assert.equal(reservations.dashboardPort, 3740);
+  assert.deepEqual(reservations, readRouteReservations(legacy));
+});
+
+test('stream close delay requires Caddy 2.7 or later', () => {
+  for (const [version, supported] of [
+    ['v2.6.2 h1:x', false], ['v2.7.0', true], ['2.11.9', true],
+    ['v2.12.0-beta.1 h1:x', true], ['garbage', false], ['', false],
+  ]) assert.equal(supportsStreamCloseDelay(version), supported, JSON.stringify(version));
+});
+
+test('a command timeout retains its reason, stderr tail, and error metadata', async () => {
+  const { run } = caddyDependencies();
+  const script = "console.error('early information\\n' + 'x'.repeat(600) + '\\n2\\n3\\n4\\nlast information'); setInterval(() => {}, 1000)";
+  await assert.rejects(run(process.execPath, ['-e', script], { timeout: 3000 }), error => {
+    const prefix = `${process.execPath} -e timed out after 3 s\n`;
+    assert.ok(error.message.startsWith(prefix));
+    const tail = error.message.slice(prefix.length);
+    assert.ok(tail.length <= 500);
+    assert.ok(tail.split('\n').length <= 5);
+    assert.ok(tail.endsWith('last information'));
+    assert.doesNotMatch(tail, /early information/);
+    assert.equal(error.killed, true);
+    assert.equal(error.signal, 'SIGTERM');
+    assert.equal(error.code, null);
+    return true;
+  });
 });
 
 test('manifest values round-trip through JSON without raw Caddy delimiters or placeholders', () => {
@@ -376,10 +421,68 @@ function mockRuntime({ initial = {}, agents = fleet, failure, missing = false, l
   return { files, operations, commands, messages, adminRequests, options, dockerReads: () => dockerReads };
 }
 
+test('apply probes Caddy once and rewrites legacy output only when supported', async () => {
+  const legacy = golden(3);
+  const credential = { user: 'rev4a', password: 'a'.repeat(32), hash };
+  for (const [version, enabled] of [
+    ['v2.11.9 h1:x', true], ['v2.6.2 h1:x', false], ['unknown', false], [new Error('probe failed'), false],
+  ]) {
+    const m = mockRuntime({ initial: {
+      [config.file]: legacy,
+      [authFile]: { mode: 0o600, text: JSON.stringify(credential) },
+    } });
+    let probes = 0;
+    const run = async (program, argv, options) => {
+      if (argv[0] !== 'version') return m.options.run(program, argv, options);
+      assert.equal(program, 'caddy');
+      assert.deepEqual(argv, ['version']);
+      probes++;
+      if (version instanceof Error) throw version;
+      return version;
+    };
+    const deps = caddyDependencies({ ...m.options, run });
+    const output = enabled ? withStreamCloseDelay(legacy) : legacy;
+    assert.deepEqual(await applyCaddyfile(config, dataDir, deps), { changed: enabled, routes: 5 });
+    assert.equal(probes, 1);
+    assert.equal(m.files.get(config.file).text, output);
+    assert.deepEqual(m.commands.map(command => command.args[0]), enabled ? ['validate', 'reload'] : []);
+    assert.deepEqual(await applyCaddyfile(config, dataDir, deps), { changed: false, routes: 5 });
+    assert.equal(probes, 2);
+    assert.deepEqual(m.commands.map(command => command.args[0]), enabled ? ['validate', 'reload'] : []);
+  }
+});
+
+test('a failed Caddy version probe keeps the current file choice instead of reloading every route', async () => {
+  const credential = { user: 'rev4a', password: 'a'.repeat(32), hash };
+  for (const current of [golden(3), withStreamCloseDelay(golden(3))]) {
+    const m = mockRuntime({ initial: {
+      [config.file]: current,
+      [authFile]: { mode: 0o600, text: JSON.stringify(credential) },
+    } });
+    const run = async (program, argv, options) => {
+      if (argv[0] === 'version') throw new Error('probe failed');
+      return m.options.run(program, argv, options);
+    };
+    const deps = caddyDependencies({ ...m.options, run });
+    assert.deepEqual(await applyCaddyfile(config, dataDir, deps), { changed: false, routes: 5 });
+    assert.equal(m.files.get(config.file).text, current);
+    assert.deepEqual(m.commands.map(command => command.args[0]), []);
+  }
+});
+
+test('a maxBuffer kill is not reported as a timeout', async () => {
+  const { runCommand } = caddyDependencies();
+  const run = runCommand ?? caddyDependencies().run;
+  const error = await run(process.execPath, ['-e', 'process.stdout.write("x".repeat(4096))'], { maxBuffer: 16 }).then(() => null, e => e);
+  assert.ok(error);
+  assert.equal(error.code, 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER');
+  assert.doesNotMatch(error.message, /timed out/);
+});
+
 test('sync writes atomically, validates before reload, stores a 0600 password sent only on stdin, and reuses its hash', async t => {
   const m = mockRuntime();
   assert.deepEqual(await syncCaddy(m.options), { ok: true, changed: true, routes: 5 });
-  assert.deepEqual(m.commands.map(command => command.args[0]), ['version', 'hash-password', 'validate', 'reload']);
+  assert.deepEqual(m.commands.map(command => command.args[0]), ['version', 'version', 'hash-password', 'validate', 'reload']);
   assert.deepEqual(m.commands.at(-1).args, ['reload', '--config', config.main, '--adapter', 'caddyfile']);
   const auth = m.files.get(authFile);
   const secret = JSON.parse(auth.text);
@@ -401,7 +504,7 @@ test('sync writes atomically, validates before reload, stores a 0600 password se
   m.operations.length = 0;
   m.messages.length = 0;
   assert.deepEqual(await syncCaddy(m.options), { ok: true, changed: false, routes: 5 });
-  assert.deepEqual(m.commands.map(command => command.args[0]), ['version']);
+  assert.deepEqual(m.commands.map(command => command.args[0]), ['version', 'version']);
   assert.deepEqual(m.operations, []);
   assert.deepEqual(m.messages, []);
 
@@ -409,7 +512,7 @@ test('sync writes atomically, validates before reload, stores a 0600 password se
   m.files.get(config.file).text = '# Rev4a reload pending\n' + golden(3) + '# Rev4a pending port: 4600\n';
   assert.equal((await syncCaddy(m.options)).changed, true);
   assert.equal(m.files.get(config.file).text, golden(3));
-  assert.deepEqual(m.commands.map(command => command.args[0]), ['version', 'version', 'validate', 'reload']);
+  assert.deepEqual(m.commands.map(command => command.args[0]), ['version', 'version', 'version', 'version', 'validate', 'reload']);
   t.diagnostic('Password: 32 characters; mode: 0600; stdin matches; argv, generated file and logs omit the password; unchanged writes: 0');
 });
 
@@ -426,7 +529,7 @@ test('sync upgrades a pre-manifest import once and preserves routes and the exis
   assert.deepEqual(readManagedRoutes(m.files.get(config.file).text, config.domain), previousRoutes);
   assert.equal(m.files.get(authFile), credential);
   assert.deepEqual(await syncCaddy(m.options), { ok: true, changed: false, routes: 5 });
-  assert.deepEqual(m.commands.map(command => command.args[0]), ['version', 'validate', 'reload', 'version']);
+  assert.deepEqual(m.commands.map(command => command.args[0]), ['version', 'version', 'validate', 'reload', 'version', 'version']);
 });
 
 test('credential repair rotates malformed, null, loose-mode and out-of-range stored credentials safely', async t => {
@@ -482,7 +585,7 @@ test('a dev-port credential write failure restores the managed file before any r
     await rename(source, destination);
   };
   assert.match((await syncCaddy(m.options)).error, /Mock credential write failed/);
-  assert.deepEqual(m.commands.map(command => command.args[0]), ['version', 'hash-password', 'validate']);
+  assert.deepEqual(m.commands.map(command => command.args[0]), ['version', 'version', 'hash-password', 'validate']);
   assert.equal(m.files.has(authFile), false);
   assert.equal(m.files.get(config.file).text, golden(1));
 });
@@ -535,7 +638,7 @@ test('all-public dev routes render and sync without a dev credential', async () 
   const settings = JSON.stringify({ version: 1, public: { atlas: [3001], beacon: [3009] } });
   const m = mockRuntime({ initial: { [publicPortsFile]: settings } });
   assert.deepEqual(await syncCaddy(m.options), { ok: true, changed: true, routes: 5 });
-  assert.deepEqual(m.commands.map(command => command.args[0]), ['version', 'validate', 'reload']);
+  assert.deepEqual(m.commands.map(command => command.args[0]), ['version', 'version', 'validate', 'reload']);
   assert.equal(m.files.has(authFile), false);
   const content = m.files.get(config.file).text;
   assert.doesNotMatch(content, /basic_auth/);
@@ -549,7 +652,8 @@ test('opening retries a live auth mismatch and restores protection if the retry 
     const { readFile } = m.options.io;
     const failedSyncs = new Set();
     m.options.io.readFile = async file => {
-      const syncNumber = m.commands.filter(command => command.args[0] === 'version').length;
+      // Availability was checked; this sync's render probe has not run yet.
+      const syncNumber = Math.ceil(m.commands.filter(command => command.args[0] === 'version').length / 2);
       if (file === publicPortsFile && syncNumber > 0 && syncNumber <= failedReads && !failedSyncs.has(syncNumber)) {
         failedSyncs.add(syncNumber);
         throw new Error('Public port preferences temporarily unreadable');
@@ -561,7 +665,7 @@ test('opening retries a live auth mismatch and restores protection if the retry 
     assert.deepEqual([...failedSyncs], failedReads === 1 ? [1] : [1, 2]);
     assert.equal(readAssignments(content, config.domain).get('atlas').id, 'atlas', 'old assignment is still remembered');
     assert.equal(readManagedRouteAuth(content, config.domain).get('new-atlas-3001'), failedReads === 1 ? 'public' : 'basic');
-    assert.equal(m.commands.filter(command => command.args[0] === 'version').length, failedReads + 1);
+    assert.equal(m.commands.filter(command => command.args[0] === 'version').length, 2 * (failedReads + 1));
     assert.deepEqual(JSON.parse(m.files.get(publicPortsFile).text).public, failedReads === 1 ? { atlas: [3001] } : {});
     assert.equal(result.ok, failedReads === 1);
     if (!result.ok) assert.equal(result.error, 'Could not make this port public: Caddy could not apply the change. Sign-in stays on.');
@@ -596,7 +700,7 @@ test('a failed close retries, keeps sign-in saved, and can sync again without an
   m.options.run = run;
   m.commands.length = 0;
   assert.equal((await updateDomainPortSignIn(close, m.options)).ok, true);
-  assert.deepEqual(m.commands.map(command => command.args[0]), ['version', 'validate', 'reload']);
+  assert.deepEqual(m.commands.map(command => command.args[0]), ['version', 'version', 'validate', 'reload']);
   assert.equal(m.files.get(publicPortsFile), saved, 'the saved preference was already true');
   assert.equal(readManagedRouteAuth(m.files.get(config.file).text, config.domain).get('atlas-3001'), 'basic');
 });
@@ -708,7 +812,7 @@ test('sync checks actual import coverage after validation, including on unchange
   const result = await syncCaddy(m.options);
   assert.equal(result.ok, false);
   assert.match(result.error, /is not imported.*rev4a domain setup/);
-  assert.deepEqual(m.commands.map(command => command.args[0]), ['version', 'validate']);
+  assert.deepEqual(m.commands.map(command => command.args[0]), ['version', 'version', 'validate']);
   assert.equal(m.files.get(config.file).text, golden(1));
   m.files.get(config.file).text = golden(0);
   assert.equal((await syncCaddy(m.options)).ok, false);
@@ -1580,7 +1684,7 @@ test('root setup backs up the original, edits .env through its shared editor, an
   m.commands.length = 0;
   assert.deepEqual(await setupDomain({ ...m.options, ...root, args }), { changed: false });
   assert.deepEqual(m.operations, []);
-  assert.deepEqual(m.commands.map(command => command.args), [['version'], adaptArgs, adaptArgs]);
+  assert.deepEqual(m.commands.map(command => command.args), [['version'], adaptArgs, adaptArgs, ['version']]);
 });
 
 test('env-only setup validates and reloads Caddy, restoring the environment on failure even when Caddy stops', async () => {
