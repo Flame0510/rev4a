@@ -70,19 +70,22 @@ export function GithubTokenNotice({ entries, agents, onClear, onComplete }: {
               signal: controller.signal, cache: 'no-store',
             });
             if (!response.ok) throw new Error('Could not check the agent’s status.');
-            inventory = ((await response.json()) as { agents: LifecycleRow[] }).agents;
+            const data = (await response.json()) as { agentsRead?: boolean; agents: LifecycleRow[] };
+            if (data.agentsRead === false) throw new Error('Could not check the agent’s status.');
+            inventory = data.agents;
           }
           const target = githubTokenRestartTarget(entry.container, inventory);
           if (!target) throw new Error('Could not find the agent.');
           const response = await fetch(`/api/agents/${encodeURIComponent(target)}/lifecycle`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ action: 'restart', onlyIfRunning: true }),
+            body: JSON.stringify({ action: 'restart_if_running' }),
             signal: controller.signal,
           });
           const answer = await response.json().catch(() => null);
           if (!response.ok) throw new Error(answer?.error || 'Could not restart the agent.');
           if (answer?.skipped === 'not_running') { completed.push(entry); continue; }
+          if (answer?.skipped === 'paused') throw new Error('Paused: resume it, then choose Restart now.');
           if (answer?.status !== 'running') throw new Error('Restart not confirmed.');
           count++;
           completed.push(entry);
@@ -104,12 +107,12 @@ export function GithubTokenNotice({ entries, agents, onClear, onComplete }: {
   };
 
   return (
-    <Modal open={rows.length > 0} onClose={close} title="The previous GitHub token is still on these agents" maxWidth={520}>
-      <p>OpenClaw removes it when the agent restarts. Restarting stops what the agent is doing. To cut the token off now, <a className="ui-link" href="https://github.com/settings/tokens" target="_blank" rel="noopener noreferrer">revoke it on GitHub</a>.</p>
+    <Modal open={rows.length > 0} onClose={close} title="The previous GitHub token may still be on these agents" maxWidth={520}>
+      <p>OpenClaw removes it when the agent restarts. Restarting stops what the agent is doing. To cut the token off now, revoke it on GitHub: <a className="ui-link" href="https://github.com/settings/personal-access-tokens" target="_blank" rel="noopener noreferrer">fine-grained tokens</a> or <a className="ui-link" href="https://github.com/settings/tokens" target="_blank" rel="noopener noreferrer">classic tokens</a>.</p>
       <ul style={{ margin: '0 0 16px', paddingLeft: 20, overflowWrap: 'anywhere' }}>
         {rows.map(({ entry, label, stopped }) => (
           <li key={entry.container}>
-            {label}{stopped ? ' — removed when it next starts' : ''}
+            {label}{stopped && !errors.has(entry) ? ' — not running: removed at its next start or restart' : ''}
             {errors.has(entry) && <div role="alert">{errors.get(entry)}</div>}
           </li>
         ))}

@@ -429,7 +429,7 @@ function routeFixture(endpoint, action, options) {
       recreateErrorStatus: () => 409,
     },
   }, { REV4A_DOMAIN: 'fixture.invalid' });
-  const body = { action, ports: options.ports, onlyIfRunning: options.onlyIfRunning };
+  const body = { action, ports: options.ports, ...options.extraBody };
   const post = () => POST({ json: async () => body, text: async () => JSON.stringify(body) }, {
     params: Promise.resolve({ id: agentId }),
   });
@@ -437,7 +437,7 @@ function routeFixture(endpoint, action, options) {
 }
 
 test('guarded restart skips an agent stopped after the initial inspect', async () => {
-  const h = routeFixture('lifecycle', 'restart', { onlyIfRunning: true, stopAtGuard: true, portsDiffer: true });
+  const h = routeFixture('lifecycle', 'restart_if_running', { stopAtGuard: true, portsDiffer: true });
   const result = await h.post();
   assert.equal(result.status, 200);
   assert.equal(result.body.skipped, 'not_running');
@@ -446,19 +446,34 @@ test('guarded restart skips an agent stopped after the initial inspect', async (
 });
 
 test('guarded restart skips a paused agent', async () => {
-  const h = routeFixture('lifecycle', 'restart', { onlyIfRunning: true, paused: true });
+  const h = routeFixture('lifecycle', 'restart_if_running', { paused: true });
   const result = await h.post();
   assert.equal(result.status, 200);
-  assert.equal(result.body.skipped, 'not_running');
+  assert.equal(result.body.skipped, 'paused');
   assert.deepEqual(h.commands, []);
 });
 
 test('guarded restart still restarts a running agent', async () => {
-  const h = routeFixture('lifecycle', 'restart', { onlyIfRunning: true, replyAt: { restart: 1 } });
+  const h = routeFixture('lifecycle', 'restart_if_running', { replyAt: { restart: 1 } });
   const pending = h.post();
   await h.advance(1);
   assert.equal((await pending).body.status, 'running');
   assert.deepEqual(h.commands.map(({ cmd }) => cmd), ['restart']);
+});
+
+test('guarded restart rejects ports without issuing a command', async () => {
+  for (const ports of ['as_is', 'move']) {
+    const h = routeFixture('lifecycle', 'restart_if_running', { ports });
+    assert.equal((await h.post()).status, 400);
+    assert.deepEqual(h.commands, []);
+  }
+});
+
+test('lifecycle ignores the obsolete guarded restart flag like any unknown key', async () => {
+  const obsoleteFlag = ['onlyIf', 'Running'].join('');
+  const h = routeFixture('lifecycle', 'stop', { stopped: true, extraBody: { [obsoleteFlag]: 'not a boolean' } });
+  assert.equal((await h.post()).status, 200);
+  assert.deepEqual(h.commands, []);
 });
 
 const restartCases = [

@@ -1130,7 +1130,7 @@ Two providers skip the environment entry, because it cannot work
   profile under its own credentials directory and keeps only `tools.github.profileId` in
   config (which sets `GH_CONFIG_DIR` on each Gateway exec). Disabling calls the same RPC
   with `mode: inherit`. The bundled `github` skill is still switched on.
-  Every configure call makes OpenClaw write a new profile, so an automatic delivery
+  Each managed-mode `tools.github.configure` call writes a new profile, so an automatic delivery
   (lifecycle re-apply, retry, startup repair, secret edit) whose token is already the agent's
   active managed identity is skipped; the Switch, Redeliver and the legacy sync route pass `userRequested` (`force`
   for `githubEnable`) and always deliver, so they can replace a profile OpenClaw finds corrupt or
