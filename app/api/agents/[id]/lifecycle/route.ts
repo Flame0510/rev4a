@@ -18,7 +18,7 @@ const ALLOWED_ACTIONS = new Set(['start', 'stop', 'restart']);
 /**
  * POST /api/agents/[id]/lifecycle
  * Start, stop, or restart a container by AGENT_ID.
- * Body: { action: "start" | "stop" | "restart", ports?: "as_is" | "move" }
+ * Body: { action: "start" | "stop" | "restart", ports?: "as_is" | "move", onlyIfRunning?: boolean }
  */
 export async function POST(
   request: Request,
@@ -41,7 +41,7 @@ export async function POST(
     const { id: containerId, name: containerName } = container;
 
     // Parse and validate action
-    let body: { action?: string; ports?: unknown };
+    let body: { action?: string; ports?: unknown; onlyIfRunning?: unknown };
     try {
       body = await request.json();
     } catch {
@@ -55,6 +55,11 @@ export async function POST(
     if (body.ports !== undefined && body.ports !== 'as_is' && body.ports !== 'move') {
       return NextResponse.json({ error: 'ports must be one of: as_is, move' }, { status: 400 });
     }
+
+    if (body.onlyIfRunning !== undefined && (typeof body.onlyIfRunning !== 'boolean' || action !== 'restart' || body.ports !== undefined)) {
+      return NextResponse.json({ error: 'onlyIfRunning is only supported for restart without ports' }, { status: 400 });
+    }
+    const guardedRestart = body.onlyIfRunning === true;
 
     // Rate-limit: reject if a lifecycle op was performed < 3s ago
     if (isLifecycleCoolingDown(id)) {
@@ -83,7 +88,7 @@ export async function POST(
       return NextResponse.json({ status: 'stopped', containerName, message: 'Already stopped' });
     }
 
-    if (currentState === 'stopped' && (action === 'start' || action === 'restart')) {
+    if (!guardedRestart && currentState === 'stopped' && (action === 'start' || action === 'restart')) {
       const setting = currentAgentPortsListen();
       if (publishesDifferently(initial.HostConfig?.PortBindings, setting.hostIp)) {
         if (!body.ports) {
@@ -118,10 +123,21 @@ export async function POST(
         const reason = await rollbackHoldReason(id, async () => ({ ...await inspectRoutePower(containerId), Id: containerId, Name: containerName }));
         if (reason) return NextResponse.json({ error: reason, code: 'rollback_hold' }, { status: 409 });
       }
-      markLifecycleCooldown(id);
+      if (!guardedRestart) markLifecycleCooldown(id);
 
       if (action !== 'stop' && !(await powerCommandsSettled(id, { maxWaitMs: 600_000 }))) {
         throw new Error(EARLIER_POWER_COMMAND_ERROR);
+      }
+      if (guardedRestart) {
+        // The inventory and initial inspect are not authoritative. Check after any earlier
+        // power command has settled, while holding the same operation claim as stop.
+        initial = await inspectRoutePower(containerId);
+        // Only a container that is really running: not paused, not restarting (agentPortContainerState
+        // counts paused as running for the ports prompt, which is not what this guard means).
+        if (initial.State?.Running !== true || initial.State?.Status !== 'running' || initial.State?.Restarting === true) {
+          return NextResponse.json({ skipped: 'not_running', containerName });
+        }
+        markLifecycleCooldown(id);
       }
       let timedOut = false;
       const unconfirmed = () => NextResponse.json({ error: powerCommandTimeoutMessage(id, action) }, { status: 504 });

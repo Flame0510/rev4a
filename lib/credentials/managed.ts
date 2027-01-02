@@ -348,7 +348,7 @@ async function githubProfileChanged(
 }
 
 /** `unchanged` = the active managed identity already holds this token, so nothing was written. */
-export type GithubEnableResult = 'applied' | 'unchanged';
+export type GithubEnableResult = { result: 'applied' | 'unchanged'; previousTokenRemains: boolean };
 
 /**
  * Place the handoff and bind the managed identity. Throws a message free of the token.
@@ -365,9 +365,13 @@ export async function githubEnable(
   const previous = await readGithubProfileId(exec);
   // `force`: the user asked for this delivery (Switch, Redeliver). A profile OpenClaw finds
   // corrupt or insecure can still hold the same token, and only a fresh profile repairs it.
-  if (!opts.force && await githubProfileHoldsToken(exec, previous, hashToken(token))) {
+  // Computed inside the guard: a failure here must never stop a delivery.
+  const holdsToken = typeof previous === 'string'
+    ? await Promise.resolve().then(() => githubProfileHoldsToken(exec, previous, hashToken(token))).catch(() => false)
+    : false;
+  if (!opts.force && holdsToken) {
     console.log(`[credentials] GitHub identity on ${agent} already holds this token; nothing delivered`);
-    return 'unchanged';
+    return { result: 'unchanged', previousTokenRemains: false };
   }
   const name = githubHandoffName();
   const call = githubRpc(exec);
@@ -384,7 +388,7 @@ export async function githubEnable(
     try { await exec.run(handoffRmArgv(name)); } catch { /* the enable error below is the one to report */ }
     throw new Error(redact(e instanceof Error ? e.message : String(e), [token]));
   }
-  return 'applied';
+  return { result: 'applied', previousTokenRemains: typeof previous === 'string' && !holdsToken };
 }
 
 /**
@@ -402,7 +406,8 @@ async function sweepGithubHandoffs(exec: NativeExec): Promise<void> {
 }
 
 /** Drop the managed override (the agent falls back to native/absent GitHub identity). */
-export async function githubDisable(exec: NativeExec): Promise<void> {
+export async function githubDisable(exec: NativeExec): Promise<{ previousTokenRemains: boolean }> {
+  const previous = await boundedRead(GITHUB_PROFILE_READ_TIMEOUT_MS, (ms, signal) => readGithubProfileId(exec, ms, signal));
   const script = 'openclaw gateway call tools.github.configure --params "$REV4A_CONF_PARAMS" >/dev/null';
   try {
     await exec.run(['sh', '-c', gatewayShellScript(script)], {
@@ -412,6 +417,7 @@ export async function githubDisable(exec: NativeExec): Promise<void> {
   } finally {
     await sweepGithubHandoffs(exec);
   }
+  return { previousTokenRemains: previous !== undefined };
 }
 
 // ── Vercel: the CLI's own auth.json + config.json{currentTeam} ─────────────

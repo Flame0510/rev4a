@@ -11,7 +11,7 @@ export const dynamic = 'force-dynamic';
 /**
  * GET /api/credentials/assignments?agent=<container>
  * Every assignment (enabled, switched off, removal pending or failed), with the credential's label, provider id and provider name. Also lists the
- * agents (container, displayName, running, busy). Reads the
+ * agents (container, agentId, displayName, running, busy). Reads the
  * vault database only (no exec into any agent), so the agent panel can call it freely.
  * No secret, not even a masked one, is returned.
  */
@@ -34,12 +34,13 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
     // `agentsRead` is false when Docker did not answer: the empty lists then say nothing about the agents.
     let agentsRead = false;
     let knownAgents: string[] = [];
-    let agents: { container: string; displayName: string | null; running: boolean; busy: string | null }[] = [];
+    let agents: { container: string; agentId: string; displayName: string | null; running: boolean; busy: string | null }[] = [];
     try {
       const rows = await listAgentContainers();
       knownAgents = rows.map((a) => a.container);
       agents = await Promise.all(rows.map(async (a) => ({
         container: a.container,
+        agentId: a.agentId,
         displayName: a.displayName,
         running: a.running,
         busy: await agentBusyReason(a.agentId).catch(() => null),

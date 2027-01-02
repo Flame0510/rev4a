@@ -1,6 +1,7 @@
 'use client';
 
 import { useState, useEffect, useCallback, useRef } from 'react';
+import { GithubTokenNotice, mergeGithubTokenEntries, type GithubTokenEntry } from './GithubTokenNotice';
 import { Page, PageHeader, Button, Modal, Input, Pill, RemoveButton, Switch, showToast } from '@/app/components/ui';
 import { CredentialCardsSkeleton, AgentSyncRowsSkeleton } from '@/app/components/Skeleton';
 import type { CredentialProfile } from '@/lib/credentials/vault';
@@ -108,6 +109,7 @@ export default function CredentialsPageClient() {
   const [knownAgents, setKnownAgents] = useState<string[]>([]);
   const [inventoryLoaded, setInventoryLoaded] = useState(false);
   // Per agent container: display name, running flag and the job (if any) that owns it.
+  const [githubTokenEntries, setGithubTokenEntries] = useState<GithubTokenEntry[]>([]);
   const [agentInfo, setAgentInfo] = useState<Record<string, AgentInfo>>({});
 
   const [detectData, setDetectData] = useState<DetectedAgent[]>([]);
@@ -536,7 +538,7 @@ export default function CredentialsPageClient() {
           : { agent: container, enabled: false, mode: 'env', held: held ?? false, ...(intentOnly ? { intentOnly: true } : {}) }) }),
       });
       const json = await readMutation<{
-        results?: { container: string; status: string; error?: string; warning?: string; keptOther?: boolean; skipped?: boolean }[];
+        results?: { container: string; status: string; error?: string; warning?: string; keptOther?: boolean; skipped?: boolean; githubTokenRemains?: true }[];
       }>(res);
       const result = json.results?.[0];
       // Every profile of the provider is re-read, not only this one: switching one on replaces
@@ -549,6 +551,9 @@ export default function CredentialsPageClient() {
         // `keptOther`: the agent holds another credential of this provider, nothing was removed.
         if (!forget && !intentOnly && !result.keptOther && !result.skipped) applyMatchLocally(profile, container, enable);
         const done = forget ? `Forgot ${label}` : enable ? `Switched on for ${label}` : `Switched off for ${label}`;
+        if (result.githubTokenRemains) {
+          setGithubTokenEntries((entries) => mergeGithubTokenEntries(entries, [result.container], profile.id));
+        }
         showToast(result.warning ? `${done} — ${result.warning}` : done);
       } else {
         showToast(result?.error ?? 'Failed');
@@ -1148,13 +1153,23 @@ export default function CredentialsPageClient() {
           claimBusy={claimBusy}
           releaseBusy={releaseBusy}
           onClose={() => setEditProfile(null)}
-          onSaved={async (failed) => {
+          onSaved={async (failed, githubTokenRemains) => {
             await refreshAfterChange();
             setEditProfile(null);
+            if (githubTokenRemains?.length) {
+              setGithubTokenEntries((entries) => mergeGithubTokenEntries(entries, githubTokenRemains, editProfile.id));
+            }
             showToast(failed?.length ? `Credential updated, but not delivered to: ${failed.map((c) => agentInfo[c]?.displayName ?? c).join(', ')}` : 'Credential updated');
           }}
         />
       )}
+
+      <GithubTokenNotice
+        entries={githubTokenEntries}
+        agents={agentInfo}
+        onClear={() => setGithubTokenEntries([])}
+        onComplete={(completed) => setGithubTokenEntries((entries) => entries.filter((entry) => !completed.includes(entry)))}
+      />
 
       {/* Delete Confirm Modal */}
       <Modal open={!!deleteId} onClose={() => { if (!pageBusy) setDeleteId(null); }} title="Delete Credential" maxWidth={440}>
@@ -1193,7 +1208,7 @@ interface AddEditModalProps {
   onClose: () => void;
   /** May be async: the modal keeps its Save button spinning until it settles,
    *  so the dialog closes once the new data is on screen, not before. */
-  onSaved: (redeliveryFailed?: string[]) => void | Promise<void>;
+  onSaved: (redeliveryFailed?: string[], githubTokenRemains?: string[]) => void | Promise<void>;
 }
 
 function AddEditModal({ open, providers, initialProviderId, editProfile, busy, claimBusy, releaseBusy, onClose, onSaved }: AddEditModalProps) {
@@ -1228,6 +1243,7 @@ function AddEditModal({ open, providers, initialProviderId, editProfile, busy, c
     setSaving(true);
     setError(null);
     let failedAgents: string[] | undefined;
+    let githubTokenRemains: string[] | undefined;
     try {
       if (isEdit && editProfile) {
         const res = await fetch(`/api/credentials/${editProfile.id}`, {
@@ -1235,8 +1251,9 @@ function AddEditModal({ open, providers, initialProviderId, editProfile, busy, c
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ label: label.trim(), ...credential }),
         });
-        const json = await readMutation<{ redeliveryFailed?: string[] }>(res);
+        const json = await readMutation<{ redeliveryFailed?: string[]; githubTokenRemains?: string[] }>(res);
         failedAgents = json.redeliveryFailed;
+        githubTokenRemains = json.githubTokenRemains;
       } else {
         const res = await fetch('/api/credentials', {
           method: 'POST',
@@ -1245,7 +1262,7 @@ function AddEditModal({ open, providers, initialProviderId, editProfile, busy, c
         });
         await readMutation<{ id?: string }>(res);
       }
-      await onSaved(failedAgents);
+      await onSaved(failedAgents, githubTokenRemains);
     } catch (e: unknown) {
       setError((e as Error).message);
     } finally {

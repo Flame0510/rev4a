@@ -64,6 +64,8 @@ export interface SyncResult {
   warning?: string;
   /** Switch-off only: another credential of the same provider is delivered on the agent, so nothing was removed. */
   keptOther?: boolean;
+  /** A retired GitHub profile may still hold the previous token until the agent restarts. */
+  githubTokenRemains?: true;
 }
 
 // ── Container discovery ────────────────────────────────────────────────────
@@ -118,7 +120,7 @@ async function applyEnable(
   providerId: string,
   secret: Record<string, string>,
   opts: { userRequested?: boolean } = {},
-): Promise<string | undefined> {
+): Promise<{ note?: string; githubTokenRemains?: true }> {
   if (providerId === 'github-pat') {
     const token = (secret.token ?? '').trim();
     if (!token) throw new Error('Missing token in the stored credential');
@@ -126,8 +128,8 @@ async function applyEnable(
     await removeStoreEntries(exec, STALE_ENV_ENTRIES['github-pat']);
     // 'unchanged' (the active identity already holds this token: no new profile, logged by
     // githubEnable) and 'applied' both leave the agent delivered.
-    await githubEnable(exec, token, name, { force: opts.userRequested === true });
-    return;
+    const delivery = await githubEnable(exec, token, name, { force: opts.userRequested === true });
+    return delivery.result === 'applied' && delivery.previousTokenRemains ? { githubTokenRemains: true } : {};
   }
   if (providerId === 'vercel') {
     const token = (secret.token ?? '').trim();
@@ -136,7 +138,7 @@ async function applyEnable(
     const team = await discoverVercelTeam(token);
     await vercelEnable(exec, token, team);
     await removeStoreEntries(exec, STALE_ENV_ENTRIES.vercel);
-    return;
+    return {};
   }
   if (providerId === 'mongodb') {
     // mongosh, the shared skill, the store entry and the skill entry, then a check that the
@@ -145,27 +147,30 @@ async function applyEnable(
       ensureSkill: (name) => ensureRev4aSkill(name).then(() => undefined),
     });
     if (foreignVersion) console.log(`[credentials] ${name}: using the mongosh ${foreignVersion} not installed by Rev4a`);
-    return note;
+    return { note };
   }
   await runEnable(exec, providerId, secret);
-  return undefined;
+  return {};
 }
 
 /** Remove one provider. Every step is attempted; returns the failures (empty = fully removed). */
-async function applyDisable(exec: NativeExec, providerId: string, values: readonly string[]): Promise<string[]> {
-  if (providerId !== 'github-pat' && providerId !== 'vercel') return runDisable(exec, providerId, values);
+async function applyDisable(exec: NativeExec, providerId: string, values: readonly string[]): Promise<{ errors: string[]; githubTokenRemains?: true }> {
+  if (providerId !== 'github-pat' && providerId !== 'vercel') return { errors: await runDisable(exec, providerId, values) };
+  let previousTokenRemains = false;
   const errors: string[] = [];
   const attempt = async (what: string, fn: () => Promise<unknown>): Promise<void> => {
     try { await fn(); } catch (e) { errors.push(redact(`${what}: ${(e as Error).message}`, values)); }
   };
   if (providerId === 'github-pat') {
-    await attempt('remove the GitHub identity', () => githubDisable(exec));
+    await attempt('remove the GitHub identity', async () => {
+      ({ previousTokenRemains } = await githubDisable(exec));
+    });
     errors.push(...await runDisable(exec, providerId, values));
   } else {
     await attempt('remove the Vercel config', () => vercelDisable(exec));
   }
   await attempt('remove the leftover environment entries', () => removeStoreEntries(exec, STALE_ENV_ENTRIES[providerId]));
-  return errors;
+  return { errors, ...(previousTokenRemains && !errors.length ? { githubTokenRemains: true as const } : {}) };
 }
 
 /**
@@ -483,12 +488,12 @@ async function deliverEnabledAssignment(
   opts: { retryingLegacyGithubError?: boolean; updateOnly?: boolean; userRequested?: boolean } = {},
 ): Promise<SyncResult> {
   const exec = execFor(name);
-  let note: string | undefined;
+  let delivery: Awaited<ReturnType<typeof applyEnable>>;
   let values: string[] = [];
   try {
     const secret = getSecret(profileId);
     values = stringValues(secret);
-    note = await applyEnable(exec, name, providerId, secret, { userRequested: opts.userRequested });
+    delivery = await applyEnable(exec, name, providerId, secret, { userRequested: opts.userRequested });
   } catch (e) {
     const message = (e as Error).message;
     const error = redact(opts.retryingLegacyGithubError ? GITHUB_STARTUP_RETRY_FAILURE_PREFIX + message : message, values);
@@ -516,9 +521,8 @@ async function deliverEnabledAssignment(
   } catch (e) {
     console.warn(`[credentials] delivered to ${name} but could not record it:`, (e as Error).message);
   }
-  return note
-    ? { container: name, status: 'ok', warning: note }
-    : { container: name, status: 'ok' };
+  return { container: name, status: 'ok', ...(delivery.note ? { warning: delivery.note } : {}),
+    ...(delivery.githubTokenRemains ? { githubTokenRemains: true } : {}) };
 }
 
 /** Read under the agent lock. A failed switch-on may have left the previous secret in place. */
@@ -588,9 +592,10 @@ export async function disableAssignment(
 
     const exec = execFor(name);
     let errors: string[] = [];
+    let githubTokenRemains: true | undefined;
     if (existing || opts.held) {
       try {
-        errors = await applyDisable(exec, profile.providerId, secretValues(profileId));
+        ({ errors, githubTokenRemains } = await applyDisable(exec, profile.providerId, secretValues(profileId)));
       } catch (e) {
         errors = [redact((e as Error).message, secretValues(profileId))];
       }
@@ -603,7 +608,7 @@ export async function disableAssignment(
     }
     if (errors.length) return { container: name, status: 'error', error: `Removal failed: ${errors.join('; ')}` };
     try { markDesynced(profileId); } catch { /* keep the result */ }
-    return { container: name, status: 'ok' };
+    return { container: name, status: 'ok', ...(githubTokenRemains ? { githubTokenRemains: true } : {}) };
   });
 }
 
@@ -612,7 +617,7 @@ async function retryPendingRemoval(name: string, profileId: string, providerId: 
   let errors: string[] = [];
   if (!findDeliveredSibling(name, profileId, providerId)) {
     const exec = execFor(name);
-    errors = await applyDisable(exec, providerId, secretValues(profileId));
+    ({ errors } = await applyDisable(exec, providerId, secretValues(profileId)));
   }
   recordAssignment(profileId, name, errors.length
     ? { enabled: false, pendingRemoval: true, ok: false, error: `Removal failed: ${errors.join('; ')}` }

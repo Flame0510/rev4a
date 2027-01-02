@@ -10,6 +10,7 @@ export const dynamic = 'force-dynamic';
  * POST /api/credentials/[id]/sync
  * Kept for older clients: enables the credential on the given containers (all when none).
  * Body: { containers?: string[] }
+ * Returns per-agent delivery results, including the optional GitHub retired-token flag.
  */
 export async function POST(request: Request,
   { params }: { params: Promise<{ id: string }> },

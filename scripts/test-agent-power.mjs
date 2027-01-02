@@ -376,7 +376,12 @@ function routeFixture(endpoint, action, options) {
   const dockerFetch = async (_method, url, timeout, signal) => {
     if (url.startsWith('/containers/json?')) return [{ Id: containerId, Names: [`/${name}`] }];
     assert.equal(url, `/containers/${containerId}/json`);
-    if (options.failFinalInspect && ++inspections > 1) throw new Error('Docker read timed out');
+    inspections++;
+    if (options.stopAtGuard && inspections === 2) {
+      assert.match(h.busy.currentBusyReason(agentId, busyOptions), /lifecycle operation/);
+      running = false;
+    }
+    if (options.failFinalInspect && inspections > 1) throw new Error('Docker read timed out');
     if (options.stalledInspect) {
       assert.equal(timeout, 5_000);
       assert.ok(signal);
@@ -385,7 +390,7 @@ function routeFixture(endpoint, action, options) {
       });
     }
     return {
-      State: { Running: running, Status: running ? 'running' : 'exited', StartedAt: startedAt, Restarting: running && !!options.crashLoop },
+      State: { Running: running, Status: options.paused && running ? 'paused' : running ? 'running' : 'exited', Paused: !!options.paused && running, StartedAt: startedAt, Restarting: running && !!options.crashLoop },
       HostConfig: { PortBindings: options.portsDiffer ? { '3000/tcp': [{ HostIp: '0.0.0.0', HostPort: '3000' }] } : {} },
     };
   };
@@ -424,12 +429,37 @@ function routeFixture(endpoint, action, options) {
       recreateErrorStatus: () => 409,
     },
   }, { REV4A_DOMAIN: 'fixture.invalid' });
-  const body = { action, ports: options.ports };
+  const body = { action, ports: options.ports, onlyIfRunning: options.onlyIfRunning };
   const post = () => POST({ json: async () => body, text: async () => JSON.stringify(body) }, {
     params: Promise.resolve({ id: agentId }),
   });
   return { ...h, post, commands, effects: () => ({ reapplies, syncs }), unrelatedRunning: () => unrelatedRunning };
 }
+
+test('guarded restart skips an agent stopped after the initial inspect', async () => {
+  const h = routeFixture('lifecycle', 'restart', { onlyIfRunning: true, stopAtGuard: true, portsDiffer: true });
+  const result = await h.post();
+  assert.equal(result.status, 200);
+  assert.equal(result.body.skipped, 'not_running');
+  assert.deepEqual(h.commands, []);
+  assert.deepEqual(h.effects(), { reapplies: 0, syncs: 0 });
+});
+
+test('guarded restart skips a paused agent', async () => {
+  const h = routeFixture('lifecycle', 'restart', { onlyIfRunning: true, paused: true });
+  const result = await h.post();
+  assert.equal(result.status, 200);
+  assert.equal(result.body.skipped, 'not_running');
+  assert.deepEqual(h.commands, []);
+});
+
+test('guarded restart still restarts a running agent', async () => {
+  const h = routeFixture('lifecycle', 'restart', { onlyIfRunning: true, replyAt: { restart: 1 } });
+  const pending = h.post();
+  await h.advance(1);
+  assert.equal((await pending).body.status, 'running');
+  assert.deepEqual(h.commands.map(({ cmd }) => cmd), ['restart']);
+});
 
 const restartCases = [
   { label: 'CLI succeeds before timeout', at: 29_999, replyAt: { restart: 29_999 }, status: 200 },

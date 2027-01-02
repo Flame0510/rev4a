@@ -169,7 +169,7 @@ test('github enable: no argv/env carries the token; RPC payloads travel only on 
 test('github disable asks OpenClaw to inherit again', async () => {
   const exec = fakeExec();
   await m.githubDisable(exec);
-  const { argv, env } = exec.calls[0];
+  const { argv, env } = exec.calls[1];
   assert.ok(!JSON.stringify(argv).includes('managed'));
   assert.equal(JSON.parse(env.REV4A_CONF_PARAMS).mode, 'inherit');
 });
@@ -451,7 +451,7 @@ later('BUG-107: the active profile already holding the token makes no RPC call a
   for (const padding of ['', '\n']) {
     const exec = preCheckExec(profileConfig(NEW_PROFILE), (call) => runProfileHash(call, [hosts(TOKEN)]) + padding);
     const [result, lines] = await captureLogs(() => enableGithub(exec));
-    assert.equal(result, 'unchanged');
+    assert.deepEqual(result, { result: 'unchanged', previousTokenRemains: false });
     assert.equal(rpcCalls(exec).length, 0, 'no handoff, no configure');
     assert.equal(exec.calls.length, 2, 'one config read and one digest read, no handoff removal');
     assertPreCheckCarriesProfileIdOnly(exec, NEW_PROFILE);
@@ -463,7 +463,7 @@ later('BUG-107: the active profile already holding the token makes no RPC call a
 later('BUG-107: force (Switch, Redeliver) delivers even when the active profile holds the token', async () => {
   const exec = preCheckExec(profileConfig(NEW_PROFILE), (call) => runProfileHash(call, [hosts(TOKEN)]));
   const [result, lines] = await captureLogs(() => m.githubEnable(exec, TOKEN, AGENT, { force: true }));
-  assert.equal(result, 'applied');
+  assert.deepEqual(result, { result: 'applied', previousTokenRemains: false });
   assert.deepEqual(rpcCalls(exec).map((c) => JSON.parse(c.input).method), ['secrets.store.set', 'tools.github.configure']);
   assert.ok(!lines.some((l) => l.includes('already holds')), 'no skip line');
   assertNoTokenInExec(exec.calls);
@@ -472,7 +472,7 @@ later('BUG-107: force (Switch, Redeliver) delivers even when the active profile 
 later('BUG-107: a different token in the active profile is delivered as before', async () => {
   const exec = preCheckExec(profileConfig(NEW_PROFILE), (call) => runProfileHash(call, [hosts('different-fixture-token')]));
   const [result, lines] = await captureLogs(() => enableGithub(exec));
-  assert.equal(result, 'applied');
+  assert.deepEqual(result, { result: 'applied', previousTokenRemains: true });
   assert.deepEqual(rpcCalls(exec).map((c) => JSON.parse(c.input).method), ['secrets.store.set', 'tools.github.configure']);
   assertPreCheckCarriesProfileIdOnly(exec, NEW_PROFILE);
   assertNoTokenInExec(exec.calls);
@@ -482,7 +482,7 @@ later('BUG-107: a different token in the active profile is delivered as before',
 later('BUG-107: no managed identity or an unreadable config delivers without a digest read', async () => {
   for (const config of ['{}', profileConfig(undefined), profileConfig('../invalid'), new Error('Read failed'), 'not json']) {
     const exec = preCheckExec(config, () => { throw new Error('digest read must not run'); });
-    assert.equal(await enableGithub(exec), 'applied');
+    assert.deepEqual(await enableGithub(exec), { result: 'applied', previousTokenRemains: false });
     assert.equal(profileHashReads(exec).length, 0);
     assert.deepEqual(rpcCalls(exec).map((c) => JSON.parse(c.input).method), ['secrets.store.set', 'tools.github.configure']);
     assertNoTokenInExec(exec.calls);
@@ -501,13 +501,17 @@ later('BUG-107: a failed, empty, malformed or hung digest read delivers as befor
   ];
   await Promise.all(failures.map(async (onHash) => {
     const exec = preCheckExec(profileConfig(OLD_PROFILE), onHash);
-    assert.equal(await enableGithub(exec), 'applied');
+    assert.deepEqual(await enableGithub(exec), { result: 'applied', previousTokenRemains: true });
     assertPreCheckCarriesProfileIdOnly(exec, OLD_PROFILE);
     assert.deepEqual(rpcCalls(exec).map((c) => JSON.parse(c.input).method), ['secrets.store.set', 'tools.github.configure']);
     assertNoTokenInExec(exec.calls);
   }));
   const hung = preCheckExec(profileConfig(OLD_PROFILE), () => new Promise(() => {}));
-  await enableGithub(hung);
+  const failed = preCheckExec(profileConfig(OLD_PROFILE), () => { throw new Error('read failed'); });
+  await Promise.all([hung, failed].map(async (exec) => {
+    assert.deepEqual(await m.githubEnable(exec, TOKEN, AGENT, { force: true }), { result: 'applied', previousTokenRemains: true });
+    assert.equal(rpcCalls(exec).length, 2);
+  }));
   assert.equal(profileHashReads(hung)[0].opts.signal.aborted, true, 'the hung read is aborted');
 });
 
@@ -619,8 +623,8 @@ test('SDK runtime failures and unrelated import errors never select the argv fal
 test('github disable sweeps leftover handoffs on Gateway port 3000, keeping only exact github-setup-<hex> names', async () => {
   const exec = fakeExec();
   await m.githubDisable(exec);
-  assert.equal(exec.calls.length, 2);
-  const sweep = exec.calls[1].argv[2];
+  assert.equal(exec.calls.length, 3);
+  const sweep = exec.calls[2].argv[2];
   assert.ok(sweep.startsWith(`${gw.GATEWAY_TOKEN_SNIPPET}; export OPENCLAW_GATEWAY_PORT=3000; `));
   assert.match(sweep, /secrets store list/);
   assert.match(sweep, /github-setup-\[a-f0-9\]\\\{32\\\}/);
@@ -628,18 +632,24 @@ test('github disable sweeps leftover handoffs on Gateway port 3000, keeping only
   assert.ok(sweep.endsWith('exit 0'), 'the sweep never fails the disable');
 });
 
+test('BUG-110: switch-off reports a managed or unreadable previous identity, not a known absence', async () => {
+  for (const [config, expected] of [['{}', false], [profileConfig(OLD_PROFILE), true], ['invalid JSON', true]]) {
+    const exec = fakeExec(({ argv }) => argv[0] === 'cat' ? config : '');
+    assert.deepEqual(await m.githubDisable(exec), { previousTokenRemains: expected });
+  }
+});
 test('a failing sweep does not fail the disable', async () => {
   let n = 0;
-  const exec = { run: async () => { if (n++ === 1) throw new Error('list failed'); return ''; }, runWithInput: async () => '' };
+  const exec = { run: async () => { if (n++ === 2) throw new Error('list failed'); return ''; }, runWithInput: async () => '' };
   await m.githubDisable(exec);
 });
 
 test('github disable sweeps handoffs even when configure fails', async () => {
   const calls = [];
-  const exec = { run: async (argv) => { calls.push(argv); if (calls.length === 1) throw new Error('configure failed'); return ''; }, runWithInput: async () => '' };
+  const exec = { run: async (argv) => { calls.push(argv); if (calls.length === 2) throw new Error('configure failed'); return ''; }, runWithInput: async () => '' };
   await assert.rejects(m.githubDisable(exec), /configure failed/);
-  assert.equal(calls.length, 2);
-  assert.match(calls[1][2], /secrets store list/);
+  assert.equal(calls.length, 3);
+  assert.match(calls[2][2], /secrets store list/);
 });
 
 test('removeStoreEntries runs one rm per name with --yes', async () => {
@@ -723,3 +733,19 @@ await (async function testConfirmationDeadline() {
   }
 })();
 console.log(`\n${passed} passed`);
+
+test('a local hash failure never stops a forced GitHub delivery', async () => {
+  const crypto = (await import('node:crypto')).default;
+  const original = crypto.createHash;
+  const { syncBuiltinESMExports } = await import('node:module');
+  crypto.createHash = () => { throw new Error('local hash failure'); };
+  syncBuiltinESMExports();
+  try {
+    const exec = preCheckExec(profileConfig(OLD_PROFILE), () => '');
+    assert.deepEqual(await m.githubEnable(exec, TOKEN, AGENT, { force: true }), { result: 'applied', previousTokenRemains: true });
+    assert.deepEqual(rpcCalls(exec).map((c) => JSON.parse(c.input).method), ['secrets.store.set', 'tools.github.configure']);
+  } finally {
+    crypto.createHash = original;
+    syncBuiltinESMExports();
+  }
+});
