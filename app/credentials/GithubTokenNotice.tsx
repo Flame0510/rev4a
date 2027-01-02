@@ -106,7 +106,7 @@ export function GithubTokenNotice({ entries, agents, onClear, onComplete }: {
   return (
     <Modal open={rows.length > 0} onClose={close} title="The previous GitHub token is still on these agents" maxWidth={520}>
       <p>OpenClaw removes it when the agent restarts. Restarting stops what the agent is doing. To cut the token off now, <a className="ui-link" href="https://github.com/settings/tokens" target="_blank" rel="noopener noreferrer">revoke it on GitHub</a>.</p>
-      <ul>
+      <ul style={{ margin: '0 0 16px', paddingLeft: 20, overflowWrap: 'anywhere' }}>
         {rows.map(({ entry, label, stopped }) => (
           <li key={entry.container}>
             {label}{stopped ? ' — removed when it next starts' : ''}
