@@ -2122,7 +2122,9 @@ Start, stop or restart an agent container.
 
 **Auth:** browser cookie or bearer token
 
-**Body:** `{ "action": "start" | "stop" | "restart", "ports"?: "as_is" | "move" }`
+**Body:** `{ "action": "start" | "stop" | "restart", "ports"?: "as_is" | "move", "onlyIfRunning"?: boolean }`
+
+`onlyIfRunning: true` (restart only, without `ports`, else **400**) restarts the agent only if it is really running (not stopped, paused or restarting) when checked under the lifecycle operation claim, after earlier power commands have settled; otherwise it answers **200** `{ "skipped": "not_running", "containerName" }` and runs nothing. The Credentials page uses it for **Restart now** after a GitHub change, so a stopped agent is never started.
 
 Redundant actions are no-ops: starting a running container, or stopping a stopped
 one, succeeds without touching it.
@@ -3780,7 +3782,7 @@ Get a single credential profile (no secret returned).
 **Auth:** browser cookie or bearer token
 
 ### `PATCH /api/credentials/[id]`
-Update label and/or secret of a credential. A changed secret is re-delivered to the agents it is switched on for; agents where that failed are listed in `redeliveryFailed`.
+Update label and/or secret of a credential. A changed secret is re-delivered to the agents it is switched on for; agents where that failed are listed in `redeliveryFailed`. A nonempty `githubTokenRemains: string[]` lists the affected assignment agent IDs (container names) when successful GitHub re-delivery may have left a previous, different token on disk.
 
 **Auth:** browser cookie or bearer token
 
@@ -3827,7 +3829,7 @@ Switch the credential on or off for agents.
 
 **Body:** `{ agent: string, enabled: boolean, mode?: 'env'|'protected', held?: boolean, intentOnly?: boolean }` or `{ assignments: [...] }` (1 to 100). `held` and `intentOnly` must be booleans when supplied, else 400. On switch-off, `held: true` is a hint that the page saw this credential in the container. It allows removal without an enabled row unless another credential of the same provider is recorded as delivered on that agent. `intentOnly: true` with `enabled: false` only clears Rev4a's own setting and runs nothing in the container. Use it when the agent holds another credential of the same provider. A row with a removal pending refuses `intentOnly`. `protected` is reserved and returns a per-agent error. `{ agent, forget: true }` drops the row of an agent that no longer exists (409 while the container still exists). Except for Cloudflare switch-off, a container write answers **409 with nothing written** when the agent is stopped or busy with a job (`Not running — start the agent to change its credentials` / `Busy: <reason> — try again when it finishes`); `intentOnly` and `forget` run no container command and bypass this check. `enableAssignment`/`disableAssignment` apply the same refusal as a per-container error (so the legacy sync routes report it in `results`). Background re-apply after create, recreate, update, edit, restore, rollback, start and restart does not go through this check. The route declares `maxDuration = 300` for serverless platforms; self-hosted Rev4a does not enforce it.
 
-**Response:** `{ results: { container, status: 'ok'|'error', error?: string, warning?: string, keptOther?: boolean, skipped?: boolean }[], agents: [...] }` (same `agents` as GET). When the changes were made but only the final read of the rows failed, the answer is still 200 with `{ results, refreshFailed: true }` and no `agents`; the caller re-reads with GET. A delivery failure is a per-agent result and the assignment's `lastError`, not an HTTP error. 404 for an unknown credential or, when enabling, an unknown agent. Errors never contain secret values.
+**Response:** `{ results: { container, status: 'ok'|'error', error?: string, warning?: string, keptOther?: boolean, skipped?: boolean, githubTokenRemains?: true }[], agents: [...] }` (same `agents` as GET). When the changes were made but only the final read of the rows failed, the answer is still 200 with `{ results, refreshFailed: true }` and no `agents`; the caller re-reads with GET. A delivery failure is a per-agent result and the assignment's `lastError`, not an HTTP error. 404 for an unknown credential or, when enabling, an unknown agent. Errors never contain secret values. A successful GitHub write carries `githubTokenRemains: true` only if a previous token may remain in a retired profile until the next Gateway restart.
 
 Set top-level `"rows": false` on either body form to skip building the agent rows and return only
 `{ results }`. Omit `rows` or send `true` for the default response. A non-boolean value returns 400.
@@ -3964,7 +3966,7 @@ Revoke Rev4a's grant, clear the local OAuth tokens and pending sign-in, and swit
 Streamable HTTP proxy for the fixed Cloudflare MCP endpoint. The assignment bearer gates access. For defense in depth, the proxy requires a loopback or private socket peer, a client key equal to the peer's key, and `Host: host.docker.internal` when `server.js` supplies the peer header. A network check failure returns **403**. If the peer header is absent (without `server.js`, as in `next dev`), authentication uses the bearer alone. A LAN client that knows a valid bearer can pass the check. Disconnect and Delete close the profile to the proxy before they wait for its lock. An invalid bearer or a bearer revoked by switch-off returns **401**. Only a recognized bearer can receive the disabled assignment **403** or disconnected profile **409**. An upstream **401** after one refresh and retry also returns **409**. Request bodies larger than 4 MB return **413**. Cloudflare's **403** passes through unchanged. Rev4a forwards MCP session and protocol headers and streams the response.
 
 ### `GET /api/credentials/assignments?agent=<container>`
-Every assignment (enabled, switched off, removal pending, failed; optionally of one agent) with the credential `label`, `providerId` and `providerLabel` (the service name, e.g. `GitHub`; the id when the provider is unknown), plus `agentsRead` (false when Docker did not answer: the two lists below are then empty and say nothing about the agents), `knownAgents`: the containers that exist, running or stopped, and `agents`: per known agent `{ container, displayName, running, busy }` (`displayName` is the `AGENT_NAME` env or null; `busy` is the reason from `agentBusyReason` while an update, recreate, restore, edit, backup or memory-limit change owns the agent, else null). Reads the vault database and one `docker ps`/`inspect`; never execs into an agent.
+Every assignment (enabled, switched off, removal pending, failed; optionally of one agent) with the credential `label`, `providerId` and `providerLabel` (the service name, e.g. `GitHub`; the id when the provider is unknown), plus `agentsRead` (false when Docker did not answer: the two lists below are then empty and say nothing about the agents), `knownAgents`: the containers that exist, running or stopped, and `agents`: per known agent `{ container, agentId, displayName, running, busy }` (`agentId` is the id the lifecycle route takes) (`displayName` is the `AGENT_NAME` env or null; `busy` is the reason from `agentBusyReason` while an update, recreate, restore, edit, backup or memory-limit change owns the agent, else null). Reads the vault database and one `docker ps`/`inspect`; never execs into an agent.
 
 **Auth:** browser cookie or bearer token
 
@@ -3976,7 +3978,7 @@ Cloudflare returns **400** here. Use the profile Connect and assignment Switch r
 
 **Body (optional):** `{ containers?: string[] }` — if omitted, every agent container carrying an `AGENT_ID` label.
 
-**Response:** `{ results: { container: string, status: 'ok'|'error', error?: string }[] }`
+**Response:** `{ results: { container: string, status: 'ok'|'error', error?: string, githubTokenRemains?: true }[] }`
 
 Each container is handled as `PUT .../assignments` with `enabled: true`. Containers outside `containers` are not touched.
 

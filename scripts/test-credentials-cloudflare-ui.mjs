@@ -64,6 +64,7 @@ function harness(fetch, file = 'app/credentials/PageClient.tsx', exportName = 'd
     '@/lib/credentials/native': {},
   };
   const paths = {
+    './GithubTokenNotice': 'app/credentials/GithubTokenNotice.tsx',
     './CloudflareProfileControls': 'app/credentials/CloudflareProfileControls.tsx',
     '@/lib/credentials/cloudflare-profile': 'lib/credentials/cloudflare-profile.ts',
     '@/lib/hooks/useVisiblePolling': 'lib/hooks/useVisiblePolling.ts',

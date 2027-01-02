@@ -73,7 +73,11 @@ export async function PATCH(request: Request,
         async (a) => ({ agentId: a.agentId, result: await enableAssignment(id, a.agentId, a.mode, { onlyIfEnabled: true }) }),
       );
       const failed = results.filter((r) => r.result.status === 'error').map((r) => r.agentId);
-      if (failed.length) return NextResponse.json({ ok: true, redeliveryFailed: failed });
+      const githubTokenRemains = results.filter(({ result }) => result.githubTokenRemains).map((r) => r.agentId);
+      return NextResponse.json({ ok: true,
+        ...(failed.length ? { redeliveryFailed: failed } : {}),
+        ...(githubTokenRemains.length ? { githubTokenRemains } : {}),
+      });
     }
     return NextResponse.json({ ok: true });
   } catch (e: unknown) {

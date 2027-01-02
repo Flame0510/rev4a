@@ -71,6 +71,7 @@ interface PutItem { agent?: unknown; enabled?: unknown; mode?: unknown; forget?:
  * PUT /api/credentials/[id]/assignments
  * Body: { agent, enabled, mode? } or { assignments: [{ agent, enabled, mode? }] }.
  * Top-level rows: false returns only results, skipping the final agent read.
+ * Successful GitHub writes can carry `githubTokenRemains: true` in their per-agent result.
  * Enabling writes the secret store entries and the skill config on that agent;
  * disabling removes them (never the CLI logins the agent made itself). Per-agent failures
  * come back in `results` and in the assignment's `lastError`; the call itself is 200, also when

@@ -112,25 +112,25 @@ try {
   // Controls: these must pass today.
   {
     const exec = execFor(fixture());
-    assert.equal(await m.githubEnable(exec, TOKEN, 'agent-test'), 'unchanged');
+    assert.equal((await m.githubEnable(exec, TOKEN, 'agent-test')).result, 'unchanged');
     assert.equal(configured(exec), false);
     console.log('ok   control: a healthy private profile with the same token is skipped'); passed++;
   }
   {
     const exec = execFor(fixture((d) => chmodSync(d, 0o755)));
-    assert.equal(await m.githubEnable(exec, TOKEN, 'agent-test', { force: true }), 'applied');
+    assert.equal((await m.githubEnable(exec, TOKEN, 'agent-test', { force: true })).result, 'applied');
     assert.equal(configured(exec), true);
     console.log('ok   control: Switch/Redeliver (force) sends configure over an unusable profile (the fake RPC writes no profile; repair itself is not exercised)'); passed++;
   }
   {
     const exec = execFor(fixture((d) => rmSync(join(d, 'config.yml'))));
-    assert.equal(await m.githubEnable(exec, TOKEN, 'agent-test'), 'unchanged');
+    assert.equal((await m.githubEnable(exec, TOKEN, 'agent-test')).result, 'unchanged');
     console.log('ok   control: no config.yml is fine (the OpenClaw launcher does not read it), skip is correct'); passed++;
   }
   // The regression: an automatic delivery must not skip a profile OpenClaw will refuse.
   for (const [name, damage] of cases) {
     const exec = execFor(fixture(damage));
-    const result = await m.githubEnable(exec, TOKEN, 'agent-test');
+    const result = (await m.githubEnable(exec, TOKEN, 'agent-test')).result;
     if (result === 'applied' && configured(exec)) { console.log(`ok   unusable profile is re-delivered: ${name}`); passed++; }
     else { console.log(`FAIL automatic delivery skips a profile OpenClaw refuses: ${name} (result=${result})`); failures.push(name); }
   }
@@ -166,7 +166,7 @@ try {
       return '';
     };
     let outcome;
-    try { outcome = await m.githubEnable(exec, TOKEN, 'agent-test'); } catch { outcome = 'error'; }
+    try { outcome = (await m.githubEnable(exec, TOKEN, 'agent-test')).result; } catch { outcome = 'error'; }
     const ok = expectApplied ? outcome === 'applied' : outcome === 'error';
     if (ok) { console.log(`ok   lost configure answer: ${name} -> ${outcome}`); passed++; }
     else { console.log(`FAIL lost configure answer: ${name} -> ${outcome}`); failures.push('confirm: ' + name); }
@@ -269,7 +269,7 @@ try {
       const outcome = launch(dir, T);
       if (outcome === 'error') { console.log(`FAIL parity infrastructure: ${name}`); failures.push('parity error: ' + name); continue; }
       const launcherOk = outcome === 'accepted';
-      const rev4aSkips = (await m.githubEnable(execFor(base), TOKEN, 'agent-test')) === 'unchanged';
+      const rev4aSkips = (await m.githubEnable(execFor(base), TOKEN, 'agent-test')).result === 'unchanged';
       if (rev4aSkips && !launcherOk) { falseSkips++; console.log(`FAIL parity: Rev4a skips but OpenClaw refuses: ${name}`); failures.push('parity: ' + name); }
       else { if (!rev4aSkips && launcherOk) stricter++; passed++; console.log(`ok   parity: ${name} (OpenClaw ${launcherOk ? 'accepts' : 'refuses'}, Rev4a ${rev4aSkips ? 'skips' : 'delivers'})`); }
     }

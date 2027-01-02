@@ -548,6 +548,23 @@ try {
   const handoffs = () => state.calls.filter((c) => c.input?.includes('secrets.store.set')).length;
   const { hashToken: hashTokenFn } = await import('../lib/credentials/hash.ts');
   const FIXTURE = 'ghp_offline_test_secret'; // secret-ok: the vault fixture default
+  await test('BUG-110: only successful applied GitHub deliveries can report a retired token', async () => {
+    reset(); holdingExec('previous-fixture-value');
+    assert.deepEqual(await d.enableAssignment('profile', 'agent-test'), {
+      container: 'agent-test', status: 'ok', githubTokenRemains: true,
+    });
+    reset(); holdingExec(FIXTURE);
+    assert.deepEqual(await d.enableAssignment('profile', 'agent-test'), { container: 'agent-test', status: 'ok' });
+    reset(); holdingExec('previous-fixture-value');
+    assert.deepEqual(await d.enableAssignment('profile', 'agent-test', 'env', { onlyIfEnabled: true }), {
+      container: 'agent-test', status: 'ok', skipped: true,
+    });
+    reset(); holdingExec('previous-fixture-value');
+    state.assignment = { enabled: true };
+    assert.deepEqual(await d.disableAssignment('profile', 'agent-test'), {
+      container: 'agent-test', status: 'ok', githubTokenRemains: true,
+    });
+  });
   await test('REG: secret edit (onlyIfEnabled) with the same token makes no configure call', async () => {
     reset(); holdingExec(FIXTURE);
     state.assignment = { profileId: 'profile', enabled: true, mode: 'env', ok: true };
@@ -672,10 +689,12 @@ try {
   });
   await test('GitHub switch-off preserves native reload failures as pending removal', async () => {
     reset({ failReload: true });
+    holdingExec(FIXTURE);
     state.assignment = { enabled: true };
     const result = await d.disableAssignment('profile', 'agent-test');
     assert.equal(result.status, 'error');
     assert.match(result.error, /reload could not be confirmed/);
+    assert.equal(result.githubTokenRemains, undefined);
     assert.equal(state.assignment.pendingRemoval, true);
   });
   await test('BUG-66 a: stale held switch-off preserves the delivered replacement (0 exec calls)', async () => {
@@ -1352,7 +1371,9 @@ try {
     for (const pendingRemoval of [false, true]) {
       reset();
       state.assignment = { enabled: true, pendingRemoval };
-      assert.equal((await d.disableAssignment('profile', 'agent-test', { intentOnly: true })).status, pendingRemoval ? 'error' : 'ok');
+      const result = await d.disableAssignment('profile', 'agent-test', { intentOnly: true });
+      assert.equal(result.status, pendingRemoval ? 'error' : 'ok');
+      assert.equal(result.githubTokenRemains, undefined);
       assert.equal(state.calls.length, 0);
     }
   });

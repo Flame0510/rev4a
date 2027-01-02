@@ -20,9 +20,9 @@ const stubs = {
     export function deleteAssignment() {} export function deleteAssignments() {}
     export function parseMode(m) { return m === 'env' || m === 'protected' ? m : null; }`,
   '@/lib/credentials/delivery': `
-    export async function enableAssignment(id, agent, mode, opts) { ${S}.enables.push({ id, agent, mode, opts: opts ?? {} }); return { container: agent, status: 'ok' }; }
+    export async function enableAssignment(id, agent, mode, opts) { ${S}.enables.push({ id, agent, mode, opts: opts ?? {} }); return { container: agent, status: 'ok', ...${S}.results?.[agent] }; }
     export async function disableAssignment(id, agent) { ${S}.disables.push(agent); return { container: agent, status: 'ok' }; }
-    export async function syncProfileToAgents(id, provider, containers) { ${S}.syncs.push({ id, provider, containers }); return []; }
+    export async function syncProfileToAgents(id, provider, containers) { ${S}.syncs.push({ id, provider, containers }); return ${S}.syncResults ?? []; }
     export async function agentWriteRefusal() { return null; }
     export async function disconnectCloudflareAssignments() { return {}; }`,
   '@/lib/credentials/native': 'export function nativeProvider() { return {}; }',
@@ -74,6 +74,7 @@ for (const provider of ['github-pat', 'supabase', 'vercel']) {
   assert.equal(res.status, 200);
   assert.deepEqual(s.enables.map((e) => e.agent), ['agent-a'], 'only enabled rows are re-delivered');
   assert.equal(s.enables[0].opts.onlyIfEnabled, true);
+  assert.deepEqual(await res.json(), { ok: true });
   assert.notEqual(s.enables[0].opts.userRequested, true, 'a secret edit must not force');
   ok(`PATCH secret edit re-delivers enabled rows without forcing: ${provider}`);
 
@@ -96,5 +97,21 @@ const res = await post(req('POST', {}), params);
 assert.equal(res.status, 400);
 assert.equal(s.syncs.length, 0);
 ok('POST legacy sync refuses Cloudflare');
+const mixed = reset();
+mixed.rows = ['agent-a', 'agent-b', 'agent-c'].map((agentId) => ({ agentId, mode: 'env', enabled: true }));
+mixed.results = { 'agent-a': { githubTokenRemains: true }, 'agent-b': { status: 'error' } };
+assert.deepEqual(await (await patch(req('PATCH', { label: 'L', secret: { token: 'fixture-new-value' } }), params)).json(), {
+  ok: true, redeliveryFailed: ['agent-b'], githubTokenRemains: ['agent-a'],
+});
+ok('PATCH reports both retired token and delivery failure without listing unflagged agents');
+const flagged = { container: 'agent-a', status: 'ok', githubTokenRemains: true };
+const switches = reset();
+switches.results = { 'agent-a': { githubTokenRemains: true } };
+assert.deepEqual(await (await put(req('PUT', { agent: 'agent-a', enabled: true, rows: false }), params)).json(), { results: [flagged] });
+ok('PUT assignments forwards the retired-token flag on results');
+const legacy = reset();
+legacy.syncResults = [flagged];
+assert.deepEqual(await (await post(req('POST', { containers: ['agent-a'] }), params)).json(), { results: [flagged] });
+ok('POST legacy sync forwards the retired-token flag on results');
 delete globalThis.__routeFlags;
 console.log(`\n${passed} passed`);
