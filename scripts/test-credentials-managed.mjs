@@ -482,7 +482,9 @@ later('BUG-107: a different token in the active profile is delivered as before',
 later('BUG-107: no managed identity or an unreadable config delivers without a digest read', async () => {
   for (const config of ['{}', profileConfig(undefined), profileConfig('../invalid'), new Error('Read failed'), 'not json']) {
     const exec = preCheckExec(config, () => { throw new Error('digest read must not run'); });
-    assert.deepEqual(await enableGithub(exec), { result: 'applied', previousTokenRemains: false });
+    assert.deepEqual(await enableGithub(exec), {
+      result: 'applied', previousTokenRemains: config instanceof Error || config === 'not json',
+    });
     assert.equal(profileHashReads(exec).length, 0);
     assert.deepEqual(rpcCalls(exec).map((c) => JSON.parse(c.input).method), ['secrets.store.set', 'tools.github.configure']);
     assertNoTokenInExec(exec.calls);

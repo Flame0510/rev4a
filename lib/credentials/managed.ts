@@ -352,7 +352,7 @@ export type GithubEnableResult = { result: 'applied' | 'unchanged'; previousToke
 
 /**
  * Place the handoff and bind the managed identity. Throws a message free of the token.
- * Every configure call makes OpenClaw write a new profile directory (the previous one stays
+ * Each managed-mode `tools.github.configure` call makes OpenClaw write a new profile directory (the previous one stays
  * on the volume until the next Gateway restart), so a token the active profile already
  * holds is not delivered again, unless `force` (a delivery the user asked for).
  */
@@ -388,7 +388,7 @@ export async function githubEnable(
     try { await exec.run(handoffRmArgv(name)); } catch { /* the enable error below is the one to report */ }
     throw new Error(redact(e instanceof Error ? e.message : String(e), [token]));
   }
-  return { result: 'applied', previousTokenRemains: typeof previous === 'string' && !holdsToken };
+  return { result: 'applied', previousTokenRemains: previous !== undefined && !holdsToken };
 }
 
 /**

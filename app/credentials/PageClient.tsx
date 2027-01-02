@@ -545,15 +545,15 @@ export default function CredentialsPageClient() {
       // the other profile's assignment on that agent, and its row must say so.
       await loadAssignments(controller.signal);
       if (controller.signal.aborted) return;
+      if (result?.githubTokenRemains) {
+        setGithubTokenEntries((entries) => mergeGithubTokenEntries(entries, [result.container], profile.id));
+      }
       if (result?.status === 'ok') {
         // The server confirmed the change: the container now holds this credential (on) or none (off).
         // An intent-only clear changed nothing in the container: detect will say what it holds.
         // `keptOther`: the agent holds another credential of this provider, nothing was removed.
         if (!forget && !intentOnly && !result.keptOther && !result.skipped) applyMatchLocally(profile, container, enable);
         const done = forget ? `Forgot ${label}` : enable ? `Switched on for ${label}` : `Switched off for ${label}`;
-        if (result.githubTokenRemains) {
-          setGithubTokenEntries((entries) => mergeGithubTokenEntries(entries, [result.container], profile.id));
-        }
         showToast(result.warning ? `${done} — ${result.warning}` : done);
       } else {
         showToast(result?.error ?? 'Failed');

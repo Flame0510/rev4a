@@ -12,7 +12,7 @@ export const dynamic = 'force-dynamic';
  * GET /api/credentials/assignments?agent=<container>
  * Every assignment (enabled, switched off, removal pending or failed), with the credential's label, provider id and provider name. Also lists the
  * agents (container, agentId, displayName, running, busy). Reads the
- * vault database only (no exec into any agent), so the agent panel can call it freely.
+ * vault database and Docker container list (no exec into any agent), so the agent panel can call it freely.
  * No secret, not even a masked one, is returned.
  */
 export async function GET(request: NextRequest): Promise<NextResponse> {

@@ -13,7 +13,7 @@ A Next.js 16 dashboard for monitoring and managing the OpenClaw ecosystem.
 
 ## Unreleased
 
-- **BUG-110** — Credentials warns when a previous GitHub token may still be on an agent and offers to restart the affected agents.
+- **BUG-110** — Credentials warns when a previous GitHub token may still be on an agent and offers to restart the affected agents that are running. Paused agents stay listed until resumed and restarted or the notice is dismissed.
 
 - **BUG-107** — A GitHub credential is no longer delivered again when the agent already uses that exact token. Until now every agent start, restart, update, recreate, restore and edit, and every automatic retry made OpenClaw write one more private GitHub profile on the agent and keep the previous one until the agent's next Gateway restart. Now these automatic deliveries check the agent's active GitHub identity first and write no new GitHub profile when it already holds the token; a new or different token is delivered as before. Switching a credential on, **Redeliver** and the legacy `POST /api/credentials/[id]/sync` still always write a fresh profile, so they keep repairing a damaged one. A replaced or switched-off GitHub token still stays on the agent volume until the agent restarts: revoke it on GitHub to cut it off at once. Nothing to migrate.
 - **BUG-108** — The GitHub field on the Credentials page now recommends a fine-grained token, which can be limited to the repositories an agent needs, and links to GitHub's fine-grained token page. A classic token still needs the `repo` and `read:org` scopes.

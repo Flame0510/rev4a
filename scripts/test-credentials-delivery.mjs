@@ -548,7 +548,7 @@ try {
   const handoffs = () => state.calls.filter((c) => c.input?.includes('secrets.store.set')).length;
   const { hashToken: hashTokenFn } = await import('../lib/credentials/hash.ts');
   const FIXTURE = 'ghp_offline_test_secret'; // secret-ok: the vault fixture default
-  await test('BUG-110: only successful applied GitHub deliveries can report a retired token', async () => {
+  await test('BUG-110: applied GitHub changes can report a retired token', async () => {
     reset(); holdingExec('previous-fixture-value');
     assert.deepEqual(await d.enableAssignment('profile', 'agent-test'), {
       container: 'agent-test', status: 'ok', githubTokenRemains: true,
@@ -694,7 +694,21 @@ try {
     const result = await d.disableAssignment('profile', 'agent-test');
     assert.equal(result.status, 'error');
     assert.match(result.error, /reload could not be confirmed/);
-    assert.equal(result.githubTokenRemains, undefined);
+    assert.equal(result.githubTokenRemains, true);
+    assert.equal(state.assignment.pendingRemoval, true);
+  });
+  await test('GitHub switch-off reports a retired profile even if leftover environment entry removal fails', async () => {
+    reset(); holdingExec(FIXTURE);
+    state.assignment = { enabled: true };
+    const base = state.onExec;
+    state.onExec = (call) => {
+      if (call.argv.includes('rm') && call.argv.includes('GH_TOKEN')) throw new Error('fixture removal failure');
+      return base(call);
+    };
+    const result = await d.disableAssignment('profile', 'agent-test');
+    assert.equal(result.status, 'error');
+    assert.match(result.error, /remove the leftover environment entries: fixture removal failure/);
+    assert.equal(result.githubTokenRemains, true);
     assert.equal(state.assignment.pendingRemoval, true);
   });
   await test('BUG-66 a: stale held switch-off preserves the delivered replacement (0 exec calls)', async () => {

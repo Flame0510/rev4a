@@ -64,7 +64,7 @@ export interface SyncResult {
   warning?: string;
   /** Switch-off only: another credential of the same provider is delivered on the agent, so nothing was removed. */
   keptOther?: boolean;
-  /** A retired GitHub profile may still hold the previous token until the agent restarts. */
+  /** A retired GitHub profile may still hold the previous token until the agent restarts. Can accompany a switch-off error. */
   githubTokenRemains?: true;
 }
 
@@ -170,7 +170,7 @@ async function applyDisable(exec: NativeExec, providerId: string, values: readon
     await attempt('remove the Vercel config', () => vercelDisable(exec));
   }
   await attempt('remove the leftover environment entries', () => removeStoreEntries(exec, STALE_ENV_ENTRIES[providerId]));
-  return { errors, ...(previousTokenRemains && !errors.length ? { githubTokenRemains: true as const } : {}) };
+  return { errors, ...(previousTokenRemains ? { githubTokenRemains: true as const } : {}) };
 }
 
 /**
@@ -606,9 +606,10 @@ export async function disableAssignment(
         recordAssignment(profileId, name, removalState);
       } catch { /* keep the result */ }
     }
-    if (errors.length) return { container: name, status: 'error', error: `Removal failed: ${errors.join('; ')}` };
+    const tokenNotice = githubTokenRemains ? { githubTokenRemains } : {};
+    if (errors.length) return { container: name, status: 'error', error: `Removal failed: ${errors.join('; ')}`, ...tokenNotice };
     try { markDesynced(profileId); } catch { /* keep the result */ }
-    return { container: name, status: 'ok', ...(githubTokenRemains ? { githubTokenRemains: true } : {}) };
+    return { container: name, status: 'ok', ...tokenNotice };
   });
 }
 

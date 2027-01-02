@@ -13,12 +13,12 @@ import { EARLIER_POWER_COMMAND_ERROR, inspectRoutePower, PowerCommandTimeout, po
 
 export const dynamic = 'force-dynamic';
 
-const ALLOWED_ACTIONS = new Set(['start', 'stop', 'restart']);
+const ALLOWED_ACTIONS = new Set(['start', 'stop', 'restart', 'restart_if_running']);
 
 /**
  * POST /api/agents/[id]/lifecycle
  * Start, stop, or restart a container by AGENT_ID.
- * Body: { action: "start" | "stop" | "restart", ports?: "as_is" | "move", onlyIfRunning?: boolean }
+ * Body: { action: "start" | "stop" | "restart" | "restart_if_running", ports?: "as_is" | "move" }
  */
 export async function POST(
   request: Request,
@@ -41,25 +41,26 @@ export async function POST(
     const { id: containerId, name: containerName } = container;
 
     // Parse and validate action
-    let body: { action?: string; ports?: unknown; onlyIfRunning?: unknown };
+    let body: { action?: string; ports?: unknown };
     try {
       body = await request.json();
     } catch {
       return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 });
     }
 
-    const action = body?.action;
-    if (!action || typeof action !== 'string' || !ALLOWED_ACTIONS.has(action)) {
-      return NextResponse.json({ error: 'action must be one of: start, stop, restart' }, { status: 400 });
+    const requestedAction = body?.action;
+    if (typeof requestedAction !== 'string' || !ALLOWED_ACTIONS.has(requestedAction)) {
+      return NextResponse.json({ error: 'action must be one of: start, stop, restart, restart_if_running' }, { status: 400 });
     }
     if (body.ports !== undefined && body.ports !== 'as_is' && body.ports !== 'move') {
       return NextResponse.json({ error: 'ports must be one of: as_is, move' }, { status: 400 });
     }
 
-    if (body.onlyIfRunning !== undefined && (typeof body.onlyIfRunning !== 'boolean' || action !== 'restart' || body.ports !== undefined)) {
-      return NextResponse.json({ error: 'onlyIfRunning is only supported for restart without ports' }, { status: 400 });
+    const guardedRestart = requestedAction === 'restart_if_running';
+    if (guardedRestart && body.ports !== undefined) {
+      return NextResponse.json({ error: 'restart_if_running does not accept ports' }, { status: 400 });
     }
-    const guardedRestart = body.onlyIfRunning === true;
+    const action = guardedRestart ? 'restart' : requestedAction;
 
     // Rate-limit: reject if a lifecycle op was performed < 3s ago
     if (isLifecycleCoolingDown(id)) {
@@ -132,6 +133,9 @@ export async function POST(
         // The inventory and initial inspect are not authoritative. Check after any earlier
         // power command has settled, while holding the same operation claim as stop.
         initial = await inspectRoutePower(containerId);
+        if (initial.State?.Status === 'paused') {
+          return NextResponse.json({ skipped: 'paused', containerName });
+        }
         // Only a container that is really running: not paused, not restarting (agentPortContainerState
         // counts paused as running for the ports prompt, which is not what this guard means).
         if (initial.State?.Running !== true || initial.State?.Status !== 'running' || initial.State?.Restarting === true) {
